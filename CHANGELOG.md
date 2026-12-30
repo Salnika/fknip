@@ -3,10 +3,11 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.1.0
 
 First public version, with the behaviour of knip 6.59.0:
 
 - the 227 plugins, the built-in reporters, `--fix`, suppressions, `--trace`, `--watch`;
 - configuration files, compilers, reporters and preprocessors written in JavaScript or
-  TypeScript, evaluated without Node.
+  TypeScript, evaluated without Node;
+- on npm, programs for Linux (x64 and arm64) and macOS (Apple silicon).

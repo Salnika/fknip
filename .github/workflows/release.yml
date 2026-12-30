@@ -1,0 +1,178 @@
+# Builds the programs, tries them, then publishes them on npm and as a GitHub release.
+# A tag `v<version>` publishes; a run started by hand does everything but publish.
+# See docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: 0.0.26
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag, the program and the changelog agree
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: node tools/release/version.cjs ${TAG:+"$TAG"}
+
+  build:
+    name: Build (${{ matrix.system }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - system: linux-x64
+            runner: ubuntu-latest
+          - system: linux-arm64
+            runner: ubuntu-24.04-arm
+          - system: darwin-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: ./.github/actions/blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - run: tools/release/build.sh
+      - name: Install the packages and run them
+        run: |
+          node tools/release/npm-packages.cjs --only ${{ matrix.system }}
+          node tools/release/try-packages.cjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fknip-${{ matrix.system }}
+          path: build/release/fknip-*
+          if-no-files-found: error
+
+  parity:
+    name: Parity with knip (${{ matrix.system }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux-x64
+            runner: ubuntu-latest
+          - system: linux-arm64
+            runner: ubuntu-24.04-arm
+          - system: darwin-arm64
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: fknip-${{ matrix.system }}
+          path: build/release
+      - run: tools/setup.sh
+      - name: What knip prints
+        id: expected
+        uses: actions/cache@v6
+        with:
+          path: build/parity/expected
+          key: expected-${{ matrix.system }}-${{ hashFiles('tools/setup.sh', 'tools/parity/cases.cjs', 'tools/parity/expect.cjs') }}
+      - name: Record what knip prints
+        if: steps.expected.outputs.cache-hit != 'true'
+        run: node tools/parity/expect.cjs
+      - name: Compare
+        run: |
+          for program in build/release/fknip-*; do
+            echo "$program"
+            chmod +x "$program"
+            node tools/parity/compare.cjs --bin "$program" --show 5
+          done
+
+  install:
+    name: Install (${{ matrix.image }})
+    needs: build
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Another C library, and an older system with an older Node.
+        image: ["node:24-alpine", "node:18-bullseye"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: fknip-linux-x64
+          path: build/release
+      - run: node tools/release/npm-packages.cjs --only linux-x64
+      - run: node tools/release/try-packages.cjs
+
+  npm:
+    name: Publish on npm
+    if: github.event_name == 'push'
+    needs: [parity, install]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # proves to npm where the packages come from
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v8
+        with:
+          path: build/release
+          pattern: fknip-*
+          merge-multiple: true
+      - run: node tools/release/npm-packages.cjs
+      - run: node tools/release/publish.cjs
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_FKNIP }}
+
+  github:
+    name: GitHub release
+    needs: npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: build/release
+          pattern: fknip-*
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node tools/release/notes.cjs > build/notes.md
+          cd build/release
+          for program in fknip-*; do
+            mkdir "../$program"
+            cp "$program" "../$program/fknip"
+            cp ../../LICENSE ../../THIRD_PARTY.md ../../npm/BLOOD_NOTICES.md "../$program/"
+            chmod 755 "../$program/fknip"
+            tar -czf "../$program.tar.gz" -C .. "$program"
+          done
+          cd ..
+          sha256sum fknip-*.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md fknip-*.tar.gz SHA256SUMS

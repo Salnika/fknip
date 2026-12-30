@@ -1,5 +1,5 @@
 name: Blood toolchain
-description: Installs a version of Blood and what it needs to link
+description: Installs a version of Blood and what it needs to link, on Linux and macOS
 inputs:
   version:
     description: Version of the toolchain
@@ -7,9 +7,12 @@ inputs:
 runs:
   using: composite
   steps:
-    - shell: bash
+    - if: runner.os == 'Linux'
+      shell: bash
       run: |
         sudo apt-get update -q
-        sudo apt-get install -y -q clang lld rsync
+        sudo apt-get install -y -q clang lld musl-dev rsync
+    - shell: bash
+      run: |
         curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${{ inputs.version }}"
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

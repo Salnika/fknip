@@ -9,3 +9,6 @@ pkg/syntax/kinds.blood linguist-generated
 pkg/text/collate_table.blood linguist-generated
 pkg/vfs/path_oracle_tests.blood linguist-generated
 pkg/glob/testdata/** linguist-generated
+
+# The notices of the Blood toolchain, as they come with it.
+npm/BLOOD_NOTICES.md linguist-vendored

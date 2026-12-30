@@ -5,5 +5,5 @@ test "help: knip's text under fknip's name" {
     assert HELP_TEXT.contains("  -c, --config [file]          Configuration file path")
     assert HELP_TEXT.contains("$$ fknip --workspace packages/client --include files,dependencies")
     assert !HELP_TEXT.contains("$$ knip ")
-    assert version_text() == "fknip 0.1.0 (knip 6.59.0)"
+    assert version_text() == "fknip $VERSION (knip $KNIP_VERSION)"
 }

@@ -22,7 +22,7 @@
 </p>
 
 fknip ("fast knip") reads the configuration of knip, takes the same options and prints the same
-reports. It is written from scratch in [Blood](https://blood-lang.org) and does not need Node.
+reports. It is written from scratch in [Blood](https://blood-lang.org) and does not run on Node.
 
 ```console
 $ fknip
@@ -46,8 +46,19 @@ perimeter  src/shapes.ts:2:14
 
 ## Install
 
-There is no prebuilt binary yet. Building takes the [Blood](https://blood-lang.org) toolchain
-0.0.26, with `clang` 16 or later and `lld`:
+```sh
+npm install -D fknip
+npx fknip
+```
+
+npm brings the program for your system: Linux on x64 and arm64, Alpine included, or macOS 15 and
+later on Apple silicon. There is no install script. The programs are also in the
+[releases](https://github.com/Salnika/fknip/releases), to use without Node: that saves the time
+Node takes to start, which is most of the time on a small project.
+
+### Build from source
+
+It takes the [Blood](https://blood-lang.org) toolchain 0.0.26, with `clang` 16 or later and `lld`:
 
 ```sh
 curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
@@ -58,9 +69,8 @@ cd fknip
 blood build apps/fknip --opt 3 --lto full -o build/fknip
 ```
 
-Then put `build/fknip` somewhere on your `PATH`. Leave out `--opt 3 --lto full` for a much
-quicker build that is a few percent slower to run. fknip is developed and tested on Linux
-x86-64; the binary needs a processor with AVX2, unless you build it with `BLOOD_CPU=generic`.
+Leave out `--opt 3 --lto full` for a much quicker build that is a few percent slower to run. The
+program needs a processor with AVX2, unless you build it with `BLOOD_CPU=generic`.
 
 ## Use
 
@@ -99,6 +109,7 @@ else.
 | [CONTRIBUTING.md](CONTRIBUTING.md) | set up, compare with knip, send a change |
 | [docs/architecture.md](docs/architecture.md) | the layers and how a run goes through them |
 | [docs/benchmark.md](docs/benchmark.md) | figures, method, how to measure again |
+| [docs/releasing.md](docs/releasing.md) | how a version gets on npm |
 | [tools/README.md](tools/README.md) | the scripts that compare fknip with the real knip |
 | [pkg/plugins/PORTING.md](pkg/plugins/PORTING.md) | how a plugin is made |
 

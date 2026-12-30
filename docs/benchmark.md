@@ -45,6 +45,8 @@ need `sharp` to evaluate that file, so the reports differ.
 - The two tools take turns and the best of three runs counts.
 - The machine was also doing other work. From one series to the next, short runs varied by up to
   a third: read the figures as orders of magnitude.
+- Each program is started directly. Installed from npm, fknip is started by a small script that
+  Node runs first: add the time Node takes to start.
 - Neither tool uses a cache. knip has one, with `--cache`, which was not measured.
 
 ## Measure again

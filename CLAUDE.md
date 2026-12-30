@@ -6,7 +6,8 @@ language. The goals, in order: give the same results as knip 6.59.0, run much fa
 the code easy to find your way around.
 
 The tool is 100% Blood. Node is used only by the developer scripts in `tools/`, which run
-the real knip as an oracle.
+the real knip as an oracle, and by `npm/fknip.js`, which starts the program when it was
+installed from npm (`docs/releasing.md`).
 
 ## Commands
 

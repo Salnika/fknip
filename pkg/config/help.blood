@@ -1,6 +1,6 @@
 namespace fknip.config
 
-/// The version of fknip.
+/// The version of fknip. The npm packages and the releases take theirs from here.
 pub const VERSION: str = "0.1.0"
 
 /// The version of knip whose behaviour fknip reproduces.

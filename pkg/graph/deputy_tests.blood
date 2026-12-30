@@ -264,7 +264,7 @@ test "deputy: ignored issues are removed and unused ignore entries become hints"
             unresolved: [deputy_test_item("#x", "packages/*")],
         }
         deputy_test_add(mut d, ".", DEPUTY_ROOT, root_ignores)
-        deputy_test_add(mut d, "packages/a", "{\"name\":\"a\",\"dependencies\":{\"unused\":\"1\",\"typescript\":\"1\"},\"devDependencies\":{\"typescript\":\"1\",\"knip\":\"1\"}}", a_ignores)
+        deputy_test_add(mut d, "packages/a", "{\"name\":\"a\",\"dependencies\":{\"unused\":\"1\",\"typescript\":\"1\"},\"devDependencies\":{\"typescript\":\"1\",\"knip\":\"1\",\"fknip\":\"1\"}}", a_ignores)
         d.add_ignored_dependencies("packages/a", "from-plugin")
         let c = fknip.report.Collector.new(deputy_test_options(false, false))
         let found = d.settle_dependency_issues()

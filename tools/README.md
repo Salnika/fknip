@@ -12,6 +12,7 @@ is built on, to know what the right answer is. The paths of the reference materi
 | `layers/NAME/` | one layer of fknip against the part of knip, or the library, it stands for |
 | `generate/` | write the generated Blood files: tables, plugin data, the plugin registry, tests |
 | `bench/` | speed on real projects and on synthetic ones |
+| `release/` | build the programs, make the npm packages, try and publish them: `docs/releasing.md` |
 
 Every script starts with a comment that says what it compares and how to call it.
 
