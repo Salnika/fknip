@@ -1,0 +1,8 @@
+namespace fknip.plugins.convex
+
+/// knip: `resolveConfig`: the functions of the backend, in the directory `convex.json`
+/// names.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let dir = ctx.str_or(ctx.get(config, "functions"), "convex")
+    out.production_entry(fknip.vfs.join(dir, "**/*.@(js|ts)"))
+}

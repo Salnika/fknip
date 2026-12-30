@@ -1,0 +1,105 @@
+namespace fknip.plugins.postcss
+
+/// knip: `args.args`: every plugin of a `--use a b` list gets its own `--use`.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_use_list = false
+    for arg in args {
+        if !arg.starts_with("-") {
+            if in_use_list && !arg.ends_with(".css") {
+                out.push("--use")
+            }
+            out.push(arg.clone())
+            continue
+        }
+        in_use_list = arg == "-u" || arg == "--use"
+        if !in_use_list {
+            out.push(arg.clone())
+        }
+    }
+    out
+}
+
+/// The inputs of one PostCSS configuration object (knip: `resolveOptions`): its plugins
+/// (a list, or an object where `false` switches one off) and its syntax modules.
+priv fn add_options(ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let listed = ctx.get(config, "plugins")
+    let plugins: Vec<str> = []
+    if ctx.is_array(listed) {
+        plugins = ctx.specifiers(listed)
+    } else if ctx.truthy(listed) {
+        for name in ctx.keys(listed) {
+            if !ctx.is_false(ctx.get(listed, name)) {
+                plugins.push(name.clone())
+            }
+        }
+    }
+    for id in plugins {
+        out.module(id)
+    }
+    for key in ["parser", "syntax", "stringifier"] {
+        let id = ctx.get(config, key)
+        if ctx.is_str(id) {
+            out.module(ctx.str(id))
+        }
+    }
+    // Neither package lists postcss as a peer dependency.
+    if plugins.contains("tailwindcss") {
+        out.dependency("postcss")
+    } else if plugins.contains("@tailwindcss/postcss") {
+        out.optional_dependency("postcss")
+    }
+}
+
+/// Whether the configuration file exports an `async` function, whose result knip does not
+/// read (it is a promise): `export default` or `module.exports =`, directly or through a
+/// name declared in the file.
+priv fn exports_async_function(ctx: fknip.plugins.Ctx) -> bool needs { std.sys.Fs } {
+    let src = ctx.read_file(ctx.config_file_path)
+    let ast = fknip.syntax.Ast.new()
+    fknip.syntax.parse(src, fknip.syntax.Lang.of_path(ctx.config_file_path), mut ast)
+    let file = fknip.plugins.ConfigSource { ast, src, path: ctx.config_file_path }
+    let exported = fknip.plugins.unwrap_expression(file, fknip.plugins.next.exported_expression(file))
+    if ast.kind(exported) == .Identifier {
+        let name = ast.name(src, exported).to_owned()
+        for statement in fknip.plugins.program_body(file) {
+            if ast.kind(statement) == .FunctionDeclaration && ast.is_ident(src, ast.child(statement, .Id), name) {
+                return ast.has_flag(statement, fknip.syntax.FLAG_ASYNC)
+            }
+        }
+        exported = fknip.plugins.unwrap_expression(file, fknip.plugins.next.declared_value(file, name))
+    }
+    ast.has_flag(exported, fknip.syntax.FLAG_ASYNC)
+}
+
+/// knip: `resolveConfig`. A configuration function is called for each environment; what
+/// each call returns counts, also when it is the same.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    if !ctx.is_func(config) {
+        add_options(ctx, config, mut out)
+        return
+    }
+    let is_async = exports_async_function(ctx)
+    let envs: Vec<str> = [ctx.env_var("NODE_ENV")]
+    for env in ["development", "production"] {
+        if envs[0] != env {
+            envs.push(env.clone())
+        }
+    }
+    for env in envs {
+        let cwd = ctx.add_str(ctx.cwd.clone())
+        let env_value = if env.len() > 0 { ctx.add_str(env) } else { fknip.data.UNDEFINED }
+        let context = ctx.add_object(["cwd", "env"], [cwd, env_value])
+        let result = ctx.ev.try_call(config, 0, [context]) catch {
+            fknip.eval.LoadError { message } => fail fknip.plugins.LoadFailure { message }
+        }
+        if is_async {
+            continue
+        }
+        if ctx.is_nullish(result) {
+            let kind = ctx.string_of(result)
+            fail fknip.plugins.LoadFailure { message: "Cannot read properties of $kind (reading 'plugins')" }
+        }
+        add_options(ctx, result, mut out)
+    }
+}

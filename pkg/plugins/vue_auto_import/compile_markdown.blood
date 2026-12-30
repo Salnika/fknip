@@ -1,0 +1,64 @@
+namespace fknip.plugins.vue_auto_import
+
+/// knip's `fencedCodeBlockMatcher`: a fenced block of code, up to its closing fence or the
+/// end of the file.
+priv const FENCED_CODE: str = "^[^`~\\n]*(`{3,}|~{3,})[^`\\n]*\\n[\\s\\S]*?(?:^[ \\t>]*\\1[`~]*[ \\t]*$$|(?![\\s\\S]))"
+
+/// knip's `inlineCodeMatcher`.
+priv const INLINE_CODE: str = "`[^`\\n]*`"
+
+/// `source` without its code, fenced or inline (knip: `stripCode`).
+priv fn strip_code(source: str) -> str {
+    if !std.text.contains(source, "`") && !std.text.contains(source, "~~~") {
+        return source.clone()
+    }
+    let out = source.clone()
+    if (try fknip.text.JsRegex.compile(FENCED_CODE, "gm")) is .Ok(re) {
+        out = re.replace(out, "")
+    }
+    if (try fknip.text.JsRegex.compile(INLINE_CODE, "g")) is .Ok(re) {
+        out = re.replace(out, "")
+    }
+    out
+}
+
+/// The names behind each `<` (knip: `/<([a-zA-Z][\w.-]*)/g`).
+priv fn markup_tags(text: str) -> Set<str> {
+    let b: [u8] = text
+    let n = b.len()
+    let out: Set<str> = Set.new()
+    let i: u64 = 0
+    while i + 1 < n {
+        if b[i] != '<' || !is_letter(b[i + 1]) {
+            i += 1
+            continue
+        }
+        let from = i + 1
+        i = from
+        while i < n && (is_alphanumeric(b[i]) || b[i] == '_' || b[i] == '.' || b[i] == '-') {
+            i += 1
+        }
+        let _ = out.insert(text[from..i].clone())
+    }
+    out
+}
+
+/// The compiler of `.md` files with components (knip: `compileMarkdown`): the scripts
+/// outside of code, and the imports of what the page uses without importing it.
+pub fn compile_markdown(data: str, source: str, path: str) -> str {
+    let text = strip_code(source)
+    let scripts = fknip.extract.script_bodies(text)
+    let .Some(section) = section_of(data, path) else {
+        return scripts
+    }
+    let identifiers: Set<str> = Set.new()
+    if scripts.len() > 0 {
+        let ast = fknip.syntax.Ast.new()
+        let ignored: Vec<str> = []
+        collect_identifiers(mut ast, scripts, path, mut identifiers, mut ignored)
+    }
+    let parts: Vec<str> = []
+    push_part(mut parts, move scripts)
+    push_synthetic_imports(data, section, identifiers, markup_tags(text), path, mut parts)
+    fknip.plugins.join_strs(parts, ";\n")
+}

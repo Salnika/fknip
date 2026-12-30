@@ -1,0 +1,15 @@
+namespace fknip.plugins.expo_router
+
+/// knip: `resolveConfig`: the routes, in the `root` directory the `expo-router` config
+/// plugin is given or in the usual ones.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let app = fknip.plugins.expo.app_config(mut ctx, config)?
+    for plugin in ctx.items(ctx.get(app, "plugins")) {
+        let root = ctx.get(ctx.item(plugin, 1), "root")
+        if ctx.str(ctx.item(plugin, 0)) == "expo-router" && ctx.is_str(root) {
+            out.production_entry(fknip.vfs.join(ctx.str(root), "**/*.{js,jsx,ts,tsx}"))
+            return
+        }
+    }
+    out.production_entries(meta().production)
+}

@@ -1,0 +1,1145 @@
+namespace fknip.shell
+
+/// Token kinds of the shell lexer.
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+priv enum Tok {
+    Word,
+    Assignment,
+    Semi,
+    Newline,
+    Pipe,
+    And,
+    Or,
+    Amp,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Bang,
+    If,
+    Then,
+    Else,
+    Elif,
+    Fi,
+    Do,
+    Done,
+    For,
+    While,
+    Until,
+    In,
+    Case,
+    Esac,
+    Function,
+    DoubleSemi,
+    SemiAmp,
+    DoubleSemiAmp,
+    Select,
+    DblLBracket,
+    DblRBracket,
+    Eof,
+    ArithCmd,
+    Coproc,
+    Redirect,
+}
+
+/// Where in a command the next token stands; it decides how a word is classified.
+@repr(u8)
+@derive(Copy, Eq)
+priv enum Ctx {
+    Normal,
+    /// Reserved words and assignments are recognized.
+    CommandStart,
+    /// Inside `[[ ]]`: newlines are blanks, `<` and `>` are operators.
+    TestMode,
+    /// After a prefix assignment or redirect: assignments yes, reserved words no.
+    CommandPrefix,
+    /// Arguments of `export`, `local`...: assignments with ordinary word boundaries.
+    Declaration,
+    /// Inside `name=( ... )`.
+    ArrayElement,
+    /// The name after `function`.
+    FunctionName,
+    /// Where a `case` pattern (or `esac`) is expected.
+    CasePattern,
+    /// Arguments of `eval` and `let`: words, but `name=(...)` keeps its array value.
+    EvalArgument,
+}
+
+/// One token. `raw` says the word's value is exactly its source span; `verbatim` says the
+/// same for the few words the lexer cuts out by hand. Redirect tokens carry their operator,
+/// descriptor and target span; a here-document also its delimiter (bytes in `Work.delims`).
+@derive(Copy)
+priv struct Token {
+    kind: Tok = .Eof
+    pos: u64 = 0
+    end: u64 = 0
+    raw: bool = false
+    keyword_eligible: bool = false
+    verbatim: bool = false
+    op: Op = .None
+    /// 0: no descriptor, 1: a number (`2>`), 2: a variable (`{fd}>`).
+    descriptor: u8 = 0
+    descriptor_end: u64 = 0
+    delimiter_quoted: bool = false
+    has_content: bool = false
+    content_at: u32 = 0
+    content_len: u32 = 0
+    target_pos: u64 = 0
+    target_end: u64 = 0
+    /// Position of the `=` of an assignment token.
+    assign_op: u64 = 0
+    /// End of the body of an arithmetic command token (it starts two bytes after `pos`).
+    body_end: u64 = 0
+}
+
+/// A lexer over the window `[pos, end)` of a source, together with the state of the parser
+/// that drives it. Offsets are relative to the source; `base` is where that source starts
+/// in the arena. Scanners leave their results in the `word_*`, `result_*` and `dq_*`
+/// fields, as unbash's lexer does in its instance fields.
+@derive(Copy)
+priv struct Lx {
+    pos: u64 = 0
+    end: u64 = 0
+    base: u32 = 0
+    /// Substitutions and sub-fields around this window (unbash's `_nestingDepth`).
+    depth: u32 = 0
+    /// The window is the body of `$(...)`: a `)` ends here-documents.
+    paren_boundary: bool = false
+    /// Lexer of a grammar search for a substitution end: nested searches join its worklist.
+    search: bool = false
+    /// The two token slots: one holds the current token, the other the peeked one. They
+    /// trade roles when a peeked token is consumed, as unbash's two token objects do; the
+    /// parser reads a few fields late through a slot, so the identity matters.
+    slot_a: Token = Token {}
+    slot_b: Token = Token {}
+    cur_b: bool = false
+    has_peek: bool = false
+    build_parts: bool = false
+    build_value: bool = false
+    // Results of the last word scan.
+    word_raw: bool = false
+    word_quoted: bool = false
+    word_expands: bool = false
+    word_keyword: bool = false
+    word_assign_known: bool = false
+    word_assign: i64 = 0
+    word_parts: bool = false
+    // Results of the last `$` or backtick construct.
+    result_raw: bool = true
+    result_expands: bool = false
+    result_part: u32 = 0
+    unbalanced: bool = false
+    not_arithmetic: bool = false
+    arith_unterminated: bool = false
+    // Results of the last double-quoted string.
+    dq_expands: bool = false
+    dq_parts: bool = false
+    dq_end: u64 = 0
+    // The last here-document delimiter (bytes in `Work.delims`) and closing line.
+    here_quoted: bool = false
+    here_at: u32 = 0
+    here_len: u32 = 0
+    closing_pos: i64 = -1
+    closing_end: i64 = -1
+    // Bracket windows: index + 1 into `Work.windows`, 0 for none.
+    bracket_window: u32 = 0
+    arith_window: u32 = 0
+    // Lengths of the work stacks when this lexer was opened.
+    fault_mark: u64 = 0
+    pending_mark: u64 = 0
+    delim_mark: u64 = 0
+    window_mark: u64 = 0
+    // Parser state: compound nesting, and the region being parsed.
+    syntax_depth: u32 = 0
+    start: u64 = 0
+    stop: u64 = 0
+}
+
+/// Opens a lexer on `[start, end)` of `src`. A source that begins with `#!` loses its first
+/// line when the window starts at 0, as in unbash.
+priv fn lx_open(t: Script, src: [u8], start: u64, end: u64, paren_boundary: bool, depth: u32, base: u32) -> Lx {
+    let limit = if end < src.len() { end } else { src.len() }
+    let lx = Lx {
+        pos: start,
+        end: limit,
+        base,
+        depth,
+        paren_boundary,
+        fault_mark: t.work.faults.len(),
+        pending_mark: t.work.pending.len(),
+        delim_mark: t.work.delims.len(),
+        window_mark: t.work.windows.len(),
+        start,
+        stop: end,
+    }
+    if start == 0 && at(src, 0) == '#' && at(src, 1) == '!' {
+        let nl = find_byte(src, 0, src.len(), '\n')
+        lx.pos = if nl >= src.len() { limit } else { nl + 1 }
+    }
+    lx
+}
+
+/// Drops what a lexer left on the work stacks: its errors, pending here-documents and
+/// bracket windows.
+priv fn lx_close(mut t: Script, lx: Lx) {
+    t.work.faults.truncate(lx.fault_mark)
+    t.work.pending.truncate(lx.pending_mark)
+    t.work.delims.truncate(lx.delim_mark)
+}
+
+/// A fresh lexer on another window of the same source, as unbash's `fork`.
+priv fn lx_fork(t: Script, src: [u8], lx: Lx, start: u64, end: u64, paren_boundary: bool) -> Lx {
+    let fork = lx_open(t, src, start, end, paren_boundary, lx.depth, lx.base)
+    fork.search = lx.search
+    fork
+}
+
+/// Reports a lexer error at source position `pos`.
+priv fn lex_fault(mut t: Script, lx: Lx, pos: u64, message: str) {
+    fault(mut t, lx.base, pos, true, message.clone())
+}
+
+/// Appends `src[from, to)` to a byte stack; the range is clamped to the source.
+priv fn push_span(mut out: Vec<u8>, src: [u8], from: u64, to: u64) {
+    let hi = if to < src.len() { to } else { src.len() }
+    if from < hi {
+        out.push_bytes(src[from..hi])
+    }
+}
+
+// ---- tokens ----
+
+/// The token in slot `b` (or slot a).
+@inline
+priv fn slot_token(lx: Lx, b: bool) -> Token {
+    if b { lx.slot_b } else { lx.slot_a }
+}
+
+@inline
+priv fn set_slot(mut lx: Lx, b: bool, tok: Token) {
+    if b {
+        lx.slot_b = tok
+    } else {
+        lx.slot_a = tok
+    }
+}
+
+/// The next token without consuming it. `ctx` only matters when no token is waiting.
+priv fn peek(mut t: Script, mut lx: Lx, src: [u8], ctx: Ctx) -> Token {
+    if !lx.has_peek {
+        let tok = read_next(mut t, mut lx, src, ctx)
+        set_slot(mut lx, !lx.cur_b, tok)
+        lx.has_peek = true
+    }
+    slot_token(lx, !lx.cur_b)
+}
+
+/// Whether a reserved word may follow a token of this kind with no separator: after it
+/// the shell is at a command start.
+priv fn is_compound_closer(kind: Tok) -> bool {
+    match kind {
+        .RParen | .RBrace | .DblRBracket | .Fi | .Done | .Esac | .ArithCmd => true,
+        _ => false,
+    }
+}
+
+/// Like `peek`, with the context derived from the token consumed last.
+priv fn peek_follow(mut t: Script, mut lx: Lx, src: [u8]) -> Token {
+    if !lx.has_peek {
+        let ctx = if is_compound_closer(slot_token(lx, lx.cur_b).kind) { Ctx.CommandStart } else { Ctx.Normal }
+        let tok = read_next(mut t, mut lx, src, ctx)
+        set_slot(mut lx, !lx.cur_b, tok)
+        lx.has_peek = true
+    }
+    slot_token(lx, !lx.cur_b)
+}
+
+/// Consumes and returns the next token. It then sits in slot `lx.cur_b`.
+priv fn next(mut t: Script, mut lx: Lx, src: [u8], ctx: Ctx) -> Token {
+    if lx.has_peek {
+        lx.has_peek = false
+        lx.cur_b = !lx.cur_b
+        return slot_token(lx, lx.cur_b)
+    }
+    let tok = read_next(mut t, mut lx, src, ctx)
+    set_slot(mut lx, lx.cur_b, tok)
+    tok
+}
+
+/// Puts `tok` back as the peeked token.
+priv fn unshift(mut lx: Lx, tok: Token) {
+    set_slot(mut lx, !lx.cur_b, tok)
+    lx.has_peek = true
+}
+
+/// The spelling of a token that is not a word: what unbash keeps as its value.
+priv fn token_spelling(tok: Token) -> str {
+    match tok.kind {
+        .Semi => ";",
+        .Newline => "\n",
+        .Pipe => if tok.op == .PipeAmp { "|&" } else { "|" },
+        .And => "&&",
+        .Or => "||",
+        .Amp => "&",
+        .LParen => "(",
+        .RParen => ")",
+        .LBrace => "{",
+        .RBrace => "}",
+        .Bang => "!",
+        .If => "if",
+        .Then => "then",
+        .Else => "else",
+        .Elif => "elif",
+        .Fi => "fi",
+        .Do => "do",
+        .Done => "done",
+        .For => "for",
+        .While => "while",
+        .Until => "until",
+        .In => "in",
+        .Case => "case",
+        .Esac => "esac",
+        .Function => "function",
+        .DoubleSemi => ";;",
+        .SemiAmp => ";&",
+        .DoubleSemiAmp => ";;&",
+        .Select => "select",
+        .DblLBracket => "[[",
+        .DblRBracket => "]]",
+        .Coproc => "coproc",
+        .Redirect => tok.op.text(),
+        .Word | .Assignment | .Eof | .ArithCmd => "",
+    }
+}
+
+/// Appends the value of a token to the text stack: the processed text of a word, the
+/// spelling of anything else.
+priv fn push_token_value(mut t: Script, mut lx: Lx, src: [u8], tok: Token) {
+    match tok.kind {
+        .Word | .Assignment => {
+            if tok.raw || tok.verbatim {
+                push_span(mut t.work.txt, src, tok.pos, tok.end)
+            } else {
+                word_value_of(mut t, mut lx, src, tok.pos, tok.end)
+            }
+        }
+        .ArithCmd => push_span(mut t.work.txt, src, tok.pos + 2, tok.body_end),
+        _ => t.work.txt.push_str(token_spelling(tok)),
+    }
+}
+
+/// Whether the bytes above `mark` on a stack spell `lit`.
+priv fn stack_is(stack: Vec<u8>, mark: u64, lit: str) -> bool {
+    let want: [u8] = lit
+    if stack.len() - mark != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if stack[mark + i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a word token's value is `lit`.
+priv fn word_is(mut t: Script, mut lx: Lx, src: [u8], tok: Token, lit: str) -> bool {
+    if tok.kind != .Word && tok.kind != .Assignment {
+        return token_spelling(tok) == lit
+    }
+    if tok.raw || tok.verbatim {
+        return span_is(src, tok.pos, tok.end, lit)
+    }
+    let mark = t.work.txt.len()
+    word_value_of(mut t, mut lx, src, tok.pos, tok.end)
+    let same = stack_is(t.work.txt, mark, lit)
+    t.work.txt.truncate(mark)
+    same
+}
+
+/// Reads one token at the lexer position.
+priv fn read_next(mut t: Script, mut lx: Lx, src: [u8], ctx: Ctx) -> Token {
+    let len = lx.end
+    let pos = lx.pos
+    let ch: u8 = 0
+    loop {
+        pos = skip_blanks(src, pos, len)
+        if pos >= len {
+            break
+        }
+        ch = src[pos]
+        if ch == '\n' && ctx == .TestMode {
+            lx.pos = pos + 1
+            consume_pending_heredocs(mut t, mut lx, src)
+            pos = lx.pos
+            continue
+        }
+        if ch != '#' {
+            break
+        }
+        // A comment: the newline stays for the token reader and the here-documents.
+        pos += 1
+        while pos < len && src[pos] != '\n' {
+            pos += 1
+        }
+    }
+    lx.pos = pos
+    if pos >= len {
+        consume_pending_heredocs(mut t, mut lx, src)
+        return Token { kind: .Eof, pos, end: pos }
+    }
+    let token_start = pos
+    if ch == '\n' {
+        lx.pos += 1
+        consume_pending_heredocs(mut t, mut lx, src)
+        return Token { kind: .Newline, pos: token_start, end: lx.pos }
+    }
+    // Inside `[[ ]]` a `<` or `>` compares strings, unless a `(` makes it a process substitution.
+    if ctx == .TestMode && (ch == '<' || ch == '>') && !(lx.pos + 1 < len && src[lx.pos + 1] == '(') {
+        lx.pos += 1
+        return Token { kind: .Word, pos: token_start, end: lx.pos, verbatim: true, keyword_eligible: true }
+    }
+    if is_meta(ch) {
+        return read_operator(mut t, mut lx, src, ch, ctx, token_start)
+    }
+    if ch == '[' && ctx == .ArrayElement {
+        let close = find_closing_bracket(mut t, mut lx, src, token_start + 1, lx.end)
+        if close >= 0 {
+            lx.pos = close.to_u64() + 1
+            read_word_text(mut t, mut lx, src, false, .Normal, false)
+            return Token { kind: .Word, pos: token_start, end: lx.pos, raw: true }
+        }
+    }
+    read_word(mut t, mut lx, src, ctx, token_start)
+}
+
+/// Reads an operator token; `ch` is the metacharacter at the lexer position (never a blank
+/// or a newline here).
+priv fn read_operator(mut t: Script, mut lx: Lx, src: [u8], ch: u8, ctx: Ctx, token_start: u64) -> Token {
+    let len = lx.end
+    let pos = lx.pos
+    if ch == '(' {
+        if ctx == .CommandStart && pos + 1 < len && src[pos + 1] == '(' {
+            let saved_faults = t.work.faults.len()
+            let body_end = scan_arithmetic_body(mut t, mut lx, src)
+            if !lx.not_arithmetic {
+                if lx.arith_unterminated {
+                    lex_fault(mut t, lx, token_start, "unterminated arithmetic command")
+                }
+                return Token { kind: .ArithCmd, pos: token_start, end: lx.pos, body_end }
+            }
+            t.work.faults.truncate(saved_faults)
+            lx.pos = token_start
+        }
+        lx.pos += 1
+        return Token { kind: .LParen, pos: token_start, end: lx.pos }
+    }
+    if ch == ')' {
+        lx.pos += 1
+        return Token { kind: .RParen, pos: token_start, end: lx.pos }
+    }
+    if ch == '<' || ch == '>' {
+        return read_redirection(mut t, mut lx, src, ch, token_start)
+    }
+    // Control operators ignore line continuations between their characters.
+    let next_pos = skip_continuations(src, pos + 1, len)
+    let nx = if next_pos < len { src[next_pos] } else { 0 }
+    if ch == ';' {
+        if nx == ';' {
+            let third = skip_continuations(src, next_pos + 1, len)
+            if third < len && src[third] == '&' {
+                lx.pos = third + 1
+                return Token { kind: .DoubleSemiAmp, pos: token_start, end: lx.pos }
+            }
+            lx.pos = next_pos + 1
+            return Token { kind: .DoubleSemi, pos: token_start, end: lx.pos }
+        }
+        if nx == '&' {
+            lx.pos = next_pos + 1
+            return Token { kind: .SemiAmp, pos: token_start, end: lx.pos }
+        }
+        lx.pos += 1
+        return Token { kind: .Semi, pos: token_start, end: lx.pos }
+    }
+    if ch == '|' {
+        if nx == '|' {
+            lx.pos = next_pos + 1
+            return Token { kind: .Or, pos: token_start, end: lx.pos }
+        }
+        if nx == '&' {
+            lx.pos = next_pos + 1
+            return Token { kind: .Pipe, pos: token_start, end: lx.pos, op: .PipeAmp }
+        }
+        lx.pos += 1
+        return Token { kind: .Pipe, pos: token_start, end: lx.pos, op: .Pipe }
+    }
+    // `&`
+    if nx == '&' {
+        lx.pos = next_pos + 1
+        return Token { kind: .And, pos: token_start, end: lx.pos }
+    }
+    if nx == '>' {
+        lx.pos = next_pos + 1
+        let third = skip_continuations(src, lx.pos, len)
+        let append = third < len && src[third] == '>'
+        if append {
+            lx.pos = third + 1
+        }
+        return read_redirect_target(mut t, mut lx, src, if append { Op.AmpGtGt } else { Op.AmpGt }, token_start)
+    }
+    lx.pos += 1
+    Token { kind: .Amp, pos: token_start, end: lx.pos }
+}
+
+/// Reads `<<`, `<<-` or `<<<`; `second` is the position of the second `<`.
+priv fn read_here_operator(mut lx: Lx, src: [u8], second: u64) -> Op {
+    lx.pos = second + 1
+    let third_pos = skip_continuations(src, lx.pos, lx.end)
+    let third = if third_pos < lx.end { src[third_pos] } else { 0 }
+    if third != '<' && third != '-' {
+        return .LtLt
+    }
+    lx.pos = third_pos + 1
+    if third == '<' { .LtLtLt } else { .LtLtDash }
+}
+
+/// Reads a redirection that starts with `ch` (`<` or `>`) at the lexer position.
+/// `token_start` is where the token began: before a descriptor when there is one.
+priv fn read_redirection(mut t: Script, mut lx: Lx, src: [u8], ch: u8, token_start: u64) -> Token {
+    let len = lx.end
+    lx.pos += 1
+    let next_pos = skip_continuations(src, lx.pos, len)
+    let nx = if next_pos < len { src[next_pos] } else { 0 }
+    if nx == '(' && next_pos == lx.pos {
+        // `<(` and `>(`: a process substitution is part of a word.
+        lx.pos = token_start
+        read_word_text(mut t, mut lx, src, false, .Normal, true)
+        return Token { kind: .Word, pos: token_start, end: lx.pos, raw: lx.word_raw }
+    }
+    let op = Op.Gt
+    if ch == '<' {
+        if nx == '<' {
+            op = read_here_operator(mut lx, src, next_pos)
+            if op != .LtLtLt {
+                lx.pos = skip_blanks(src, lx.pos, len)
+                let target_pos = lx.pos
+                if lx.pos >= len || src[lx.pos] != '#' {
+                    read_heredoc_delimiter(mut t, mut lx, src)
+                }
+                let has_target = lx.pos > target_pos
+                let tok = Token { kind: .Redirect, pos: token_start, end: lx.pos, op, target_pos, target_end: target_pos }
+                if has_target {
+                    t.work.pending.push(PendingHereDoc {
+                        delim_at: lx.here_at,
+                        delim_len: lx.here_len,
+                        strip: op == .LtLtDash,
+                        quoted: lx.here_quoted,
+                        target: 0,
+                    })
+                    tok.has_content = true
+                    tok.content_at = lx.here_at
+                    tok.content_len = lx.here_len
+                    tok.delimiter_quoted = lx.here_quoted
+                    tok.target_end = lx.pos
+                }
+                return tok
+            }
+        } else if nx == '>' {
+            op = .LtGt
+            lx.pos = next_pos + 1
+        } else if nx == '&' {
+            op = .LtAmp
+            lx.pos = next_pos + 1
+        } else {
+            op = .Lt
+        }
+    } else if nx == '>' {
+        op = .GtGt
+        lx.pos = next_pos + 1
+    } else if nx == '&' {
+        op = .GtAmp
+        lx.pos = next_pos + 1
+    } else if nx == '|' {
+        op = .GtPipe
+        lx.pos = next_pos + 1
+    }
+    read_redirect_target(mut t, mut lx, src, op, token_start)
+}
+
+/// Reads the target word of a redirect. The target counts only when its processed text
+/// is not empty or it was quoted.
+priv fn read_redirect_target(mut t: Script, mut lx: Lx, src: [u8], op: Op, token_start: u64) -> Token {
+    lx.pos = skip_blanks(src, lx.pos, lx.end)
+    let target_pos = lx.pos
+    let has_target = false
+    if lx.pos < lx.end {
+        let nc = src[lx.pos]
+        if nc != '\n' && nc != '#' {
+            let saved = lx.build_value
+            lx.build_value = true
+            let mark = t.work.txt.len()
+            read_word_text(mut t, mut lx, src, false, .Normal, false)
+            lx.build_value = saved
+            has_target = lx.pos > target_pos && (t.work.txt.len() > mark || lx.word_quoted)
+            t.work.txt.truncate(mark)
+        }
+    }
+    Token {
+        kind: .Redirect,
+        pos: token_start,
+        end: lx.pos,
+        op,
+        has_content: has_target,
+        target_pos,
+        target_end: if has_target { lx.pos } else { target_pos },
+    }
+}
+
+/// Reads a word token and classifies it for `ctx`.
+priv fn read_word(mut t: Script, mut lx: Lx, src: [u8], ctx: Ctx, token_start: u64) -> Token {
+    let error_start = t.work.faults.len()
+    read_word_text(mut t, mut lx, src, false, ctx, true)
+    if ctx == .Normal {
+        let nx = if lx.pos < lx.end { src[lx.pos] } else { 0 }
+        if !lx.word_raw || (nx != '<' && nx != '>') {
+            return Token { kind: .Word, pos: token_start, end: lx.pos, raw: lx.word_raw, keyword_eligible: lx.word_keyword }
+        }
+    }
+    classify_word(mut t, mut lx, src, ctx, token_start, error_start)
+}
+
+/// The reserved word spelled by `word`, or `Word` when it is none. `!`, `{` and `}` count.
+priv fn reserved_word(word: [u8]) -> Tok {
+    let n = word.len()
+    if n == 0 {
+        return .Word
+    }
+    let c = word[0]
+    if n == 1 {
+        return match c {
+            '!' => .Bang,
+            '{' => .LBrace,
+            '}' => .RBrace,
+            _ => .Word,
+        }
+    }
+    if c == 'i' {
+        if n == 2 && word[1] == 'f' {
+            return .If
+        }
+        if n == 2 && word[1] == 'n' {
+            return .In
+        }
+        return .Word
+    }
+    if c == 'f' {
+        if n == 2 && word[1] == 'i' {
+            return .Fi
+        }
+        if bytes_are(word, "for") {
+            return .For
+        }
+        if bytes_are(word, "function") {
+            return .Function
+        }
+        return .Word
+    }
+    if c == 't' {
+        return if bytes_are(word, "then") { .Then } else { .Word }
+    }
+    if c == 'e' {
+        if n != 4 {
+            return .Word
+        }
+        if bytes_are(word, "else") {
+            return .Else
+        }
+        if bytes_are(word, "elif") {
+            return .Elif
+        }
+        if bytes_are(word, "esac") {
+            return .Esac
+        }
+        return .Word
+    }
+    if c == 'd' {
+        if n == 2 && word[1] == 'o' {
+            return .Do
+        }
+        return if bytes_are(word, "done") { .Done } else { .Word }
+    }
+    if c == 'c' {
+        if bytes_are(word, "case") {
+            return .Case
+        }
+        return if bytes_are(word, "coproc") { .Coproc } else { .Word }
+    }
+    if c == 'w' {
+        return if bytes_are(word, "while") { .While } else { .Word }
+    }
+    if c == 'u' {
+        return if bytes_are(word, "until") { .Until } else { .Word }
+    }
+    if c == 's' {
+        return if bytes_are(word, "select") { .Select } else { .Word }
+    }
+    .Word
+}
+
+/// Whether `[from, to)` is a non-empty run of digits.
+priv fn all_digits(src: [u8], from: u64, to: u64) -> bool {
+    for i in from..to {
+        let c = src[i]
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    to > from
+}
+
+/// Whether `[start, end)` is the variable of a `{var}>` redirect: a name, optionally with
+/// one subscript that closes exactly at the end.
+priv fn is_redirect_variable(mut t: Script, mut lx: Lx, src: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let c = src[i]
+        if c == '[' && i > start {
+            if !(i + 2 < end && src[end - 1] == ']') {
+                return false
+            }
+            return find_closing_delimiter(mut t, mut lx, src, i + 1, end, ']', false, true, 0, 0) == (end - 1).to_i64()
+        }
+        if !is_id(c, if i == start { 1 } else { 2 }) {
+            return false
+        }
+        i += 1
+    }
+    end > start
+}
+
+/// Turns the word just scanned into a token: a reserved word, `[[`, `]]`, an assignment,
+/// a redirect with a descriptor, or a plain word, depending on `ctx`.
+priv fn classify_word(mut t: Script, mut lx: Lx, src: [u8], ctx: Ctx, token_start: u64, error_start: u64) -> Token {
+    let raw = lx.word_raw
+    let has_expansions = lx.word_expands
+    let quoted = lx.word_quoted
+    let keyword_eligible = lx.word_keyword
+    let assign_known = lx.word_assign_known
+    let assign = lx.word_assign
+    let word_end = lx.pos
+    let word_len = word_end - token_start
+    if ctx == .CasePattern {
+        let kind = Tok.Word
+        if keyword_eligible {
+            let reserved = Tok.Word
+            if raw {
+                reserved = reserved_word(src[token_start..word_end])
+            } else {
+                let mark = t.work.txt.len()
+                word_value_of(mut t, mut lx, src, token_start, word_end)
+                reserved = reserved_word(t.work.txt[mark..t.work.txt.len()])
+                t.work.txt.truncate(mark)
+            }
+            if reserved == .Esac {
+                kind = .Esac
+            }
+        }
+        return Token { kind, pos: token_start, end: word_end, raw, keyword_eligible }
+    }
+    // Only keyword classification needs the processed value of a word that is not raw.
+    let has_value = false
+    let value_reserved = Tok.Word
+    let value_open = false
+    let value_close = false
+    if !raw && !has_expansions && keyword_eligible && (ctx == .CommandStart || ctx == .TestMode) {
+        let nx = if word_end < lx.end { src[word_end] } else { 0 }
+        if !quoted || nx == '<' || nx == '>' {
+            let mark = t.work.txt.len()
+            word_value_of(mut t, mut lx, src, token_start, word_end)
+            has_value = true
+            value_reserved = reserved_word(t.work.txt[mark..t.work.txt.len()])
+            value_open = stack_is(t.work.txt, mark, "[[")
+            value_close = stack_is(t.work.txt, mark, "]]")
+            t.work.txt.truncate(mark)
+        }
+    }
+    if ctx == .CommandStart && keyword_eligible {
+        if raw {
+            if word_len <= 8 {
+                let reserved = reserved_word(src[token_start..word_end])
+                if reserved != .Word {
+                    return Token { kind: reserved, pos: token_start, end: word_end, raw: true }
+                }
+            }
+            if word_len == 2 && src[token_start] == '[' && src[token_start + 1] == '[' {
+                return Token { kind: .DblLBracket, pos: token_start, end: word_end, raw: true }
+            }
+        } else if has_value {
+            if value_reserved != .Word {
+                return Token { kind: value_reserved, pos: token_start, end: word_end }
+            }
+            if value_open {
+                return Token { kind: .DblLBracket, pos: token_start, end: word_end }
+            }
+        }
+    }
+    if ctx == .CommandStart || ctx == .CommandPrefix || ctx == .Declaration {
+        if !assign_known {
+            // A word from the fast path: look for an assignment by position.
+            let has_eq = false
+            let bracket = false
+            let i = token_start + 1
+            while i < word_end {
+                let c = src[i]
+                if c == '=' {
+                    has_eq = true
+                    break
+                }
+                if c == '[' {
+                    bracket = true
+                }
+                i += 1
+            }
+            if has_eq || (ctx != .Declaration && bracket) {
+                assign = scan_assignment_prefix(src, token_start, word_end, ASSIGN_NAME_START)
+                assign_known = true
+            }
+        }
+        if assign_known {
+            if ctx != .Declaration && assign >= ASSIGN_INDEX_BASE {
+                if word_end < lx.end {
+                    t.work.faults.truncate(error_start)
+                    lx.pos = token_start
+                    read_word_text(mut t, mut lx, src, true, ctx, true)
+                    if lx.pos > word_end {
+                        return classify_word(mut t, mut lx, src, ctx, token_start, error_start)
+                    }
+                }
+                if t.work.faults.len() == error_start {
+                    let bracket_pos = find_byte(src, token_start, src.len(), '[')
+                    lex_fault(mut t, lx, bracket_pos, "unterminated array subscript")
+                }
+            }
+            if assign < ASSIGN_INVALID {
+                return Token {
+                    kind: .Assignment,
+                    pos: token_start,
+                    end: word_end,
+                    raw,
+                    assign_op: (0 - assign - 2).to_u64(),
+                }
+            }
+        }
+    }
+    // `]]` is reserved only where it can close a `[[`.
+    if (ctx == .CommandStart || ctx == .TestMode) && keyword_eligible {
+        if raw {
+            if word_len == 2 && src[token_start] == ']' && src[token_start + 1] == ']' {
+                return Token { kind: .DblRBracket, pos: token_start, end: word_end, raw: true }
+            }
+        } else if has_value && value_close {
+            return Token { kind: .DblRBracket, pos: token_start, end: word_end }
+        }
+    }
+    // A descriptor: digits or `{name}` right before `<` or `>`.
+    if !has_expansions && raw && lx.pos < lx.end && word_end > token_start {
+        let nc = src[lx.pos]
+        if nc == '<' || nc == '>' {
+            let fc = src[token_start]
+            if fc >= '0' && fc <= '9' && all_digits(src, token_start, word_end) {
+                let tok = read_redirection(mut t, mut lx, src, nc, token_start)
+                tok.descriptor = 1
+                tok.descriptor_end = word_end
+                return tok
+            }
+            if fc == '{' && src[word_end - 1] == '}' && is_redirect_variable(mut t, mut lx, src, token_start + 1, word_end - 1) {
+                let tok = read_redirection(mut t, mut lx, src, nc, token_start)
+                tok.descriptor = 2
+                tok.descriptor_end = word_end
+                return tok
+            }
+        }
+    }
+    Token { kind: .Word, pos: token_start, end: word_end, raw, keyword_eligible }
+}
+
+// Assignment scanner states. A matched assignment is `-(position of '=') - 2`.
+priv const ASSIGN_INVALID: i64 = -1
+priv const ASSIGN_NAME_START: i64 = 0
+priv const ASSIGN_NAME: i64 = 1
+priv const ASSIGN_AFTER_INDEX: i64 = 2
+priv const ASSIGN_AFTER_PLUS: i64 = 3
+priv const ASSIGN_INDEX_BASE: i64 = 4
+
+/// Advances the assignment scanner over `[start, end)`: does the word so far read
+/// `name=`, `name+=`, `name[...]=`? States at or above `ASSIGN_INDEX_BASE` are inside
+/// a subscript, the excess counting open brackets.
+priv fn scan_assignment_prefix(src: [u8], start: u64, end: u64, initial: i64) -> i64 {
+    let state = initial
+    let i = start
+    while i < end && state >= 0 {
+        let c = src[i]
+        if state >= ASSIGN_INDEX_BASE {
+            if c == '[' {
+                state += 1
+            } else if c == ']' {
+                state -= 1
+                if state == ASSIGN_INDEX_BASE {
+                    state = ASSIGN_AFTER_INDEX
+                }
+            }
+        } else if state == ASSIGN_NAME_START {
+            state = if is_id(c, 1) { ASSIGN_NAME } else { ASSIGN_INVALID }
+        } else if state == ASSIGN_NAME {
+            if !is_id(c, 2) {
+                if c == '[' {
+                    state = ASSIGN_INDEX_BASE + 1
+                } else if c == '+' {
+                    state = ASSIGN_AFTER_PLUS
+                } else {
+                    state = if c == '=' { 0 - i.to_i64() - 2 } else { ASSIGN_INVALID }
+                }
+            }
+        } else if state == ASSIGN_AFTER_INDEX {
+            if c == '+' {
+                state = ASSIGN_AFTER_PLUS
+            } else {
+                state = if c == '=' { 0 - i.to_i64() - 2 } else { ASSIGN_INVALID }
+            }
+        } else {
+            state = if c == '=' { 0 - i.to_i64() - 2 } else { ASSIGN_INVALID }
+        }
+        i += 1
+    }
+    state
+}
+
+// ---- here-documents ----
+
+/// Reads a here-document delimiter: the word after quote removal. Any quoting in it makes
+/// the here-document quoted. The result goes to `lx.here_*`.
+priv fn read_heredoc_delimiter(mut t: Script, mut lx: Lx, src: [u8]) {
+    let len = lx.end
+    let saved = lx.build_value
+    lx.build_value = true
+    let mark = t.work.txt.len()
+    let quoted = false
+    while lx.pos < len {
+        let c = src[lx.pos]
+        if c == '\'' {
+            quoted = true
+            lx.pos += 1
+            let run = lx.pos
+            while lx.pos < len && src[lx.pos] != '\'' {
+                lx.pos += 1
+            }
+            push_span(mut t.work.txt, src, run, lx.pos)
+            if lx.pos < len {
+                lx.pos += 1
+            }
+        } else if c == '"' {
+            quoted = true
+            lx.pos += 1
+            while lx.pos < len && src[lx.pos] != '"' {
+                if src[lx.pos] == '\\' && lx.pos + 1 < len {
+                    let nx = src[lx.pos + 1]
+                    if nx == '\n' {
+                        lx.pos += 2
+                        continue
+                    }
+                    if nx == '$' || nx == '`' || nx == '"' || nx == '\\' {
+                        lx.pos += 1
+                    }
+                }
+                t.work.txt.push(src[lx.pos])
+                lx.pos += 1
+            }
+            if lx.pos < len {
+                lx.pos += 1
+            }
+        } else if c == '\\' {
+            if lx.pos + 1 < len && src[lx.pos + 1] == '\n' {
+                lx.pos += 2
+                continue
+            }
+            quoted = true
+            lx.pos += 1
+            if lx.pos < len {
+                t.work.txt.push(src[lx.pos])
+                lx.pos += 1
+            } else {
+                t.work.txt.push('\\')
+            }
+        } else if c == '`' {
+            let from = lx.pos
+            lx.pos += 1
+            while lx.pos < len && src[lx.pos] != '`' {
+                if src[lx.pos] == '\\' {
+                    lx.pos += 1
+                }
+                lx.pos += 1
+            }
+            if lx.pos < len {
+                lx.pos += 1
+            }
+            push_span(mut t.work.txt, src, from, lx.pos)
+        } else if c == '$' {
+            let nx = if lx.pos + 1 < len { src[lx.pos + 1] } else { 0 }
+            if nx == '\'' || nx == '"' {
+                quoted = true
+            }
+            read_dollar(mut t, mut lx, src, false)
+        } else if is_meta(c) {
+            break
+        } else {
+            t.work.txt.push(c)
+            lx.pos += 1
+        }
+    }
+    lx.build_value = saved
+    lx.here_at = t.work.delims.len().to_u32()
+    for i in mark..t.work.txt.len() {
+        t.work.delims.push(t.work.txt[i])
+    }
+    lx.here_len = (t.work.txt.len() - mark).to_u32()
+    lx.here_quoted = quoted
+    t.work.txt.truncate(mark)
+}
+
+/// The end of the logical line that starts at `from`: with `join`, a newline after an odd
+/// run of backslashes continues the line.
+priv fn logical_line_end(src: [u8], from: u64, end: u64, join: bool) -> u64 {
+    let start = from
+    let line_end = find_byte(src, start, src.len(), '\n')
+    while line_end < src.len() && line_end < end {
+        if !join {
+            return line_end
+        }
+        let backslashes = line_end
+        while backslashes > start && src[backslashes - 1] == '\\' {
+            backslashes -= 1
+        }
+        if (line_end - backslashes) % 2 == 0 {
+            return line_end
+        }
+        start = line_end + 1
+        line_end = find_byte(src, start, src.len(), '\n')
+    }
+    end
+}
+
+/// Matches a here-document delimiter at `line_start`; returns the position after it or -1.
+/// With `join`, backslash-newline pairs inside the line are stepped over.
+priv fn match_heredoc_delimiter(t: Script, src: [u8], hd: PendingHereDoc, line_start: u64, end: u64, join: bool) -> i64 {
+    let pos = line_start
+    let i: u64 = 0
+    let n = hd.delim_len.to_u64()
+    let from = hd.delim_at.to_u64()
+    while i < n {
+        if join && at(src, pos) == '\\' && pos + 1 < end && src[pos + 1] == '\n' {
+            pos += 2
+            continue
+        }
+        if pos >= end || src[pos] != t.work.delims[from + i] {
+            return -1
+        }
+        pos += 1
+        i += 1
+    }
+    pos.to_i64()
+}
+
+/// Steps over a here-document body and its closing line; returns where the body ends.
+/// The closing line is left in `lx.closing_pos`/`lx.closing_end` (-1 without one).
+/// With `paren_ends` (inside `$(...)`) a line that starts with the delimiter and holds a
+/// `)` also ends the body, the scan resuming right after the delimiter.
+priv fn skip_heredoc_body(t: Script, mut lx: Lx, src: [u8], hd: PendingHereDoc, paren_ends: bool) -> u64 {
+    lx.closing_pos = -1
+    lx.closing_end = -1
+    let len = lx.end
+    let quoted = hd.quoted
+    while lx.pos < len {
+        let line_start = lx.pos
+        let line_end = logical_line_end(src, line_start, len, !quoted)
+        loop {
+            let before = line_start
+            if hd.strip {
+                while line_start < line_end && src[line_start] == '\t' {
+                    line_start += 1
+                }
+            }
+            if !quoted {
+                line_start = skip_continuations(src, line_start, line_end)
+            }
+            if line_start == before {
+                break
+            }
+        }
+        let after = match_heredoc_delimiter(t, src, hd, line_start, line_end, !quoted)
+        if after != -1 && !quoted {
+            after = skip_continuations(src, after.to_u64(), line_end).to_i64()
+        }
+        if after == line_end.to_i64() {
+            let body_end = lx.pos
+            if !paren_ends || !lx.paren_boundary || line_end != len {
+                lx.closing_pos = line_start.to_i64()
+                lx.closing_end = line_end.to_i64()
+            }
+            lx.pos = if line_end < len { line_end + 1 } else { line_end }
+            return body_end
+        }
+        if paren_ends && after != -1 {
+            let paren = after.to_u64()
+            while paren < line_end && src[paren] != ')' {
+                paren += 1
+            }
+            if paren < line_end || (lx.paren_boundary && line_end == len) {
+                let body_end = lx.pos
+                lx.pos = after.to_u64()
+                return body_end
+            }
+        }
+        lx.pos = if line_end < len { line_end + 1 } else { line_end }
+    }
+    lx.pos
+}
+
+/// Steps over the bodies of the here-documents opened on the line just ended, and
+/// completes the `HereDoc` nodes the parser registered for them.
+priv fn consume_pending_heredocs(mut t: Script, mut lx: Lx, src: [u8]) {
+    let from = lx.pending_mark
+    let to = t.work.pending.len()
+    if to <= from {
+        return
+    }
+    for i in from..to {
+        let hd = t.work.pending[i]
+        let body_pos = lx.pos
+        let body_end = skip_heredoc_body(t, mut lx, src, hd, lx.paren_boundary)
+        if hd.target != 0 {
+            let node = t.nodes[hd.target.to_u64()]
+            if node.count > 0 {
+                let body = t.links[(node.kids + node.count - 1).to_u64()]
+                t.nodes[body.to_u64()].start = lx.base + body_pos.to_u32()
+                t.nodes[body.to_u64()].end = lx.base + body_end.to_u32()
+            }
+            if lx.closing_pos != -1 {
+                t.nodes[hd.target.to_u64()].a = lx.base + lx.closing_pos.to_u32()
+                t.nodes[hd.target.to_u64()].b = lx.base + lx.closing_end.to_u32()
+                set_flag(mut t, hd.target, F_THREE)
+            }
+        }
+    }
+    t.work.pending.truncate(from)
+}
+
+/// Hands a `HereDoc` node to the first pending here-document that has none.
+priv fn register_heredoc(mut t: Script, lx: Lx, node: u32) {
+    for i in lx.pending_mark..t.work.pending.len() {
+        if t.work.pending[i].target == 0 {
+            t.work.pending[i].target = node
+            return
+        }
+    }
+}

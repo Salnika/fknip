@@ -1,0 +1,75 @@
+namespace fknip.vfs
+
+/// What a directory entry is, as its listing saw it. A symbolic link is `Symlink`
+/// whatever it points to; `Tree.is_file` and `Tree.is_dir` answer for its target.
+@derive(Copy, Eq)
+pub enum EntryKind {
+    File
+    Dir
+    Symlink
+    /// A socket, a pipe, a device.
+    Other
+}
+
+/// One name in a directory.
+pub struct Entry {
+    pub name: str
+    pub kind: EntryKind
+}
+
+/// The entries of `dir` read from the disk, sorted by name in byte order. `.` and `..`
+/// are not among them, nor are names that are not valid UTF-8. Empty when `dir` is
+/// missing, is not a directory or cannot be read.
+///
+/// Nothing is remembered: `Tree.list` is the cached form. A worker thread, which cannot
+/// change a shared tree, reads with this and hands the listing back for `Tree.adopt`.
+pub fn read_dir(dir: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let listed: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    let out: Vec<Entry> = Vec.with_capacity(listed.len())
+    for e in move listed {
+        let kind = entry_kind(e.kind)
+        out.push(Entry { name: e.name, kind })
+    }
+    sort_entries(mut out)
+    out
+}
+
+/// The position of `name` in `entries`, a listing from `read_dir`, `Tree.list` or
+/// `Tree.peek` (sorted by name in byte order): a binary search, no allocation. For many
+/// names in one directory this saves `Tree.lookup` finding the directory again each time.
+pub fn find_entry(entries: [Entry], name: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.bytes.cmp(entries[mid].name, name) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+/// Puts `entries` in name order (byte order) unless they already are: the system layer
+/// lists in that order, other layers may not.
+priv fn sort_entries(mut entries: Vec<Entry>) {
+    let i: u64 = 1
+    while i < entries.len() {
+        if !(std.bytes.cmp(entries[i - 1].name, entries[i].name) is .Less) {
+            entries.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+            return
+        }
+        i += 1
+    }
+}
+
+/// The entry kind for a kind reported by the file system.
+priv fn entry_kind(kind: std.sys.FileKind) -> EntryKind {
+    match kind {
+        .File => .File,
+        .Dir => .Dir,
+        .Symlink => .Symlink,
+        .Other => .Other,
+    }
+}

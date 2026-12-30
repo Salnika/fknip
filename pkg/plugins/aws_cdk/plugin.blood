@@ -1,0 +1,47 @@
+namespace fknip.plugins.aws_cdk
+
+/// The path `wrapped_command` asks about: the value of `--app` may be a directory.
+pub fn probe_paths(parsed: fknip.shell.ParsedArgs, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in fknip.plugins.arg_texts(parsed, "app") {
+        out.push(fknip.vfs.to_absolute(value, cwd))
+    }
+    out
+}
+
+/// knip: `args.fromArgs`: the command of `--app "command"`.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    let app = parsed.get("app")
+    if app.len() == 1 && !fknip.plugins.arg_is_list(parsed, "app") && app[0].kind == fknip.shell.ArgKind.Text && app[0].text.contains(" ") && !facts.is_dir(fknip.vfs.to_absolute(app[0].text, cwd)) {
+        return .Text(app[0].text.clone())
+    }
+    .Words([])
+}
+
+/// knip: `resolveConfig`: the commands that build and run the application, and the plugins.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let scripts: Vec<str> = []
+    for key in ["build", "app"] {
+        let script = ctx.get(config, key)
+        if ctx.is_str(script) {
+            scripts.push(ctx.str(script))
+        }
+    }
+    let dir = ctx.config_file_dir.clone()
+    out.append(ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun { optional_binaries: true, cwd: dir }))
+    let plugins = ctx.get(config, "plugin")
+    if ctx.is_str(plugins) {
+        // knip goes through a text as it does through a list: by character.
+        for c in ctx.str(plugins).chars() {
+            let one = ""
+            one.push_char(c)
+            out.module(one)
+        }
+        return
+    }
+    for item in ctx.items(plugins) {
+        if ctx.is_str(item) {
+            out.module(ctx.str(item))
+        }
+    }
+}

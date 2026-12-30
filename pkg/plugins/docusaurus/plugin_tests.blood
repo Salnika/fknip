@@ -1,0 +1,223 @@
+namespace fknip.plugins.docusaurus
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("docusaurus ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@docusaurus/core":"1","docusaurus-theme-listed":"1","@x/docusaurus-plugin-y":"1","@z/docusaurus-plugin":"1","@docusaurus/plugin-own":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/docusaurus.config.js", "module.exports = { themes: ['classic', 'listed', './themes/a', ['mermaid', { sidebarPath: 'no.js' }]], plugins: ['@x/y', '@z', '@q', '@q/w/e', 'own', 'pwa', false, null, 'my-plugin-x', [5], ['content-docs', { sidebarPath: './sb.js' }], ['/abs/p.js']], presets: [['classic', { docs: { sidebarPath: 'sidebars.ts' } }], ['@s/preset-t', { sidebarPath: false, docs: { sidebarPath: 'x' } }], ['classic', { sidebarPath: null, docs: { sidebarPath: './y.js' } }]], future: { experimental_faster: { a: 1 } } }")?
+        assert found()? == [
+            "docusaurus alias:@site/* dir=/p",
+            "docusaurus alias:/* dir=/p",
+            "docusaurus dependency:@docusaurus/module-type-aliases optional",
+            "docusaurus ignore:(@theme|@theme-init|@theme-original)/*",
+            "docusaurus ignore:@docusaurus/(BrowserOnly|ComponentCreator|constants|ErrorBoundary|ExecutionEnvironment|Head|Interpolate|isInternalUrl|Link|Noop|renderRoutes|router|Translate|useBaseUrl|useBrokenLinks|useDocusaurusContext|useGlobalData|useIsBrowser|useIsomorphicLayoutEffect|useRouteContext)",
+            "docusaurus ignore:@generated/.*",
+            "docusaurus dependency:@docusaurus/faster",
+            "docusaurus entry:src/pages/**/*.{js,ts,jsx,tsx,md,mdx} production dir=/p",
+            "docusaurus entry:src/theme/**/*.{js,ts,jsx,tsx} production dir=/p",
+            "docusaurus entry:{blog,docs}/**/*.{md,mdx} production dir=/p",
+            "docusaurus entry:versioned_docs/**/*.{md,mdx,jsx,tsx} production dir=/p",
+            "docusaurus dependency:@docusaurus/theme-classic production",
+            "docusaurus dependency:docusaurus-theme-listed production",
+            "docusaurus deferResolveEntry:/p/themes/a production",
+            "docusaurus dependency:@docusaurus/theme-mermaid production",
+            "docusaurus dependency:@x/docusaurus-plugin-y",
+            "docusaurus dependency:@z/docusaurus-plugin",
+            "docusaurus dependency:@q/docusaurus-plugin",
+            "docusaurus dependency:@q/docusaurus-plugin-w/e",
+            "docusaurus dependency:@docusaurus/plugin-own",
+            "docusaurus dependency:@docusaurus/plugin-pwa",
+            "docusaurus dependency:my-plugin-x",
+            "docusaurus dependency:@docusaurus/plugin-content-docs",
+            "docusaurus deferResolveEntry:./sb.js production dir=/p",
+            "docusaurus deferResolveEntry:/abs/p.js production",
+            "docusaurus dependency:@docusaurus/preset-classic production",
+            "docusaurus deferResolveEntry:sidebars.ts production dir=/p",
+            "docusaurus dependency:@s/preset-t production",
+            "docusaurus dependency:@docusaurus/preset-classic production",
+            "docusaurus deferResolveEntry:./y.js production dir=/p",
+            "docusaurus entry:/p/docusaurus.config.js",
+        ]
+    }
+}
+
+test "resolve_config: assets and client modules" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@docusaurus/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/docusaurus.config.ts", "export default { scripts: ['/a.js', { src: 'b.js' }, { src: 'https://x/c.js' }, { async: true }], stylesheets: [{ href: '/css/a.css' }, 'http://x/y.css'], clientModules: ['./m.js', '/abs/n.js', require.resolve('./o.js')] }")?
+        fknip.plugins.fixture_put("/p/o.js", "")?
+        assert found()? == [
+            "docusaurus alias:@site/* dir=/p",
+            "docusaurus alias:/* dir=/p",
+            "docusaurus dependency:@docusaurus/module-type-aliases optional",
+            "docusaurus ignore:(@theme|@theme-init|@theme-original)/*",
+            "docusaurus ignore:@docusaurus/(BrowserOnly|ComponentCreator|constants|ErrorBoundary|ExecutionEnvironment|Head|Interpolate|isInternalUrl|Link|Noop|renderRoutes|router|Translate|useBaseUrl|useBrokenLinks|useDocusaurusContext|useGlobalData|useIsBrowser|useIsomorphicLayoutEffect|useRouteContext)",
+            "docusaurus ignore:@generated/.*",
+            "docusaurus entry:src/pages/**/*.{js,ts,jsx,tsx,md,mdx} production dir=/p",
+            "docusaurus entry:src/theme/**/*.{js,ts,jsx,tsx} production dir=/p",
+            "docusaurus entry:{blog,docs}/**/*.{md,mdx} production dir=/p",
+            "docusaurus entry:versioned_docs/**/*.{md,mdx,jsx,tsx} production dir=/p",
+            "docusaurus deferResolveEntry:/p/static/a.js production",
+            "docusaurus deferResolveEntry:/p/static/b.js production",
+            "docusaurus deferResolveEntry:/p/static/css/a.css production",
+            "docusaurus deferResolveEntry:/p/m.js production",
+            "docusaurus deferResolveEntry:/abs/n.js production",
+            "docusaurus deferResolveEntry:/p/o.js production",
+            "docusaurus entry:/p/docusaurus.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: plugins written in the file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@docusaurus/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/docusaurus.config.js", "module.exports = { plugins: [() => ({ name: 'a', configureWebpack(config, isServer, utils) { return { module: { rules: [{ test: /x/, use: [utils.getJSLoader(isServer), 'raw-loader', ...utils.getStyleLoaders(isServer, {})] }] } } } }), () => 'sass', () => ['pwa', {}], { configurePostCss() { return {} } }, () => undefined], themes: [], presets: [] }")?
+        assert found()? == [
+            "docusaurus alias:@site/* dir=/p",
+            "docusaurus alias:/* dir=/p",
+            "docusaurus dependency:@docusaurus/module-type-aliases optional",
+            "docusaurus ignore:(@theme|@theme-init|@theme-original)/*",
+            "docusaurus ignore:@docusaurus/(BrowserOnly|ComponentCreator|constants|ErrorBoundary|ExecutionEnvironment|Head|Interpolate|isInternalUrl|Link|Noop|renderRoutes|router|Translate|useBaseUrl|useBrokenLinks|useDocusaurusContext|useGlobalData|useIsBrowser|useIsomorphicLayoutEffect|useRouteContext)",
+            "docusaurus ignore:@generated/.*",
+            "docusaurus entry:src/pages/**/*.{js,ts,jsx,tsx,md,mdx} production dir=/p",
+            "docusaurus entry:src/theme/**/*.{js,ts,jsx,tsx} production dir=/p",
+            "docusaurus entry:{blog,docs}/**/*.{md,mdx} production dir=/p",
+            "docusaurus entry:versioned_docs/**/*.{md,mdx,jsx,tsx} production dir=/p",
+            "docusaurus deferResolve:raw-loader",
+            "docusaurus dependency:docusaurus-plugin-sass",
+            "docusaurus dependency:@docusaurus/plugin-pwa",
+            "docusaurus entry:/p/docusaurus.config.js",
+        ]
+    }
+}
+
+test "resolve_config: a plugin that throws" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@docusaurus/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/docusaurus.config.js", "module.exports = { plugins: [(ctx) => ({ name: ctx.siteDir })] }")?
+        assert found()? == [
+            "docusaurus entry:/p/docusaurus.config.js",
+            "error Error loading docusaurus.config.js (Cannot read properties of undefined (reading 'siteDir'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: site directories" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@docusaurus/core":"1"},"scripts":{"a":"docusaurus build website --config ./conf/one.js","c":"docusaurus swizzle classic Footer other --config ../two.js","d":"docusaurus clear"}}"#)?
+        fknip.plugins.fixture_put("/p/website/conf/one.js", "module.exports = { clientModules: ['./m.js'] }")?
+        fknip.plugins.fixture_put("/p/two.js", "module.exports = { plugins: ['./x.js'] }")?
+        assert found()? == [
+            "docusaurus alias:@site/* dir=/p/other",
+            "docusaurus alias:/* dir=/p/other",
+            "docusaurus dependency:@docusaurus/module-type-aliases optional",
+            "docusaurus ignore:(@theme|@theme-init|@theme-original)/*",
+            "docusaurus ignore:@docusaurus/(BrowserOnly|ComponentCreator|constants|ErrorBoundary|ExecutionEnvironment|Head|Interpolate|isInternalUrl|Link|Noop|renderRoutes|router|Translate|useBaseUrl|useBrokenLinks|useDocusaurusContext|useGlobalData|useIsBrowser|useIsomorphicLayoutEffect|useRouteContext)",
+            "docusaurus ignore:@generated/.*",
+            "docusaurus entry:src/pages/**/*.{js,ts,jsx,tsx,md,mdx} production dir=/p/other",
+            "docusaurus entry:src/theme/**/*.{js,ts,jsx,tsx} production dir=/p/other",
+            "docusaurus entry:{blog,docs}/**/*.{md,mdx} production dir=/p/other",
+            "docusaurus entry:versioned_docs/**/*.{md,mdx,jsx,tsx} production dir=/p/other",
+            "docusaurus deferResolveEntry:/p/x.js production",
+            "docusaurus entry:/p/two.js",
+            "docusaurus alias:@site/* dir=/p/website",
+            "docusaurus alias:/* dir=/p/website",
+            "docusaurus dependency:@docusaurus/module-type-aliases optional",
+            "docusaurus ignore:(@theme|@theme-init|@theme-original)/*",
+            "docusaurus ignore:@docusaurus/(BrowserOnly|ComponentCreator|constants|ErrorBoundary|ExecutionEnvironment|Head|Interpolate|isInternalUrl|Link|Noop|renderRoutes|router|Translate|useBaseUrl|useBrokenLinks|useDocusaurusContext|useGlobalData|useIsBrowser|useIsomorphicLayoutEffect|useRouteContext)",
+            "docusaurus ignore:@generated/.*",
+            "docusaurus entry:src/pages/**/*.{js,ts,jsx,tsx,md,mdx} production dir=/p/website",
+            "docusaurus entry:src/theme/**/*.{js,ts,jsx,tsx} production dir=/p/website",
+            "docusaurus entry:{blog,docs}/**/*.{md,mdx} production dir=/p/website",
+            "docusaurus entry:versioned_docs/**/*.{md,mdx,jsx,tsx} production dir=/p/website",
+            "docusaurus deferResolveEntry:/p/website/m.js production",
+            "docusaurus entry:/p/website/conf/one.js",
+        ]
+    }
+}
+
+test "resolve_config: reads the context" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@docusaurus/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/docusaurus.config.js", "module.exports = { plugins: ['sass', (ctx) => ({ name: ctx.siteDir })] }")?
+        assert found()? == [
+            "docusaurus entry:/p/docusaurus.config.js",
+            "error Error loading docusaurus.config.js (Cannot read properties of undefined (reading 'siteDir'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: an async function" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@docusaurus/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/docusaurus.config.js", "module.exports = { plugins: [async () => ({ configureWebpack: () => ({ entry: './x.js' }) }), async function f(context) { return { name: 'x', configurePostCss(o) { return o } } }] }")?
+        assert found()? == [
+            "docusaurus alias:@site/* dir=/p",
+            "docusaurus alias:/* dir=/p",
+            "docusaurus dependency:@docusaurus/module-type-aliases optional",
+            "docusaurus ignore:(@theme|@theme-init|@theme-original)/*",
+            "docusaurus ignore:@docusaurus/(BrowserOnly|ComponentCreator|constants|ErrorBoundary|ExecutionEnvironment|Head|Interpolate|isInternalUrl|Link|Noop|renderRoutes|router|Translate|useBaseUrl|useBrokenLinks|useDocusaurusContext|useGlobalData|useIsBrowser|useIsomorphicLayoutEffect|useRouteContext)",
+            "docusaurus ignore:@generated/.*",
+            "docusaurus entry:src/pages/**/*.{js,ts,jsx,tsx,md,mdx} production dir=/p",
+            "docusaurus entry:src/theme/**/*.{js,ts,jsx,tsx} production dir=/p",
+            "docusaurus entry:{blog,docs}/**/*.{md,mdx} production dir=/p",
+            "docusaurus entry:versioned_docs/**/*.{md,mdx,jsx,tsx} production dir=/p",
+            "docusaurus entry:/p/docusaurus.config.js",
+        ]
+    }
+}
+
+test "resolve_config: configureWebpack throws" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@docusaurus/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/docusaurus.config.js", "module.exports = { plugins: [{ configureWebpack(c) { throw new Error('no') } }] }")?
+        assert found()? == [
+            "docusaurus entry:/p/docusaurus.config.js",
+            "error Error loading docusaurus.config.js (no)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "args: what the command line names" {
+    provide { std.sys.MemFs } {
+        assert used_by("docusaurus build website --config docusaurus.ci.js") == [
+            "binary:docusaurus",
+            "config:docusaurus.ci.js dir=/p/website plugin=docusaurus",
+        ]
+        assert used_by("docusaurus swizzle classic Footer website") == [
+            "binary:docusaurus",
+            "config:docusaurus.config dir=/p/website plugin=docusaurus",
+        ]
+        assert used_by("docusaurus start") == [
+            "binary:docusaurus",
+            "config:docusaurus.config dir=/p plugin=docusaurus",
+        ]
+        assert used_by("docusaurus clear") == [
+            "binary:docusaurus",
+        ]
+    }
+}

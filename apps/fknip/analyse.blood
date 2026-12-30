@@ -1,0 +1,181 @@
+namespace fknip.cli
+
+/// A finished analysis and what it was made with.
+pub struct Analysed {
+    pub chief: fknip.config.Chief
+    pub analysis: fknip.graph.Analysis
+    /// What the timers of configuration files print: they fire once the report is out.
+    pub late_console: Vec<fknip.eval.ConsoleLine> = []
+}
+
+/// Does the work of a run (knip: `run`): finds the workspaces, asks the plugins of each for
+/// its entry files and dependencies, walks the module graph and turns it into issues.
+///
+/// `tree` is the cache of directory listings the options were read with. Configuration
+/// files that fail to load are told on standard error (`sink.err`) and counted by the
+/// analysis; a failure is a project whose workspaces make no sense.
+pub fn analyse(mut project: fknip.config.Project, process: Process, move tree: fknip.vfs.Tree, mut measures: Measures, mut sink: fknip.report.Sink) -> Analysed needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { fknip.config.Error } {
+    let is_debug = project.options.is_debug
+    let walker = fknip.glob.Walker.new()
+    let finding = measures.timings.start()
+    let ignores = fknip.glob.RunIgnores.new(project.options.cwd, project.options.gitignore)
+    ignores.list_ahead(mut tree, [project.options.cwd.clone()], [project.options.workspaces.clone()])
+    let chief = fknip.config.Chief.build(project, mut tree, mut walker)?
+    measures.timings.stop("workspaces", finding)
+    for warning in chief.warnings {
+        print_warning(warning, process.style, mut sink)
+    }
+
+    let preparing = measures.timings.start()
+    let runner = fknip.plugins.Runner.new(chief.cwd, chief.is_production, fknip.plugins.workspace_manifests(chief))
+    runner.ctx.ignores.is_on = project.options.gitignore
+    runner.ctx.ev.env = process.env.clone()
+    runner.ctx.ev.cwd = process.cwd.clone()
+    runner.keep_trace = is_debug
+    let a = fknip.graph.Analysis.new(project.options, project, move walker, move tree)
+    a.glob.timings.on = measures.timings.on
+    a.glob.debug.on = is_debug
+    a.prepare(chief, runner.ctx.registry)
+    measures.timings.stop("setup", preparing)
+    if is_debug {
+        debug_workspaces(chief, process, mut sink)
+    }
+    for index in 0..chief.workspaces.len() {
+        build_workspace(mut a, mut runner, chief, index, process, mut measures, mut sink)
+        print_console(runner.ctx.ev.take_console(), mut sink)
+        if print_rejections(mut runner.ctx.ev, true, chief.cwd, process, mut sink) {
+            a.collector.add_config_load_error()
+        }
+        for line in std.mem.take(mut runner.error_lines) {
+            sink.warn("${process.style.red("ERROR")}: $line")
+        }
+        measures.mark(chief.workspaces[index].name, mut sink)
+        if is_debug {
+            flush(mut sink)
+        }
+    }
+    if is_debug {
+        debug_line("*", "Created 1 principal for ${chief.workspaces.len()} workspaces", process, mut sink)
+        flush(mut sink)
+    }
+    for _ in 0..runner.config_load_errors {
+        a.collector.add_config_load_error()
+    }
+
+    let host = runner.host(chief)
+    let failure: Option<fknip.config.Error> = .None
+    let walking = measures.timings.start()
+    a.walk(chief, host, runner.ctx.registry) { path, ext =>
+        match try compile_with_config(mut project, path, ext) {
+            .Ok(text) => text,
+            .Err(e) => {
+                if failure is .None {
+                    failure = .Some(e)
+                }
+                ""
+            },
+        }
+    }
+    measures.timings.stop("graph", walking)
+    if failure is .Some(_) {
+        fail failure ?? fknip.config.Error.configuration("")
+    }
+    for module in mut project.modules {
+        print_console(module.ev.take_console(), mut sink)
+        let _ = module.ev.run_pending()
+        if print_rejections(mut module.ev, false, chief.cwd, process, mut sink) {
+            a.collector.add_config_load_error()
+        }
+    }
+    debug_events(mut a.glob.debug, process, mut sink)
+    measures.mark("build", mut sink)
+    let analysing = measures.timings.start()
+    a.analyze(chief)
+    measures.timings.stop("analysis", analysing)
+    measures.mark("analyze", mut sink)
+    measures.timings.take_over(a.glob.timings)
+    let _ = runner.ctx.ev.run_pending()
+    if print_rejections(mut runner.ctx.ev, true, chief.cwd, process, mut sink) {
+        a.collector.add_config_load_error()
+    }
+    let late_console = runner.ctx.ev.take_console()
+    for module in mut project.modules {
+        for line in move module.ev.take_console() {
+            late_console.push(line)
+        }
+    }
+    Analysed { chief, analysis: a, late_console }
+}
+
+/// Prints what evaluated modules wrote with `console.log` and the like.
+pub fn print_console(lines: [fknip.eval.ConsoleLine], mut sink: fknip.report.Sink) {
+    for line in lines {
+        if line.err {
+            sink.warn(line.text)
+        } else {
+            sink.write(line.text)
+        }
+    }
+}
+
+/// The JavaScript that the compiler function of the configuration for extension `ext` makes
+/// of the file `path`; an empty text for a file that cannot be read.
+priv fn compile_with_config(mut project: fknip.config.Project, path: str, ext: str) -> str needs { std.sys.Fs } fails { fknip.config.Error } {
+    let .Some(source) = fknip.vfs.read_text(path) else {
+        return ""
+    }
+    for module in mut project.modules {
+        if module.compile(ext, path, source)? is .Some(text) {
+            return text
+        }
+    }
+    source
+}
+
+/// Adds the workspace at `index` of `chief.workspaces` to the analysis (knip: one turn of
+/// the loop of `build`).
+priv fn build_workspace(mut a: fknip.graph.Analysis, mut runner: fknip.plugins.Runner, chief: fknip.config.Chief, index: u64, process: Process, mut measures: Measures, mut sink: fknip.report.Sink) needs { std.sys.Fs, std.tasks.Tasks } {
+    let is_debug = a.options.is_debug
+    let name = chief.workspaces[index].name.clone()
+    let entering = measures.timings.start()
+    let start = a.begin_workspace(chief, index)
+    if !start.runs {
+        return
+    }
+    let setup = runner.begin_workspace(chief, index, start.taken_extensions)
+    let enabled = setup.enabled.clone()
+    let config = a.setup_workspace(chief, fknip.graph.PluginSetup {
+        enabled: fknip.plugins.plugin_names(setup.enabled),
+        compiler_extensions: setup.compiler_extensions,
+        entry_compiler_extensions: setup.entry_compiler_extensions,
+        out_dirs: setup.out_dirs,
+    })
+    measures.timings.stop("entries", entering)
+    if is_debug {
+        debug_events(mut a.glob.debug, process, mut sink)
+        debug_plugins(name, enabled, runner.ctx.registry, process, mut sink)
+    }
+    let owner = chief.workspaces[index].manifest_path.clone()
+    let asking = measures.timings.start()
+    let inputs = runner.run_workspace(chief, index, config) { input =>
+        a.handle_input(chief, input, index, owner)
+    }
+    measures.timings.stop("plugins", asking)
+    if is_debug {
+        debug_plugin_runs(name, mut runner.trace, inputs, chief.cwd, process, mut sink)
+    }
+    let patterns = fknip.graph.PluginPatterns {
+        project: fknip.plugins.plugin_project_patterns(runner.ctx.registry, config, enabled),
+        config: fknip.plugins.plugin_config_patterns(runner.ctx.registry, config, chief.workspaces[index].dir, enabled),
+    }
+    let known = a.principal.entry_compiled.raw_len()
+    let finishing = measures.timings.start()
+    a.finish_workspace(chief, move inputs, patterns)
+    measures.timings.stop("entries", finishing)
+    debug_events(mut a.glob.debug, process, mut sink)
+    // Entry files only a plugin's compiler can read are read through it from now on.
+    for i in known..a.principal.entry_compiled.raw_len() {
+        let path = a.files.path(a.principal.entry_compiled.raw_at(i)).to_owned()
+        let _ = runner.host.add_entry_path(chief.workspaces[index].name, path)
+    }
+}

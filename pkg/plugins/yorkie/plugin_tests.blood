@@ -1,0 +1,31 @@
+namespace fknip.plugins.yorkie
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: one command or several per hook" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0"},"gitHooks":{"pre-commit":"lint-staged && node s.js","commit-msg":["node s.js","commitlint -e"],"x":"node s.js"}}"#)?
+        fknip.plugins.fixture_put("/p/s.js", "")?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:lint-staged",
+            "yorkie binary:node",
+            "yorkie deferResolveEntry:s.js optional",
+            "yorkie binary:node",
+            "yorkie deferResolveEntry:s.js optional",
+            "yorkie binary:commitlint",
+            "yorkie binary:node",
+            "yorkie deferResolveEntry:s.js optional",
+        ]
+    }
+}

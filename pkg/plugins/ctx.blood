@@ -1,0 +1,603 @@
+namespace fknip.plugins
+
+/// Why a configuration file has no value, or a hook gave up on it: knip prints
+/// `Error loading <file> (<message>)`. A hook fails with it where knip's JavaScript
+/// throws (`fail fknip.plugins.LoadFailure { message: "..." }`).
+pub struct LoadFailure {
+    /// The first line of the JavaScript error message.
+    pub message: str
+}
+
+/// What a plugin's `[plugin]` section of the knip configuration says (knip:
+/// `options.config`, the `EnsuredPluginConfiguration`).
+pub struct PluginOptions {
+    /// `config` of the section; `.None` when it is not given.
+    pub config: Option<Vec<str>> = Option.None
+    /// `entry` of the section; `.None` when it is not given.
+    pub entry: Option<Vec<str>> = Option.None
+    /// `project` of the section; `.None` when it is not given.
+    pub project: Option<Vec<str>> = Option.None
+}
+
+/// The options of one `Ctx.inputs_from_scripts` call that a plugin may set (knip: the
+/// second argument of `options.getInputsFromScripts`).
+pub struct ScriptRun {
+    /// The directory the scripts run in; empty means the workspace directory.
+    pub cwd: str = ""
+    /// Binaries may come from the `PATH` or a CI image (knip: `optionalBinaries`).
+    pub optional_binaries: bool = false
+    /// The directory package scripts run in when it is not `cwd` (knip: `manifestDir`).
+    pub manifest_dir: str = ""
+    /// The directory of the workspace whose `package.json` holds the scripts that
+    /// `npm run x` refers to (knip: the `manifest` option); empty means the workspace
+    /// the plugin runs in.
+    pub manifest_of: str = ""
+}
+
+/// What a hook works with (knip: `PluginOptions`), and the services it may use.
+///
+/// Configuration values are ids of one `fknip.data.Doc`, the one of the evaluator
+/// (`ctx.ev.doc`): the value of the configuration file, the `package.json` of the
+/// workspace (`ctx.manifest`) and whatever a hook builds. The readers below answer with
+/// owned values (`str`, `Vec`), so nothing stays borrowed from the context.
+///
+/// One context serves a whole run, one workspace and one configuration file at a time:
+/// `run_plugins` sets the fields before each hook.
+pub struct Ctx {
+    /// The evaluator of JavaScript and TypeScript configuration files. Its `doc` holds
+    /// every configuration value.
+    pub ev: fknip.eval.Evaluator
+    /// Every plugin's declarations.
+    pub registry: Registry
+    // --- The run.
+    /// The directory knip runs in (knip: `rootCwd`).
+    pub root_cwd: str = ""
+    pub is_production: bool = false
+    /// The root `package.json`, a value of `ev.doc`; `undefined` when there is none.
+    pub root_manifest: u32 = 0
+    // --- The workspace.
+    /// The directory of the workspace (knip: `cwd`).
+    pub cwd: str = ""
+    /// The `package.json` of the workspace, a value of `ev.doc`.
+    pub manifest: u32 = 0
+    /// The names of the plugins that are on in the workspace, in knip's order.
+    pub enabled_plugins: Vec<str> = []
+    /// The packages the workspace depends on (knip: the `dependencies` argument of
+    /// `isLoadConfig`).
+    pub dependencies: Set<str> = Set.new()
+    // --- The plugin and the configuration file.
+    pub plugin_name: str = ""
+    /// What the knip configuration says for the plugin.
+    pub options: PluginOptions = PluginOptions {}
+    /// Absolute path of the configuration file; the `package.json` of the workspace
+    /// while `resolve` runs.
+    pub config_file_path: str = ""
+    pub config_file_dir: str = ""
+    /// The base name of the configuration file; empty while `resolve` runs.
+    pub config_file_name: str = ""
+    /// The file was handed over by another configuration file of the same plugin.
+    pub is_resolved_config_file: bool = false
+    /// The command lines of the plugin's binary in the package scripts, when its `args`
+    /// say `pass_to_config` (knip: `configArgs`).
+    pub config_args: Vec<fknip.shell.PluginCommand> = []
+    // --- Services.
+    /// Directory listings, shared by every glob and existence check.
+    pub tree: fknip.vfs.Tree
+    pub walker: fknip.glob.Walker
+    /// The gitignore rules of the run.
+    pub ignores: fknip.glob.RunIgnores
+    pub resolver: fknip.resolve.Resolver
+    /// The script analyzer: parsed scripts are kept between calls.
+    pub analyzer: fknip.shell.Analyzer
+    /// The `package.json` of every workspace, by directory.
+    pub manifests: fknip.shell.ManifestTable
+    /// Values for configuration files that are not read from disk: path to a value of
+    /// `ev.doc`. For tests and for replaying recorded runs.
+    pub preloaded: Map<str, u32> = Map.new()
+    /// Load errors for configuration files, in the same way: path to message.
+    pub preloaded_errors: Map<str, str> = Map.new()
+    /// Whether configuration files that are not preloaded are loaded at all.
+    pub preloaded_only: bool = false
+}
+
+/// A context with nothing loaded. `manifests` holds the `package.json` of every
+/// workspace.
+pub fn Ctx.new(move manifests: fknip.shell.ManifestTable) -> Ctx {
+    Ctx {
+        ev: fknip.eval.Evaluator.new(),
+        registry: Registry.new(),
+        tree: fknip.vfs.Tree.new(),
+        walker: fknip.glob.Walker.new(),
+        ignores: fknip.glob.RunIgnores.new("", true),
+        resolver: fknip.resolve.Resolver.new(),
+        analyzer: fknip.shell.Analyzer.new(),
+        manifests,
+    }
+}
+
+// --- Reading configuration values. `v` is a value of `ev.doc`; a missing key, a value of
+// --- another kind or `undefined` answer with the empty value, so chains need no checks.
+
+/// `v[key]`; `undefined` (0) when there is no such entry.
+pub fn Ctx.get(c: Ctx, v: u32, key: str) -> u32 {
+    c.ev.doc.get(v, key)
+}
+
+/// `v?.[path[0]]?.[path[1]]...`.
+pub fn Ctx.get_path(c: Ctx, v: u32, path: [str]) -> u32 {
+    c.ev.doc.get_path(v, path)
+}
+
+/// The text of a string value; empty for anything else.
+pub fn Ctx.str(c: Ctx, v: u32) -> str {
+    c.ev.doc.as_str(v).to_owned()
+}
+
+/// `typeof v === 'string'`.
+pub fn Ctx.is_str(c: Ctx, v: u32) -> bool {
+    c.ev.doc.is_str(v)
+}
+
+/// `Array.isArray(v)`.
+pub fn Ctx.is_array(c: Ctx, v: u32) -> bool {
+    c.ev.doc.is_array(v)
+}
+
+/// True for a plain object: not an array, not `null`, not a function.
+pub fn Ctx.is_object(c: Ctx, v: u32) -> bool {
+    c.ev.doc.is_object(v)
+}
+
+/// `typeof v === 'function'`.
+pub fn Ctx.is_func(c: Ctx, v: u32) -> bool {
+    c.ev.doc.is_func(v)
+}
+
+/// `v == null`: `undefined` or `null`.
+pub fn Ctx.is_nullish(c: Ctx, v: u32) -> bool {
+    c.ev.doc.is_nullish(v)
+}
+
+/// `v === undefined`.
+pub fn Ctx.is_undefined(c: Ctx, v: u32) -> bool {
+    c.ev.doc.is_undefined(v)
+}
+
+/// What `if (v)` decides in JavaScript.
+pub fn Ctx.truthy(c: Ctx, v: u32) -> bool {
+    c.ev.doc.truthy(v)
+}
+
+/// `v === true`.
+pub fn Ctx.is_true(c: Ctx, v: u32) -> bool {
+    v == fknip.data.TRUE
+}
+
+/// `v === false`.
+pub fn Ctx.is_false(c: Ctx, v: u32) -> bool {
+    v == fknip.data.FALSE
+}
+
+/// `typeof v === 'object' && v !== null`: an object or an array.
+pub fn Ctx.is_object_like(c: Ctx, v: u32) -> bool {
+    c.ev.doc.is_object(v) || c.ev.doc.is_array(v)
+}
+
+/// Number of items of an array or entries of an object; 0 for anything else.
+pub fn Ctx.len(c: Ctx, v: u32) -> u64 {
+    c.ev.doc.len(v)
+}
+
+/// Item `i` of an array; `undefined` past the end.
+pub fn Ctx.item(c: Ctx, v: u32, i: u64) -> u32 {
+    c.ev.doc.item(v, i)
+}
+
+/// The items of an array; empty for anything else.
+pub fn Ctx.items(c: Ctx, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for item in c.ev.doc.items(v) {
+        out.push(item)
+    }
+    out
+}
+
+/// `[v].flat()` for a value that is one thing or an array of things: the items of an
+/// array, or `v` itself. Nothing for `undefined`.
+pub fn Ctx.one_or_many(c: Ctx, v: u32) -> Vec<u32> {
+    if c.ev.doc.is_array(v) {
+        return c.items(v)
+    }
+    if c.ev.doc.is_undefined(v) {
+        return []
+    }
+    [v]
+}
+
+/// Key `i` of an object, in `Object.keys` order.
+pub fn Ctx.key(c: Ctx, v: u32, i: u64) -> str {
+    c.ev.doc.key(v, i).to_owned()
+}
+
+/// Value `i` of an object, in `Object.values` order.
+pub fn Ctx.value(c: Ctx, v: u32, i: u64) -> u32 {
+    c.ev.doc.value(v, i)
+}
+
+/// `Object.keys(v)` of an object; empty for anything else.
+pub fn Ctx.keys(c: Ctx, v: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.ev.doc.is_object(v) {
+        for i in 0..c.ev.doc.len(v) {
+            out.push(c.ev.doc.key(v, i).to_owned())
+        }
+    }
+    out
+}
+
+/// `Object.values(v)` of an object, or the items of an array; empty for anything else.
+pub fn Ctx.values(c: Ctx, v: u32) -> Vec<u32> {
+    if c.ev.doc.is_array(v) {
+        return c.items(v)
+    }
+    let out: Vec<u32> = []
+    if c.ev.doc.is_object(v) {
+        for i in 0..c.ev.doc.len(v) {
+            out.push(c.ev.doc.value(v, i))
+        }
+    }
+    out
+}
+
+/// `key in v` for an object.
+pub fn Ctx.has(c: Ctx, v: u32, key: str) -> bool {
+    c.ev.doc.has(v, key)
+}
+
+/// The strings of an array, or a string on its own as a one-item list; items that are
+/// not strings are left out (knip: `arrayify`, then a `typeof === 'string'` filter).
+pub fn Ctx.strs(c: Ctx, v: u32) -> Vec<str> {
+    c.ev.doc.str_items(v)
+}
+
+/// knip's `getSpecifiers(values)`: of each item of an array the item itself, or its
+/// first element when it is an array (`["name", options]`); the ones that are strings.
+pub fn Ctx.specifiers(c: Ctx, v: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in c.ev.doc.items(v) {
+        let name = if c.ev.doc.is_array(item) { c.ev.doc.item(item, 0) } else { item }
+        if c.ev.doc.is_str(name) {
+            out.push(c.ev.doc.as_str(name).to_owned())
+        }
+    }
+    out
+}
+
+/// The text of a string value, or `fallback` for anything else (knip:
+/// `typeof v === 'string' ? v : fallback`).
+pub fn Ctx.str_or(c: Ctx, v: u32, fallback: str) -> str {
+    if c.ev.doc.is_str(v) { c.ev.doc.as_str(v).to_owned() } else { fallback.clone() }
+}
+
+/// knip's `findByKeyDeep(v, key)`: every object in `v`, at any depth, that has `key`,
+/// outer ones first.
+pub fn Ctx.find_by_key_deep(c: Ctx, v: u32, key: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    by_key_deep(c.ev.doc, v, key, 0, mut out)
+    out
+}
+
+/// knip's `getValuesByKeyDeep(v, key)`: the values of `key` that are not objects, in
+/// every object of `v` at any depth.
+pub fn Ctx.values_by_key_deep(c: Ctx, v: u32, key: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    values_deep(c.ev.doc, v, key, 0, mut out)
+    out
+}
+
+/// A function value that returns `value` whatever it is called with: for the arguments
+/// knip passes to a configuration function (`api.assertVersion()`).
+pub fn Ctx.constant_function(mut c: Ctx, value: u32) -> u32 {
+    c.ev.host_function(fknip.eval.HostMode.Value, value)
+}
+
+/// An object value with the given keys and values, for a hook that builds a value.
+pub fn Ctx.add_object(mut c: Ctx, keys: [str], values: [u32]) -> u32 {
+    c.ev.doc.add_object(keys, values)
+}
+
+/// The value a piece of JavaScript exports, for the stand-in objects knip passes to a
+/// configuration function (Babel's `api`, Eleventy's `eleventyConfig`): `source` is a
+/// CommonJS or ES module, `name` tells the stand-ins of one plugin apart. `undefined`
+/// when the text cannot be evaluated.
+pub fn Ctx.js_module(mut c: Ctx, name: str, source: str) -> u32 needs { std.sys.Fs } {
+    let path = "/fknip-stand-in/${c.plugin_name}/$name.js"
+    c.ev.define_module(path, source)
+    match c.ev.load(path) {
+        .Ok(value) => value,
+        .Err(_) => fknip.data.UNDEFINED,
+    }
+}
+
+/// The value of an environment variable as configuration files see it
+/// (`process.env.NAME`); empty when it is not set. The program fills it with
+/// `ctx.ev.use_process_env()`.
+pub fn Ctx.env_var(c: Ctx, name: str) -> str {
+    c.ev.env.lookup(name) ?? ""
+}
+
+/// JavaScript's `String(v)` for the values a configuration holds: the text itself, a
+/// number or boolean as JavaScript prints it, the items of an array joined with commas,
+/// `[object Object]` for an object.
+pub fn Ctx.string_of(c: Ctx, v: u32) -> str {
+    string_of_at(c.ev.doc, v, 0)
+}
+
+priv fn string_of_at(doc: fknip.data.Doc, v: u32, depth: u32) -> str {
+    if doc.is_str(v) {
+        return doc.as_str(v).to_owned()
+    }
+    if doc.is_undefined(v) {
+        return "undefined"
+    }
+    if doc.is_null(v) {
+        return "null"
+    }
+    if doc.is_bool(v) {
+        return if doc.as_bool(v) { "true" } else { "false" }
+    }
+    if doc.is_num(v) {
+        return fknip.data.js_number_text(doc.as_num(v))
+    }
+    if doc.is_array(v) {
+        let out = ""
+        if depth < MAX_DEPTH {
+            for i in 0..doc.len(v) {
+                if i > 0 {
+                    out.push(",")
+                }
+                let item = doc.item(v, i)
+                if !doc.is_nullish(item) {
+                    out.push(string_of_at(doc, item, depth + 1))
+                }
+            }
+        }
+        return out
+    }
+    "[object Object]"
+}
+
+/// The value of JSON text, for a hook that wants a constant object (a shape for
+/// `static_shape_value`, a default configuration). `undefined` when the text is not JSON.
+pub fn Ctx.json(mut c: Ctx, text: str) -> u32 {
+    fknip.data.parse_jsonc_into(mut c.ev.doc, text) ?? fknip.data.UNDEFINED
+}
+
+/// An array value with the given items.
+pub fn Ctx.add_array(mut c: Ctx, items: [u32]) -> u32 {
+    c.ev.doc.add_array(items)
+}
+
+/// Adds a string value to `ev.doc`, for a hook that builds a value.
+pub fn Ctx.add_str(mut c: Ctx, s: str) -> u32 {
+    c.ev.doc.add_str(s)
+}
+
+/// Calls the function value `f` with `args` and returns its result, awaited (knip:
+/// `await config(args)`). An unknown value when `f` is not a function fknip can run.
+pub fn Ctx.call(mut c: Ctx, f: u32, args: [u32]) -> u32 needs { std.sys.Fs } {
+    if !c.ev.doc.is_func(f) {
+        return c.ev.doc.add_opaque()
+    }
+    c.ev.call(f, args)
+}
+
+// --- The workspace.
+
+/// Whether the plugin called `name` is on in the workspace (knip:
+/// `enabledPlugins.includes(name)`).
+pub fn Ctx.is_enabled(c: Ctx, name: str) -> bool {
+    for n in c.enabled_plugins {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the workspace's `package.json` lists the package in one of the four
+/// dependency sections (knip: `manifest.allDependencies.has(name)`).
+pub fn Ctx.has_dependency(c: Ctx, name: str) -> bool {
+    match c.manifests.find(c.cwd) {
+        .Some(i) => c.manifests.manifests[i.to_u64()].all_dependencies.contains(name),
+        .None => false,
+    }
+}
+
+/// The major version the workspace's `package.json` asks of a package (knip:
+/// `manifest.getMajor(name)`).
+pub fn Ctx.major(c: Ctx, name: str) -> Option<u64> {
+    match c.manifests.find(c.cwd) {
+        .Some(i) => c.manifests.manifests[i.to_u64()].major(name),
+        .None => .None,
+    }
+}
+
+// --- Files.
+
+/// The text of a file; empty when it cannot be read (knip: `readFile` of
+/// `resolveFromAST`, `readRawFile`).
+pub fn Ctx.read_file(c: Ctx, path: str) -> str needs { std.sys.Fs } {
+    fknip.vfs.read_text(path) ?? ""
+}
+
+/// knip's `isFile(dir, name)`.
+pub fn Ctx.is_file(mut c: Ctx, path: str) -> bool needs { std.sys.Fs } {
+    c.tree.is_file(path)
+}
+
+/// knip's `isDirectory(dir, name)`.
+pub fn Ctx.is_dir(mut c: Ctx, path: str) -> bool needs { std.sys.Fs } {
+    c.tree.is_dir(path)
+}
+
+/// The files under `cwd` that match `patterns`, as absolute paths in knip's order
+/// (knip: `_glob({ cwd: rootCwd, dir: cwd, patterns, gitignore: false })`): dot files
+/// included, `node_modules` and `.git` left out. A trailing `!` of a pattern is dropped.
+pub fn Ctx.glob(mut c: Ctx, cwd: str, patterns: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let input: Vec<str> = []
+    let names_git = false
+    for p in patterns {
+        let clean = if p.ends_with("!") { "${p[0..p.len() - 1]}" } else { p.clone() }
+        for segment in clean.split("/") {
+            if segment == ".git" {
+                names_git = true
+            }
+        }
+        input.push(clean)
+    }
+    if input.len() == 0 {
+        return []
+    }
+    let exclude = if names_git { fknip.glob.Exclude.NodeModules } else { fknip.glob.Exclude.NodeModulesAndGit }
+    c.walker.glob(mut c.tree, input, fknip.glob.WalkOptions { cwd: cwd.clone(), dot: true, absolute: true, exclude })
+}
+
+/// The files under `dir` that match `patterns`, like `glob`, without those git ignores
+/// (knip: `_glob({ cwd: dir, patterns })`).
+pub fn Ctx.glob_not_ignored(mut c: Ctx, dir: str, patterns: [str]) -> Vec<str> needs { std.sys.Fs } {
+    if !c.ignores.is_on {
+        return c.glob(dir, patterns)
+    }
+    let input: Vec<str> = []
+    for p in patterns {
+        input.push(if p.ends_with("!") { "${p[0..p.len() - 1]}" } else { p.clone() })
+    }
+    let e = c.ignores.engine(dir)
+    c.walker.glob_ignoring(mut c.tree, mut c.ignores.engines[e], input, fknip.glob.WalkOptions { cwd: dir.clone(), dot: true, absolute: true })
+}
+
+/// The directories under `dir` that match `patterns`, relative to `dir` (knip:
+/// `_dirGlob({ cwd: dir, patterns })`).
+pub fn Ctx.glob_directories(mut c: Ctx, dir: str, patterns: [str]) -> Vec<str> needs { std.sys.Fs } {
+    c.walker.glob(mut c.tree, patterns, fknip.glob.WalkOptions { cwd: dir.clone(), only_directories: true, exclude: .NodeModules })
+}
+
+/// True when git ignores the file at `path` (knip: `isGitIgnored(path, false)`).
+pub fn Ctx.is_git_ignored(mut c: Ctx, path: str) -> bool needs { std.sys.Fs } {
+    c.ignores.covers_file(path)
+}
+
+// --- Scripts.
+
+/// The inputs of shell scripts found in a configuration file (knip:
+/// `options.getInputsFromScripts(scripts, run)`): the binaries they run, the files and
+/// modules they name. In production mode an entry that names a single file is a
+/// `deferResolveEntry`, as in knip.
+pub fn Ctx.inputs_from_scripts(mut c: Ctx, scripts: [str], run: ScriptRun) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    let cwd = if run.cwd.len() > 0 { run.cwd.clone() } else { c.cwd.clone() }
+    let options = fknip.shell.ScriptOptions {
+        cwd,
+        root_cwd: c.root_cwd.clone(),
+        containing_file_path: c.config_file_path.clone(),
+        optional_binaries: run.optional_binaries,
+        manifest_dir: run.manifest_dir.clone(),
+    }
+    let owner = if run.manifest_of.len() > 0 { run.manifest_of.clone() } else { c.cwd.clone() }
+    let found = match c.manifests.find(owner) {
+        .Some(i) => fknip.shell.inputs_from_scripts(c.registry, scripts, options, c.manifests.manifests[i.to_u64()], c.manifests, mut c.resolver, mut c.analyzer),
+        .None => {
+            let empty = fknip.model.Manifest.empty()
+            fknip.shell.inputs_from_scripts(c.registry, scripts, options, empty, c.manifests, mut c.resolver, mut c.analyzer)
+        },
+    }
+    let out: Vec<fknip.model.Input> = []
+    for input in move found {
+        out.push(to_script_input(move input, c.is_production))
+    }
+    out
+}
+
+/// `inputs_from_scripts` for one script, with the default options.
+pub fn Ctx.inputs_from_script(mut c: Ctx, script: str) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    let scripts: Vec<str> = [script.clone()]
+    c.inputs_from_scripts(scripts, ScriptRun {})
+}
+
+/// knip's `toScriptInput`: in production mode a development script that runs a single
+/// file names that file; it is resolved, not matched as a pattern.
+priv fn to_script_input(move input: fknip.model.Input, is_production: bool) -> fknip.model.Input {
+    if is_production && input.is_entry() && !fknip.glob.is_dynamic(input.specifier) {
+        return fknip.model.Input { kind: .DeferResolveEntry, ..input }
+    }
+    input
+}
+
+/// The commands of a script (knip: `options.getScriptCommands(script, cwd)`).
+pub fn Ctx.script_commands(c: Ctx, script: str, cwd: str) -> Vec<fknip.shell.ScriptCommand> needs { std.sys.Fs } {
+    fknip.shell.script_commands(c.registry, script, cwd)
+}
+
+/// How deep the configuration readers follow nested values: far more than a real
+/// configuration has, and safe for the stack.
+priv const MAX_DEPTH: u32 = 200
+
+priv fn by_key_deep(doc: fknip.data.Doc, v: u32, key: str, depth: u32, mut out: Vec<u32>) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    if doc.is_array(v) {
+        // JavaScript: `key in array` is false for a name; the items are visited.
+        for item in doc.items(v) {
+            if doc.is_array(item) {
+                for inner in doc.items(item) {
+                    by_key_deep(doc, inner, key, depth + 1, mut out)
+                }
+            } else if doc.is_object(item) {
+                by_key_deep(doc, item, key, depth + 1, mut out)
+            }
+        }
+        return
+    }
+    if !doc.is_object(v) {
+        return
+    }
+    if doc.has(v, key) {
+        out.push(v)
+    }
+    for i in 0..doc.len(v) {
+        let value = doc.value(v, i)
+        if doc.is_array(value) {
+            for item in doc.items(value) {
+                by_key_deep(doc, item, key, depth + 1, mut out)
+            }
+        } else if doc.is_object(value) {
+            by_key_deep(doc, value, key, depth + 1, mut out)
+        }
+    }
+}
+
+priv fn values_deep(doc: fknip.data.Doc, v: u32, key: str, depth: u32, mut out: Vec<u32>) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    if doc.is_array(v) {
+        for item in doc.items(v) {
+            if doc.is_array(item) || doc.is_object(item) {
+                values_deep(doc, item, key, depth + 1, mut out)
+            }
+        }
+        return
+    }
+    if !doc.is_object(v) {
+        return
+    }
+    for i in 0..doc.len(v) {
+        let value = doc.value(v, i)
+        if doc.is_array(value) || doc.is_object(value) {
+            values_deep(doc, value, key, depth + 1, mut out)
+        } else if doc.key(v, i) == key {
+            out.push(value)
+        }
+    }
+}

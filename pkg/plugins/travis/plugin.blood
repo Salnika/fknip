@@ -1,0 +1,17 @@
+namespace fknip.plugins.travis
+
+/// knip: `isEnabled`: a `.travis.yml` file.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool needs { std.sys.Fs } {
+    o.is_file(".travis.yml")
+}
+
+/// knip: `resolveConfig`: the commands of the `before_*` phases.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let scripts: Vec<str> = []
+    for phase in ["before_deploy", "before_install", "before_script"] {
+        for script in ctx.strs(ctx.get(config, phase)) {
+            scripts.push(script.clone())
+        }
+    }
+    out.append(ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun { optional_binaries: true }))
+}

@@ -1,0 +1,21 @@
+namespace fknip.glob
+
+test "RunIgnores: the rules of the run, those of another repository, and none when off" {
+    provide { std.sys.MemFs } {
+        for name in ["/repo/.git", "/repo/app/src", "/other/.git", "/other/lib"] {
+            std.sys.Fs.make_dir_all(name)?
+        }
+        std.sys.write_text("/repo/.gitignore", "*.log\nout/\n")?
+        std.sys.write_text("/other/.gitignore", "lib/*.gen\n")?
+        let rules = RunIgnores.new("/repo/app", true)
+        assert rules.covers("/repo/app/src/a.log")
+        assert !rules.covers("/repo/app/src/a.ts")
+        assert rules.covers_file("/repo/app/src/b.log")
+        assert !rules.covers_file("/repo/app/out")
+        assert rules.covers("/other/lib/x.gen")
+        assert !rules.covers("/other/lib/x.log")
+        assert rules.engines.len() == 2
+        let off = RunIgnores.new("/repo/app", false)
+        assert !off.covers("/repo/app/src/a.log") && !off.covers_file("/repo/app/src/a.log")
+    }
+}

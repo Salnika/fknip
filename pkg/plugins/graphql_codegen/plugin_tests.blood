@@ -1,0 +1,147 @@
+namespace fknip.plugins.graphql_codegen
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("graphql-codegen ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: plugins, presets and generated files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@graphql-codegen/cli":"5","@graphql-codegen/typescript":"5","graphql-codegen-flow":"1","codegen-odd":"1","plain":"1","typescript":"5","@graphql-codegen/java-plugin":"1","@graphql-codegen/x-template":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/codegen.ts", "export default { generates: { './src/gql/': { preset: 'client', plugins: [] }, 'types.ts': { plugins: ['typescript', 'flow', 'odd', 'plain', 'java', 'x', 'none', './my-plugin.js', { add: { content: 'x' } }, '@s/p', 'graphql-codegen-z'] }, 'a.ts': { preset: './preset.js', plugins: 'typescript' }, 'b.ts': { preset: '@graphql-codegen/import-types-preset' }, 'c.ts': { preset: 'graphql-modules-preset' }, 'd.ts': { preset: { buildGeneratesSection() {} } } } }\n")?
+        assert found()? == [
+            "graphql-codegen dependency:@graphql-codegen/client-preset",
+            "graphql-codegen deferResolve:./preset.js dir=/p",
+            "graphql-codegen dependency:@graphql-codegen/import-types-preset",
+            "graphql-codegen dependency:@graphql-codegen/graphql-modules-preset",
+            "graphql-codegen dependency:@graphql-codegen/typescript",
+            "graphql-codegen dependency:graphql-codegen-flow",
+            "graphql-codegen dependency:codegen-odd",
+            "graphql-codegen dependency:plain",
+            "graphql-codegen dependency:@graphql-codegen/java-plugin",
+            "graphql-codegen dependency:@graphql-codegen/x-template",
+            "graphql-codegen dependency:@graphql-codegen/none",
+            "graphql-codegen deferResolveEntry:./my-plugin.js dir=/p",
+            "graphql-codegen dependency:@graphql-codegen/add",
+            "graphql-codegen dependency:@s/p",
+            "graphql-codegen dependency:graphql-codegen-z",
+            "graphql-codegen dependency:@graphql-codegen/typescript",
+            "graphql-codegen entry:/p/src/gql/** production",
+            "graphql-codegen deferResolveEntry:types.ts production dir=/p",
+            "graphql-codegen deferResolveEntry:a.ts production dir=/p",
+            "graphql-codegen deferResolveEntry:b.ts production dir=/p",
+            "graphql-codegen deferResolveEntry:c.ts production dir=/p",
+            "graphql-codegen deferResolveEntry:d.ts production dir=/p",
+            "graphql-codegen entry:/p/codegen.ts",
+        ]
+    }
+}
+
+test "resolve_config: an output that is a list or an object of plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@graphql-codegen/cli":"5","@graphql-codegen/typescript":"5","graphql-codegen-flow":"1","codegen-odd":"1","plain":"1","typescript":"5","@graphql-codegen/java-plugin":"1","@graphql-codegen/x-template":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/codegen.yml", "generates:\n  a.ts:\n    - typescript\n    - flow: {}\n  b.ts:\n    typescript: {}\n    java: {}\n")?
+        assert found()? == [
+            "graphql-codegen dependency:@graphql-codegen/0",
+            "graphql-codegen dependency:@graphql-codegen/1",
+            "graphql-codegen dependency:@graphql-codegen/typescript",
+            "graphql-codegen dependency:@graphql-codegen/java-plugin",
+            "graphql-codegen deferResolveEntry:a.ts production dir=/p",
+            "graphql-codegen deferResolveEntry:b.ts production dir=/p",
+            "graphql-codegen entry:/p/codegen.yml",
+        ]
+    }
+}
+
+test "resolve_config: files next to the documents" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@graphql-codegen/cli":"5","@graphql-codegen/typescript":"5","graphql-codegen-flow":"1","codegen-odd":"1","plain":"1","typescript":"5","@graphql-codegen/java-plugin":"1","@graphql-codegen/x-template":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/conf/codegen.ts", "export default {}\n")?
+        fknip.plugins.fixture_put("/p/codegen.ts", "export default { generates: { 'src/': { preset: 'near-operation-file', presetConfig: { extension: '.gen.tsx', folder: '../__gen__/x' } }, 'lib/': { preset: 'near-operation-file-preset', presetConfig: { fileName: 'ops' } }, 'app': { preset: '@graphql-codegen/near-operation-file-preset', presetConfig: { fileName: 'ops', filePerOperation: true } }, 'z': { preset: 'near-operation-file' } } }\n")?
+        assert found()? == [
+            "graphql-codegen dependency:@graphql-codegen/near-operation-file-preset",
+            "graphql-codegen dependency:@graphql-codegen/near-operation-file-preset",
+            "graphql-codegen dependency:@graphql-codegen/near-operation-file-preset",
+            "graphql-codegen dependency:@graphql-codegen/near-operation-file-preset",
+            "graphql-codegen entry:/p/src/**/__gen__/x/*.gen.tsx production",
+            "graphql-codegen entry:/p/lib/**/ops.generated.ts production",
+            "graphql-codegen entry:/p/app/**/*.generated.ts production",
+            "graphql-codegen entry:/p/z/**/*.generated.ts production",
+            "graphql-codegen entry:/p/codegen.ts",
+        ]
+    }
+}
+
+test "resolve_config: what the hooks run" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@graphql-codegen/cli":"5","@graphql-codegen/typescript":"5","graphql-codegen-flow":"1","codegen-odd":"1","plain":"1","typescript":"5","@graphql-codegen/java-plugin":"1","@graphql-codegen/x-template":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/codegen.ts", "export default { hooks: { afterAllFileWrite: ['prettier --write', () => {}], afterStart: 'node ./start.js' }, generates: { 'a.ts': { plugins: ['typescript'], hooks: { beforeOneFileWrite: 'eslint --fix', afterOneFileWrite: ['node after.js', 1], other: 'no' } } } }\n")?
+        fknip.plugins.fixture_put("/p/start.js", "")?
+        fknip.plugins.fixture_put("/p/after.js", "")?
+        assert found()? == [
+            "graphql-codegen dependency:@graphql-codegen/typescript",
+            "graphql-codegen deferResolveEntry:a.ts production dir=/p",
+            "graphql-codegen binary:prettier dir=/p",
+            "graphql-codegen binary:node dir=/p",
+            "graphql-codegen deferResolveEntry:./start.js optional dir=/p",
+            "graphql-codegen binary:eslint dir=/p",
+            "graphql-codegen binary:node dir=/p",
+            "graphql-codegen deferResolveEntry:after.js optional dir=/p",
+            "graphql-codegen entry:/p/codegen.ts",
+        ]
+    }
+}
+
+test "resolve_config: the projects of a graphql-config file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@graphql-codegen/cli":"5","@graphql-codegen/typescript":"5","graphql-codegen-flow":"1","codegen-odd":"1","plain":"1","typescript":"5","@graphql-codegen/java-plugin":"1","@graphql-codegen/x-template":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.graphqlrc.json", r#"{"projects":{"a":{"extensions":{"codegen":{"generates":{"a.ts":{"plugins":["typescript"]}}}}},"b":{"schema":"x"},"c":{"extensions":{"codegen":{}}}}}"#)?
+        assert found()? == [
+            "graphql-codegen dependency:@graphql-codegen/typescript",
+            "graphql-codegen deferResolveEntry:a.ts production dir=/p",
+            "graphql-codegen entry:/p/.graphqlrc.json",
+        ]
+    }
+}
+
+test "resolve_config: the codegen extension of a graphql-config file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@graphql-codegen/cli":"5","@graphql-codegen/typescript":"5","graphql-codegen-flow":"1","codegen-odd":"1","plain":"1","typescript":"5","@graphql-codegen/java-plugin":"1","@graphql-codegen/x-template":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.graphqlrc.yml", "schema: x\nextensions:\n  codegen:\n    generates:\n      a/b.ts:\n        plugins: [flow]\n")?
+        assert found()? == [
+            "graphql-codegen dependency:graphql-codegen-flow",
+            "graphql-codegen deferResolveEntry:a/b.ts production dir=/p",
+            "graphql-codegen entry:/p/.graphqlrc.yml",
+        ]
+    }
+}
+
+test "package_json_path: the codegen section, else the graphql one" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@graphql-codegen/cli":"5","@graphql-codegen/typescript":"5","graphql-codegen-flow":"1","codegen-odd":"1","plain":"1","typescript":"5","@graphql-codegen/java-plugin":"1","@graphql-codegen/x-template":"1"},"graphql":{"extensions":{"codegen":{"generates":{"g.ts":{"plugins":["flow"]}}}}}}"#)?
+        assert found()? == [
+            "graphql-codegen dependency:graphql-codegen-flow",
+            "graphql-codegen deferResolveEntry:g.ts production dir=/p",
+        ]
+    }
+}
+
+test "args: the configuration file and required modules" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@graphql-codegen/cli":"5","@graphql-codegen/typescript":"5","graphql-codegen-flow":"1","codegen-odd":"1","plain":"1","typescript":"5","@graphql-codegen/java-plugin":"1","@graphql-codegen/x-template":"1"},"scripts":{"a":"graphql-codegen --config ./x.ts -r dotenv/config"}}"#)?
+        fknip.plugins.fixture_put("/p/x.ts", "export default { generates: { 'x.ts': { plugins: ['flow'] } } }\n")?
+        assert found()? == [
+            "graphql-codegen dependency:graphql-codegen-flow",
+            "graphql-codegen deferResolveEntry:x.ts production dir=/p",
+            "graphql-codegen entry:/p/x.ts",
+        ]
+    }
+}

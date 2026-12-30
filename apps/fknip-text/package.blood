@@ -1,0 +1,8 @@
+/// Dev tool: runs `fknip.text` over test vectors read from a file and prints one result
+/// per line, for `tools/layers/text/diff.cjs` to compare with what Node answers.
+Package {
+    name: "fknip-text"
+    version: "0.1.0"
+    entry: "fknip_text.main"
+    deps: [Dep { name: "fknip.text" }]
+}

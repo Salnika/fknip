@@ -1,0 +1,132 @@
+namespace fknip.resolve
+
+test "definitely typed package for a package name" {
+    assert definitely_typed_for("node") == "@types/node"
+    assert definitely_typed_for("@npmcli/map-workspaces") == "@types/npmcli__map-workspaces"
+    assert definitely_typed_for("@types/node") == "@types/node"
+}
+
+test "package name from a definitely typed package name" {
+    assert package_from_definitely_typed("node") == "node"
+    assert package_from_definitely_typed("npmcli__map-workspaces") == "@npmcli/map-workspaces"
+}
+
+test "specifiers that look like package names" {
+    assert starts_like_package_name("react")
+    assert starts_like_package_name("@scope/pkg")
+    assert starts_like_package_name("@~private/pkg")
+    assert starts_like_package_name("@.internal/pkg")
+    assert starts_like_package_name("@_private/pkg")
+    assert !starts_like_package_name("./relative")
+    assert !starts_like_package_name("../parent")
+    assert !starts_like_package_name("/absolute")
+    assert !starts_like_package_name("C:/absolute")
+    assert !starts_like_package_name("c:\\absolute")
+    assert !starts_like_package_name("#subpath")
+    assert !starts_like_package_name("$$dollar")
+    assert !starts_like_package_name("~/alias")
+    assert !starts_like_package_name("~bare")
+}
+
+test "package name from a module specifier" {
+    assert package_name_from_specifier("@scope/pkg") == "@scope/pkg"
+    assert package_name_from_specifier("@scope/pkg/deep") == "@scope/pkg"
+    assert package_name_from_specifier("@~private/pkg") == "@~private/pkg"
+    assert package_name_from_specifier("@~private/pkg/deep") == "@~private/pkg"
+    assert package_name_from_specifier("react") == "react"
+    assert package_name_from_specifier("react/jsx-runtime") == "react"
+    assert package_name_from_specifier("~utils") == "~utils"
+    assert package_name_from_specifier("~utils/greet") == "~utils"
+    assert package_name_from_specifier("~/something") == ""
+    assert package_name_from_specifier("~~/root") == ""
+    assert package_name_from_specifier("./relative") == ""
+    assert package_name_from_specifier("#subpath") == ""
+}
+
+test "package name from a file path" {
+    provide { std.sys.MemFs } {
+        assert package_name_from_file_path("/root/node_modules/lodash/index.js") == "lodash"
+        assert package_name_from_file_path("/root/node_modules/@scope/pkg/index.js") == "@scope/pkg"
+        assert package_name_from_file_path("/root/node_modules/@scope/pkg/node_modules/nested/index.js") == "nested"
+        assert package_name_from_file_path("file:///root/node_modules/lodash/index.js") == "lodash"
+    }
+}
+
+test "package name from a Yarn pnpm-linker store through package.json" {
+    provide { std.sys.MemFs } {
+        let store: str = "/p/node_modules/.store"
+        write_file("$store/@remix-run-router-npm-1.19.2-abc123/package/package.json", "{\"name\":\"@remix-run/router\"}")
+        write_file("$store/write-file-atomic-npm-5.0.1-def456/package/package.json", "{\"name\":\"write-file-atomic\"}")
+        assert package_name_from_file_path("$store/@remix-run-router-npm-1.19.2-abc123/package/dist/index.js") == "@remix-run/router"
+        assert package_name_from_file_path("$store/write-file-atomic-npm-5.0.1-def456/package") == "write-file-atomic"
+        assert package_name_from_file_path("$store/does-not-exist-npm-1.0.0-000000/package/index.js") == ".store"
+    }
+}
+
+test "a version is cut off a package specifier" {
+    assert strip_version_from_specifier("pkg") == "pkg"
+    assert strip_version_from_specifier("@only") == "@only"
+    assert strip_version_from_specifier("@scope/pkg@latest") == "@scope/pkg"
+    assert strip_version_from_specifier("a b@1 c@2") == "a b"
+    assert strip_version_from_specifier("a@1\nb@2") == "a\nb@2"
+}
+
+test "white space around a version is JavaScript's" {
+    assert strip_version_from_specifier("\u{a0}@(x") == "\u{a0}@(x"
+    assert strip_version_from_specifier("a\u{a0}b@1") == "a\u{a0}b"
+    assert strip_version_from_specifier("pkg@1\u{2028}rest") == "pkg\u{2028}rest"
+    assert strip_version_from_specifier("\u{feff}@a/b@2") == "\u{feff}@a/b"
+    assert strip_version_from_specifier("\u{3000}x@y@z w") == "\u{3000}x@y"
+    assert strip_version_from_specifier("\u{e9}@1") == "\u{e9}"
+    assert strip_version_from_specifier("x\u{200b}q@1") == "x\u{200b}q"
+}
+
+test "sanitize an import specifier" {
+    assert sanitize_specifier("specifier") == "specifier"
+    assert sanitize_specifier("cloudflare:workers") == "cloudflare:workers"
+    assert sanitize_specifier("/specifier") == "/specifier"
+    assert sanitize_specifier("./specifier") == "./specifier"
+    assert sanitize_specifier("../specifier.ext") == "../specifier.ext"
+    assert sanitize_specifier("./icon.svg?raw") == "./icon.svg"
+    assert sanitize_specifier("../styles.css#hash") == "../styles.css"
+    assert sanitize_specifier("specifier?query=1") == "specifier"
+    assert sanitize_specifier("specifier#hash") == "specifier"
+    assert sanitize_specifier("style-loader!css-loader?modules!./styles.css") == "style-loader"
+    assert sanitize_specifier("!!style-loader!css-loader?modules!./styles.css") == "style-loader"
+    assert sanitize_specifier("-!style-loader!css-loader?modules!./styles.css") == "style-loader"
+    assert sanitize_specifier("css-loader?modules!./styles.css") == "css-loader"
+    assert sanitize_specifier("./:id/specifier") == "./:id/specifier"
+    assert sanitize_specifier("#specifier") == "#specifier"
+    assert sanitize_specifier("#id/specifier") == "#id/specifier"
+    assert sanitize_specifier("#:/specifier") == "#:/specifier"
+    assert sanitize_specifier("#:specifier") == "#:specifier"
+    assert sanitize_specifier("~/id/specifier") == "~/id/specifier"
+    assert sanitize_specifier(":/id/specifier") == ":/id/specifier"
+    assert sanitize_specifier(":id/specifier") == ":id/specifier"
+    assert sanitize_specifier("astro:content") == "astro"
+    assert sanitize_specifier("astro:env/client") == "astro"
+    assert sanitize_specifier("virtual:specifier") == "virtual:specifier"
+    assert sanitize_specifier("fs") == "fs"
+    assert sanitize_specifier("node:fs") == "node:fs"
+    assert sanitize_specifier("node:assert/strict") == "node:assert/strict"
+}
+
+test "builtin modules" {
+    assert is_builtin("fs")
+    assert is_builtin("node:fs")
+    assert is_builtin("node:test")
+    assert is_builtin("fs/promises")
+    assert !is_builtin("react")
+    assert !is_builtin("./fs")
+}
+
+test "split_specifier finds query and fragment" {
+    let .Ok(a) = try split_specifier("./a.svg?raw#x") else { assert false; return }
+    assert a.path_end == 7 && a.query_end == 11
+    let .Ok(b) = try split_specifier("#internal/x") else { assert false; return }
+    assert b.path_end == 11 && b.query_end == 11
+    assert (try split_specifier("")) is .Err(_)
+    assert package_name_len("@scope/pkg/sub") == 10
+    assert package_name_len("pkg/sub") == 3
+    assert is_relative_specifier("..") && is_relative_specifier("./a") && !is_relative_specifier(".a")
+}

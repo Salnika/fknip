@@ -1,0 +1,44 @@
+namespace fknip.plugins.component_style_urls
+
+// knip's `_component-style-urls/component-style-urls-visitor.ts`: the style sheets a
+// component names in `@Component({ styleUrl: ..., styleUrls: [...] })` are imports of the
+// file. The angular and stencil plugins share it.
+
+/// The node kinds `visit_style_urls` looks at.
+pub const STYLE_URL_KINDS: [fknip.syntax.Kind; 2] = [.ImportDeclaration, .ClassDeclaration]
+
+priv const COMPONENT_NAMES: str = "component_style_urls.component"
+
+/// The handlers of knip's visitor for node `n` of the file `path`. `component_module` is
+/// the module that exports the `Component` decorator.
+pub fn visit_style_urls(ast: fknip.syntax.Ast, src: str, path: str, n: u32, component_module: str, mut vc: fknip.extract.VisitContext) {
+    let key = "$COMPONENT_NAMES $component_module"
+    if ast.kind(n) == .ImportDeclaration {
+        if ast.string_value(src, ast.child(n, .Source)) != component_module {
+            return
+        }
+        for specifier in ast.list(n, .Specifiers) {
+            if ast.kind(specifier) == .ImportSpecifier && ast.is_ident(src, ast.child(specifier, .Imported), "Component") {
+                fknip.plugins.note(mut vc, key, ast.name(src, ast.child(specifier, .Local)))
+            }
+        }
+    } else if ast.kind(n) == .ClassDeclaration {
+        let file = fknip.plugins.ConfigSource { ast, src, path }
+        for decorator in ast.list(n, .Decorators) {
+            let call = ast.child(decorator, .Expression)
+            let callee = ast.child(call, .Callee)
+            if ast.kind(call) != .CallExpression || ast.kind(callee) != .Identifier || !fknip.plugins.noted(vc, key, ast.name(src, callee)) {
+                continue
+            }
+            let options = fknip.plugins.argument(file, call, 0)
+            if ast.kind(options) != .ObjectExpression {
+                continue
+            }
+            for property in ["styleUrl", "styleUrls"] {
+                for url in fknip.plugins.property_values(file, options, property) {
+                    vc.add_import(fknip.vfs.join(fknip.vfs.dirname(path), url), ast.start(options), fknip.model.IMPORT_NONE)
+                }
+            }
+        }
+    }
+}

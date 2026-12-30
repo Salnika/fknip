@@ -1,0 +1,126 @@
+namespace fknip.graph
+
+/// One file of the module graph (knip: `FileNode`).
+pub struct Node {
+    pub file: u32
+    /// False for a file that is imported but was not analysed (yet).
+    pub analyzed: bool = false
+    /// What the analysis of the file found. Unless forward imports are kept (trace,
+    /// cycles, cache), `internal` and `imports` are emptied once the file is in the graph.
+    pub facts: fknip.model.FileFacts = fknip.model.FileFacts {}
+    /// The file each `facts.internal[i]` stands for.
+    pub internal_files: Vec<u32> = []
+    /// True once a file that imports this one was folded in.
+    pub has_imported_by: bool = false
+    pub imported_by: ImportedBy = ImportedBy {}
+    /// The forward imports are kept (knip: `internalImportCache` is set).
+    pub keeps_forward: bool = false
+    /// Export name to its place in `facts.exports`, for files with many exports.
+    priv export_index: Map<str, u32> = Map.new()
+}
+
+/// Files with fewer exports than this are searched one by one.
+priv const EXPORT_INDEX_MIN: u64 = 12
+
+/// The place of the export called `identifier` in `facts.exports`.
+pub fn Node.export_at(n: Node, identifier: str) -> Option<u64> {
+    if n.facts.exports.len() >= EXPORT_INDEX_MIN {
+        return match n.export_index.get_view_str(identifier) {
+            .Some(i) => .Some(i.to_u64()),
+            .None => .None,
+        }
+    }
+    for i in 0..n.facts.exports.len() {
+        if n.facts.exports[i].identifier == identifier {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The place in `facts.internal` of what this file takes from `file`.
+pub fn Node.internal_at(n: Node, file: u32) -> Option<u64> {
+    for i in 0..n.internal_files.len() {
+        if n.internal_files[i] == file {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The files of a project and what they take from each other (knip: `ModuleGraph`, a
+/// `Map` from path to `FileNode`): nodes in the order knip's map has them.
+pub struct ModuleGraph {
+    pub nodes: Vec<Node> = []
+    /// By file id: 1 + the position in `nodes`, 0 for a file without a node.
+    priv slots: Vec<u32> = []
+}
+
+pub fn ModuleGraph.new() -> ModuleGraph {
+    ModuleGraph {}
+}
+
+/// The position of the node of `file`.
+pub fn ModuleGraph.at(g: ModuleGraph, file: u32) -> Option<u64> {
+    let i = file.to_u64()
+    if i < g.slots.len() && g.slots[i] != 0 {
+        return .Some((g.slots[i] - 1).to_u64())
+    }
+    .None
+}
+
+pub fn ModuleGraph.has(g: ModuleGraph, file: u32) -> bool {
+    let i = file.to_u64()
+    i < g.slots.len() && g.slots[i] != 0
+}
+
+/// The position of the node of `file`, made (empty, at the end) when there is none.
+pub fn ModuleGraph.ensure(mut g: ModuleGraph, file: u32) -> u64 {
+    let i = file.to_u64()
+    while g.slots.len() <= i {
+        g.slots.push(0)
+    }
+    if g.slots[i] == 0 {
+        g.nodes.push(Node { file })
+        g.slots[i] = g.nodes.len().to_u32()
+    }
+    (g.slots[i] - 1).to_u64()
+}
+
+/// Puts the facts of the analysed file `file` in the graph (knip: the end of
+/// `analyzeSourceFile` with `updateImportMap`): every file it imports gets a node if it
+/// has none and learns what is taken from it; then the file's own node gets the facts.
+/// `internal_files` are the ids of `facts.internal[i].path`. With `keep_forward` false
+/// the forward imports are dropped once folded in.
+pub fn ModuleGraph.integrate(mut g: ModuleGraph, file: u32, move facts: fknip.model.FileFacts, move internal_files: Vec<u32>, keep_forward: bool) {
+    let existed = g.has(file)
+    for i in 0..internal_files.len() {
+        let target = g.ensure(internal_files[i])
+        g.nodes[target].has_imported_by = true
+        g.nodes[target].imported_by.merge(facts.internal[i], file)
+    }
+    let made_by_self_import = !existed && g.has(file)
+    let at = g.ensure(file)
+    if made_by_self_import {
+        // knip replaces the node a self-import made with the analysed one, which was
+        // never imported by anything.
+        g.nodes[at].has_imported_by = false
+        g.nodes[at].imported_by = ImportedBy {}
+    }
+    g.nodes[at].analyzed = true
+    g.nodes[at].keeps_forward = keep_forward
+    g.nodes[at].facts = facts
+    g.nodes[at].internal_files = internal_files
+    if !keep_forward {
+        g.nodes[at].facts.internal = []
+        g.nodes[at].facts.imports = []
+        g.nodes[at].internal_files = []
+    }
+    if g.nodes[at].facts.exports.len() >= EXPORT_INDEX_MIN {
+        let index: Map<str, u32> = Map.new()
+        for i in 0..g.nodes[at].facts.exports.len() {
+            index.insert(g.nodes[at].facts.exports[i].identifier.clone(), i.to_u32())
+        }
+        g.nodes[at].export_index = index
+    }
+}

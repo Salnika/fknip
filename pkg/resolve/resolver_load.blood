@@ -1,0 +1,191 @@
+namespace fknip.resolve
+
+/// The extensions TypeScript knows, for `moduleSuffixes`.
+priv const SUFFIX_EXTENSIONS: [str; 12] = [".d.ts", ".d.mts", ".d.cts", ".mjs", ".mts", ".cjs", ".cts", ".ts", ".js", ".tsx", ".jsx", ".json"]
+
+/// `path` when it is a file. With `moduleSuffixes` of the governing tsconfig (`[".ios", ""]`),
+/// `a.ts` stands for `a.ios.ts`, then `a.ts`.
+priv fn load_file(mut r: Resolver, path: u32) -> u32 needs { std.sys.Fs } {
+    if path == NO_PATH {
+        return NO_PATH
+    }
+    if r.module_suffixes.len() == 0 {
+        return if r.paths.is_file(path) { path } else { NO_PATH }
+    }
+    let extension: str = ""
+    {
+        let text: view str = r.paths.text(path)
+        for i in 0..SUFFIX_EXTENSIONS.len() {
+            if text.ends_with(SUFFIX_EXTENSIONS[i]) {
+                extension = SUFFIX_EXTENSIONS[i].clone()
+                break
+            }
+        }
+    }
+    if extension.len() == 0 {
+        return if r.paths.is_file(path) { path } else { NO_PATH }
+    }
+    for i in 0..r.module_suffixes.len() {
+        let candidate = path
+        if r.module_suffixes[i].len() > 0 {
+            let tail: str = r.module_suffixes[i].clone()
+            tail.push(extension)
+            candidate = r.paths.with_tail(path, extension.len(), tail)
+        }
+        if r.paths.is_file(candidate) {
+            return candidate
+        }
+    }
+    NO_PATH
+}
+
+/// The length of the extension of a path the way Rust's `Path::extension` sees it: what
+/// follows the last dot of the file name, unless that dot is its first byte. 0 for none.
+priv fn extension_len(name: str) -> u64 {
+    let b: [u8] = name
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '.' {
+            if i == 0 {
+                return 0
+            }
+            return b.len() - i - 1
+        }
+    }
+    0
+}
+
+/// `./a.js` standing for `./a.ts`: when the extension of `path` has aliases, they are
+/// tried in its place, in order, and nothing else is.
+priv fn load_extension_alias(mut r: Resolver, o: Options, path: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    if o.alias_from.len() == 0 {
+        return NO_PATH
+    }
+    let ext_len = extension_len(r.paths.name(path))
+    if ext_len == 0 {
+        return NO_PATH
+    }
+    let alias = o.alias_from.len()
+    {
+        let name: view str = r.paths.name(path)
+        let ext: view str = name[name.len() - ext_len..]
+        for i in 0..o.alias_from.len() {
+            let from: view str = o.alias_from[i]
+            let bare: view str = if from.starts_with(".") { from[1..] } else { from }
+            if bare == ext {
+                alias = i
+                break
+            }
+        }
+    }
+    if alias == o.alias_from.len() {
+        return NO_PATH
+    }
+    r.fully_specified = true
+    for i in 0..o.alias_to[alias].len() {
+        let candidate = r.paths.with_tail(path, ext_len + 1, o.alias_to[alias][i])
+        let found = load_file(mut r, candidate)
+        if found != NO_PATH {
+            r.fully_specified = false
+            return found
+        }
+    }
+    if !r.paths.is_file(path) {
+        r.fully_specified = false
+        return NO_PATH
+    }
+    fail .ExtensionAlias
+}
+
+/// Node's LOAD_AS_FILE: the extension aliases, the path itself, the path with each extension.
+priv fn load_as_file(mut r: Resolver, o: Options, path: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    if path == NO_PATH {
+        return NO_PATH
+    }
+    let aliased = load_extension_alias(mut r, o, path)?
+    if aliased != NO_PATH {
+        return aliased
+    }
+    let found = load_file(mut r, path)
+    if found != NO_PATH {
+        return found
+    }
+    if !r.fully_specified {
+        for i in 0..o.extensions.len() {
+            let candidate = r.paths.with_suffix(path, o.extensions[i])
+            let hit = load_file(mut r, candidate)
+            if hit != NO_PATH {
+                return hit
+            }
+        }
+    }
+    NO_PATH
+}
+
+/// Node's LOAD_INDEX: `dir/index` with each extension.
+priv fn load_index(mut r: Resolver, o: Options, dir: u32) -> u32 needs { std.sys.Fs } {
+    if r.fully_specified || dir == NO_PATH {
+        return NO_PATH
+    }
+    for m in 0..o.main_files.len() {
+        for i in 0..o.extensions.len() {
+            let candidate = r.paths.child_with(dir, o.main_files[m], o.extensions[i])
+            let hit = load_file(mut r, candidate)
+            if hit != NO_PATH {
+                return hit
+            }
+        }
+    }
+    NO_PATH
+}
+
+/// Node's LOAD_AS_DIRECTORY: the `main` of its `package.json`, then its index file.
+priv fn load_as_directory(mut r: Resolver, o: Options, dir: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let slot = own_package(mut r, dir)?
+    if slot != SLOT_NONE {
+        let pkg = (slot - SLOT_FIRST).to_u64()
+        for i in 0..o.main_fields.len() {
+            let value = r.packages[pkg].doc.get(r.packages[pkg].doc.root, o.main_fields[i])
+            if !r.packages[pkg].doc.is_str(value) {
+                continue
+            }
+            let main: str = ""
+            {
+                let written: view str = r.packages[pkg].doc.as_str(value)
+                if written.len() == 0 || written.starts_with("/") {
+                    main.push("./")
+                }
+                main.push(written)
+            }
+            let entry = r.paths.join(dir, main)
+            let found = load_as_file(mut r, o, entry)?
+            if found != NO_PATH {
+                return found
+            }
+            let index = load_index(mut r, o, entry)
+            if index != NO_PATH {
+                return index
+            }
+        }
+    }
+    load_index(mut r, o, dir)
+}
+
+/// A path that may be a file or a directory. `as_directory` is true when the specifier
+/// ends with a slash: then it is not tried as a file.
+priv fn load_as_file_or_directory(mut r: Resolver, o: Options, path: u32, as_directory: bool) -> u32 needs { std.sys.Fs } fails { Failure } {
+    if path == NO_PATH {
+        return NO_PATH
+    }
+    if !as_directory {
+        let found = load_as_file(mut r, o, path)?
+        if found != NO_PATH {
+            return found
+        }
+    }
+    if r.paths.is_dir(path) {
+        return load_as_directory(mut r, o, path)?
+    }
+    NO_PATH
+}

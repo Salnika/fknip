@@ -1,0 +1,102 @@
+namespace fknip.plugins.angular
+
+// knip's `angular/helpers.ts`: the files an Angular builder target names in its
+// options. The nx plugin reads the targets of `project.json` with it too.
+
+/// The options of a builder target that name files, in the order knip reads them.
+priv const ENTRY_OPTIONS: [str; 11] = ["main", "scripts", "styles", "assets", "polyfills", "fileReplacements", "browser", "server", "ssrEntry", "providersFile", "setupFiles"]
+
+/// `isObject(v)`: an object that is not an array.
+priv fn is_plain_object(ctx: fknip.plugins.Ctx, v: u32) -> bool {
+    ctx.is_object(v) && !ctx.is_array(v)
+}
+
+/// The path one item of option `option` stands for; empty when it names none.
+/// `scripts` and `styles` items may be `{ input }`; an `assets` item counts only as
+/// `{ input }` inside `node_modules/`; a `fileReplacements` item is `{ with }` or
+/// `{ replaceWith }`.
+priv fn item_path(ctx: fknip.plugins.Ctx, option: str, item: u32) -> str {
+    if option == "scripts" || option == "styles" {
+        return ctx.str(if is_plain_object(ctx, item) { ctx.get(item, "input") } else { item })
+    }
+    if option == "assets" {
+        if !is_plain_object(ctx, item) || !ctx.is_str(ctx.get(item, "input")) {
+            return ""
+        }
+        let input = ctx.str(ctx.get(item, "input")).replace("\\", "/")
+        return if input.contains("node_modules/") { input } else { "" }
+    }
+    if option == "fileReplacements" {
+        if !is_plain_object(ctx, item) {
+            return ""
+        }
+        let with = ctx.get(item, "with")
+        return ctx.str(if ctx.is_nullish(with) { ctx.get(item, "replaceWith") } else { with })
+    }
+    ctx.str(item)
+}
+
+/// knip's `toPaths` for one option of an options object: the non-empty paths of the
+/// option's value, which is one item or a list of items.
+priv fn option_paths(ctx: fknip.plugins.Ctx, options: u32, option: str) -> Vec<str> {
+    let value = if option == "ssrEntry" {
+        let ssr = ctx.get(options, "ssr")
+        if is_plain_object(ctx, ssr) { ctx.get(ssr, "entry") } else { fknip.data.UNDEFINED }
+    } else {
+        ctx.get(options, option)
+    }
+    let items: Vec<u32> = if ctx.is_array(value) { ctx.items(value) } else { [value] }
+    let out: Vec<str> = []
+    for item in items {
+        let path = item_path(ctx, option, item)
+        if path.len() > 0 {
+            out.push(path)
+        }
+    }
+    out
+}
+
+/// knip's `toInput`: a polyfill is a module, an asset a package, anything else a file.
+priv fn entry_input(option: str, entry: str, dir: str, is_production: bool) -> fknip.model.Input {
+    let input = if option == "polyfills" { fknip.model.to_module(entry) } else if option == "assets" { fknip.model.to_dependency(entry) } else { fknip.model.to_entry_path(entry) }
+    fknip.model.Input { dir: dir.clone(), production: is_production, ..input }
+}
+
+/// knip's `getBuilderEntries`: the files, modules and packages a builder target
+/// (`target`, a value of the configuration, named `target_name`) names in its
+/// `options` and in each of its `configurations`, as inputs relative to `dir`. Those
+/// of the `production` configuration of the `build` target count in production mode,
+/// and so do the default ones of an option that configuration does not set. A caller
+/// that rewrites the paths (knip's `toSpecifier`) does so on the result.
+pub fn builder_entries(ctx: fknip.plugins.Ctx, target_name: str, target: u32, dir: str) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    let options = ctx.get(target, "options")
+    let configurations = ctx.get(target, "configurations")
+    let is_build_target = target_name == "build"
+    let production: u32 = fknip.data.UNDEFINED
+    if is_plain_object(ctx, configurations) {
+        for name in ctx.keys(configurations) {
+            let config_options = ctx.get(configurations, name)
+            if !is_plain_object(ctx, config_options) {
+                continue
+            }
+            if name == "production" {
+                production = config_options
+            }
+            for option in ENTRY_OPTIONS {
+                for entry in option_paths(ctx, config_options, option) {
+                    out.push(entry_input(option, entry, dir, is_build_target && name == "production"))
+                }
+            }
+        }
+    }
+    if is_plain_object(ctx, options) {
+        for option in ENTRY_OPTIONS {
+            let in_production = production != fknip.data.UNDEFINED && option_paths(ctx, production, option).len() > 0
+            for entry in option_paths(ctx, options, option) {
+                out.push(entry_input(option, entry, dir, is_build_target && !in_production))
+            }
+        }
+    }
+    out
+}

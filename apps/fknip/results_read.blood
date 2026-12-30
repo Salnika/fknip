@@ -1,0 +1,348 @@
+namespace fknip.cli
+
+// Reading the object that preprocessors and reporters work on back into results, for the
+// built-in reporters and the exit status. Scripts change it as they like: what is missing
+// or of another type is left out, and what knip could not work with is told.
+
+/// What the scripts left behind.
+pub struct ReadBack {
+    pub results: fknip.report.Results
+    /// The options of the run with those the object holds in their place.
+    pub options: fknip.model.Options
+    /// A value the reports need that the evaluator did not compute, in words; empty when
+    /// everything is known.
+    pub unknown: str = ""
+    /// The error knip dies with when a built-in reporter gets the object; empty when it
+    /// can be reported.
+    pub report_error: str = ""
+    /// The same for the exit status.
+    pub status_error: str = ""
+}
+
+/// Reads the object `data`, made by `results_value` and changed since. `options` are those
+/// of the run, `has_config_load_errors` what the run found (scripts cannot change it).
+pub fn read_results(mut ev: fknip.eval.Evaluator, data: u32, options: fknip.model.Options) -> ReadBack needs { std.sys.Fs } {
+    let out = ReadBack { results: fknip.report.Results.new(), options: options.clone() }
+    let report = field(mut ev, mut out, data, "report")
+    let issues = field(mut ev, mut out, data, "issues")
+    let counters = field(mut ev, mut out, data, "counters")
+    if ev.doc.is_nullish(report) {
+        out.report_error = NOT_AN_OBJECT.clone()
+        out.status_error = NOT_AN_OBJECT.clone()
+    }
+    for kind in fknip.report.REPORT_ORDER {
+        let i = std.arena.Ordinal.index(kind)
+        let given = field(mut ev, mut out, report, kind.key())
+        if i < out.options.included.len() {
+            out.options.included[i] = ev.doc.truthy(given)
+        }
+        let records = field(mut ev, mut out, issues, kind.key())
+        if ev.doc.truthy(given) && ev.doc.is_nullish(records) && out.report_error.len() == 0 {
+            out.report_error = if ev.doc.is_nullish(issues) { "TypeError: Cannot read properties of undefined (reading '${kind.key()}')" } else { NOT_AN_OBJECT.clone() }
+        }
+        if ev.doc.is_nullish(counters) && out.options.included[i] && options.rule(kind) == fknip.model.Severity.Error && out.status_error.len() == 0 {
+            out.status_error = "TypeError: Cannot read properties of undefined (reading '${kind.key()}')"
+        }
+        read_kind(mut ev, mut out, kind, records, false)
+    }
+    read_counters(mut ev, mut out, counters)
+    let suppressed = field(mut ev, mut out, data, "suppressedIssues")
+    for kind in fknip.report.REPORT_ORDER {
+        let records = field(mut ev, mut out, suppressed, kind.key())
+        read_kind(mut ev, mut out, kind, records, true)
+    }
+    out.results.suppressed_count = number_of(ev, field(mut ev, mut out, data, "suppressedCount"))
+    let dirs = field(mut ev, mut out, data, "includedWorkspaceDirs")
+    if ev.doc.is_array(dirs) {
+        out.results.included_workspace_dirs = ev.doc.str_items(dirs)
+    }
+    read_hints(mut ev, mut out, data)
+
+    out.options.cwd = text_field(mut ev, mut out, data, "cwd")
+    out.options.config_file_path = text_field(mut ev, mut out, data, "configFilePath")
+    out.options.is_disable_config_hints = truth_field(mut ev, mut out, data, "isDisableConfigHints")
+    out.options.is_disable_tag_hints = truth_field(mut ev, mut out, data, "isDisableTagHints")
+    out.options.is_production = truth_field(mut ev, mut out, data, "isProduction")
+    out.options.is_show_progress = truth_field(mut ev, mut out, data, "isShowProgress")
+    out.options.is_treat_config_hints_as_errors = truth_field(mut ev, mut out, data, "isTreatConfigHintsAsErrors")
+    out.options.is_treat_tag_hints_as_errors = truth_field(mut ev, mut out, data, "isTreatTagHintsAsErrors")
+    out.options.reporter_options = text_field(mut ev, mut out, data, "options")
+    let shown_at_most = field(mut ev, mut out, data, "maxShowIssues")
+    out.options.max_show_issues = if ev.doc.is_num(shown_at_most) { .Some(number_of(ev, shown_at_most)) } else { .None }
+    out
+}
+
+/// What `Object.entries(undefined)` throws.
+priv const NOT_AN_OBJECT: str = "TypeError: Cannot convert undefined or null to object"
+
+/// `obj[name]`; notes a value that is not known.
+priv fn field(mut ev: fknip.eval.Evaluator, mut out: ReadBack, obj: u32, name: str) -> u32 needs { std.sys.Fs } {
+    if !ev.doc.is_object(obj) {
+        return fknip.data.UNDEFINED
+    }
+    let v = if ev.doc.is_marked(obj) { ev.get(obj, name) } else { ev.doc.get(obj, name) }
+    if ev.is_unknown(v) {
+        if out.unknown.len() == 0 {
+            out.unknown = "\"$name\" set to ${ev.value_words(v)}"
+        }
+        return fknip.data.UNDEFINED
+    }
+    v
+}
+
+/// A property that holds text; empty when it holds something else.
+priv fn text_field(mut ev: fknip.eval.Evaluator, mut out: ReadBack, obj: u32, name: str) -> str needs { std.sys.Fs } {
+    let v = field(mut ev, mut out, obj, name)
+    let text: str = ""
+    if ev.doc.is_str(v) {
+        text.push(ev.doc.as_str(v))
+    } else if ev.doc.is_num(v) {
+        text = fknip.data.js_number_text(ev.doc.as_num(v))
+    }
+    text
+}
+
+priv fn truth_field(mut ev: fknip.eval.Evaluator, mut out: ReadBack, obj: u32, name: str) -> bool needs { std.sys.Fs } {
+    let v = field(mut ev, mut out, obj, name)
+    ev.doc.truthy(v)
+}
+
+/// A count; 0 for what is not a number above 0.
+priv fn number_of(ev: fknip.eval.Evaluator, v: u32) -> u64 {
+    if !ev.doc.is_num(v) {
+        return 0
+    }
+    let x = ev.doc.as_num(v)
+    if x > 0.0 && x < 9.0e15 { std.f64.ceil(x).to_u64() } else { 0 }
+}
+
+/// The counters. One that is missing makes the sum of knip's exit status `NaN`, which is
+/// not above any limit: all are 0 then.
+priv fn read_counters(mut ev: fknip.eval.Evaluator, mut out: ReadBack, counters: u32) needs { std.sys.Fs } {
+    let all_known = true
+    for kind in fknip.report.REPORT_ORDER {
+        let v = field(mut ev, mut out, counters, kind.key())
+        out.results.counters.set(kind, number_of(ev, v))
+        if out.options.includes(kind) && (!ev.doc.is_num(v) || ev.doc.as_num(v).is_nan()) {
+            all_known = false
+        }
+    }
+    if !all_known {
+        for kind in fknip.report.REPORT_ORDER {
+            out.results.counters.set(kind, 0)
+        }
+    }
+    out.results.counters.processed = number_of(ev, field(mut ev, mut out, counters, "processed"))
+    out.results.counters.total = number_of(ev, field(mut ev, mut out, counters, "total"))
+}
+
+/// The issues of one kind: `records` is `{ file: { key: issue } }`.
+priv fn read_kind(mut ev: fknip.eval.Evaluator, mut out: ReadBack, kind: fknip.model.IssueType, records: u32, suppressed: bool) needs { std.sys.Fs } {
+    if !ev.doc.is_object(records) {
+        return
+    }
+    for f in 0..ev.doc.len(records) {
+        let file: str = ""
+        file.push(ev.doc.key(records, f))
+        let record = field(mut ev, mut out, records, file)
+        if !ev.doc.is_object(record) {
+            continue
+        }
+        if !suppressed {
+            let _ = out.results.issues.touch_file(kind, file)
+        }
+        for i in 0..ev.doc.len(record) {
+            let key: str = ""
+            key.push(ev.doc.key(record, i))
+            let value = ev.doc.value(record, i)
+            if ev.is_unknown(value) && out.unknown.len() == 0 {
+                out.unknown = "the issue \"$key\" of $file set to ${ev.value_words(value)}"
+            }
+            if !ev.doc.is_object(value) {
+                continue
+            }
+            let issue = read_issue(mut ev, mut out, kind, value, file)
+            if suppressed {
+                out.results.suppressed_issues.put(kind, file, key, move issue)
+            } else {
+                out.results.issues.put(kind, file, key, move issue)
+            }
+        }
+    }
+}
+
+/// One issue. A script that adds one may leave properties out: the file is then the one it
+/// is listed under, and the severity that of an error.
+priv fn read_issue(mut ev: fknip.eval.Evaluator, mut out: ReadBack, kind: fknip.model.IssueType, value: u32, file: str) -> fknip.model.Issue needs { std.sys.Fs } {
+    let issue = fknip.model.Issue {
+        kind,
+        file_path: text_field(mut ev, mut out, value, "filePath"),
+        workspace: text_field(mut ev, mut out, value, "workspace"),
+        symbol: text_field(mut ev, mut out, value, "symbol"),
+    }
+    if issue.file_path.len() == 0 {
+        let cwd = out.options.cwd.clone()
+        issue.file_path = fknip.vfs.join(cwd, file)
+    }
+    issue.parent_symbol = text_field(mut ev, mut out, value, "parentSymbol")
+    issue.specifier = text_field(mut ev, mut out, value, "specifier")
+    issue.symbol_type = symbol_type_of(text_field(mut ev, mut out, value, "symbolType"))
+    let severity = text_field(mut ev, mut out, value, "severity")
+    issue.severity = if severity == "warn" { fknip.model.Severity.Warn } else if severity == "off" { fknip.model.Severity.Off } else { fknip.model.Severity.Error }
+    issue.at = read_position(mut ev, mut out, value)
+    let symbols = field(mut ev, mut out, value, "symbols")
+    if ev.doc.is_array(symbols) {
+        for i in 0..ev.doc.len(symbols) {
+            let item = ev.doc.item(symbols, i)
+            issue.symbols.push(fknip.model.IssueSymbol {
+                symbol: text_field(mut ev, mut out, item, "symbol"),
+                kind: text_field(mut ev, mut out, item, "kind"),
+                specifier: text_field(mut ev, mut out, item, "specifier"),
+                at: read_position(mut ev, mut out, item),
+            })
+        }
+    }
+    let fixes = field(mut ev, mut out, value, "fixes")
+    if ev.doc.is_array(fixes) {
+        for i in 0..ev.doc.len(fixes) {
+            let fix = ev.doc.item(fixes, i)
+            if ev.doc.is_array(fix) {
+                issue.fixes.push(fknip.model.Fix {
+                    start: number_of(ev, ev.doc.item(fix, 0)).to_u32(),
+                    end: number_of(ev, ev.doc.item(fix, 1)).to_u32(),
+                    flags: number_of(ev, ev.doc.item(fix, 2)).to_u32(),
+                })
+            }
+        }
+    }
+    issue.is_fixable = field(mut ev, mut out, value, "isFixable") != fknip.data.FALSE
+    issue.is_fixed = truth_field(mut ev, mut out, value, "isFixed")
+    issue
+}
+
+/// The properties `line`, `col` and `pos` of an issue or of one of its symbols.
+priv fn read_position(mut ev: fknip.eval.Evaluator, mut out: ReadBack, value: u32) -> fknip.model.Pos needs { std.sys.Fs } {
+    let line = number_of(ev, field(mut ev, mut out, value, "line"))
+    if line == 0 {
+        return fknip.model.Pos {}
+    }
+    let col = number_of(ev, field(mut ev, mut out, value, "col"))
+    let pos = field(mut ev, mut out, value, "pos")
+    fknip.model.Pos { pos: if ev.doc.is_num(pos) { number_of(ev, pos).to_u32() } else { fknip.model.NO_POS }, line: line.to_u32(), col: col.to_u32() }
+}
+
+priv fn symbol_type_of(name: str) -> Option<fknip.model.SymbolType> {
+    for i in 0..fknip.model.SYMBOL_TYPE_NAMES.len() {
+        if fknip.model.SYMBOL_TYPE_NAMES[i] == name {
+            return .Some(std.arena.Ordinal.of<fknip.model.SymbolType>(i))
+        }
+    }
+    .None
+}
+
+/// The hints about tags and about the configuration. A hint of a type knip does not know
+/// is left out.
+priv fn read_hints(mut ev: fknip.eval.Evaluator, mut out: ReadBack, data: u32) needs { std.sys.Fs } {
+    let tags = field(mut ev, mut out, data, "tagHints")
+    if ev.set_items(tags) is .Some(items) {
+        for i in 0..ev.doc.len(items) {
+            let item = ev.doc.item(items, i)
+            out.results.tag_hints.push(fknip.model.TagHint {
+                file_path: text_field(mut ev, mut out, item, "filePath"),
+                identifier: text_field(mut ev, mut out, item, "identifier"),
+                tag_name: text_field(mut ev, mut out, item, "tagName"),
+            })
+        }
+    }
+    let hints = field(mut ev, mut out, data, "configurationHints")
+    if !ev.doc.is_array(hints) {
+        return
+    }
+    for i in 0..ev.doc.len(hints) {
+        let item = ev.doc.item(hints, i)
+        let .Some(kind) = fknip.report.hint_type_of_name(text_field(mut ev, mut out, item, "type")) else {
+            continue
+        }
+        let hint = fknip.model.ConfigurationHint { kind, identifier: "" }
+        let identifier = field(mut ev, mut out, item, "identifier")
+        if ev.regexp_parts(identifier) is .Some(parts) {
+            hint.identifier = parts.0.clone()
+            hint.regex_flags = parts.1.clone()
+            hint.is_regex = true
+        } else {
+            hint.identifier = text_field(mut ev, mut out, item, "identifier")
+        }
+        hint.file_path = text_field(mut ev, mut out, item, "filePath")
+        hint.workspace_name = text_field(mut ev, mut out, item, "workspaceName")
+        hint.config_key = text_field(mut ev, mut out, item, "configKey")
+        hint.size = number_of(ev, field(mut ev, mut out, item, "size"))
+        hint.reason = match text_field(mut ev, mut out, item, "reason") {
+            "no-issues" => fknip.model.IgnoreReason.NoIssues,
+            "gitignored" => fknip.model.IgnoreReason.Gitignored,
+            "no-matches" => fknip.model.IgnoreReason.NoMatches,
+            _ => fknip.model.IgnoreReason.None,
+        }
+        out.results.configuration_hints.push(hint)
+    }
+}
+
+/// Tells the object `data` what `--fix` did to the results read from it: which issues are
+/// fixed, and how many are left of each kind.
+pub fn mark_fixed(mut ev: fknip.eval.Evaluator, data: u32, results: fknip.report.Results) {
+    let issues = ev.doc.get(data, "issues")
+    let counters = ev.doc.get(data, "counters")
+    for kind in fknip.report.REPORT_ORDER {
+        let records = ev.doc.get(issues, kind.key())
+        if ev.doc.is_object(records) {
+            for f in 0..ev.doc.len(records) {
+                let record = ev.doc.value(records, f)
+                if !ev.doc.is_object(record) {
+                    continue
+                }
+                let .Some(file) = results.issues.file(kind, ev.doc.key(records, f)) else {
+                    continue
+                }
+                for i in 0..ev.doc.len(record) {
+                    let fixed = if file.get(ev.doc.key(record, i)) is .Some(issue) { issue.is_fixed } else { false }
+                    let value = ev.doc.value(record, i)
+                    if fixed && ev.doc.is_object(value) {
+                        ev.doc.set(value, "isFixed", fknip.data.TRUE)
+                    }
+                }
+            }
+        }
+        if ev.doc.is_object(counters) {
+            let n = ev.doc.add_int(results.counters.of(kind).to_i64())
+            if number_of(ev, ev.doc.get(counters, kind.key())) != results.counters.of(kind) {
+                ev.doc.set(counters, kind.key(), n)
+            }
+        }
+    }
+}
+
+/// Tells the object `data` what the default reporter did to the hints about the
+/// configuration: it adds some and shortens their paths, and it sorts the workspaces.
+pub fn mark_reported(mut ev: fknip.eval.Evaluator, data: u32, results: fknip.report.Results) {
+    let hints = ev.doc.get(data, "configurationHints")
+    if ev.doc.is_array(hints) {
+        for i in 0..results.configuration_hints.len() {
+            if i >= ev.doc.len(hints) {
+                let added = hint_value(mut ev, results.configuration_hints[i])
+                ev.doc.append(hints, added)
+                continue
+            }
+            let hint = ev.doc.item(hints, i)
+            let path = ev.doc.add_str(results.configuration_hints[i].file_path)
+            if ev.doc.is_object(hint) && results.configuration_hints[i].file_path.len() > 0 {
+                ev.doc.set(hint, "filePath", path)
+            }
+        }
+    }
+    let dirs = ev.doc.get(data, "includedWorkspaceDirs")
+    if ev.doc.is_array(dirs) && ev.doc.len(dirs) == results.included_workspace_dirs.len() {
+        for i in 0..results.included_workspace_dirs.len() {
+            let dir = ev.doc.add_str(results.included_workspace_dirs[i])
+            ev.doc.set_item(dirs, i, dir)
+        }
+    }
+}

@@ -1,0 +1,101 @@
+namespace fknip.report
+
+// The cases of knip's test/util/remove-export.test.ts, and what `--fix` does to a file.
+
+/// `remove_export` on the first occurrence of `value` in `text`.
+priv fn cut(text: str, value: str, flags: u32) -> str {
+    let start = text.find(value) ?? 0
+    remove_export(text, start, start + value.len(), flags)
+}
+
+priv const LIST: u32 = 3
+
+test "remove_export: no flags removes the range" {
+    assert cut("export const x = 1;", "export ", 0) == "const x = 1;"
+    assert cut("export default 1", "export default 1", 0) == ""
+    assert cut("export default class X {};", "export default ", 0) == "class X {};"
+    assert cut("export = { x,\ny};", "export = { x,\ny}", 0) == ";"
+    assert cut("export const [ AB, CD ] = [1, 2];", "AB", 0) == "export const [ , CD ] = [1, 2];"
+}
+
+test "remove_export: a name in a list takes its comma along" {
+    assert cut("export const { AB, CD } = {};", "AB", 1) == "export const {  CD } = {};"
+    assert cut("export const { AB: A_B, CD: C_D } = fn();", "AB: A_B", 1) == "export const {  CD: C_D } = fn();"
+    assert cut("export enum E { AB = 1, CD = 2 }", "CD = 2", 1) == "export enum E { AB = 1,  }"
+    assert cut("export enum E { AB = 'AB', CD = 'CD', }", "AB = 'AB'", 1) == "export enum E {  CD = 'CD', }"
+}
+
+test "remove_export: with the line break" {
+    assert cut("export enum E { AB = 1,\nCD = 2 }", "AB = 1", 5) == "export enum E { CD = 2 }"
+    assert cut("export enum E { AB = 1,\n CD = 2 }", "AB = 1", 5) == "export enum E { CD = 2 }"
+    assert cut("export enum E { AB = 1,\n CD = 2,\n EF = 3 }", "CD = 2", 5) == "export enum E { AB = 1,\n EF = 3 }"
+    assert cut("export enum E { AB = 1,CD = 2,EF = 3 }", "CD = 2", 5) == "export enum E { AB = 1,EF = 3 }"
+    assert cut("export enum E {\tAB = 1,\tCD = 2,\tEF = 3 }", "CD = 2", 5) == "export enum E {\tAB = 1,\tEF = 3 }"
+    assert cut("export enum E {\tAB = 1,\n\tCD = 2,\n\tEF = 3 }", "CD = 2", 5) == "export enum E {\tAB = 1,\n\tEF = 3 }"
+    assert cut("export enum E {\tAB = 1,\n\tCD = 2,\n\tEF = 3,\n}", "EF = 3", 5) == "export enum E {\tAB = 1,\n\tCD = 2,\n\t}"
+    assert cut("export enum E {\tAB = 1,\r\n\tCD = 2,\r\n\tEF = 3,\r\n}", "EF = 3", 5) == "export enum E {\tAB = 1,\r\n\tCD = 2,\r\n\t}"
+}
+
+test "remove_export: an emptied declaration goes entirely" {
+    assert cut("export { AB }", "AB", LIST) == ""
+    assert cut("export { AB, CD }", "AB", LIST) == "export {  CD }"
+    assert cut("export { AB, CD, EF }", "CD", LIST) == "export { AB,  EF }"
+    assert cut("export { AB, CD } from \"specifier\"", "CD", LIST) == "export { AB,  } from \"specifier\""
+    assert cut("export { AB, CD, EF } from \"specifier\"", "CD", LIST) == "export { AB,  EF } from \"specifier\""
+    assert cut("export { AB } from \"specifier\"", "AB", LIST) == ""
+    assert cut("export { AB } from './specifier'", "AB", LIST) == ""
+    assert cut("export { AB as A_B } from './specifier'", "AB as A_B", LIST) == ""
+    assert cut("export{AB}from\"specifier\"", "AB", LIST) == ""
+    assert cut("export{AB}\n\n\n from\n\n\n \"specifier\"", "AB", LIST) == ""
+    assert cut("export   {   AB       }     from   \"specifier\"", "AB", LIST) == ""
+    assert cut("export type { AB }", "AB", LIST) == ""
+    assert cut("export { type AB }", "type AB", LIST) == ""
+    assert cut("export type { AB as A_B }", "AB as A_B", LIST) == ""
+    assert cut("export { type AB as A_B }", "type AB as A_B", LIST) == ""
+    assert cut("export { type AB, type CD, type EF }", "type CD", LIST) == "export { type AB,  type EF }"
+    assert cut("export { type AB, CD, type EF }", "type AB", LIST) == "export {  CD, type EF }"
+    assert cut("export { AB, CD, type EF }", "type EF", LIST) == "export { AB, CD,  }"
+    assert cut("export { AB,   \nCD    , \ntype    EF, }", "type    EF", LIST) == "export { AB,   \nCD    , \n }"
+    assert cut("export { ,  \ntype    EF, }   from \"specifier\";", "type    EF", LIST) == ";"
+}
+
+test "remove_export: import attributes go with the declaration, the text before it is trimmed" {
+    assert cut("export { AB } from './a.json' with { type: 'json' };\nexport const z = 1;", "AB", LIST) == ";\nexport const z = 1;"
+    assert cut("const a = 1;\n\nexport { AB } from './b' assert { type: 'json' };", "AB", LIST) == "const a = 1;\n\n;"
+    assert cut("  \n export { AB };\nconst z = 1;", "AB", LIST) == ";\nconst z = 1;"
+    assert cut("export { AB };\u{00a0}", "AB", LIST) == ";\u{00a0}"
+}
+
+test "keep_module_marker: a file that was a module stays one" {
+    assert keep_module_marker("export const a = 1;\n", "const a = 1;\n") == "const a = 1;\n\nexport {};\n"
+    assert keep_module_marker("export const a = 1;\nexport const b = 2;\n", "const a = 1;\nexport const b = 2;\n") == "const a = 1;\nexport const b = 2;\n"
+    assert keep_module_marker("module.exports = 1;\n", "module.exports = 1;\n") == "module.exports = 1;\n"
+    assert keep_module_marker("  import './x';\nexport const a = 1;", "  import './x';\nconst a = 1;") == "  import './x';\nconst a = 1;"
+}
+
+priv fn fix_of(text: str, value: str, flags: u32) -> fknip.model.Fix {
+    let start = fknip.text.byte_to_utf16(text, text.find(value) ?? 0)
+    fknip.model.Fix { start: start.to_u32(), end: (start + fknip.text.utf16_len(value)).to_u32(), flags }
+}
+
+test "apply_export_fixes: right to left, overlapping fixes left out, UTF-16 offsets" {
+    let source = "export const a = 1;\nexport { BB, CC };\nexport const d = 4;\n"
+    let fixes: Vec<fknip.model.Fix> = []
+    fixes.push(fix_of(source, "CC", LIST))
+    fixes.push(fknip.model.Fix { start: 0, end: 7, flags: 0 })
+    fixes.push(fix_of(source, "BB", LIST))
+    // The same range twice, and one inside another: only the first of each is applied.
+    fixes.push(fknip.model.Fix { start: 0, end: 7, flags: 0 })
+    fixes.push(fknip.model.Fix { start: 2, end: 5, flags: 0 })
+    assert apply_export_fixes(source, fixes) == "const a = 1;\n;\nexport const d = 4;\n"
+
+    let wide = "// 🎉 «é»\nexport const a = 'é';\nexport const b = 2;\n"
+    let wide_fixes: Vec<fknip.model.Fix> = []
+    wide_fixes.push(fix_of(wide, "export const a", 0))
+    wide_fixes[0].end = wide_fixes[0].start + 7
+    wide_fixes.push(fix_of(wide, "export const b", 0))
+    wide_fixes[1].end = wide_fixes[1].start + 7
+    assert apply_export_fixes(wide, wide_fixes) == "// 🎉 «é»\nconst a = 'é';\nconst b = 2;\n\nexport {};\n"
+    let none: Vec<fknip.model.Fix> = []
+    assert apply_export_fixes(source, none) == source
+}

@@ -1,0 +1,73 @@
+namespace fknip.plugins.tsd
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("tsd ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: test files and a directory" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"tsd":"1"},"tsd":{"directory":"types-test","testFiles":["a.test-d.ts","b/*.ts"]}}"#)?
+        assert found()? == [
+            "tsd entry:*.test-d.{ts,tsx}",
+            "tsd entry:test-d/**/*.test-d.{ts,tsx}",
+            "tsd entry:a.test-d.ts",
+            "tsd entry:b/*.ts",
+            "tsd entry:*.test-d.{ts,tsx}",
+            "tsd entry:types-test/**/*.test-d.{ts,tsx}",
+        ]
+    }
+}
+
+test "resolve_config: a section that names no test files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"tsd":"1"},"tsd":{"compilerOptions":{}}}"#)?
+        assert found()? == [
+            "tsd entry:*.test-d.{ts,tsx}",
+            "tsd entry:test-d/**/*.test-d.{ts,tsx}",
+            "tsd entry:*.test-d.{ts,tsx}",
+            "tsd entry:test-d/**/*.test-d.{ts,tsx}",
+        ]
+    }
+}
+
+test "resolve_config: no section" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"tsd":"1"}}"#)?
+        assert found()? == [
+            "tsd entry:*.test-d.{ts,tsx}",
+            "tsd entry:test-d/**/*.test-d.{ts,tsx}",
+        ]
+    }
+}
+
+test "args: what the command line names" {
+    provide { std.sys.MemFs } {
+        assert used_by("tsd") == [
+            "binary:tsd",
+        ]
+        assert used_by("tsd -f a.test-d.ts --files b.test-d.ts sub") == [
+            "binary:tsd",
+            "entry:a.test-d.ts",
+            "entry:b.test-d.ts",
+            "entry:sub/**/*.test-d.{ts,tsx}",
+        ]
+    }
+}

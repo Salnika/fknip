@@ -1,0 +1,595 @@
+namespace fknip.eval
+
+// `Object` and `Reflect`.
+
+/// The static methods of `Object`.
+priv fn object_static(mut ev: Evaluator, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = arg(args, 0)
+    match key {
+        S_KEYS => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            let names: Vec<u32> = []
+            own_keys(mut ev, first, mut names)
+            new_array(mut ev, names)
+        },
+        S_GET_OWN_PROPERTY_NAMES => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            let names: Vec<u32> = []
+            own_keys(mut ev, first, mut names)
+            if ev.doc.kind(first) == .Array {
+                names.push(sym_text(mut ev, S_LENGTH))
+            }
+            if ev.doc.kind(first) == .Object && ev.doc.is_marked(first) {
+                // The properties that are not enumerable are names too.
+                let extra = ev.extras.lookup(first) ?? Extra {}
+                if extra.hidden != 0 {
+                    for i in 0..ev.doc.len(extra.hidden) {
+                        if !is_hidden_name(ev.doc.key(extra.hidden, i)) {
+                            names.push(ev.doc.add_key(extra.hidden, i))
+                        }
+                    }
+                }
+            }
+            new_array(mut ev, names)
+        },
+        S_GET_OWN_PROPERTY_SYMBOLS => {
+            let out: Vec<u32> = []
+            if ev.doc.is_marked(first) {
+                let extra = ev.extras.lookup(first) ?? Extra {}
+                if extra.hidden != 0 {
+                    for i in 0..ev.doc.len(extra.hidden) {
+                        let name = owned_key(ev, extra.hidden, i)
+                        if name.starts_with("\x01@") {
+                            let text = ev.doc.add_str(name[2..])
+                            out.push(ev.doc.add_tagged(TAG_SYMBOL, text, 0))
+                        }
+                    }
+                }
+            }
+            new_array(mut ev, out)
+        },
+        S_VALUES => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            let out: Vec<u32> = []
+            if ev.doc.kind(first) == .Object && !ev.doc.is_marked(first) {
+                for i in 0..ev.doc.len(first) {
+                    out.push(ev.doc.value(first, i))
+                }
+                return new_array(mut ev, out)
+            }
+            let names: Vec<u32> = []
+            own_keys(mut ev, first, mut names)
+            for name in names {
+                let k = to_key(mut ev, name)
+                out.push(get_member(mut ev, first, k)?)
+            }
+            new_array(mut ev, out)
+        },
+        S_ENTRIES => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            if ev.doc.kind(first) == .Opaque && (ev.doc.tag(first) == TAG_MAP) {
+                return ev.doc.tag_a(first)
+            }
+            let names: Vec<u32> = []
+            own_keys(mut ev, first, mut names)
+            let out: Vec<u32> = []
+            if ev.doc.kind(first) == .Object && !ev.doc.is_marked(first) {
+                for i in 0..names.len() {
+                    out.push(new_array(mut ev, [names[i], ev.doc.value(first, i)]))
+                }
+                return new_array(mut ev, out)
+            }
+            for name in names {
+                let k = to_key(mut ev, name)
+                let v = get_member(mut ev, first, k)?
+                out.push(new_array(mut ev, [name, v]))
+            }
+            new_array(mut ev, out)
+        },
+        S_FROM_ENTRIES => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            let pairs: Vec<u32> = []
+            spread_into(mut ev, first, mut pairs)?
+            let out = new_object(mut ev)
+            for pair in pairs {
+                if ev.doc.kind(pair) != .Array {
+                    continue
+                }
+                let k = to_key(mut ev, ev.doc.item(pair, 0))
+                if k == NO_KEY {
+                    continue
+                }
+                ev.doc.set(out, ev.sym_names[k], ev.doc.item(pair, 1))
+            }
+            out
+        },
+        S_ASSIGN => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            for i in 1..args.len() {
+                copy_properties(mut ev, first, args[i])?
+            }
+            first
+        },
+        S_FREEZE => {
+            if is_object_like(ev, first) {
+                ev.frozen.insert(first)
+            }
+            first
+        },
+        S_SEAL => first,
+        S_PREVENT_EXTENSIONS => first,
+        S_IS_FROZEN => boolean(!is_object_like(ev, first) || ev.frozen.contains(first)),
+        S_IS_SEALED => fknip.data.FALSE,
+        S_IS_EXTENSIBLE => fknip.data.TRUE,
+        S_HAS_OWN => {
+            let k = to_key(mut ev, arg(args, 1))
+            if is_unknown(ev, first) {
+                return first
+            }
+            if k == NO_KEY {
+                return args[1]
+            }
+            boolean(has_own(mut ev, first, k))
+        },
+        S_DEFINE_PROPERTY => {
+            let k = to_key(mut ev, arg(args, 1))
+            if k != NO_KEY && !is_unknown(ev, first) {
+                define_property(mut ev, first, k, arg(args, 2))?
+            }
+            first
+        },
+        S_DEFINE_PROPERTIES => {
+            let all = arg(args, 1)
+            if ev.doc.kind(all) == .Object && !is_unknown(ev, first) {
+                for i in 0..ev.doc.len(all) {
+                    let name = ev.doc.add_key(all, i)
+                    let k = to_key(mut ev, name)
+                    define_property(mut ev, first, k, ev.doc.value(all, i))?
+                }
+            }
+            first
+        },
+        S_GET_OWN_PROPERTY_DESCRIPTOR => {
+            let k = to_key(mut ev, arg(args, 1))
+            if is_unknown(ev, first) {
+                return first
+            }
+            if k == NO_KEY || !has_own(mut ev, first, k) {
+                return 0
+            }
+            let v = get_member(mut ev, first, k)?
+            ev.doc.begin_object()
+            ev.doc.entry("value", v)
+            ev.doc.entry("writable", fknip.data.TRUE)
+            ev.doc.entry("enumerable", fknip.data.TRUE)
+            ev.doc.entry("configurable", fknip.data.TRUE)
+            ev.doc.end_object()
+        },
+        S_GET_OWN_PROPERTY_DESCRIPTORS => opaque_why(mut ev, "property descriptors"),
+        S_GET_PROTOTYPE_OF => {
+            if ev.doc.kind(first) == .Object && ev.doc.is_marked(first) {
+                let extra = ev.extras.lookup(first) ?? Extra {}
+                if extra.proto != 0 {
+                    return extra.proto
+                }
+                if extra.class != 0 {
+                    return extra.class
+                }
+            }
+            if ev.doc.kind(first) == .Func {
+                let rec = func_rec(ev, first)
+                let extra = ev.extras.lookup(rec.props) ?? Extra {}
+                if rec.props != 0 && extra.proto != 0 {
+                    return extra.proto
+                }
+                if rec.kind == F_CLASS && ev.classes[rec.extra].has_parent {
+                    return ev.classes[rec.extra].parent
+                }
+            }
+            let ns = prototype_namespace(ev, first)
+            if ns == NS_COUNT {
+                return fknip.data.NULL
+            }
+            if ns == NS_NONE {
+                return opaque_why(mut ev, "prototype of an object")
+            }
+            prototype_of(mut ev, ns)
+        },
+        S_SET_PROTOTYPE_OF => {
+            if ev.is_script {
+                set_prototype(mut ev, first, arg(args, 1))
+            }
+            first
+        },
+        S_CREATE => {
+            let out = new_object(mut ev)
+            if ev.is_script && first == fknip.data.NULL {
+                let _ = ev.bare_objects.insert(out)
+            }
+            if ev.doc.kind(first) == .Object {
+                // Reads fall back to the prototype.
+                ev.doc.mark(out)
+                ev.extras.insert(out, Extra { proto: first })
+            }
+            let props = arg(args, 1)
+            if ev.doc.kind(props) == .Object {
+                for i in 0..ev.doc.len(props) {
+                    let name = ev.doc.add_key(props, i)
+                    let k = to_key(mut ev, name)
+                    define_property(mut ev, out, k, ev.doc.value(props, i))?
+                }
+            }
+            out
+        },
+        S_IS => {
+            let second = arg(args, 1)
+            if is_unknown(ev, first) {
+                return first
+            }
+            if is_unknown(ev, second) {
+                return second
+            }
+            if ev.doc.kind(first) == .Num && ev.doc.kind(second) == .Num {
+                let a = ev.doc.as_num(first)
+                let b = ev.doc.as_num(second)
+                return boolean(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()))
+            }
+            boolean(strict_equals(ev, first, second))
+        },
+        S_GROUP_BY => {
+            if ev.doc.kind(first) != .Array {
+                return opaque_why(mut ev, "Object.groupBy")
+            }
+            let out = new_object(mut ev)
+            if ev.is_script {
+                let _ = ev.bare_objects.insert(out)
+            }
+            for i in 0..ev.doc.len(first) {
+                let item = ev.doc.item(first, i)
+                let index = num_u(mut ev, i)
+                let group = call_value(mut ev, arg(args, 1), 0, [item, index])?
+                let k = to_key(mut ev, group)
+                if k == NO_KEY {
+                    return group
+                }
+                let list = ev.doc.get(out, ev.sym_names[k])
+                if list == 0 {
+                    let fresh = new_array(mut ev, [item])
+                    ev.doc.set(out, ev.sym_names[k], fresh)
+                } else {
+                    ev.doc.append(list, item)
+                }
+            }
+            out
+        },
+        _ => NO_METHOD,
+    }
+}
+
+/// True when `obj` has property `key` itself.
+priv fn has_own(mut ev: Evaluator, obj: u32, key: u32) -> bool {
+    let k = ev.doc.kind(obj)
+    if k == .Object {
+        if ev.doc.has(obj, ev.sym_names[key]) {
+            return true
+        }
+        if ev.doc.is_marked(obj) {
+            let extra = ev.extras.lookup(obj) ?? Extra {}
+            return extra.hidden != 0 && ev.doc.has(extra.hidden, ev.sym_names[key])
+        }
+        return false
+    }
+    if k == .Str {
+        if key == S_LENGTH {
+            return true
+        }
+        if index_of_text(ev.sym_names[key]) is .Some(i) {
+            return i < length_in_units(mut ev, obj)
+        }
+        return false
+    }
+    if k == .Array {
+        if key == S_LENGTH {
+            return true
+        }
+        if index_of_text(ev.sym_names[key]) is .Some(i) {
+            return i < ev.doc.len(obj)
+        }
+        if key == S_RAW {
+            return ev.raw_strings.contains(obj)
+        }
+        if ev.match_info.lookup(obj) is .Some(fields) {
+            return has_own(mut ev, fields, key)
+        }
+        return false
+    }
+    if k == .Func {
+        let rec = func_rec(ev, obj)
+        return rec.props != 0 && has_own(mut ev, rec.props, key)
+    }
+    if k == .Opaque && ev.is_script {
+        let tag = ev.doc.tag(obj)
+        if tag == TAG_NAMESPACE && ev.doc.tag_b(obj) == NS_PROTOTYPE {
+            return prototype_member(mut ev, ev.doc.tag_a(obj), key) != 0
+        }
+        if tag == TAG_ERROR {
+            return ev.doc.has(ev.doc.tag_a(obj), ev.sym_names[key])
+        }
+        if ev.match_info.lookup(obj) is .Some(fields) {
+            return has_own(mut ev, fields, key)
+        }
+    }
+    false
+}
+
+/// Copies the properties of `source` that `Object.assign` and `{...source}` copy onto
+/// `target`. An unknown source adds nothing.
+priv fn copy_properties(mut ev: Evaluator, target: u32, source: u32) needs { std.sys.Fs } fails { Signal } {
+    let k = ev.doc.kind(source)
+    if k != .Object && k != .Array && k != .Str && k != .Func {
+        return
+    }
+    let names: Vec<u32> = []
+    own_keys(mut ev, source, mut names)
+    for name in names {
+        let key = to_key(mut ev, name)
+        let v = get_member(mut ev, source, key)?
+        set_member(mut ev, target, key, v)?
+    }
+}
+
+/// `Object.defineProperty(obj, key, descriptor)`: a `value` is stored; the `get` and `set`
+/// of an object are kept and run when the property is read or assigned. On a function or
+/// an array a `get` is called now and what it answers is stored.
+priv fn define_property(mut ev: Evaluator, obj: u32, key: u32, descriptor: u32) needs { std.sys.Fs } fails { Signal } {
+    if ev.doc.kind(descriptor) != .Object {
+        return
+    }
+    let v: u32 = 0
+    if ev.doc.has(descriptor, "value") {
+        v = ev.doc.get(descriptor, "value")
+    } else if ev.doc.has(descriptor, "get") {
+        if ev.doc.kind(obj) == .Object && key != S_UU_ES_MODULE {
+            define_accessor(mut ev, obj, key, descriptor)
+            return
+        }
+        if ev.is_script && ev.doc.kind(obj) == .Func && key != S_UU_ES_MODULE {
+            define_accessor(mut ev, function_fields(mut ev, obj), key, descriptor)
+            return
+        }
+        v = call_value(mut ev, ev.doc.get(descriptor, "get"), obj, [])?
+    }
+    if ev.is_script && key != S_UU_ES_MODULE && (ev.doc.kind(obj) == .Func || ev.doc.kind(obj) == .Array) {
+        let is_item = ev.doc.kind(obj) == .Array && (index_of_text(ev.sym_names[key]) is .Some(_) || key == S_LENGTH)
+        if !is_item {
+            let fields = if ev.doc.kind(obj) == .Func { function_fields(mut ev, obj) } else { array_fields(mut ev, obj) }
+            ev.doc.mark(obj)
+            define_property(mut ev, fields, key, descriptor)?
+            return
+        }
+    }
+    if key == S_UU_ES_MODULE && ev.doc.kind(obj) == .Object {
+        // `Object.defineProperty(exports, "__esModule", { value: true })` is not
+        // enumerable: the loaded value does not show it, the loader still sees it.
+        let extra = ev.extras.lookup(obj) ?? Extra {}
+        extra.fallback = true
+        ev.doc.mark(obj)
+        ev.extras.insert(obj, extra)
+        return
+    }
+    let enumerable = ev.doc.get(descriptor, "enumerable")
+    if ev.doc.kind(obj) == .Object {
+        forget_accessor(mut ev, obj, key)
+    }
+    if ev.is_script && is_hidden_name(ev.sym_names[key]) {
+        let place = (obj.to_u64() << 32) | key.to_u64()
+        if is_truthy(ev, enumerable) {
+            ev.unlisted.remove(place)
+        } else {
+            let _ = ev.unlisted.insert(place)
+        }
+    }
+    if ev.is_script && enumerable == fknip.data.FALSE && ev.doc.kind(obj) == .Object {
+        ev.doc.remove(obj, ev.sym_names[key])
+    }
+    if ev.doc.kind(obj) == .Object && !is_truthy(ev, enumerable) && !ev.doc.has(obj, ev.sym_names[key]) {
+        hide_property(mut ev, obj, key, v)
+        return
+    }
+    set_member(mut ev, obj, key, v)?
+}
+
+/// Gives object `obj` the property `key` whose value comes from the `get` of `descriptor`.
+priv fn define_accessor(mut ev: Evaluator, obj: u32, key: u32, descriptor: u32) {
+    if is_truthy(ev, ev.doc.get(descriptor, "enumerable")) || ev.doc.has(obj, ev.sym_names[key]) {
+        // The entry is there for listings; its value comes from the getter.
+        ev.doc.set(obj, ev.sym_names[key], 0)
+    } else {
+        hide_property(mut ev, obj, key, 0)
+    }
+    let extra = ev.extras.lookup(obj) ?? Extra {}
+    if extra.getters == 0 {
+        extra.getters = new_object(mut ev)
+        ev.getter_objects += 1
+    }
+    ev.doc.set(extra.getters, ev.sym_names[key], ev.doc.get(descriptor, "get"))
+    let setter = ev.doc.get(descriptor, "set")
+    if ev.doc.kind(setter) == .Func {
+        if extra.setters == 0 {
+            extra.setters = new_object(mut ev)
+        }
+        ev.doc.set(extra.setters, ev.sym_names[key], setter)
+    }
+    ev.doc.mark(obj)
+    ev.extras.insert(obj, extra)
+}
+
+/// Drops the getter and the setter of property `key` of object `obj`, if it has them.
+priv fn forget_accessor(mut ev: Evaluator, obj: u32, key: u32) {
+    if !ev.doc.is_marked(obj) {
+        return
+    }
+    let extra = ev.extras.lookup(obj) ?? Extra {}
+    if extra.getters != 0 {
+        ev.doc.remove(extra.getters, ev.sym_names[key])
+    }
+    if extra.setters != 0 {
+        ev.doc.remove(extra.setters, ev.sym_names[key])
+    }
+}
+
+/// Runs the getters of object `obj` and stores what they answer as its entries, for code
+/// that reads the entries directly. The getters stay: a read by the program runs them again.
+priv fn settle_getters(mut ev: Evaluator, obj: u32) needs { std.sys.Fs } {
+    if !ev.doc.is_marked(obj) {
+        return
+    }
+    let extra = ev.extras.lookup(obj) ?? Extra {}
+    if extra.getters == 0 {
+        return
+    }
+    for i in 0..ev.doc.len(extra.getters) {
+        let key = owned_key(ev, extra.getters, i)
+        let got = call_guarded(mut ev, ev.doc.value(extra.getters, i), obj, [])
+        if extra.hidden != 0 && ev.doc.has(extra.hidden, key) {
+            ev.doc.set(extra.hidden, key, got)
+        } else {
+            ev.doc.set(obj, key, got)
+        }
+    }
+}
+
+/// Stores non-enumerable property `key` of `obj`: reads find it, listings do not.
+priv fn hide_property(mut ev: Evaluator, obj: u32, key: u32, v: u32) {
+    let extra = ev.extras.lookup(obj) ?? Extra {}
+    if extra.hidden == 0 {
+        extra.hidden = new_object(mut ev)
+        ev.doc.mark(obj)
+        ev.extras.insert(obj, extra)
+    }
+    ev.doc.set(extra.hidden, ev.sym_names[key], v)
+}
+
+/// The methods of `Reflect`.
+priv fn reflect_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = arg(args, 0)
+    let k = to_key(mut ev, arg(args, 1))
+    match key {
+        S_OWN_KEYS => object_static(mut ev, S_KEYS, args)?,
+        S_HAS => {
+            if k == NO_KEY || is_unknown(ev, first) {
+                return opaque_why(mut ev, "Reflect.has of an unknown value")
+            }
+            boolean(has_member(mut ev, first, k))
+        },
+        S_GET => {
+            if k == NO_KEY {
+                return args[1]
+            }
+            get_member(mut ev, first, k)?
+        },
+        S_SET => {
+            if k != NO_KEY {
+                set_member(mut ev, first, k, arg(args, 2))?
+            }
+            fknip.data.TRUE
+        },
+        S_DELETE_PROPERTY => {
+            if k != NO_KEY {
+                delete_member(mut ev, first, k)
+            }
+            fknip.data.TRUE
+        },
+        S_APPLY => {
+            let list: Vec<u32> = []
+            spread_into(mut ev, arg(args, 2), mut list)?
+            call_value(mut ev, first, arg(args, 1), list)?
+        },
+        S_CONSTRUCT => {
+            let list: Vec<u32> = []
+            spread_into(mut ev, arg(args, 1), mut list)?
+            construct(mut ev, first, list)?
+        },
+        S_GET_PROTOTYPE_OF => object_static(mut ev, key, args)?,
+        S_SET_PROTOTYPE_OF => {
+            object_static(mut ev, key, args)?
+            fknip.data.TRUE
+        },
+        S_DEFINE_PROPERTY => {
+            object_static(mut ev, key, args)?
+            fknip.data.TRUE
+        },
+        _ => NO_METHOD,
+    }
+}
+
+/// The built-in whose prototype value `v` has: `NS_COUNT` for an object without one,
+/// `NS_NONE` when it is not one of those the evaluator has.
+priv fn prototype_namespace(ev: Evaluator, v: u32) -> u32 {
+    if ev.is_script && ev.bare_objects.contains(v) {
+        return NS_COUNT
+    }
+    match ev.doc.kind(v) {
+        .Object => NS_OBJECT,
+        .Array => NS_ARRAY,
+        .Func => NS_FUNCTION,
+        .Str => NS_STRING,
+        .Num => NS_NUMBER,
+        .Bool => NS_BOOLEAN,
+        .Opaque => match ev.doc.tag(v) {
+            TAG_MAP => NS_MAP,
+            TAG_SET => NS_SET,
+            TAG_REGEXP => NS_REGEXP,
+            TAG_DATE => NS_DATE,
+            TAG_URL => NS_URL,
+            // `Object.prototype` is the end of every chain.
+            TAG_NAMESPACE => if ev.doc.tag_b(v) == NS_PROTOTYPE && ev.doc.tag_a(v) == NS_OBJECT { NS_COUNT } else { NS_OBJECT },
+            _ => NS_NONE,
+        },
+        _ => NS_NONE,
+    }
+}
+
+/// `Object.setPrototypeOf(v, proto)`.
+priv fn set_prototype(mut ev: Evaluator, v: u32, proto: u32) {
+    let k = ev.doc.kind(v)
+    if k != .Object && k != .Func {
+        doubt_why(mut ev, "Object.setPrototypeOf of a built-in value")
+        return
+    }
+    let obj = if k == .Func { function_fields(mut ev, v) } else { v }
+    let extra = ev.extras.lookup(obj) ?? Extra {}
+    if proto == fknip.data.NULL {
+        extra.proto = 0
+        extra.class = 0
+        let _ = ev.bare_objects.insert(obj)
+    } else if proto != v {
+        extra.proto = proto
+    }
+    ev.doc.mark(obj)
+    ev.extras.insert(obj, extra)
+}
+
+/// The object that holds the properties of function `f`.
+priv fn function_fields(mut ev: Evaluator, f: u32) -> u32 {
+    let props = func_rec(ev, f).props
+    if props != 0 {
+        return props
+    }
+    set_func_prop(mut ev, f, S_NAME, 0)
+    let made = func_rec(ev, f).props
+    ev.doc.remove(made, "name")
+    made
+}

@@ -1,0 +1,114 @@
+namespace fknip.plugins.storybook
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: every option that names a package or a file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@storybook/react":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.storybook/main.js", r#"module.exports = { stories: ["../src/**/*.stories.tsx", { directory: "../lib", files: "*.story.tsx" }, { directory: "../docs" }], addons: ["@storybook/addon-vitest", { name: "./local-addon" }], core: { builder: "webpack5" }, framework: { name: "@storybook/react-vite", options: { builder: { viteConfigPath: "sb.vite.ts" } } } };"#)?
+        assert found("storybook", [])? == [
+            "entry:.{storybook,rnstorybook}/{manager,preview}.{js,jsx,ts,tsx,mjs,mts,cjs,cts}",
+            "entry:.{storybook,rnstorybook}/{index,vitest.setup}.{js,jsx,ts,tsx}",
+            "entry:/p/.storybook/{manager,preview}.{js,jsx,ts,tsx,mjs,mts,cjs,cts}",
+            "entry:/p/src/**/*.stories.tsx",
+            "entry:/p/lib/*.story.tsx",
+            "entry:/p/docs/**/*.@(mdx|stories.@(mdx|js|jsx|mjs|ts|tsx))",
+            "deferResolve:@storybook/addon-vitest",
+            "deferResolve:./local-addon",
+            "dependency:@storybook/builder-webpack5",
+            "dependency:@storybook/manager-webpack5",
+            "dependency:@storybook/react-vite",
+            "dependency:@vitest/coverage-v8 optional",
+            "dependency:@vitest/coverage-istanbul optional",
+            "entry:/p/.storybook/main.js",
+        ]
+    }
+}
+
+test "resolve_config: `stories` as a function, the builder with options" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@storybook/react":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.storybook/main.js", r#"module.exports = { stories: async list => [...list, "../a/*.tsx"], core: { builder: { name: "@storybook/builder-vite", options: { viteConfigPath: "./v.ts" } } }, framework: "@storybook/react-vite" };"#)?
+        assert found("storybook", [])? == [
+            "entry:.{storybook,rnstorybook}/{manager,preview}.{js,jsx,ts,tsx,mjs,mts,cjs,cts}",
+            "entry:.{storybook,rnstorybook}/{index,vitest.setup}.{js,jsx,ts,tsx}",
+            "entry:/p/.storybook/{manager,preview}.{js,jsx,ts,tsx,mjs,mts,cjs,cts}",
+            "entry:/p/.storybook/**/*.@(mdx|stories.@(mdx|js|jsx|mjs|ts|tsx))",
+            "entry:/p/a/*.tsx",
+            "dependency:@storybook/builder-vite",
+            "dependency:@storybook/react-vite",
+            "entry:/p/.storybook/main.js",
+        ]
+    }
+}
+
+test "resolve_config: no stories" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@storybook/react":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.storybook/main.js", "module.exports = { stories: [], framework: { options: {} } };")?
+        assert found("storybook", [])? == [
+            "entry:.{storybook,rnstorybook}/{manager,preview}.{js,jsx,ts,tsx,mjs,mts,cjs,cts}",
+            "entry:.{storybook,rnstorybook}/{index,vitest.setup}.{js,jsx,ts,tsx}",
+            "entry:/p/.storybook/{manager,preview}.{js,jsx,ts,tsx,mjs,mts,cjs,cts}",
+            "entry:**/*.@(mdx|stories.@(mdx|js|jsx|mjs|ts|tsx))",
+            "entry:/p/.storybook/main.js",
+        ]
+    }
+}
+
+test "resolve_config: entries of the knip configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@storybook/react":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.storybook/main.js", r#"module.exports = { stories: ["./x.tsx"] };"#)?
+        fknip.plugins.fixture_put("/p/knip.json", r#"{"storybook":{"entry":["e/*.ts"]}}"#)?
+        assert found("storybook", [])? == [
+            "entry:e/*.ts",
+            "entry:e/*.ts",
+            "entry:/p/.storybook/x.tsx",
+            "entry:/p/.storybook/main.js",
+        ]
+    }
+}
+
+test "resolve_from_ast: Babel plugins in `viteFinal`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@storybook/react":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.storybook/main.js", r#"import { mergeConfig } from "vite"; import react from "@vitejs/plugin-react"; export default { stories: [], viteFinal: c => mergeConfig(c, { plugins: [react({ babel: { plugins: ["styled-components"] } })] }) };"#)?
+        fknip.plugins.fixture_put("/p/node_modules/vite/package.json", r#"{"name":"vite","main":"index.js"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/vite/index.js", "module.exports = { mergeConfig: a => a };")?
+        fknip.plugins.fixture_put("/p/node_modules/@vitejs/plugin-react/package.json", r#"{"name":"@vitejs/plugin-react","main":"index.js"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@vitejs/plugin-react/index.js", "module.exports = () => ({}); module.exports.default = module.exports;")?
+        assert found("storybook", [])? == [
+            "entry:.{storybook,rnstorybook}/{manager,preview}.{js,jsx,ts,tsx,mjs,mts,cjs,cts}",
+            "entry:.{storybook,rnstorybook}/{index,vitest.setup}.{js,jsx,ts,tsx}",
+            "entry:/p/.storybook/{manager,preview}.{js,jsx,ts,tsx,mjs,mts,cjs,cts}",
+            "entry:**/*.@(mdx|stories.@(mdx|js|jsx|mjs|ts|tsx))",
+            "deferResolve:babel-plugin-styled-components",
+            "entry:/p/.storybook/main.js",
+        ]
+    }
+}
+
+test "resolve_inputs: `--config-dir`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1"},"gitHooks":{"h0":"storybook dev -c config/sb","h1":"storybook build --config-dir one --config-dir /two","h2":"storybook dev"}}"#)?
+        assert found("yorkie", [])? == [
+            "dependency:yorkie",
+            "binary:storybook",
+            "binary:storybook",
+            "binary:storybook",
+        ]
+    }
+}

@@ -1,0 +1,100 @@
+namespace fknip.data
+
+/// What `parse_yaml` makes of `text`, printed as JSON; `ERROR` when it refuses.
+priv fn yaml_again(text: str) -> str {
+    match try parse_yaml(text) {
+        .Ok(d) => to_json(d, d.root),
+        .Err(_) => "ERROR",
+    }
+}
+
+test "yaml: empty text and empty documents are null" {
+    assert yaml_again("") == "null"
+    assert yaml_again("# c\n") == "null"
+    assert yaml_again("---\n") == "null"
+    assert yaml_again("a:\nb: ~\n") == "{\"a\":null,\"b\":null}"
+}
+
+test "yaml: plain scalars by the core schema" {
+    assert yaml_again("[null, Null, NULL, ~, true, True, FALSE, yes, no, on]") == "[null,null,null,null,true,true,false,\"yes\",\"no\",\"on\"]"
+    assert yaml_again("[0, -1, +1, 007, 0o17, 0x1F, 1_000, 0b11]") == "[0,-1,1,7,15,31,\"1_000\",\"0b11\"]"
+    assert yaml_again("[1.5, -.5, 1., 1e3, 1.5E-3, .inf, -.INF, .nan, 1.2.3, 1e]") == "[1.5,-0.5,1,1000,0.0015,null,null,null,\"1.2.3\",\"1e\"]"
+    assert yaml_again("[12345678901234567890, 0x20000000000001]") == "[12345678901234567000,9007199254740992]"
+    let d = parse_yaml("a: 12\nb: 1.0\n")?
+    assert d.is_int(d.get(d.root, "a"))
+    assert !d.is_int(d.get(d.root, "b"))
+}
+
+test "yaml: quoted and block scalars stay strings" {
+    assert yaml_again("['12', \"true\", '~', \"a\\tb\\u00e9\", 'it''s']") == "[\"12\",\"true\",\"~\",\"a\\tbé\",\"it's\"]"
+    assert yaml_again("a: |\n  x\n  y\nb: >-\n  p\n  q\nc: |+\n  z\n\n") == "{\"a\":\"x\\ny\\n\",\"b\":\"p q\",\"c\":\"z\\n\\n\"}"
+    assert yaml_again("k: |\n  a\n  b") == "{\"k\":\"a\\nb\\n\"}"
+    assert yaml_again("k: a\n  b\n\n  c\n") == "{\"k\":\"a b\\nc\"}"
+}
+
+test "yaml: collections" {
+    assert yaml_again("a:\n  - 1\n  - b: 2\n    c: [3, {d: 4}]\ne: {}\nf: []\n") == "{\"a\":[1,{\"b\":2,\"c\":[3,{\"d\":4}]}],\"e\":{},\"f\":[]}"
+    assert yaml_again("- - a\n  - b\n- c\n") == "[[\"a\",\"b\"],\"c\"]"
+    assert yaml_again("a: [\n  1,\n  2\n]\nb: {\n  c: 3\n}\n") == "{\"a\":[1,2],\"b\":{\"c\":3}}"
+    assert yaml_again("a:\n  b: [\n    1\n ]\n") == "ERROR"
+}
+
+test "yaml: tags" {
+    assert yaml_again("[!!str 12, !!int '12', !!float '1.5', !!bool 'TRUE', !!null '', !!int abc, !!float 1]") == "[\"12\",12,1.5,true,null,\"abc\",\"1\"]"
+    assert yaml_again("a: !Ref Thing\nb: !custom [1, x]\nc: ! 12\n") == "{\"a\":\"Thing\",\"b\":[1,\"x\"],\"c\":\"12\"}"
+}
+
+test "yaml: keys become property names" {
+    assert yaml_again("1: a\ntrue: b\nnull: c\n1.50: d\n0x10: e\n~x: f\n") == "{\"1\":\"a\",\"16\":\"e\",\"true\":\"b\",\"\":\"c\",\"1.5\":\"d\",\"~x\":\"f\"}"
+    assert yaml_again("? [a, b]\n: 1\n? {c: 2}\n: 3\n") == "{\"[ a, b ]\":1,\"{ c: 2 }\":3}"
+    assert yaml_again("b: 1\n2: x\n1: y\n") == "{\"1\":\"y\",\"2\":\"x\",\"b\":1}"
+    assert yaml_again("__proto__: 1\n") == "{\"__proto__\":1}"
+}
+
+test "yaml: duplicate keys are refused as the npm package refuses them" {
+    assert yaml_again("a: 1\na: 2\n") == "ERROR"
+    assert yaml_again("{1: a, 1.0: b}") == "ERROR"
+    assert yaml_again("{null: a, ~: b}") == "ERROR"
+    assert yaml_again("{1: a, '1': b}") == "{\"1\":\"b\"}"
+    assert yaml_again("{.nan: a, .NaN: b}") == "{\"NaN\":\"b\"}"
+}
+
+test "yaml: anchors, aliases and the merge key that is none" {
+    assert yaml_again("a: &x [1, 2]\nb: *x\nc: *x\n") == "{\"a\":[1,2],\"b\":[1,2],\"c\":[1,2]}"
+    assert yaml_again("base: &b {k: v}\nuse:\n  <<: *b\n  n: 1\n") == "{\"base\":{\"k\":\"v\"},\"use\":{\"<<\":{\"k\":\"v\"},\"n\":1}}"
+    assert yaml_again("a: *x\n") == "ERROR"
+    assert yaml_again("a: &x [*x]\n") == "ERROR"
+    let many = "a: &x 1\nb: ["
+    for i in 0..100 {
+        if i > 0 {
+            many.push(", ")
+        }
+        many.push("*x")
+    }
+    many.push("]\n")
+    assert yaml_again(many) == "ERROR"
+}
+
+test "yaml: one document for parse, all of them on request" {
+    assert yaml_again("a: 1\n---\nb: 2\n") == "ERROR"
+    let d = parse_yaml_all("a: 1\n---\n- 2\n---\n")?
+    assert to_json(d, d.root) == "[{\"a\":1},[2],null]"
+    let none = parse_yaml_all("")?
+    assert to_json(none, none.root) == "[]"
+}
+
+test "yaml: errors and what they leave behind" {
+    let d = Doc.new()
+    let a = parse_yaml_into(mut d, "x: [1]")?
+    for text in ["a: [1, 2", "a: 'b", "a: 1\n b: 2\n", "a: b: c", "- a\nb: 1\n", "a:\n\t- 1\n"] {
+        let failed = match try parse_yaml_into(mut d, text) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        assert failed
+    }
+    assert d.root == a
+    let b = parse_yaml_into(mut d, "{y: 2}")?
+    assert to_json(d, a) == "{\"x\":[1]}"
+    assert to_json(d, b) == "{\"y\":2}"
+}

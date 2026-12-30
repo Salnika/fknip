@@ -1,0 +1,111 @@
+namespace fknip.plugins
+
+// Small questions the `args` functions of the plugins ask about a parsed command line
+// (`fknip.shell.ParsedArgs`, knip's minimist result).
+
+/// A copy of a list of texts.
+pub fn copy_strs(values: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values {
+        out.push(v.clone())
+    }
+    out
+}
+
+/// JavaScript's `values.join(separator)`.
+pub fn join_strs(values: [str], separator: str) -> str {
+    let out = ""
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(separator)
+        }
+        out.push(values[i])
+    }
+    out
+}
+
+/// Whether `value` is one of `list`.
+pub fn is_one_of(value: str, list: [str]) -> bool {
+    for item in list {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `text` ends with one of `suffixes`.
+pub fn ends_with_any(text: str, suffixes: [str]) -> bool {
+    for suffix in suffixes {
+        if text.ends_with(suffix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether option `name` is absent (JavaScript: `parsed[name] === undefined`).
+pub fn arg_is_undefined(parsed: fknip.shell.ParsedArgs, name: str) -> bool {
+    parsed.get(name).len() == 0
+}
+
+/// Whether option `name` was given more than once (a JavaScript array).
+pub fn arg_is_list(parsed: fknip.shell.ParsedArgs, name: str) -> bool {
+    for entry in parsed.entries {
+        if entry.parent == 0 && entry.name == name {
+            return entry.list
+        }
+    }
+    false
+}
+
+/// JavaScript's truthiness of one argument value.
+pub fn arg_truthy(v: fknip.shell.ArgValue) -> bool {
+    match v.kind {
+        .Bool => v.flag,
+        .Number => v.number != 0.0,
+        .Text => v.text.len() > 0,
+        .Object => true,
+    }
+}
+
+/// Whether positional argument `i` is the text `text` (JavaScript: `parsed._[i] === text`).
+pub fn positional_is(parsed: fknip.shell.ParsedArgs, i: u64, text: str) -> bool {
+    i < parsed.positionals.len() && parsed.positionals[i].kind == fknip.shell.ArgKind.Text && parsed.positionals[i].text == text
+}
+
+/// Positional argument `i` when it is text, else the empty text.
+pub fn positional_text(parsed: fknip.shell.ParsedArgs, i: u64) -> str {
+    if i < parsed.positionals.len() && parsed.positionals[i].kind == fknip.shell.ArgKind.Text { parsed.positionals[i].text.clone() } else { "" }
+}
+
+/// The text values of option `name`, in order.
+pub fn arg_texts(parsed: fknip.shell.ParsedArgs, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in parsed.get(name) {
+        if v.kind == fknip.shell.ArgKind.Text {
+            out.push(v.text.clone())
+        }
+    }
+    out
+}
+
+/// knip's `spawningArgs`: the arguments from the first positional on; what follows `--`
+/// when there is no positional.
+pub fn spawning_args(parsed: fknip.shell.ParsedArgs, args: [str]) -> Vec<str> {
+    if parsed.positional_indices.len() > 0 {
+        let from = parsed.positional_indices[0]
+        return if from < args.len() { copy_strs(args[from..]) } else { [] }
+    }
+    copy_strs(parsed.rest)
+}
+
+/// `input` with `dir` set.
+pub fn in_dir(move input: fknip.model.Input, dir: str) -> fknip.model.Input {
+    fknip.model.Input { dir: dir.clone(), ..input }
+}
+
+/// `input` marked as production.
+pub fn in_production(move input: fknip.model.Input) -> fknip.model.Input {
+    fknip.model.Input { production: true, ..input }
+}

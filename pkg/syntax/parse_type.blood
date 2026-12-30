@@ -1,0 +1,1041 @@
+namespace fknip.syntax
+
+// TypeScript types: annotations, type expressions, type parameters and arguments.
+
+/// Parses `: Type`; the current token is the `:`. The node starts at the colon.
+priv fn parse_type_annotation(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let ty = parse_type(mut p)
+    node1(mut p, .TSTypeAnnotation, start, p.prev_end, ty)
+}
+
+/// Parses the return type of a function, `: Type` or `=> Type`, which may be a type
+/// predicate (`x is T`, `asserts x`). The current token is the `:` or the `=>`, where
+/// the node starts.
+priv fn parse_return_type(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let ty = parse_type_or_predicate(mut p)
+    node1(mut p, .TSTypeAnnotation, start, p.prev_end, ty)
+}
+
+/// Parses a type, or a type predicate: `x is T`, `this is T`, `asserts x`,
+/// `asserts x is T`.
+priv fn parse_type_or_predicate(mut p: Parser) -> u32 {
+    if p.tok.is_ident() && p.tok != .Asserts && peek_same_line_is(mut p, .Is) {
+        let start = p.start
+        let name = parse_ident_name(mut p)
+        return finish_type_predicate(mut p, start, name, false)
+    }
+    parse_type(mut p)
+}
+
+/// Builds the type predicate that starts at `start` and tests `name`; an `is Type`
+/// may follow.
+priv fn finish_type_predicate(mut p: Parser, start: u32, name: u32, asserts: bool) -> u32 {
+    let annotation: u32 = 0
+    if p.tok == .Is && !nl_before(p) {
+        next(mut p)
+        let from = p.start
+        let ty = parse_type(mut p)
+        annotation = node1(mut p, .TSTypeAnnotation, from, p.prev_end, ty)
+    }
+    let n = p.ast.begin(.TSTypePredicate, start, p.prev_end, 0, if asserts { FLAG_ASSERTS } else { 0u16 })
+    p.ast.put(name)
+    p.ast.put(annotation)
+    n
+}
+
+/// Parses a type.
+priv fn parse_type(mut p: Parser) -> u32 {
+    let saved = p.ctx
+    p.ctx = saved & ~CTX_NO_CONDITIONAL
+    enter(mut p)
+    let n = parse_type_inner(mut p)
+    leave(mut p)
+    p.ctx = saved
+    n
+}
+
+/// Parses a type in the context the caller has set: with `CTX_NO_CONDITIONAL`, an
+/// `extends` after the type is left for the caller.
+priv fn parse_type_inner(mut p: Parser) -> u32 {
+    let start = p.start
+    if p.tok == .Shl {
+        rescan_lt(mut p)
+    }
+    let t = p.tok
+    if t == .Lt || t == .New || (t == .LParen && function_type_ahead(mut p)) || (t == .Abstract && peek(mut p) == .New) {
+        return parse_function_type(mut p)
+    }
+    let ty = parse_union_type(mut p)
+    if (p.ctx & CTX_NO_CONDITIONAL) == 0 && p.tok == .Extends && !nl_before(p) {
+        next(mut p)
+        let saved = p.ctx
+        p.ctx = saved | CTX_NO_CONDITIONAL
+        enter(mut p)
+        let extends_type = parse_type_inner(mut p)
+        leave(mut p)
+        p.ctx = saved
+        expect(mut p, .Question)
+        let true_type = parse_type(mut p)
+        expect(mut p, .Colon)
+        let false_type = parse_type(mut p)
+        return node4(mut p, .TSConditionalType, start, p.prev_end, ty, extends_type, true_type, false_type)
+    }
+    ty
+}
+
+/// At `(` where a type starts: true when it opens the parameters of a function type
+/// and not a parenthesized type.
+priv fn function_type_ahead(mut p: Parser) -> bool {
+    let s = lex_state(p)
+    next(mut p)
+    let t = p.tok
+    if t == .RParen || t == .Ellipsis {
+        lex_restore(mut p, s)
+        return true
+    }
+    if t == .LBracket || t == .LBrace {
+        // A destructured parameter, or a tuple or object type in parentheses: read it
+        // as a pattern and look at what follows.
+        lex_restore(mut p, s)
+        let c = checkpoint(p)
+        next(mut p)
+        parse_binding_target(mut p)
+        let ok = !p.failed && parameter_follows(mut p)
+        rewind(mut p, c)
+        return ok
+    }
+    let ok = false
+    if t.is_ident() || t == .This {
+        next(mut p)
+        ok = parameter_follows(mut p)
+    }
+    lex_restore(mut p, s)
+    ok
+}
+
+/// After the name of what may be a first parameter: true when the next tokens say it
+/// is one (`:`, `,`, `?`, `=`, or `) =>`).
+priv fn parameter_follows(mut p: Parser) -> bool {
+    let t = p.tok
+    if t == .Colon || t == .Comma || t == .Question || t == .Eq {
+        return true
+    }
+    if t == .RParen {
+        let s = lex_state(p)
+        next(mut p)
+        let ok = p.tok == .Arrow
+        lex_restore(mut p, s)
+        return ok
+    }
+    false
+}
+
+/// Parses a function type `<T>(a: T) => U` or a constructor type `new () => T`,
+/// `abstract new () => T`.
+priv fn parse_function_type(mut p: Parser) -> u32 {
+    let start = p.start
+    let flags: u16 = 0
+    let kind = Kind.TSFunctionType
+    if p.tok == .Abstract {
+        flags = FLAG_ABSTRACT
+        next(mut p)
+    }
+    if p.tok == .New {
+        kind = .TSConstructorType
+        next(mut p)
+    }
+    let type_params: u32 = 0
+    if p.tok == .Lt {
+        type_params = parse_type_parameters(mut p)
+    }
+    let params = parse_params(mut p)
+    if p.tok != .Arrow {
+        unexpected(mut p)
+        return 0
+    }
+    let return_type = parse_return_type(mut p)
+    let n = p.ast.begin(kind, start, p.prev_end, 0, flags)
+    p.ast.put(type_params)
+    p.ast.put_list(params)
+    p.ast.put(return_type)
+    n
+}
+
+/// Parses `A | B | C`; a leading `|` is allowed.
+priv fn parse_union_type(mut p: Parser) -> u32 {
+    let start = p.start
+    let leading = false
+    if p.tok == .Pipe {
+        leading = true
+        next(mut p)
+    }
+    let first = parse_intersection_type(mut p)
+    if p.tok != .Pipe && !leading {
+        return first
+    }
+    let mark = p.scratch.len()
+    p.scratch.push(first)
+    while p.tok == .Pipe {
+        next(mut p)
+        let ty = parse_intersection_type(mut p)
+        p.scratch.push(ty)
+    }
+    let types = take_list(mut p, mark)
+    node_list(mut p, .TSUnionType, start, p.prev_end, types)
+}
+
+/// Parses `A & B & C`; a leading `&` is allowed.
+priv fn parse_intersection_type(mut p: Parser) -> u32 {
+    let start = p.start
+    let leading = false
+    if p.tok == .Amp {
+        leading = true
+        next(mut p)
+    }
+    let first = parse_type_operator(mut p)
+    if p.tok != .Amp && !leading {
+        return first
+    }
+    let mark = p.scratch.len()
+    p.scratch.push(first)
+    while p.tok == .Amp {
+        next(mut p)
+        let ty = parse_type_operator(mut p)
+        p.scratch.push(ty)
+    }
+    let types = take_list(mut p, mark)
+    node_list(mut p, .TSIntersectionType, start, p.prev_end, types)
+}
+
+/// Parses `keyof T`, `unique symbol`, `readonly T[]`, `infer U`, or a type without
+/// prefix operator.
+priv fn parse_type_operator(mut p: Parser) -> u32 {
+    let start = p.start
+    let t = p.tok
+    if t == .Keyof || t == .Unique || t == .Readonly {
+        next(mut p)
+        enter(mut p)
+        let ty = parse_type_operator(mut p)
+        leave(mut p)
+        let op = if t == .Keyof { TYPE_OP_KEYOF } else if t == .Unique { TYPE_OP_UNIQUE } else { TYPE_OP_READONLY }
+        let n = p.ast.begin(.TSTypeOperator, start, p.prev_end, op, 0)
+        p.ast.put(ty)
+        return n
+    }
+    if t == .Infer {
+        next(mut p)
+        let from = p.start
+        if !p.tok.is_ident() {
+            unexpected(mut p)
+            return 0
+        }
+        let name = parse_ident_name(mut p)
+        let constraint: u32 = 0
+        if p.tok == .Extends {
+            // `infer U extends X` has a constraint, unless a `?` follows where a
+            // conditional type may be: then the `extends` is the conditional's.
+            let c = checkpoint(p)
+            next(mut p)
+            let saved = p.ctx
+            p.ctx = saved | CTX_NO_CONDITIONAL
+            enter(mut p)
+            let ty = parse_type_inner(mut p)
+            leave(mut p)
+            p.ctx = saved
+            if p.failed || ((saved & CTX_NO_CONDITIONAL) == 0 && p.tok == .Question) {
+                rewind(mut p, c)
+            } else {
+                constraint = ty
+            }
+        }
+        let param = p.ast.begin(.TSTypeParameter, from, p.prev_end, 0, 0)
+        p.ast.put(name)
+        p.ast.put(constraint)
+        p.ast.put(0)
+        return node1(mut p, .TSInferType, start, p.prev_end, param)
+    }
+    parse_postfix_type(mut p)
+}
+
+/// True when a token of kind `t` can start a type.
+priv fn can_start_type(t: Tok) -> bool {
+    match t {
+        .String | .Number | .BigInt | .TemplateFull | .TemplateHead => true,
+        .LBrace | .LBracket | .LParen | .Lt | .Pipe | .Amp | .Minus | .Question | .Bang | .Ellipsis | .Star | .StarEq => true,
+        .This | .Typeof | .Void | .Null | .True | .False | .New | .Import => true,
+        _ => t.is_ident(),
+    }
+}
+
+/// Parses a type with its suffixes: `T[]`, `T[K]`, and the JSDoc forms `T!` and `T?`.
+priv fn parse_postfix_type(mut p: Parser) -> u32 {
+    let start = p.start
+    let ty = parse_primary_type(mut p)
+    while !nl_before(p) && !p.failed {
+        let t = p.tok
+        if t == .LBracket {
+            next(mut p)
+            if p.tok == .RBracket {
+                next(mut p)
+                ty = node1(mut p, .TSArrayType, start, p.prev_end, ty)
+            } else {
+                let index = parse_type(mut p)
+                expect(mut p, .RBracket)
+                ty = node2(mut p, .TSIndexedAccessType, start, p.prev_end, ty, index)
+            }
+        } else if t == .Bang {
+            next(mut p)
+            ty = node1(mut p, .TSJSDocNonNullableType, start, p.prev_end, ty)
+        } else if t == .Question {
+            // `T?`, unless a type follows: then the `?` belongs to a conditional type.
+            if can_start_type(peek(mut p)) {
+                break
+            }
+            next(mut p)
+            ty = node1(mut p, .TSJSDocNullableType, start, p.prev_end, ty)
+        } else {
+            break
+        }
+    }
+    ty
+}
+
+/// Makes a keyword type node (`string`, `any`...) of the current token and moves on;
+/// when a `.` follows, the word is the start of a qualified type name instead.
+priv fn keyword_type(mut p: Parser, kind: Kind) -> u32 {
+    let start = p.start
+    let end = p.end
+    next(mut p)
+    if p.tok == .Dot {
+        let first = p.ast.add_ident(start, end - start)
+        return finish_type_reference(mut p, start, first)
+    }
+    node0(mut p, kind, start, end)
+}
+
+/// Wraps the literal `lit` in a `TSLiteralType`.
+priv fn literal_type(mut p: Parser, start: u32, lit: u32) -> u32 {
+    node1(mut p, .TSLiteralType, start, p.prev_end, lit)
+}
+
+/// Parses a type that is not made with an operator: a name, a keyword, a literal, a
+/// tuple, an object or mapped type, a parenthesized type, `typeof x`, `import("x")`.
+priv fn parse_primary_type(mut p: Parser) -> u32 {
+    let start = p.start
+    let t = p.tok
+    match t {
+        .Ident | .Const => parse_type_reference(mut p),
+        .LParen => {
+            next(mut p)
+            let ty = parse_type(mut p)
+            expect(mut p, .RParen)
+            node1(mut p, .TSParenthesizedType, start, p.prev_end, ty)
+        },
+        .LBracket => parse_tuple_type(mut p),
+        .LBrace => {
+            if mapped_type_ahead(mut p) {
+                return parse_mapped_type(mut p)
+            }
+            let members = parse_type_members(mut p)
+            node_list(mut p, .TSTypeLiteral, start, p.prev_end, members)
+        },
+        .String => {
+            let lit = parse_string(mut p)
+            literal_type(mut p, start, lit)
+        },
+        .Number => {
+            let lit = parse_literal(mut p, LIT_NUMBER)
+            literal_type(mut p, start, lit)
+        },
+        .BigInt => {
+            let lit = parse_literal(mut p, LIT_BIGINT)
+            literal_type(mut p, start, lit)
+        },
+        .True => {
+            let lit = parse_literal(mut p, LIT_TRUE)
+            literal_type(mut p, start, lit)
+        },
+        .False => {
+            let lit = parse_literal(mut p, LIT_FALSE)
+            literal_type(mut p, start, lit)
+        },
+        .Minus | .Plus => {
+            next(mut p)
+            if p.tok != .Number && p.tok != .BigInt {
+                unexpected(mut p)
+                return 0
+            }
+            let arg = parse_literal(mut p, if p.tok == .Number { LIT_NUMBER } else { LIT_BIGINT })
+            let n = p.ast.begin(.UnaryExpression, start, p.prev_end, if t == .Minus { OP_SUB } else { OP_ADD }, 0)
+            p.ast.put(arg)
+            literal_type(mut p, start, n)
+        },
+        .TemplateFull | .TemplateHead => parse_template_type(mut p),
+        .Void => keyword_type(mut p, .TSVoidKeyword),
+        .Null => keyword_type(mut p, .TSNullKeyword),
+        .This => {
+            next(mut p)
+            let this_type = node0(mut p, .TSThisType, start, p.prev_end)
+            if p.tok == .Is && !nl_before(p) {
+                // `this is T`, a type predicate wherever a type may be.
+                return finish_type_predicate(mut p, start, this_type, false)
+            }
+            this_type
+        },
+        .Asserts => {
+            // `asserts x`, `asserts this is T`: a predicate when a word follows on the
+            // same line.
+            let s = lex_state(p)
+            next(mut p)
+            if !p.tok.is_word() || nl_before(p) {
+                lex_restore(mut p, s)
+                return parse_type_reference(mut p)
+            }
+            let name: u32 = 0
+            if p.tok == .This {
+                name = node0(mut p, .TSThisType, p.start, p.end)
+                next(mut p)
+            } else {
+                name = parse_ident_name(mut p)
+            }
+            finish_type_predicate(mut p, start, name, true)
+        },
+        .Typeof => parse_type_query(mut p),
+        .Import => parse_import_type(mut p),
+        .Question => {
+            // JSDoc `?T`, or `?` alone.
+            next(mut p)
+            let u = p.tok
+            if u == .Comma || u == .RBrace || u == .RParen || u == .Gt || u == .Eq || u == .Pipe {
+                return node0(mut p, .TSJSDocUnknownType, start, p.prev_end)
+            }
+            let ty = parse_type(mut p)
+            node1(mut p, .TSJSDocNullableType, start, p.prev_end, ty)
+        },
+        .Bang => {
+            // JSDoc `!T`.
+            next(mut p)
+            let ty = parse_type_operator(mut p)
+            node1(mut p, .TSJSDocNonNullableType, start, p.prev_end, ty)
+        },
+        .Any => keyword_type(mut p, .TSAnyKeyword),
+        .Unknown => keyword_type(mut p, .TSUnknownKeyword),
+        .NumberKw => keyword_type(mut p, .TSNumberKeyword),
+        .Object => keyword_type(mut p, .TSObjectKeyword),
+        .Boolean => keyword_type(mut p, .TSBooleanKeyword),
+        .Bigint => keyword_type(mut p, .TSBigIntKeyword),
+        .StringKw => keyword_type(mut p, .TSStringKeyword),
+        .Symbol => keyword_type(mut p, .TSSymbolKeyword),
+        .Never => keyword_type(mut p, .TSNeverKeyword),
+        .Undefined => keyword_type(mut p, .TSUndefinedKeyword),
+        _ => {
+            // Like oxc, any word names a type, reserved or not.
+            if t.is_word() {
+                return parse_type_reference(mut p)
+            }
+            unexpected(mut p)
+            0
+        },
+    }
+}
+
+/// Parses a named type with its type arguments: `A.B<C>`.
+priv fn parse_type_reference(mut p: Parser) -> u32 {
+    let start = p.start
+    let first = parse_ident_name(mut p)
+    finish_type_reference(mut p, start, first)
+}
+
+/// Builds the type reference whose name starts with the Identifier `first`, already
+/// consumed: the rest of the dotted name and the type arguments follow.
+priv fn finish_type_reference(mut p: Parser, start: u32, first: u32) -> u32 {
+    let name = parse_qualified_rest(mut p, start, first)
+    let targs: u32 = 0
+    if (p.tok == .Lt || p.tok == .Shl) && !nl_before(p) {
+        targs = parse_type_arguments(mut p)
+    }
+    node2(mut p, .TSTypeReference, start, p.prev_end, name, targs)
+}
+
+/// Parses the `.b.c` after the first name of a dotted name, into `TSQualifiedName`s.
+priv fn parse_qualified_rest(mut p: Parser, start: u32, first: u32) -> u32 {
+    let name = first
+    while p.tok == .Dot {
+        next(mut p)
+        if !p.tok.is_word() {
+            unexpected(mut p)
+            return 0
+        }
+        let right = parse_ident_name(mut p)
+        name = node2(mut p, .TSQualifiedName, start, p.prev_end, name, right)
+    }
+    name
+}
+
+/// Parses a dotted name, `A.B.C`, as an Identifier or `TSQualifiedName`s.
+priv fn parse_entity_name(mut p: Parser) -> u32 {
+    if !p.tok.is_ident() {
+        unexpected(mut p)
+        return 0
+    }
+    let start = p.start
+    let first = parse_ident_name(mut p)
+    parse_qualified_rest(mut p, start, first)
+}
+
+/// Parses the dotted name of an `extends` or `implements` clause, `A.B.C`, as an
+/// Identifier or `MemberExpression`s.
+priv fn parse_heritage_name(mut p: Parser) -> u32 {
+    if !p.tok.is_ident() {
+        unexpected(mut p)
+        return 0
+    }
+    let start = p.start
+    let name = parse_ident_name(mut p)
+    while p.tok == .Dot {
+        next(mut p)
+        if !p.tok.is_word() {
+            unexpected(mut p)
+            return 0
+        }
+        let right = parse_ident_name(mut p)
+        name = node2(mut p, .MemberExpression, start, p.prev_end, name, right)
+    }
+    name
+}
+
+/// Parses `typeof a.b<T>` or `typeof import("x")`.
+priv fn parse_type_query(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let name: u32 = 0
+    let targs: u32 = 0
+    if p.tok == .Import {
+        name = parse_import_type(mut p)
+    } else {
+        let from = p.start
+        let first: u32 = 0
+        if p.tok == .This {
+            first = node0(mut p, .ThisExpression, p.start, p.end)
+            next(mut p)
+        } else if p.tok.is_word() {
+            first = parse_ident_name(mut p)
+        } else {
+            unexpected(mut p)
+            return 0
+        }
+        name = parse_qualified_rest(mut p, from, first)
+        if (p.tok == .Lt || p.tok == .Shl) && !nl_before(p) {
+            targs = parse_type_arguments(mut p)
+        }
+    }
+    node2(mut p, .TSTypeQuery, start, p.prev_end, name, targs)
+}
+
+/// Parses `import("x", { with: { ... } }).A.B<C>`.
+priv fn parse_import_type(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    expect(mut p, .LParen)
+    if p.tok != .String {
+        unexpected(mut p)
+        return 0
+    }
+    let source = parse_string(mut p)
+    let options: u32 = 0
+    if p.tok == .Comma {
+        next(mut p)
+        if p.tok == .LBrace {
+            options = parse_object_literal(mut p)
+            eat(mut p, .Comma)
+        }
+    }
+    expect(mut p, .RParen)
+    let qualifier: u32 = 0
+    if p.tok == .Dot {
+        next(mut p)
+        if !p.tok.is_word() {
+            unexpected(mut p)
+            return 0
+        }
+        let from = p.start
+        let first = parse_ident_name(mut p)
+        qualifier = parse_qualified_rest(mut p, from, first)
+    }
+    let targs: u32 = 0
+    if (p.tok == .Lt || p.tok == .Shl) && !nl_before(p) {
+        targs = parse_type_arguments(mut p)
+    }
+    let n = p.ast.begin(.TSImportType, start, p.prev_end, 0, 0)
+    p.ast.put(source)
+    p.ast.put(options)
+    p.ast.put(qualifier)
+    p.ast.put(targs)
+    n
+}
+
+/// Parses a tuple type: `[A, b: B, c?: C, ...D[]]`.
+priv fn parse_tuple_type(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let mark = p.scratch.len()
+    while p.tok != .RBracket && p.tok != .Eof {
+        let from = p.start
+        let element: u32 = 0
+        if p.tok == .Ellipsis {
+            next(mut p)
+            let inner = parse_tuple_member(mut p)
+            element = node1(mut p, .TSRestType, from, p.prev_end, inner)
+        } else {
+            element = parse_tuple_member(mut p)
+        }
+        p.scratch.push(element)
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    expect(mut p, .RBracket)
+    let elements = take_list(mut p, mark)
+    node_list(mut p, .TSTupleType, start, p.prev_end, elements)
+}
+
+/// Parses one tuple element without its `...`: `T`, `T?`, `name: T` or `name?: T`.
+priv fn parse_tuple_member(mut p: Parser) -> u32 {
+    let start = p.start
+    if p.tok.is_word() {
+        let s = lex_state(p)
+        next(mut p)
+        let labeled = p.tok == .Colon
+        if p.tok == .Question {
+            next(mut p)
+            labeled = p.tok == .Colon
+        }
+        lex_restore(mut p, s)
+        if labeled {
+            let label = parse_ident_name(mut p)
+            let optional = eat(mut p, .Question)
+            next(mut p)
+            let ty = parse_type(mut p)
+            let n = p.ast.begin(.TSNamedTupleMember, start, p.prev_end, 0, if optional { FLAG_OPTIONAL } else { 0u16 })
+            p.ast.put(label)
+            p.ast.put(ty)
+            return n
+        }
+    }
+    let ty = parse_type(mut p)
+    if p.failed {
+        return 0
+    }
+    // `T?` reads as a JSDoc nullable type; in a tuple it is an optional element.
+    let node = p.ast.nodes[ty]
+    if node.kind == .TSJSDocNullableType && p.ast.nodes[p.ast.extra[node.data]].start == node.start {
+        p.ast.nodes[ty].kind = .TSOptionalType
+    }
+    ty
+}
+
+/// Parses a template literal type: `` `a${T}b` ``.
+priv fn parse_template_type(mut p: Parser) -> u32 {
+    let start = p.start
+    if p.tok == .TemplateFull {
+        let lit = parse_template(mut p, false)
+        return literal_type(mut p, start, lit)
+    }
+    // Quasis and types take turns on the scratch stack.
+    let mark = p.scratch.len()
+    let first = template_element(mut p, false)
+    p.scratch.push(first)
+    while true {
+        next(mut p)
+        let ty = parse_type(mut p)
+        p.scratch.push(ty)
+        if p.tok != .RBrace {
+            unexpected(mut p)
+            break
+        }
+        rescan_template(mut p)
+        if p.failed {
+            break
+        }
+        let q = template_element(mut p, false)
+        p.scratch.push(q)
+        if p.tok == .TemplateTail {
+            next(mut p)
+            break
+        }
+    }
+    if p.failed {
+        p.scratch.truncate(mark)
+        return 0
+    }
+    let to = p.scratch.len()
+    let count = to - mark
+    let quasis_from = p.ast.extra.len().to_u32()
+    let i = mark
+    while i < to {
+        p.ast.extra.push(p.scratch[i])
+        i += 2
+    }
+    let types_from = p.ast.extra.len().to_u32()
+    i = mark + 1
+    while i < to {
+        p.ast.extra.push(p.scratch[i])
+        i += 2
+    }
+    p.scratch.truncate(mark)
+    let quasis = (count + 1) / 2
+    let n = p.ast.begin(.TSTemplateLiteralType, start, p.prev_end, 0, 0)
+    p.ast.put_list(List { from: quasis_from, len: quasis.to_u32() })
+    p.ast.put_list(List { from: types_from, len: (count - quasis).to_u32() })
+    n
+}
+
+// --- Type parameters and type arguments.
+
+/// Parses the type parameters of a declaration: `<T, U extends T = T>`.
+priv fn parse_type_parameters(mut p: Parser) -> u32 {
+    let start = p.start
+    expect(mut p, .Lt)
+    let mark = p.scratch.len()
+    while p.tok != .Gt && p.tok != .Eof {
+        let param = parse_type_parameter(mut p)
+        p.scratch.push(param)
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    expect(mut p, .Gt)
+    let params = take_list(mut p, mark)
+    node_list(mut p, .TSTypeParameterDeclaration, start, p.prev_end, params)
+}
+
+/// Parses one type parameter: `const T`, `in out T extends U = V`.
+priv fn parse_type_parameter(mut p: Parser) -> u32 {
+    let start = p.start
+    let flags: u16 = 0
+    while true {
+        let t = p.tok
+        if t == .Const {
+            flags = flags | FLAG_CONST
+        } else if t == .In {
+            flags = flags | FLAG_IN
+        } else if t == .Out && peek(mut p).is_ident() {
+            flags = flags | FLAG_OUT
+        } else {
+            break
+        }
+        next(mut p)
+    }
+    if !p.tok.is_ident() {
+        unexpected(mut p)
+        return 0
+    }
+    let name = parse_ident_name(mut p)
+    let constraint: u32 = 0
+    if p.tok == .Extends {
+        next(mut p)
+        constraint = parse_type(mut p)
+    }
+    let default: u32 = 0
+    if p.tok == .Eq {
+        next(mut p)
+        default = parse_type(mut p)
+    }
+    let n = p.ast.begin(.TSTypeParameter, start, p.prev_end, 0, flags)
+    p.ast.put(name)
+    p.ast.put(constraint)
+    p.ast.put(default)
+    n
+}
+
+/// Parses type arguments, `<A, B>`; the current token is the `<`.
+priv fn parse_type_arguments(mut p: Parser) -> u32 {
+    let start = p.start
+    rescan_lt(mut p)
+    expect(mut p, .Lt)
+    let mark = p.scratch.len()
+    while p.tok != .Gt && p.tok != .Eof {
+        let ty = parse_type(mut p)
+        p.scratch.push(ty)
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    expect(mut p, .Gt)
+    let params = take_list(mut p, mark)
+    node_list(mut p, .TSTypeParameterInstantiation, start, p.prev_end, params)
+}
+
+/// At a `<` after an expression: parses type arguments if that is what follows, as
+/// in `f<T>(x)`, `new C<T>` or `f<T>`. Returns 0, with nothing consumed, when the `<`
+/// is the less-than operator.
+priv fn try_parse_type_arguments(mut p: Parser) -> u32 {
+    let c = checkpoint(p)
+    let targs = parse_type_arguments(mut p)
+    // The closing `>` must be a token of its own: `a < b, c >= d` and `a < b >> c` are
+    // comparisons and shifts.
+    let after: u64 = p.prev_end.to_u64()
+    let glued = after < p.src.len() && (p.src[after] == '=' || p.src[after] == '>')
+    if !p.failed && targs != 0 && !glued && type_arguments_end_here(p) {
+        return targs
+    }
+    rewind(mut p, c)
+    0
+}
+
+/// After the `>` of what may be type arguments in an expression: true when the next
+/// token confirms them (a call, a template, or something that cannot continue a
+/// comparison).
+priv fn type_arguments_end_here(p: Parser) -> bool {
+    let t = p.tok
+    if t == .LParen || t == .TemplateFull || t == .TemplateHead {
+        return true
+    }
+    if t == .Lt || t == .Gt || t == .Plus || t == .Minus {
+        return false
+    }
+    if nl_before(p) || binary_prec(t) != 0 || t == .As || t == .Satisfies {
+        return true
+    }
+    !can_start_expression(t)
+}
+
+// --- Members of object types and interfaces.
+
+/// Parses `{ members }`, the body of an object type or of an interface.
+priv fn parse_type_members(mut p: Parser) -> List {
+    expect(mut p, .LBrace)
+    let mark = p.scratch.len()
+    while p.tok != .RBrace && p.tok != .Eof {
+        let member = parse_type_member(mut p)
+        p.scratch.push(member)
+    }
+    expect(mut p, .RBrace)
+    take_list(mut p, mark)
+}
+
+/// Ends a member of an object type: a `;` or `,`, or a line break or `}` in its place.
+priv fn type_member_end(mut p: Parser) {
+    if p.tok == .Semi || p.tok == .Comma {
+        next(mut p)
+    } else if p.tok != .RBrace && !nl_before(p) {
+        unexpected(mut p)
+    }
+}
+
+/// Parses a call or construct signature from its type parameters or `(` on.
+priv fn parse_signature(mut p: Parser, start: u32, kind: Kind) -> u32 {
+    let type_params: u32 = 0
+    if p.tok == .Lt {
+        type_params = parse_type_parameters(mut p)
+    }
+    let params = parse_params(mut p)
+    let return_type: u32 = 0
+    if p.tok == .Colon {
+        return_type = parse_return_type(mut p)
+    }
+    type_member_end(mut p)
+    let n = p.ast.begin(kind, start, p.prev_end, 0, 0)
+    p.ast.put(type_params)
+    p.ast.put_list(params)
+    p.ast.put(return_type)
+    n
+}
+
+/// Parses one member of an object type or interface: a property, a method, a getter
+/// or setter, a call or construct signature, or an index signature.
+priv fn parse_type_member(mut p: Parser) -> u32 {
+    let start = p.start
+    let t = p.tok
+    if t == .LParen || t == .Lt {
+        return parse_signature(mut p, start, .TSCallSignatureDeclaration)
+    }
+    if t == .New {
+        let u = peek(mut p)
+        if u == .LParen || u == .Lt {
+            next(mut p)
+            return parse_signature(mut p, start, .TSConstructSignatureDeclaration)
+        }
+    }
+    let flags: u16 = 0
+    if t == .Readonly && modifier_ahead(mut p, true) {
+        flags = FLAG_READONLY
+        next(mut p)
+    }
+    if p.tok == .LBracket && index_signature_ahead(mut p) {
+        let n = parse_index_signature(mut p, start, flags)
+        type_member_end(mut p)
+        p.ast.nodes[n].end = p.prev_end
+        return n
+    }
+    let kind = METHOD_METHOD
+    if (p.tok == .Get || p.tok == .Set) && modifier_ahead(mut p, false) {
+        kind = if p.tok == .Get { METHOD_GET } else { METHOD_SET }
+        next(mut p)
+    }
+    let computed = false
+    let key = parse_property_key(mut p, mut computed, false)
+    if computed {
+        flags = flags | FLAG_COMPUTED
+    }
+    if p.tok == .Question {
+        flags = flags | FLAG_OPTIONAL
+        next(mut p)
+    }
+    if p.tok == .LParen || p.tok == .Lt || kind != METHOD_METHOD {
+        let type_params: u32 = 0
+        if p.tok == .Lt {
+            type_params = parse_type_parameters(mut p)
+        }
+        let params = parse_params(mut p)
+        let return_type: u32 = 0
+        if p.tok == .Colon {
+            return_type = parse_return_type(mut p)
+        }
+        type_member_end(mut p)
+        let n = p.ast.begin(.TSMethodSignature, start, p.prev_end, kind, flags & ~FLAG_READONLY)
+        p.ast.put(key)
+        p.ast.put(type_params)
+        p.ast.put_list(params)
+        p.ast.put(return_type)
+        return n
+    }
+    let annotation: u32 = 0
+    if p.tok == .Colon {
+        annotation = parse_type_annotation(mut p)
+    }
+    type_member_end(mut p)
+    let n = p.ast.begin(.TSPropertySignature, start, p.prev_end, 0, flags)
+    p.ast.put(key)
+    p.ast.put(annotation)
+    n
+}
+
+/// At `[` where a member starts: true when it opens an index signature, `[key: T]`,
+/// and not a computed name.
+priv fn index_signature_ahead(mut p: Parser) -> bool {
+    let s = lex_state(p)
+    next(mut p)
+    let ok = false
+    if p.tok.is_ident() {
+        next(mut p)
+        ok = p.tok == .Colon
+    }
+    lex_restore(mut p, s)
+    ok
+}
+
+/// Parses an index signature, `[key: string]: T`, without the separator after it. The
+/// current token is the `[`; the node starts at `start`, where its modifiers are.
+priv fn parse_index_signature(mut p: Parser, start: u32, flags: u16) -> u32 {
+    next(mut p)
+    let mark = p.scratch.len()
+    while p.tok.is_ident() {
+        let from = p.start
+        let name = parse_ident_name(mut p)
+        if p.tok == .Colon {
+            let annotation = parse_type_annotation(mut p)
+            annotate_binding(mut p, name, annotation, from, p.prev_end, false, List { from: 0, len: 0 })
+        }
+        p.scratch.push(name)
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    expect(mut p, .RBracket)
+    if p.tok != .Colon {
+        fail_at(mut p, p.start, "An index signature must have a type annotation.")
+        return 0
+    }
+    let annotation = parse_type_annotation(mut p)
+    let params = take_list(mut p, mark)
+    let n = p.ast.begin(.TSIndexSignature, start, p.prev_end, 0, flags)
+    p.ast.put_list(params)
+    p.ast.put(annotation)
+    n
+}
+
+/// At `{` where a type starts: true when it opens a mapped type, `{ [K in T]: V }`.
+priv fn mapped_type_ahead(mut p: Parser) -> bool {
+    let s = lex_state(p)
+    next(mut p)
+    let ok = false
+    if p.tok == .Plus || p.tok == .Minus {
+        next(mut p)
+        ok = p.tok == .Readonly
+    } else {
+        if p.tok == .Readonly {
+            next(mut p)
+        }
+        if p.tok == .LBracket {
+            next(mut p)
+            if p.tok.is_ident() {
+                next(mut p)
+                ok = p.tok == .In
+            }
+        }
+    }
+    lex_restore(mut p, s)
+    ok
+}
+
+/// Parses a mapped type: `{ readonly [K in T as U]?: V }`.
+priv fn parse_mapped_type(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let readonly = MAPPED_NONE
+    if p.tok == .Plus || p.tok == .Minus {
+        readonly = if p.tok == .Plus { MAPPED_PLUS } else { MAPPED_MINUS }
+        next(mut p)
+        expect(mut p, .Readonly)
+    } else if p.tok == .Readonly {
+        readonly = MAPPED_TRUE
+        next(mut p)
+    }
+    expect(mut p, .LBracket)
+    if !p.tok.is_ident() {
+        unexpected(mut p)
+        return 0
+    }
+    let key = parse_ident_name(mut p)
+    expect(mut p, .In)
+    let constraint = parse_type(mut p)
+    let name_type: u32 = 0
+    if p.tok == .As {
+        next(mut p)
+        name_type = parse_type(mut p)
+    }
+    expect(mut p, .RBracket)
+    let optional = MAPPED_NONE
+    if p.tok == .Plus || p.tok == .Minus {
+        optional = if p.tok == .Plus { MAPPED_PLUS } else { MAPPED_MINUS }
+        next(mut p)
+        expect(mut p, .Question)
+    } else if p.tok == .Question {
+        optional = MAPPED_TRUE
+        next(mut p)
+    }
+    let annotation: u32 = 0
+    if p.tok == .Colon {
+        next(mut p)
+        annotation = parse_type(mut p)
+    }
+    if p.tok == .Semi || p.tok == .Comma {
+        next(mut p)
+    }
+    expect(mut p, .RBrace)
+    let n = p.ast.begin(.TSMappedType, start, p.prev_end, optional | (readonly << 2), 0)
+    p.ast.put(key)
+    p.ast.put(constraint)
+    p.ast.put(name_type)
+    p.ast.put(annotation)
+    n
+}

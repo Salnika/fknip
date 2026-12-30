@@ -1,0 +1,50 @@
+namespace fknip.plugins.remotion
+
+/// A file given on the command line or in the configuration; `optional` when what is
+/// there may be something else.
+priv fn entry_point(path: str, cwd: str, optional: bool) -> fknip.model.Input {
+    fknip.model.Input { production: true, dir: cwd.clone(), optional, ..fknip.model.to_entry_path(path) }
+}
+
+/// knip: `args.resolveInputs`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let command = fknip.plugins.positional_text(parsed, 0)
+    if command == "lambda" {
+        let out: Vec<fknip.model.Input> = [fknip.model.to_dependency("@remotion/lambda")]
+        let is_file = parsed.positionals.len() > 3 && parsed.positionals[3].kind == .Text
+        if fknip.plugins.positional_is(parsed, 1, "sites") && fknip.plugins.positional_is(parsed, 2, "create") && is_file {
+            out.push(entry_point(parsed.positionals[3].text, cwd, true))
+        }
+        return out
+    }
+    if command == "cloudrun" {
+        return [fknip.model.to_dependency("@remotion/cloudrun")]
+    }
+    let takes_entry = fknip.plugins.is_one_of(command, ["studio", "preview", "bundle", "render", "still", "compositions", "benchmark"])
+    if takes_entry && parsed.positionals.len() > 1 && parsed.positionals[1].kind == .Text {
+        return [entry_point(parsed.positionals[1].text, cwd, true)]
+    }
+    []
+}
+
+/// knip: `resolveFromAST`: the arguments of `Config.setEntryPoint(...)`, or the places
+/// Remotion looks in.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let entry_points: Vec<str> = []
+    for call in fknip.plugins.nodes_of_kind(file, .CallExpression) {
+        let callee = file.ast.child(call, .Callee)
+        if file.ast.kind(callee) != .MemberExpression || file.ast.has_flag(callee, fknip.syntax.FLAG_COMPUTED) || file.ast.name(file.src, file.ast.child(callee, .Property)) != "setEntryPoint" {
+            continue
+        }
+        let path = fknip.plugins.string_or_empty(file, fknip.plugins.argument(file, call, 0))
+        if path.len() > 0 && !entry_points.contains(path) {
+            entry_points.push(path)
+        }
+    }
+    if entry_points.len() == 0 {
+        out.production_entries(meta().production)
+    }
+    for path in entry_points {
+        out.push(entry_point(path, ctx.cwd, false))
+    }
+}

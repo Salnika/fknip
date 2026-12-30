@@ -1,0 +1,32 @@
+namespace fknip.plugins.mdxlint
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: the package each plugin name stands for" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"mdxlint":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/.mdxlintrc.yml", "plugins:\n  - gfm\n  - remark-toc\n  - mdxlint-x\n  - '@s/foo'\n  - '@s/remark-bar'\n  - '@s'\n  - ./l.js\n  - [lint, {}]\n  - [./m.js]\n  - 4\n  - [5]\n")?
+        assert found("mdxlint", [])? == [
+            "mdxlint dependency:remark-gfm",
+            "mdxlint dependency:remark-toc",
+            "mdxlint dependency:mdxlint-x",
+            "mdxlint dependency:@s/remark-foo",
+            "mdxlint dependency:@s/remark-bar",
+            "mdxlint dependency:remark-@s",
+            "mdxlint deferResolve:./l.js",
+            "mdxlint dependency:remark-lint",
+            "mdxlint deferResolve:./m.js",
+            "mdxlint entry:/p/.mdxlintrc.yml",
+        ]
+    }
+}

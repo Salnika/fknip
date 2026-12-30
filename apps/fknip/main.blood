@@ -1,0 +1,76 @@
+namespace fknip.cli
+
+/// The version `fknip --version` prints.
+priv const VERSION: str = "0.1.0"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let started = std.perf.now_ns()
+        let args = std.os.args()
+        let process = Process.read()
+        let sink = fknip.report.Sink {}
+        let status = run_command_line(args, process, started, mut sink)
+        flush(mut sink)
+        status
+    }
+}
+
+/// Does what the command line `argv` asks for and returns the exit status (knip: `cli.ts`
+/// and `run-cli.ts`). What it prints goes to `sink`, which some modes write out on the way.
+/// `started` is when the program started, on the clock of `std.perf.now_ns`.
+priv fn run_command_line(argv: [str], process: Process, started: u64, mut sink: fknip.report.Sink) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    let args = match try fknip.config.parse_args(argv) {
+        .Ok(args) => args,
+        .Err(e) => {
+            sink.warn(e.message)
+            sink.write("\n${fknip.config.HELP_TEXT}")
+            return 1
+        },
+    }
+    if args.help {
+        sink.write(fknip.config.HELP_TEXT)
+        return 0
+    }
+    if args.version {
+        sink.write(VERSION)
+        return 0
+    }
+    let measures = Measures.begin(args, argv, started, mut sink)
+    if args.watch {
+        return watch(args, process, mut measures, mut sink)
+    }
+    let started_run = match try start_run(args, process, mut measures, mut sink) {
+        .Ok(started_run) => started_run,
+        .Err(stop) => {
+            stop.print(process.style, mut sink)
+            return stop.status()
+        },
+    }
+    if started_run.project.options.is_trace {
+        started_run.analysed.analysis.report_trace(process.report_env(), mut sink)
+        return 0
+    }
+    let late_console = std.mem.take(mut started_run.analysed.late_console)
+    let reporting = measures.timings.start()
+    let status: u8 = match try conclude(mut started_run.analysed, started_run.project, process, mut sink) {
+        .Ok(status) => {
+            measures.timings.stop("reporters", reporting)
+            // Writing the suppressions file is all such a run does.
+            let options = started_run.project.options
+            if status != 0 || !(options.is_suppress_all || options.is_prune_suppressions) {
+                measures.report(process.columns, mut sink)
+            }
+            status
+        },
+        .Err(e) => {
+            e.print(process.style, mut sink)
+            2
+        },
+    }
+    print_console(late_console, mut sink)
+    // The process ends here: giving back the memory of the analysis would take longer than
+    // printing the report.
+    flush(mut sink)
+    std.os.exit(status)
+    status
+}

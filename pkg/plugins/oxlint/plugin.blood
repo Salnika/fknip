@@ -1,0 +1,62 @@
+namespace fknip.plugins.oxlint
+
+/// How deep `extends` lists that hold whole configurations are followed.
+priv const MAX_EXTENDS_DEPTH: u32 = 64
+
+/// knip's `resolveJsPlugins`: the ESLint-style plugins Oxlint runs, each a name or
+/// `{ name, specifier }`: a package, or a file relative to the configuration file.
+priv fn js_plugins_inputs(ctx: fknip.plugins.Ctx, js_plugins: u32, dir: str, mut out: fknip.plugins.Inputs) {
+    for plugin in ctx.items(js_plugins) {
+        let value = if ctx.is_str(plugin) { plugin } else { ctx.get(plugin, "specifier") }
+        if !ctx.is_str(value) {
+            continue
+        }
+        let specifier = ctx.str(value)
+        if fknip.vfs.is_internal(specifier) {
+            out.entry_path(fknip.vfs.to_absolute(specifier, dir))
+        } else {
+            out.dependency(specifier)
+        }
+    }
+}
+
+/// knip's `resolveExtendedConfig`: what an Oxlint configuration uses: the configurations
+/// it extends (files, or objects read in place), its JavaScript plugins and the
+/// resolvers of its settings, then those of its overrides. `dir` is the directory of
+/// the configuration file. The vitest plugin reads the `lint` section with it.
+pub fn config_inputs(ctx: fknip.plugins.Ctx, config: u32, dir: str, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    config_inputs_at(ctx, config, dir, 0, mut out)
+}
+
+/// `config_inputs` at nesting level `depth` of configurations extended as objects.
+priv fn config_inputs_at(ctx: fknip.plugins.Ctx, config: u32, dir: str, depth: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for entry in ctx.items(ctx.get(config, "extends")) {
+        if ctx.is_str(entry) {
+            out.config("oxlint", fknip.vfs.to_absolute(ctx.str(entry), dir))
+        } else if depth < MAX_EXTENDS_DEPTH {
+            config_inputs_at(ctx, entry, dir, depth + 1, mut out)
+        }
+    }
+    js_plugins_inputs(ctx, ctx.get(config, "jsPlugins"), dir, mut out)
+    for item in ctx.items(ctx.get(config, "overrides")) {
+        js_plugins_inputs(ctx, ctx.get(item, "jsPlugins"), dir, mut out)
+        fknip.plugins.eslint.settings_inputs(ctx, ctx.get(item, "settings"), mut out)
+    }
+    fknip.plugins.eslint.settings_inputs(ctx, ctx.get(config, "settings"), mut out)
+}
+
+/// knip: `resolveConfig`: the configuration's inputs; type-aware rules need `tsrs`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    config_inputs(ctx, config, ctx.config_file_dir, mut out)
+    if ctx.truthy(ctx.get_path(config, ["options", "typeAware"])) {
+        out.optional_dependency("tsrs")
+    }
+}
+
+/// knip: `args.resolveInputs`: `oxlint --type-aware` needs `tsrs`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    if parsed.truthy("type-aware") {
+        return [fknip.model.Input { optional: true, ..fknip.model.to_dependency("tsrs") }]
+    }
+    []
+}

@@ -1,0 +1,103 @@
+namespace fknip.report
+
+priv struct OwnerRule {
+    priv owners: Vec<str>
+    priv matcher: fknip.glob.Matcher
+}
+
+/// The rules of a CODEOWNERS file (knip: `util/codeowners.ts`). The last rule that matches
+/// a path decides its owners.
+pub struct Codeowners {
+    priv rules: Vec<OwnerRule>
+}
+
+/// True for the characters JavaScript's `\s` matches.
+priv fn is_js_space(c: u32) -> bool {
+    c == 0x20 || (c >= 0x09 && c <= 0x0d) || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+/// `line.split(/\s+/)` for a trimmed, non-empty line.
+priv fn split_spaces(line: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let token = ""
+    let in_space = false
+    for c in line.chars() {
+        if is_js_space(c) {
+            in_space = true
+            continue
+        }
+        if in_space {
+            tokens.push(token)
+            token = ""
+            in_space = false
+        }
+        std.text.push_char(mut token, std.text.Char(c))
+    }
+    tokens.push(token)
+    tokens
+}
+
+/// Reads the text of a CODEOWNERS file. Empty lines and comment lines are skipped; an
+/// owner list ends at an inline `#` comment.
+pub fn Codeowners.parse(content: str) -> Codeowners {
+    let rules: Vec<OwnerRule> = []
+    for raw in fknip.text.split_lines(content) {
+        let line = ""
+        line.push(fknip.text.trim(raw))
+        if line == "" || line.starts_with("#") {
+            continue
+        }
+        let tokens = split_spaces(line)
+        let path = tokens[0].clone()
+        let owners: Vec<str> = []
+        for i in 1..tokens.len() {
+            if tokens[i].starts_with("#") {
+                break
+            }
+            owners.push(tokens[i].clone())
+        }
+        let glob = owned(path)
+        if glob.starts_with("!") {
+            glob = owned(glob[1..])
+        }
+        if glob.ends_with("/") {
+            glob = owned(glob[0..glob.len() - 1])
+        }
+        if path == "*" {
+            glob = "**"
+        } else if glob.starts_with("/") {
+            glob = owned(glob[1..])
+        } else if glob != "*" && glob != "**" && !glob.contains("/") {
+            glob = "**/${glob}"
+        }
+        let patterns: Vec<str> = [glob.clone()]
+        if !(glob == "*" || glob == "**" || glob.ends_with("/*")) {
+            patterns.push("${glob}/**")
+        }
+        rules.push(OwnerRule { owners, matcher: fknip.glob.Matcher.compile(patterns, fknip.glob.Options.dot()) })
+    }
+    Codeowners { rules }
+}
+
+/// The owners of the file at `path` (relative to the repository): those of the last rule
+/// that matches; none when no rule does.
+pub fn Codeowners.owners(c: Codeowners, path: str) -> Vec<str> {
+    let i = c.rules.len()
+    while i > 0 {
+        i -= 1
+        if c.rules[i].matcher.matches(path) {
+            return c.rules[i].owners.clone()
+        }
+    }
+    []
+}
+
+/// The first owner of the file at `path`, when it has one.
+pub fn Codeowners.first_owner(c: Codeowners, path: str) -> Option<str> {
+    let owners = c.owners(path)
+    if owners.len() == 0 {
+        return .None
+    }
+    .Some(owners[0].clone())
+}

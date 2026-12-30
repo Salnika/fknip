@@ -1,0 +1,562 @@
+namespace fknip.report
+
+/// The suppressed symbols of one kind of issue in one file (knip: `SuppressionEntry`).
+pub struct SuppressionGroup {
+    pub kind: fknip.model.IssueType
+    /// The suppression key of each entry: the symbol for exports and types, the key of the
+    /// issue for the other kinds.
+    pub symbols: Vec<str>
+    /// What the file stores for each entry, as JSON text. knip gives it no meaning and
+    /// keeps it; a new entry gets `{}`.
+    pub metas: Vec<str>
+    priv index: Map<str, u32>
+}
+
+/// The suppressions of one file.
+pub struct SuppressedFile {
+    /// Path of the file relative to the run's directory.
+    pub file: str
+    pub groups: Vec<SuppressionGroup>
+}
+
+/// The content of a suppressions file (knip: `Suppressions`): the issues that are known
+/// and accepted, which a run takes out of its report.
+pub struct Suppressions {
+    pub files: Vec<SuppressedFile>
+    priv index: Map<str, u32>
+    /// Entries the file holds under keys that are not a kind of issue. knip counts them
+    /// and never writes them back.
+    priv foreign_entries: u64 = 0
+}
+
+/// What applying suppressions took out of the report.
+pub struct SuppressedIssues {
+    pub issues: Issues
+    pub count: u64
+}
+
+/// What `write_suppressions` did: a message for standard output when it wrote or pruned
+/// the file (the run ends there, without a report), otherwise the number of entries that
+/// no longer apply.
+pub enum SuppressionsOutcome {
+    Message { text: str },
+    Stale { count: u64 },
+}
+
+pub fn Suppressions.new() -> Suppressions {
+    Suppressions { files: [], index: Map.new() }
+}
+
+priv fn SuppressionGroup.new(kind: fknip.model.IssueType) -> SuppressionGroup {
+    SuppressionGroup { kind, symbols: [], metas: [], index: Map.new() }
+}
+
+/// True when the group has an entry for `symbol`.
+pub fn SuppressionGroup.has(g: SuppressionGroup, symbol: str) -> bool {
+    g.index.contains(symbol)
+}
+
+/// Adds or replaces the entry for `symbol`.
+priv fn SuppressionGroup.put(mut g: SuppressionGroup, symbol: str, meta: str) {
+    if g.index.get_view(symbol) is .Some(at) {
+        g.metas[at.to_u64()] = meta.clone()
+        return
+    }
+    g.index.insert(symbol.clone(), g.symbols.len().to_u32())
+    g.symbols.push(symbol.clone())
+    g.metas.push(meta.clone())
+}
+
+priv fn SuppressionGroup.duplicate(g: SuppressionGroup) -> SuppressionGroup {
+    let out = SuppressionGroup.new(g.kind)
+    for i in 0..g.symbols.len() {
+        out.put(g.symbols[i], g.metas[i])
+    }
+    out
+}
+
+/// The position in `f.groups` of the group of `kind`.
+priv fn SuppressedFile.group_at(f: SuppressedFile, kind: fknip.model.IssueType) -> Option<u64> {
+    for i in 0..f.groups.len() {
+        if f.groups[i].kind == kind {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The entries of `file`, when the suppressions have some.
+pub fn Suppressions.file(s: Suppressions, file: str) -> Option<view SuppressedFile> from { s } {
+    let .Some(at) = s.index.get_view(file) else {
+        return .None
+    }
+    .Some(s.files[at.to_u64()])
+}
+
+/// True when `symbol` of `kind` in `file` is suppressed.
+pub fn Suppressions.has(s: Suppressions, file: str, kind: fknip.model.IssueType, symbol: str) -> bool {
+    let .Some(f) = s.file(file) else {
+        return false
+    }
+    let .Some(g) = f.group_at(kind) else {
+        return false
+    }
+    f.groups[g].has(symbol)
+}
+
+/// How many entries there are (knip: `countEntries`).
+pub fn Suppressions.count(s: Suppressions) -> u64 {
+    let n = s.foreign_entries
+    for f in s.files {
+        for g in f.groups {
+            n += g.symbols.len()
+        }
+    }
+    n
+}
+
+priv fn Suppressions.add_file(mut s: Suppressions, move file: SuppressedFile) {
+    if s.index.get_view(file.file) is .Some(at) {
+        s.files[at.to_u64()] = file
+        return
+    }
+    s.index.insert(file.file.clone(), s.files.len().to_u32())
+    s.files.push(file)
+}
+
+/// The key an issue is suppressed under (knip: `getSuppressionKey`). `key` is the key of
+/// the issue in its file's record. An unresolved import of a file inside the run's
+/// directory is stored as `file:./relative/path`, so the suppressions file does not hold
+/// absolute paths; exports and types are stored by symbol.
+pub fn suppression_key(key: str, issue: fknip.model.Issue, cwd: str) -> str {
+    if issue.kind == fknip.model.IssueType.Unresolved && fknip.vfs.is_absolute(issue.symbol) {
+        let path = fknip.vfs.normalize(fknip.vfs.relative(cwd, issue.symbol))
+        if !fknip.vfs.is_absolute(path) && path != ".." && !path.starts_with("../") {
+            return "file:./${path}"
+        }
+    }
+    match issue.kind {
+        .Exports | .Types | .NsExports | .NsTypes => issue.symbol.clone(),
+        _ => key.clone(),
+    }
+}
+
+/// Reads the text of a suppressions file. `location` is the file's name as the user gave
+/// it, for the messages.
+pub fn Suppressions.parse(text: str, location: str) -> Suppressions fails { Error } {
+    let doc = fknip.data.Doc.new()
+    let root: u32 = 0
+    match try fknip.data.parse_json_into(mut doc, text) {
+        .Ok(v) => {
+            root = v
+        },
+        .Err(e) => {
+            fail Error { message: "Error parsing suppressions file ${location}", cause: e.message.clone(), is_loader: true }
+        },
+    }
+    let version = doc.get(root, "version")
+    let entries = doc.get(root, "suppressions")
+    let has_version = doc.is_object(root) && doc.is_num(version) && doc.as_num(version) == 1.0
+    if !has_version || !doc.is_object(entries) {
+        let reason = "Expected an object with version 1 and a suppressions object."
+        if doc.is_object(root) && doc.is_num(version) && doc.as_num(version) != 1.0 {
+            reason = "Unsupported version ${fknip.data.to_json(doc, version)}. Expected version 1."
+        }
+        fail Error { message: "Invalid suppressions file ${location}. ${reason}" }
+    }
+    let out = Suppressions.new()
+    for f in 0..doc.len(entries) {
+        let by_type = doc.value(entries, f)
+        let file = SuppressedFile { file: owned(doc.key(entries, f)), groups: [] }
+        if doc.is_object(by_type) {
+            for t in 0..doc.len(by_type) {
+                let entry = doc.value(by_type, t)
+                let .Some(kind) = fknip.model.IssueType.of_key(doc.key(by_type, t)) else {
+                    if doc.is_object(entry) {
+                        out.foreign_entries += doc.len(entry)
+                    }
+                    continue
+                }
+                if !doc.truthy(entry) {
+                    continue
+                }
+                let group = SuppressionGroup.new(kind)
+                if doc.is_object(entry) {
+                    for i in 0..doc.len(entry) {
+                        group.put(owned(doc.key(entry, i)), fknip.data.to_json(doc, doc.value(entry, i)))
+                    }
+                }
+                if file.group_at(kind) is .Some(at) {
+                    file.groups[at] = group
+                } else {
+                    file.groups.push(group)
+                }
+            }
+        }
+        out.add_file(move file)
+    }
+    out
+}
+
+/// Reads the suppressions file at `path`; `.None` when there is no such file.
+pub fn Suppressions.load(path: str, location: str) -> Option<Suppressions> needs { std.sys.Fs } fails { Error } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return .None
+    }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = read else {
+        fail Error { message: "Error parsing suppressions file ${location}", cause: "cannot read ${path}", is_loader: true }
+    }
+    .Some(Suppressions.parse(text, location)?)
+}
+
+/// Suppressions for every issue whose kind has the rule `error` (knip:
+/// `generateSuppressions`), for `--suppress-all`.
+pub fn Suppressions.generate(issues: Issues, cwd: str, options: fknip.model.Options) -> Suppressions {
+    let out = Suppressions.new()
+    for kind in REPORT_ORDER {
+        if options.rule(kind) != fknip.model.Severity.Error {
+            continue
+        }
+        for record in issues.of(kind).files {
+            if record.issues.len() == 0 {
+                continue
+            }
+            let group = SuppressionGroup.new(kind)
+            for i in 0..record.issues.len() {
+                group.put(suppression_key(record.names[i], record.issues[i], cwd), "{}")
+            }
+            if out.index.get_view(record.file) is .Some(at) {
+                out.files[at.to_u64()].groups.push(group)
+            } else {
+                let groups: Vec<SuppressionGroup> = []
+                groups.push(group)
+                out.add_file(SuppressedFile { file: record.file.clone(), groups })
+            }
+        }
+    }
+    out
+}
+
+/// Moves the suppressed issues out of `issues` (knip: `applySuppressions`). Only kinds
+/// whose rule is `error` are touched. A file left without issues of a kind loses its
+/// record.
+pub fn Suppressions.apply(s: Suppressions, mut issues: Issues, cwd: str, options: fknip.model.Options) -> SuppressedIssues {
+    let suppressed = Issues.new()
+    let count: u64 = 0
+    for f in s.files {
+        for kind in REPORT_ORDER {
+            let .Some(g) = f.group_at(kind) else {
+                continue
+            }
+            if options.rule(kind) != fknip.model.Severity.Error {
+                continue
+            }
+            let matched: Vec<str> = []
+            let keys: Vec<str> = []
+            if issues.file(kind, f.file) is .Some(current) {
+                for i in 0..current.issues.len() {
+                    let symbol = suppression_key(current.names[i], current.issues[i], cwd)
+                    if f.groups[g].has(symbol) {
+                        matched.push(current.names[i].clone())
+                        keys.push(symbol)
+                    }
+                }
+            } else {
+                continue
+            }
+            for i in 0..matched.len() {
+                if issues.take(kind, f.file, matched[i]) is .Some(issue) {
+                    suppressed.put(kind, f.file, keys[i], move issue)
+                    count += 1
+                }
+            }
+            if matched.len() > 0 {
+                let empty = if issues.file(kind, f.file) is .Some(left) { left.issues.len() == 0 } else { false }
+                if empty {
+                    issues.remove_file(kind, f.file)
+                }
+            }
+        }
+    }
+    SuppressedIssues { issues: suppressed, count }
+}
+
+/// Which entries of the pruned file a suppression is checked against.
+priv enum Current {
+    /// `--suppress-all`: the suppressions of the issues this run found.
+    Fresh { found: view Suppressions },
+    /// Otherwise: the issues this run suppressed.
+    Suppressed { issues: view Issues },
+}
+
+priv fn Current.has_group(c: Current, file: str, kind: fknip.model.IssueType) -> bool {
+    match c {
+        .Fresh { found } => {
+            if found.file(file) is .Some(f) { f.group_at(kind) is .Some(_) } else { false }
+        },
+        .Suppressed { issues } => issues.file(kind, file) is .Some(_),
+    }
+}
+
+priv fn Current.has(c: Current, file: str, kind: fknip.model.IssueType, symbol: str) -> bool {
+    match c {
+        .Fresh { found } => found.has(file, kind, symbol),
+        .Suppressed { issues } => {
+            if issues.file(kind, file) is .Some(f) { f.has(symbol) } else { false }
+        },
+    }
+}
+
+/// Could this run have reported an issue of `kind` in the file `key` (relative to the
+/// run's directory)? Only then is a suppression without an issue stale (knip:
+/// `createScope`).
+priv fn in_scope(key: str, kind: fknip.model.IssueType, options: fknip.model.Options, workspaces: WorkspaceFilter, is_considered: str -> bool) -> bool needs { std.sys.Fs } {
+    if options.rule(kind) != fknip.model.Severity.Error {
+        return false
+    }
+    let entry_path = fknip.vfs.join(options.cwd, key)
+    if !workspaces.accepts(entry_path) {
+        return false
+    }
+    is_considered(entry_path) || !(std.sys.Fs.exists(entry_path) ?? false)
+}
+
+/// The suppressions without the entries that no longer match an issue (knip:
+/// `pruneSuppressions`). An entry this run could not have checked is kept.
+priv fn prune(s: Suppressions, current: Current, options: fknip.model.Options, workspaces: WorkspaceFilter, is_considered: str -> bool) -> Suppressions needs { std.sys.Fs } {
+    let out = Suppressions.new()
+    for f in s.files {
+        let kept = SuppressedFile { file: f.file.clone(), groups: [] }
+        for kind in REPORT_ORDER {
+            let .Some(g) = f.group_at(kind) else {
+                continue
+            }
+            if !in_scope(f.file, kind, options, workspaces, is_considered) {
+                kept.groups.push(f.groups[g].duplicate())
+                continue
+            }
+            if !current.has_group(f.file, kind) {
+                continue
+            }
+            let remaining = SuppressionGroup.new(kind)
+            for i in 0..f.groups[g].symbols.len() {
+                if current.has(f.file, kind, f.groups[g].symbols[i]) {
+                    remaining.put(f.groups[g].symbols[i], f.groups[g].metas[i])
+                }
+            }
+            if remaining.symbols.len() > 0 {
+                kept.groups.push(remaining)
+            }
+        }
+        if kept.groups.len() > 0 {
+            out.add_file(move kept)
+        }
+    }
+    out
+}
+
+/// True for the JSON text of a value JavaScript takes as false.
+priv fn is_falsy_meta(meta: str) -> bool {
+    meta == "null" || meta == "false" || meta == "0" || meta == "\"\""
+}
+
+/// `existing` and `incoming` together (knip: `mergeSuppressions`); what `existing` stores
+/// for an entry wins.
+pub fn Suppressions.merge(existing: Suppressions, incoming: Suppressions) -> Suppressions {
+    let out = Suppressions.new()
+    let names: Vec<str> = []
+    for f in existing.files {
+        names.push(f.file.clone())
+    }
+    for f in incoming.files {
+        if !existing.index.contains(f.file) {
+            names.push(f.file.clone())
+        }
+    }
+    for name in names {
+        let merged = SuppressedFile { file: name.clone(), groups: [] }
+        for kind in REPORT_ORDER {
+            let group = SuppressionGroup.new(kind)
+            let found = false
+            if existing.file(name) is .Some(f) {
+                if f.group_at(kind) is .Some(g) {
+                    found = true
+                    for i in 0..f.groups[g].symbols.len() {
+                        group.put(f.groups[g].symbols[i], f.groups[g].metas[i])
+                    }
+                }
+            }
+            if incoming.file(name) is .Some(f) {
+                if f.group_at(kind) is .Some(g) {
+                    found = true
+                    for i in 0..f.groups[g].symbols.len() {
+                        let symbol = owned(f.groups[g].symbols[i])
+                        let keep = if group.index.get_view(symbol) is .Some(at) { !is_falsy_meta(group.metas[at.to_u64()]) } else { false }
+                        if !keep {
+                            group.put(symbol, f.groups[g].metas[i])
+                        }
+                    }
+                }
+            }
+            if found {
+                merged.groups.push(group)
+            }
+        }
+        if merged.groups.len() > 0 {
+            out.add_file(move merged)
+        }
+    }
+    out
+}
+
+/// The positions `0..keys.len()` in the order `Array.prototype.sort` puts the keys in.
+priv fn sorted_positions(keys: [str]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() {
+        order.push(i)
+    }
+    order.sort_by({ a, b =>
+        let by_key = compare_utf16(keys[a], keys[b])
+        if by_key == Ordering.Equal { a.cmp(b) } else { by_key }
+    })
+    order
+}
+
+/// The text of the suppressions file (knip: `stringify`): files, kinds and symbols sorted,
+/// two spaces of indentation, one entry per line.
+pub fn Suppressions.to_text(s: Suppressions) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"version\": 1,\n  \"suppressions\": {")
+    let files: Vec<str> = []
+    for f in s.files {
+        files.push(f.file.clone())
+    }
+    let first_file = true
+    for at in sorted_positions(files) {
+        let f = s.files[at]
+        if !first_file {
+            out.push_byte(',')
+        }
+        first_file = false
+        out.push_str("\n    ")
+        fknip.data.write_json_string(mut out, f.file)
+        out.push_str(": {")
+        let kinds: Vec<str> = []
+        for g in f.groups {
+            kinds.push(owned(g.kind.key()))
+        }
+        let first_kind = true
+        for g in sorted_positions(kinds) {
+            if !first_kind {
+                out.push_byte(',')
+            }
+            first_kind = false
+            out.push_str("\n      ")
+            fknip.data.write_json_string(mut out, kinds[g])
+            out.push_str(": {")
+            let first_symbol = true
+            for i in sorted_positions(f.groups[g].symbols) {
+                if !first_symbol {
+                    out.push_byte(',')
+                }
+                first_symbol = false
+                out.push_str("\n        ")
+                fknip.data.write_json_string(mut out, f.groups[g].symbols[i])
+                out.push_str(": ")
+                out.push_str(f.groups[g].metas[i])
+            }
+            out.push_str("\n      }")
+        }
+        out.push_str("\n    }")
+    }
+    out.push_str("\n  }\n}\n")
+    out.into_str() ?? ""
+}
+
+/// Where the suppressions file of the run is.
+pub fn suppressions_file_path(options: fknip.model.Options) -> str {
+    fknip.vfs.to_absolute(options.suppressions_location, options.cwd)
+}
+
+/// Takes the issues the suppressions file lists out of the results, into
+/// `results.suppressed_issues`, and counts again (knip: `readAndApplySuppressions`).
+/// Returns what the file holds, for `write_suppressions`; `.None` when the file is not
+/// used (`--suppress-all`, `--no-suppressions`) or does not exist. Never writes the file.
+pub fn read_and_apply_suppressions(mut results: Results, options: fknip.model.Options) -> Option<Suppressions> needs { std.sys.Fs } fails { Error } {
+    if options.is_suppress_all || options.no_suppressions {
+        return .None
+    }
+    let .Some(suppressions) = Suppressions.load(suppressions_file_path(options), options.suppressions_location)? else {
+        return .None
+    }
+    apply_suppressions_to_results(suppressions, mut results, options)
+    .Some(suppressions)
+}
+
+/// Applies `suppressions` to the results and counts the issues that are left (knip:
+/// `applySuppressionsToResults`).
+pub fn apply_suppressions_to_results(suppressions: Suppressions, mut results: Results, options: fknip.model.Options) {
+    let applied = suppressions.apply(mut results.issues, options.cwd, options)
+    results.issues.count_into(mut results.counters)
+    results.suppressed_issues = applied.issues
+    results.suppressed_count = applied.count
+}
+
+priv fn save(path: str, location: str, suppressions: Suppressions) needs { std.sys.Fs } fails { Error } {
+    match try std.sys.write_text(path, suppressions.to_text()) {
+        .Ok(_) => {},
+        .Err(e) => fail Error { message: "Unable to write suppressions file ${location}: ${io_message(e, path)}" },
+    }
+}
+
+/// Updates the suppressions file when the run asks for it (knip: `writeSuppressions`).
+///
+/// With `--suppress-all` the file gets an entry for every issue of the run, next to the
+/// entries it already has that still apply or that this run could not check. With
+/// `--prune-suppressions` the entries that no longer match an issue are dropped. Both
+/// return the line knip prints, and the run ends there. Otherwise nothing is written and
+/// the number of stale entries is returned, for `--check-suppressions` and the note after
+/// the report.
+///
+/// `state` is what `read_and_apply_suppressions` returned. `is_considered` tells whether
+/// the run took the file at an absolute path into account (it analysed it, found it
+/// unused, or it is a manifest); `workspaces` is the `--workspace` filter of the run.
+pub fn write_suppressions(
+    results: Results,
+    options: fknip.model.Options,
+    workspaces: WorkspaceFilter,
+    state: Option<Suppressions>,
+    is_considered: str -> bool,
+) -> SuppressionsOutcome needs { std.sys.Fs } fails { Error } {
+    let path = suppressions_file_path(options)
+    let location = options.suppressions_location
+    if options.is_suppress_all {
+        let fresh = Suppressions.generate(results.issues, options.cwd, options)
+        match Suppressions.load(path, location)? {
+            .Some(existing) => {
+                let pruned = prune(existing, Current.Fresh { found: fresh }, options, workspaces, is_considered)
+                save(path, location, pruned.merge(fresh))?
+            },
+            .None => {
+                save(path, location, fresh)?
+            },
+        }
+        return .Message { text: "Suppressions written to ${location}" }
+    }
+    let .Some(suppressions) = state else {
+        return .Stale { count: 0 }
+    }
+    let updated = prune(suppressions, Current.Suppressed { issues: results.suppressed_issues }, options, workspaces, is_considered)
+    let before = suppressions.count()
+    let after = updated.count()
+    let stale = if before > after { before - after } else { 0 }
+    if options.is_prune_suppressions {
+        if stale > 0 || suppressions.files.len() != updated.files.len() {
+            save(path, location, updated)?
+        }
+        let noun = if stale == 1 { "suppression" } else { "suppressions" }
+        return .Message { text: "Pruned ${stale} ${noun} from ${location}" }
+    }
+    .Stale { count: stale }
+}

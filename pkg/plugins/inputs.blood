@@ -1,0 +1,150 @@
+namespace fknip.plugins
+
+/// What a hook returns: the inputs it found, in order (knip: the `Input[]` a plugin
+/// function returns). The short methods are knip's `toDependency`, `toEntry`...; for an
+/// input with options build it and `push` it:
+/// `out.push(fknip.model.Input { optional: true, ..fknip.model.to_dependency(name) })`.
+pub struct Inputs {
+    pub items: Vec<fknip.model.Input> = []
+}
+
+pub fn Inputs.new() -> Inputs {
+    Inputs {}
+}
+
+pub fn Inputs.len(o: Inputs) -> u64 {
+    o.items.len()
+}
+
+/// Adds an input built by the caller.
+pub fn Inputs.push(mut o: Inputs, move input: fknip.model.Input) {
+    o.items.push(input)
+}
+
+/// Adds the inputs of `more`, in order (knip: `inputs.push(...more)`).
+pub fn Inputs.append(mut o: Inputs, move more: Vec<fknip.model.Input>) {
+    for input in move more {
+        o.items.push(input)
+    }
+}
+
+/// knip: `toDependency(specifier)`.
+pub fn Inputs.dependency(mut o: Inputs, specifier: str) {
+    o.items.push(fknip.model.to_dependency(specifier))
+}
+
+/// knip: `toDependency(specifier, { optional: true })`.
+pub fn Inputs.optional_dependency(mut o: Inputs, specifier: str) {
+    o.items.push(fknip.model.Input { optional: true, ..fknip.model.to_dependency(specifier) })
+}
+
+/// knip: `toModule(specifier)` (the `deferResolve` input).
+pub fn Inputs.module(mut o: Inputs, specifier: str) {
+    o.items.push(fknip.model.to_module(specifier))
+}
+
+/// knip: `toEntryPath(specifier)` (the `deferResolveEntry` input).
+pub fn Inputs.entry_path(mut o: Inputs, specifier: str) {
+    o.items.push(fknip.model.to_entry_path(specifier))
+}
+
+/// knip: `toEntry(specifier)`.
+pub fn Inputs.entry(mut o: Inputs, specifier: str) {
+    o.items.push(fknip.model.to_entry(specifier))
+}
+
+/// knip: `toProductionEntry(specifier)`, `toEntry(specifier, { production: true })`.
+pub fn Inputs.production_entry(mut o: Inputs, specifier: str) {
+    o.items.push(fknip.model.to_production_entry(specifier))
+}
+
+/// knip: `toProject(specifier)`.
+pub fn Inputs.project(mut o: Inputs, specifier: str) {
+    o.items.push(fknip.model.to_project(specifier))
+}
+
+/// knip: `toConfig(plugin_name, specifier)`: a configuration file for another plugin
+/// (or the same one) to load.
+pub fn Inputs.config(mut o: Inputs, plugin_name: str, specifier: str) {
+    o.items.push(fknip.model.to_config(plugin_name, specifier))
+}
+
+/// knip: `toBinary(specifier)`.
+pub fn Inputs.binary(mut o: Inputs, specifier: str) {
+    o.items.push(fknip.model.to_binary(specifier))
+}
+
+/// knip: `toAlias(specifier, prefixes)`.
+pub fn Inputs.alias(mut o: Inputs, specifier: str, prefixes: [str]) {
+    o.items.push(fknip.model.to_alias(specifier, prefixes))
+}
+
+/// knip: `toIgnore(specifier, issue_type)`.
+pub fn Inputs.ignore(mut o: Inputs, specifier: str, issue_type: fknip.model.IssueType) {
+    o.items.push(fknip.model.to_ignore(specifier, issue_type))
+}
+
+/// Entries for each pattern (knip: `patterns.map(id => toEntry(id))`).
+pub fn Inputs.entries(mut o: Inputs, patterns: [str]) {
+    for p in patterns {
+        o.items.push(fknip.model.to_entry(p))
+    }
+}
+
+/// Production entries for each pattern.
+pub fn Inputs.production_entries(mut o: Inputs, patterns: [str]) {
+    for p in patterns {
+        o.items.push(fknip.model.to_production_entry(p))
+    }
+}
+
+priv const INPUT_KIND_NAMES: [str; 10] = ["binary", "catalog", "entry", "project", "config", "dependency", "deferResolve", "deferResolveEntry", "alias", "ignore"]
+
+/// knip's name of an input kind (the `type` field of an `Input`).
+pub fn input_kind_name(kind: fknip.model.InputKind) -> str {
+    let i: u64 = match kind {
+        .Binary => 0,
+        .Catalog => 1,
+        .Entry => 2,
+        .Project => 3,
+        .Config => 4,
+        .Dependency => 5,
+        .DeferResolve => 6,
+        .DeferResolveEntry => 7,
+        .Alias => 8,
+        .Ignore => 9,
+    }
+    INPUT_KIND_NAMES[i].clone()
+}
+
+/// One input on a line, for tests and messages: `dependency:eslint-config-x`, followed
+/// by a word for each option that is set (` optional`, ` production`, ` typeOnly`,
+/// ` dir=/p/a`, ` plugin=babel`).
+pub fn describe_input(input: fknip.model.Input) -> str {
+    let out = "${input_kind_name(input.kind)}:${input.specifier}"
+    if input.optional {
+        out.push(" optional")
+    }
+    if input.production {
+        out.push(" production")
+    }
+    if input.is_type_only {
+        out.push(" typeOnly")
+    }
+    if input.dir.len() > 0 {
+        out.push(" dir=${input.dir}")
+    }
+    if input.plugin_name.len() > 0 {
+        out.push(" plugin=${input.plugin_name}")
+    }
+    out
+}
+
+/// `describe_input` of each input.
+pub fn describe_inputs(items: [fknip.model.Input]) -> Vec<str> {
+    let out: Vec<str> = []
+    for input in items {
+        out.push(describe_input(input))
+    }
+    out
+}

@@ -1,0 +1,77 @@
+namespace fknip.extract
+
+// knip's `test/util/source-file-manager.test.ts`, without the asynchronous cases
+// (fknip compilers are plain functions) and without the cache (the caller's).
+
+/// A host whose plugin compiles `.source` files and the one file `/project/index.html`.
+priv struct SourceHost {}
+
+impl Host for SourceHost {
+    fn wants(_h: Self, _kind: fknip.syntax.Kind) -> bool {
+        false
+    }
+    fn visit(_h: Self, _ast: fknip.syntax.Ast, _src: str, _path: str, _n: u32, mut _ctx: VisitContext) {}
+    fn compile(_h: Self, ext: str, source: str, path: str) -> Option<str> {
+        if ext == ".source" {
+            return .Some("export const component = true; // ${source.len()} $path")
+        }
+        if path == "/project/index.html" {
+            return .Some(compile_html(source))
+        }
+        .None
+    }
+    fn compiles(_h: Self, ext: str, path: str) -> bool {
+        ext == ".source" || path == "/project/index.html"
+    }
+}
+
+test "source text: raw source without a compiler, compiler output with one" {
+    let none = BuiltinCompilers {}
+    assert source_text(NoHost {}, none, "/project/component.source", "<component />") == "<component />"
+    assert source_text(SourceHost {}, none, "/project/component.source", "<component />") == "export const component = true; // 13 /project/component.source"
+}
+
+test "source text: a foreign file without a compiler is empty" {
+    let none = BuiltinCompilers {}
+    assert source_text(NoHost {}, none, "/project/style.scss", "@use 'a';") == ""
+    assert source_text(NoHost {}, none, "/project/logo.svg", "<svg/>") == ""
+    assert source_text(NoHost {}, none, "/project/page.html", "<script src=a.js></script>") == ""
+    assert is_foreign_extension(".css")
+    assert !is_foreign_extension(".ts")
+    assert !is_foreign_extension(".vue")
+}
+
+test "source text: a built-in compiler that is on goes first" {
+    let referenced: Vec<str> = []
+    let deps: Set<str> = Set.new()
+    let _ = deps.insert("sass")
+    let builtins = included_compilers([], [], deps, mut referenced)
+    assert source_text(NoHost {}, builtins, "/project/style.scss", "@use 'pkg:lib';") == "import _$$0 from 'lib';"
+    assert source_text(NoHost {}, builtins, "/project/style.less", "@import 'a';") == ""
+}
+
+test "source text: a compiler registered for one file" {
+    let none = BuiltinCompilers {}
+    assert source_text(SourceHost {}, none, "/project/index.html", "<script type=module src=main.ts></script>") == "export * from \"./main.ts\""
+    assert source_text(SourceHost {}, none, "/project/other.html", "<script type=module src=main.ts></script>") == ""
+}
+
+test "source text: files are read, unreadable ones are empty" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/project") ?? ()
+        std.sys.write_text("/project/a.ts", "export const a = 1;") ?? ()
+        std.sys.write_text("/project/b.source", "<b />") ?? ()
+        std.sys.write_text("/project/c.css", "a{}") ?? ()
+        let none = BuiltinCompilers {}
+        assert load_source_text(NoHost {}, none, "/project/a.ts") == "export const a = 1;"
+        assert load_source_text(SourceHost {}, none, "/project/b.source") == "export const component = true; // 5 /project/b.source"
+        assert load_source_text(NoHost {}, none, "/project/c.css") == ""
+        assert load_source_text(NoHost {}, none, "/project/missing.ts") == ""
+        let scratch = Scratch.new()
+        let facts = analyze_file(mut scratch, SourceHost {}, none, "/project/b.source", Params {}) { _specifier, _from =>
+            fknip.model.Resolved {}
+        }
+        assert facts.exports.len() == 1
+        assert facts.exports[0].identifier == "component"
+    }
+}

@@ -1,0 +1,15 @@
+/// Shell scripts: a bash lexer and parser that builds the tree `unbash` builds, knip's
+/// argument parser, and what the commands of a script use (binaries, files, packages).
+Package {
+    name: "fknip.shell"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "fknip.text" },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.resolve", caps: [.Fs] },
+    ]
+}

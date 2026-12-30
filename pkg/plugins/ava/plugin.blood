@@ -1,0 +1,47 @@
+namespace fknip.plugins.ava
+
+/// knip: `args.fromArgs`: `--node-arguments` are read as a `node` command.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    let values = parsed.get("node-arguments")
+    if values.len() == 0 || !fknip.plugins.arg_truthy(values[values.len() - 1]) {
+        return .Words([])
+    }
+    .Text("node ${values[values.len() - 1].text}")
+}
+
+/// The items of an array as `join(" ")` of JavaScript prints them.
+priv fn words(ctx: fknip.plugins.Ctx, list: u32) -> str {
+    let texts: Vec<str> = []
+    for item in ctx.items(list) {
+        texts.push(if ctx.is_nullish(item) { "" } else { ctx.string_of(item) })
+    }
+    fknip.plugins.join_strs(texts, " ")
+}
+
+/// knip: `resolveConfig`: the test files, and what the `node` command of the workers uses.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let value = config
+    if ctx.is_func(value) {
+        value = ctx.call(value, [])
+    }
+    let files = ctx.get(value, "files")
+    if ctx.is_nullish(files) {
+        out.entries(meta().entry)
+    } else {
+        out.entries(ctx.strs(files))
+    }
+    let command = "node ${words(ctx, ctx.get(value, "nodeArguments"))} "
+    let required: Vec<str> = []
+    for module in ctx.items(ctx.get(value, "require")) {
+        required.push("--require ${ctx.string_of(module)}")
+    }
+    command.push(fknip.plugins.join_strs(required, " "))
+    // Workers run in the project directory, also for a configuration file elsewhere.
+    let found = ctx.inputs_from_scripts([command], fknip.plugins.ScriptRun { optional_binaries: true })
+    for input in move found {
+        out.push(if input.dir.len() > 0 { input } else { fknip.plugins.in_dir(move input, ctx.cwd) })
+    }
+    if ctx.has(value, "typescript") {
+        out.dependency("@ava/typescript")
+    }
+}

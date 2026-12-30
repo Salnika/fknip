@@ -1,0 +1,193 @@
+namespace fknip.report
+
+/// The message knip prints when a run finds nothing.
+pub const NO_ISSUES_MESSAGE: str = "✂️  Excellent, Knip found no issues."
+
+/// A section title: the heading in bright yellow, underlined, and the count.
+pub fn colored_title(style: Style, title: str, count: u64) -> str {
+    "${style.yellow_bright_underline(title)} (${count})"
+}
+
+/// A quieter section title, for hints that do not fail the run.
+pub fn dimmed_title(style: Style, title: str, count: u64) -> str {
+    style.yellow("${style.underline(title)} (${count})")
+}
+
+/// The order of two texts as JavaScript's `<` and `>` see them: by UTF-16 code units.
+pub fn compare_utf16(a: str, b: str) -> Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        if x[i] != y[i] {
+            // UTF-8 order is code point order. It differs from UTF-16 order only between
+            // a character outside the basic plane (lead byte 0xF0 and up, surrogates in
+            // UTF-16) and one in U+E000..U+FFFF (lead bytes 0xEE and 0xEF).
+            let ax = x[i] >= 0xf0
+            let ay = y[i] >= 0xf0
+            if ax && !ay && y[i] >= 0xee {
+                return Ordering.Less
+            }
+            if ay && !ax && x[i] >= 0xee {
+                return Ordering.Greater
+            }
+            return x[i].cmp(y[i])
+        }
+    }
+    x.len().cmp(y.len())
+}
+
+/// knip's `getIssuePrefix`: the title of a kind in the singular ("Unused dependency").
+pub fn issue_prefix(kind: fknip.model.IssueType) -> str {
+    let title = kind.title()
+    if title.ends_with("ies") {
+        return "${title[0..title.len() - 3]}y"
+    }
+    if title.ends_with("s") {
+        let singular = ""
+        singular.push(title[0..title.len() - 1])
+        return singular
+    }
+    title.clone()
+}
+
+/// The names in `symbols`, joined with `separator`.
+pub fn join_symbols(symbols: [fknip.model.IssueSymbol], separator: str) -> str {
+    let out = ""
+    for i in 0..symbols.len() {
+        if i > 0 {
+            out.push(separator)
+        }
+        out.push(symbols[i].symbol)
+    }
+    out
+}
+
+/// knip's `getIssueDescription`: "Unused export: name (parent)".
+pub fn issue_description(issue: fknip.model.Issue) -> str {
+    let what = if issue.symbols.len() > 0 { join_symbols(issue.symbols, ", ") } else { issue.symbol.clone() }
+    let parent = if issue.parent_symbol != "" { " (${issue.parent_symbol})" } else { "" }
+    "${issue_prefix(issue.kind)}: ${what}${parent}"
+}
+
+/// `:line:col` for a position that is set, nothing otherwise.
+pub fn position_suffix(at: fknip.model.Pos) -> str {
+    if !at.is_set() {
+        return ""
+    }
+    ":${at.line}:${at.col}"
+}
+
+/// knip's `sortByPos`: by file path (`Intl.Collator` order), then line, then column.
+priv fn compare_by_position(a: fknip.model.Issue, b: fknip.model.Issue) -> Ordering {
+    if a.file_path != b.file_path {
+        return fknip.text.compare(a.file_path, b.file_path)
+    }
+    if a.at.line != b.at.line {
+        return a.at.line.cmp(b.at.line)
+    }
+    a.at.col.cmp(b.at.col)
+}
+
+/// Sorts positions of issues with `compare`, keeping the order of equals (JavaScript's
+/// `sort` is stable).
+pub fn sort_refs(k: KindIssues, mut refs: Vec<IssueRef>, compare: (fknip.model.Issue, fknip.model.Issue) -> Ordering) {
+    let order: Vec<u32> = []
+    for i in 0..refs.len() {
+        order.push(i.to_u32())
+    }
+    order.sort_by { a, b =>
+        let o = compare(k.at(refs[a.to_u64()]), k.at(refs[b.to_u64()]))
+        if o == Ordering.Equal { a.cmp(b) } else { o }
+    }
+    let sorted: Vec<IssueRef> = []
+    for i in order {
+        sorted.push(refs[i.to_u64()])
+    }
+    refs = sorted
+}
+
+/// knip's `getTableForType`: the table of the issues at `refs` (of one kind), sorted by
+/// position. `use_colors` is knip's `isUseColors`: with it, fixed issues and warnings are
+/// dimmed and the symbol of an unlisted dependency is picked out in its specifier (when
+/// `style` is on), and a group of symbols is shown as the issue's own symbol.
+pub fn table_for_type(k: KindIssues, refs: [IssueRef], cwd: str, env: Env, use_colors: bool) -> Table {
+    let table = Table.new(env.columns)
+    table.truncate("filePath", TruncateMode.Start)
+    table.truncate("symbolType", TruncateMode.None)
+    let sorted: Vec<IssueRef> = []
+    for r in refs {
+        sorted.push(r)
+    }
+    sort_refs(k, mut sorted) { a, b => compare_by_position(a, b) }
+    let style = env.style
+    for r in sorted {
+        let issue = k.at(r)
+        table.row()
+        let dimmed = use_colors && (issue.is_fixed || issue.severity == fknip.model.Severity.Warn)
+        let is_file = issue.kind == fknip.model.IssueType.Files
+        if !is_file {
+            let symbol = if issue.symbols.len() == 0 {
+                issue.symbol.clone()
+            } else if issue.kind == fknip.model.IssueType.Cycles {
+                join_symbols(issue.symbols, " → ")
+            } else {
+                join_symbols(issue.symbols, ", ")
+            }
+            let value = if dimmed { style.gray(symbol) } else { symbol.clone() }
+            let shown = if use_colors { highlight_symbol(style, issue) } else { symbol }
+            table.cell_formatted("symbol", value, shown)
+        }
+        if issue.parent_symbol != "" {
+            table.cell("parentSymbol", if dimmed { style.gray(issue.parent_symbol) } else { issue.parent_symbol.clone() })
+        } else {
+            table.cell_empty("parentSymbol")
+        }
+        let symbol_type = issue.symbol_type ?? fknip.model.SymbolType.Unknown
+        if symbol_type != fknip.model.SymbolType.Unknown {
+            let name = symbol_type.name()
+            table.cell("symbolType", if dimmed { style.gray(name) } else { name })
+        } else {
+            table.cell_empty("symbolType")
+        }
+        let location = fknip.vfs.relative(cwd, issue.file_path)
+        if !is_file {
+            location.push(position_suffix(issue.at))
+        }
+        table.cell("filePath", if dimmed { style.gray(location) } else { location })
+        if issue.is_fixed {
+            table.cell("fixed", if dimmed { style.gray("(removed)") } else { "(removed)" })
+        } else {
+            table.cell_empty("fixed")
+        }
+    }
+    table
+}
+
+/// knip's `highlightSymbol`: the symbol of the issue; for a symbol that is part of its
+/// import specifier, the specifier with the symbol in bright white and the rest dimmed.
+priv fn highlight_symbol(style: Style, issue: fknip.model.Issue) -> str {
+    if issue.specifier != "" && issue.specifier != issue.symbol {
+        if (try issue.specifier.find(issue.symbol)) is .Ok(at) {
+            let before = issue.specifier[0..at]
+            let after = issue.specifier[at + issue.symbol.len()..]
+            return "${style.gray(before)}${style.white_bright(issue.symbol)}${style.gray(after)}"
+        }
+    }
+    issue.symbol.clone()
+}
+
+/// knip's `getIssueLine` for the compact reporters: `owner path: symbols (parent)`.
+/// `owner` is left out when empty; `symbols` is the list after the colon; a warning is
+/// dimmed when `dimmed` is set.
+pub fn issue_line(style: Style, owner: str, relative_path: str, symbols: str, parent_symbol: str, dimmed: bool) -> str {
+    let text = "${relative_path}: ${symbols}"
+    if parent_symbol != "" {
+        text.push(" (${parent_symbol})")
+    }
+    let body = if dimmed { style.gray(text) } else { text }
+    if owner != "" {
+        return "${style.cyan(owner)} ${body}"
+    }
+    body
+}

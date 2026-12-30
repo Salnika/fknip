@@ -1,0 +1,59 @@
+namespace fknip.plugins.biome
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("biome ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a package script uses, with `manifest` as its package.json. The expected values
+/// below are the real knip's for the same script.
+priv fn script_uses(script: str, manifest: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(manifest)?, "")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "resolve_config: `extends` as a list, a text and an empty list" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@biomejs/biome":"1"},"workspaces":["a","b"]}"#)?
+        fknip.plugins.fixture_put("/p/biome.json", r#"{"extends":["./base.json","@s/biome"]}"#)?
+        fknip.plugins.fixture_put("/p/base.json", "{}")?
+        fknip.plugins.fixture_put("/p/a/package.json", r#"{"name":"a","devDependencies":{"@biomejs/biome":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/a/biome.jsonc", "// c\n{\"extends\":\"./x.json\"}")?
+        fknip.plugins.fixture_put("/p/a/x.json", "{}")?
+        fknip.plugins.fixture_put("/p/b/package.json", r#"{"name":"b","devDependencies":{"@biomejs/biome":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/b/biome.json", r#"{"extends":[]}"#)?
+        assert found([])? == [
+            "biome entry:/p/biome.json",
+            "biome entry:/p/base.json",
+            "biome entry:/p/a/biome.jsonc",
+            "biome entry:/p/a/x.json",
+            "biome entry:/p/b/biome.json",
+        ]
+    }
+}
+
+test "command line: `--config-path` may be a directory" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("biome check --config-path conf .", manifest)? == [
+            "binary:biome",
+            "config:./conf/biome plugin=biome",
+        ]
+        assert script_uses("biome lint --config-path=./a/b.jsonc", manifest)? == [
+            "binary:biome",
+            "config:./a/b.jsonc plugin=biome",
+        ]
+        assert script_uses("biome ci", manifest)? == ["binary:biome"]
+    }
+}

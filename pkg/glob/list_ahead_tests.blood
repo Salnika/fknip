@@ -1,0 +1,32 @@
+namespace fknip.glob
+
+test "list_ahead: every directory that is not ignored is listed, with or without threads" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for name in ["/p/.git/objects", "/p/node_modules/x", "/p/dist/a", "/p/src/deep/er", "/p/src/gen/one"] {
+            std.sys.Fs.make_dir_all(name)?
+        }
+        for i in 0..40u64 {
+            std.sys.Fs.make_dir_all("/p/many/d$i/sub")?
+        }
+        std.sys.write_text("/p/.gitignore", "dist\n")?
+        std.sys.write_text("/p/src/.gitignore", "gen/\n")?
+        let tree = fknip.vfs.Tree.new()
+        let g = Gitignore.create("/p", Exclude.NodeModulesAndGit)
+        list_ahead(mut tree, mut g, ["/p", "/p/src", "/p/missing"])
+        for dir in ["/p", "/p/src", "/p/src/deep", "/p/src/deep/er", "/p/many/d0", "/p/many/d39/sub"] {
+            assert tree.is_listed(dir)
+        }
+        for dir in ["/p/dist", "/p/src/gen", "/p/node_modules", "/p/.git"] {
+            assert !tree.is_listed(dir)
+        }
+        assert (tree.peek("/p/many") ?? []).len() == 40
+    }
+}
+
+test "deep_base: where a pattern starts to search at any depth" {
+    assert (deep_base("**/*.ts", "/p") ?? "") == "/p"
+    assert (deep_base("src/**/*.{js,ts}!", "/p") ?? "") == "/p/src"
+    assert (deep_base("packages/*/src/**", "/p") ?? "") == "/p/packages"
+    assert deep_base("src/*.ts", "/p") is .None
+    assert deep_base("!src/**", "/p") is .None
+}

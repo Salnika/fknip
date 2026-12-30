@@ -1,0 +1,317 @@
+namespace fknip.eval
+
+// The functions of `node:fs` that change files. They only work for programs that are run
+// for what they do: a configuration file is evaluated without changing anything.
+
+/// True for the functions of `node:fs` that answer a promise, or call back when their last
+/// argument is a function.
+priv fn is_async_fs(key: u32) -> bool {
+    key == S_READ_FILE || key == S_READDIR || key == S_STAT || key == S_LSTAT || key == S_REALPATH || key == S_ACCESS || key == S_WRITE_FILE || key == S_APPEND_FILE || key == S_MKDIR || key == S_RM || key == S_UNLINK || key == S_COPY_FILE || key == S_RENAME
+}
+
+/// The function that does the same as `key` and answers at once.
+priv fn sync_fs_name(key: u32) -> u32 {
+    match key {
+        S_READ_FILE => S_READ_FILE_SYNC,
+        S_READDIR => S_READDIR_SYNC,
+        S_STAT => S_STAT_SYNC,
+        S_LSTAT => S_LSTAT_SYNC,
+        S_REALPATH => S_REALPATH_SYNC,
+        S_ACCESS => S_ACCESS_SYNC,
+        S_WRITE_FILE => S_WRITE_FILE_SYNC,
+        S_APPEND_FILE => S_APPEND_FILE_SYNC,
+        S_MKDIR => S_MKDIR_SYNC,
+        S_RM => S_RM_SYNC,
+        S_UNLINK => S_UNLINK_SYNC,
+        S_COPY_FILE => S_COPY_FILE_SYNC,
+        S_RENAME => S_RENAME_SYNC,
+        _ => key,
+    }
+}
+
+/// Calls function `key` of `node:fs` or `node:fs/promises`.
+priv fn fs_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if !is_async_fs(key) {
+        return fs_sync_call(mut ev, key, args)?
+    }
+    let name = sync_fs_name(key)
+    let calls_back = args.len() > 0 && ev.doc.kind(args[args.len() - 1]) == .Func
+    let given = if calls_back { args[0..args.len() - 1] } else { args[0..] }
+    let start = mark(ev)
+    let r = try fs_sync_call(mut ev, name, given)
+    let error: u32 = fknip.data.NULL
+    let value: u32 = 0
+    match r {
+        .Ok(v) => {
+            value = v
+        },
+        .Err(signal) => {
+            if signal != Signal.Throw {
+                fail signal
+            }
+            rewind(mut ev, start)
+            error = ev.thrown
+        },
+    }
+    if calls_back {
+        if ev.is_script {
+            add_task(mut ev, args[args.len() - 1], 0.0, [error, value])
+        }
+        return 0
+    }
+    if error != fknip.data.NULL {
+        return rejected(mut ev, error, ev.thrown_certain)
+    }
+    value
+}
+
+/// True for the functions `fs_change` does.
+priv fn changes_files(key: u32) -> bool {
+    key == S_WRITE_FILE_SYNC || key == S_APPEND_FILE_SYNC || key == S_MKDIR_SYNC || key == S_RM_SYNC || key == S_UNLINK_SYNC || key == S_COPY_FILE_SYNC || key == S_RENAME_SYNC || key == S_CREATE_WRITE_STREAM
+}
+
+/// Does what function `key` does to the file its arguments name.
+priv fn fs_change(mut ev: Evaluator, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if !ev.is_script {
+        return 0
+    }
+    if ev.uncertain > 0 {
+        doubt_why(mut ev, "whether it changes a file")
+    }
+    if ev.doubt.len() > 0 {
+        // The run will be refused: it leaves no trace.
+        return 0
+    }
+    let first = arg(args, 0)
+    let path = file_argument(mut ev, first)
+    if path.len() == 0 {
+        doubt_if_unknown(mut ev, first)
+        throw_error(mut ev, S_TYPE_ERROR, "The \"path\" argument must be of type string or an instance of Buffer or URL.")?
+    }
+    charge(mut ev, 256)?
+    let options = arg(args, if key == S_WRITE_FILE_SYNC || key == S_APPEND_FILE_SYNC { 2 } else { 1 })
+    let recursive = ev.doc.kind(options) == .Object && is_truthy(ev, ev.doc.get(options, "recursive"))
+    match key {
+        S_WRITE_FILE_SYNC => {
+            let content = file_content(mut ev, arg(args, 1))?
+            let flag = if ev.doc.kind(options) == .Object { ev.doc.get(options, "flag") } else { 0 }
+            if ev.doc.kind(flag) == .Str && ev.doc.as_str(flag).starts_with("a") {
+                append_text(mut ev, path, first, content)?
+                return 0
+            }
+            if (try std.sys.write_text(path, content)) is .Err(e) {
+                throw_io(mut ev, e.kind, "open", first)?
+            }
+            0
+        },
+        S_APPEND_FILE_SYNC => {
+            let content = file_content(mut ev, arg(args, 1))?
+            append_text(mut ev, path, first, content)?
+            0
+        },
+        S_MKDIR_SYNC => {
+            if !recursive {
+                if (try std.sys.Fs.create_dir(path)) is .Err(e) {
+                    throw_io(mut ev, e.kind, "mkdir", first)?
+                }
+                return 0
+            }
+            // Answers the first folder that had to be made.
+            let made = ""
+            let at = path.clone()
+            while at.len() > 1 && fknip.vfs.stat_kind(at) is .None {
+                made = at.clone()
+                at = fknip.vfs.dirname(at).to_owned()
+            }
+            if (try std.sys.Fs.make_dir_all(path)) is .Err(e) {
+                throw_io(mut ev, e.kind, "mkdir", first)?
+            }
+            if made.len() == 0 { 0 } else { ev.doc.add_str(made) }
+        },
+        S_RM_SYNC => {
+            let kind = fknip.vfs.lstat_kind(path)
+            if kind is .None {
+                if ev.doc.kind(options) == .Object && is_truthy(ev, ev.doc.get(options, "force")) {
+                    return 0
+                }
+                throw_missing(mut ev, "lstat", first)?
+            }
+            if kind == .Some(fknip.vfs.EntryKind.Dir) {
+                if !recursive {
+                    throw_error(mut ev, S_ERROR_CLASS, "Path is a directory: rm returned EISDIR (is a directory) $path")?
+                }
+                if (try std.sys.Fs.remove_tree(path)) is .Err(e) {
+                    throw_io(mut ev, e.kind, "rm", first)?
+                }
+                return 0
+            }
+            if (try std.sys.Fs.remove(path)) is .Err(e) {
+                throw_io(mut ev, e.kind, "rm", first)?
+            }
+            0
+        },
+        S_UNLINK_SYNC => {
+            if (try std.sys.Fs.remove(path)) is .Err(e) {
+                throw_io(mut ev, e.kind, "unlink", first)?
+            }
+            0
+        },
+        S_CREATE_WRITE_STREAM => {
+            let flags = if ev.doc.kind(options) == .Object { ev.doc.get(options, "flags") } else { 0 }
+            let appends = ev.doc.kind(flags) == .Str && ev.doc.as_str(flags).starts_with("a")
+            if !appends && (try std.sys.write_text(path, "")) is .Err(e) {
+                throw_io(mut ev, e.kind, "open", first)?
+            }
+            let target = ev.doc.add_str(path)
+            ev.doc.add_tagged(TAG_NAMESPACE, target, NS_FILE_STREAM)
+        },
+        _ => {
+            let second = arg(args, 1)
+            let to = file_argument(mut ev, second)
+            if to.len() == 0 {
+                doubt_if_unknown(mut ev, second)
+                throw_error(mut ev, S_TYPE_ERROR, "The \"dest\" argument must be of type string or an instance of Buffer or URL.")?
+            }
+            if key == S_RENAME_SYNC {
+                if (try std.sys.Fs.rename(path, to)) is .Err(e) {
+                    throw_io(mut ev, e.kind, "rename", first)?
+                }
+                return 0
+            }
+            if (try std.sys.Fs.copy_file(path, to)) is .Err(e) {
+                throw_io(mut ev, e.kind, "copyfile", first)?
+            }
+            0
+        },
+    }
+}
+
+/// The text a program gives to be written: a string, a buffer, or what a value prints as.
+priv fn file_content(mut ev: Evaluator, v: u32) -> str needs { std.sys.Fs } fails { Signal } {
+    doubt_if_unknown(mut ev, v)
+    let k = ev.doc.kind(v)
+    if k != .Str && !(k == .Opaque && ev.doc.tag(v) == TAG_BYTES) {
+        let shown = inspect_text(mut ev, v, InspectOptions {})?
+        throw_error(mut ev, S_TYPE_ERROR, "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received $shown")?
+    }
+    let s = to_text(mut ev, v)?
+    if ev.doc.kind(s) != .Str {
+        doubt_value(mut ev, s)
+        return ""
+    }
+    owned(ev, s)
+}
+
+/// Adds `content` at the end of the file `path`, which is made when it does not exist.
+priv fn append_text(mut ev: Evaluator, path: str, given: u32, content: str) needs { std.sys.Fs } fails { Signal } {
+    let bytes: Vec<u8> = []
+    if fknip.vfs.stat_kind(path) is .Some(_) {
+        match try std.sys.Fs.read(path) {
+            .Ok(before) => {
+                bytes = before
+            },
+            .Err(e) => throw_io(mut ev, e.kind, "open", given)?,
+        }
+    }
+    let added: [u8] = content
+    bytes.push_bytes(added)
+    if (try std.sys.Fs.write(path, bytes)) is .Err(e) {
+        throw_io(mut ev, e.kind, "open", given)?
+    }
+}
+
+/// Throws the error of Node for a file system call that failed: `given` is the path as the
+/// program wrote it.
+priv fn throw_io(mut ev: Evaluator, kind: std.sys.IoKind, call: str, given: u32) fails { Signal } {
+    let words = match kind {
+        .NotFound => ("ENOENT", "no such file or directory"),
+        .Denied => ("EACCES", "permission denied"),
+        .Exists => ("EEXIST", "file already exists"),
+        .NotDir => ("ENOTDIR", "not a directory"),
+        .IsDir => ("EISDIR", "illegal operation on a directory"),
+        .NotEmpty => ("ENOTEMPTY", "directory not empty"),
+        .NotPermitted => ("EPERM", "operation not permitted"),
+        _ => ("EIO", "i/o error"),
+    }
+    let path = if ev.doc.kind(given) == .Str { owned(ev, given) } else { file_argument(mut ev, given) }
+    ev.thrown = make_error(mut ev, S_ERROR_CLASS, "${words.0}: ${words.1}, $call '$path'")
+    ev.doc.set(ev.doc.tag_a(ev.thrown), "code", ev.doc.add_str(words.0))
+    describe_io(mut ev, call, given)
+    ev.thrown_certain = ev.uncertain == 0
+    fail Signal.Throw
+}
+
+/// Gives the error that is about to be thrown the properties Node gives it: which system
+/// call failed, on which path.
+priv fn describe_io(mut ev: Evaluator, call: str, given: u32) {
+    let fields = ev.doc.tag_a(ev.thrown)
+    let code = ev.doc.as_str(ev.doc.get(fields, "code"))
+    let number: f64 = match code {
+        "ENOENT" => 2.0,
+        "EACCES" => 13.0,
+        "EEXIST" => 17.0,
+        "ENOTDIR" => 20.0,
+        "EISDIR" => 21.0,
+        "ENOTEMPTY" => 39.0,
+        "EPERM" => 1.0,
+        _ => 5.0,
+    }
+    let path = if ev.doc.kind(given) == .Str { given } else { ev.doc.add_str(file_argument(mut ev, given)) }
+    ev.doc.set(fields, "errno", ev.doc.add_num(0.0 - number))
+    ev.doc.set(fields, "syscall", ev.doc.add_str(call))
+    ev.doc.set(fields, "path", path)
+}
+
+/// Calls method `key` of the stream made by `createWriteStream` for the file `path` (a
+/// string value), or of standard output or standard error (`path` is 0).
+priv fn stream_call(mut ev: Evaluator, ns: u32, key: u32, stream: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if key == S_WRITE || key == S_END {
+        let first = arg(args, 0)
+        if first != 0 && !is_callable(ev, first) {
+            let content = file_content(mut ev, first)?
+            if ns == NS_FILE_STREAM {
+                let path = ev.doc.tag_a(stream)
+                append_text(mut ev, owned(ev, path), path, content)?
+            } else {
+                print_line(mut ev, ConsoleLine { err: ns == NS_STDERR, text: content, raw: true })?
+            }
+        }
+        for a in args {
+            if is_callable(ev, a) && a != 0 {
+                add_task(mut ev, a, 0.0, [])
+            }
+        }
+        return if key == S_WRITE { fknip.data.TRUE } else { stream }
+    }
+    if key == S_ON || key == S_ONCE {
+        // The stream is done with everything at once.
+        let event = if ev.doc.kind(arg(args, 0)) == .Str { owned(ev, args[0]) } else { "" }
+        if (event == "finish" || event == "close" || event == "open" || event == "ready") && is_callable(ev, arg(args, 1)) {
+            add_task(mut ev, args[1], 0.0, [])
+        }
+        return stream
+    }
+    if key == S_GET_COLOR_DEPTH {
+        return num(mut ev, if ev.host.colors { 24.0 } else { 1.0 })
+    }
+    if key == S_HAS_COLORS {
+        return boolean(ev.host.colors)
+    }
+    if key == S_OFF {
+        return stream
+    }
+    NO_METHOD
+}
+
+/// A property of standard output or standard error.
+priv fn stream_member(mut ev: Evaluator, ns: u32, key: u32) -> u32 {
+    match key {
+        S_IS_TTY => if ev.host.is_tty { fknip.data.TRUE } else { 0 },
+        S_COLUMNS => if ev.host.is_tty { num_u(mut ev, ev.host.columns) } else { 0 },
+        S_ROWS => if ev.host.is_tty { num_u(mut ev, ev.host.rows) } else { 0 },
+        S_FD => num(mut ev, if ns == NS_STDOUT { 1.0 } else { 2.0 }),
+        S_WRITABLE => fknip.data.TRUE,
+        S__HANDLE => 0,
+        _ => ns_function(mut ev, ns, key),
+    }
+}

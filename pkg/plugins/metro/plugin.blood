@@ -1,0 +1,42 @@
+namespace fknip.plugins.metro
+
+/// knip: `isEnabled`: one of the enablers is a dependency.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool {
+    o.has_enabler()
+}
+
+priv const PLATFORMS: [str; 6] = ["ios", "android", "windows", "web", "native", "default"]
+priv const SOURCE_EXTENSIONS: [str; 5] = ["js", "jsx", "json", "ts", "tsx"]
+
+/// knip: `resolveConfig`: the files with a platform in their name, and the modules that
+/// transform the code.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let platforms = fknip.plugins.copy_strs(PLATFORMS)
+    for name in ctx.strs(ctx.get_path(config, ["resolver", "platforms"])) {
+        if name.len() > 0 && !platforms.contains(name) {
+            platforms.push(name.clone())
+        }
+    }
+    let source_extensions = ctx.get_path(config, ["resolver", "sourceExts"])
+    let extensions = if ctx.is_nullish(source_extensions) { fknip.plugins.copy_strs(SOURCE_EXTENSIONS) } else { ctx.strs(source_extensions) }
+    let pattern = "src/**/*.{${fknip.plugins.join_strs(platforms, ",")}}.{${fknip.plugins.join_strs(extensions, ",")}}"
+    let project_root = ctx.str(ctx.get(config, "projectRoot"))
+    if project_root.len() == 0 {
+        out.production_entry(pattern)
+    } else {
+        out.production_entry(fknip.vfs.join(project_root, "index.{js,jsx,ts,tsx}"))
+        out.production_entry(fknip.vfs.join(project_root, pattern))
+    }
+
+    let modules: Vec<str> = [ctx.str(ctx.get(config, "transformerPath"))]
+    let transformer = ctx.get(config, "transformer")
+    modules.append_cloned(ctx.strs(ctx.get(transformer, "assetPlugins")))
+    modules.push(ctx.str(ctx.get(transformer, "minifierPath")))
+    modules.push(ctx.str(ctx.get(transformer, "babelTransformerPath")))
+    for id in modules {
+        if id.len() > 0 {
+            // Metro's own defaults come with it.
+            out.push(fknip.model.Input { optional: id == "metro-transform-worker" || id == "metro-minify-terser", ..fknip.model.to_module(id) })
+        }
+    }
+}

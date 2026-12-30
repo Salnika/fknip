@@ -1,0 +1,1328 @@
+namespace fknip.eval
+
+// Modules: reading and running files, `import`, `export`, `require`.
+
+/// Evaluates the module at absolute path `path` and returns what knip's loader returns
+/// for it: the default export when there is one, else the module's exports.
+///
+/// The value is an id of `ev.doc`. Something the evaluator could not compute is an opaque
+/// value there (see the `TAG_*` constants); when it gave up on the whole file the result
+/// itself is opaque and `last_abort` says why. An error is what makes Node fail to load
+/// the file: a module that is not found, an error thrown at the top level.
+/// Loading the same file again answers from memory.
+pub fn Evaluator.load(mut ev: Evaluator, path: str) -> Result<u32, LoadError> needs { std.sys.Fs } {
+    let file = fknip.vfs.normalize(path)
+    let is_stand_in = ev.sources.contains(file)
+    if ev.module_ids.lookup(file) is .Some(known) {
+        if !is_stand_in {
+            ev.origin = known
+        }
+        if ev.modules[known].has_result {
+            if ev.modules[known].error.len() > 0 {
+                return .Err(LoadError { message: ev.modules[known].error.clone() })
+            }
+            return .Ok(ev.modules[known].result)
+        }
+    }
+    begin_run(mut ev)
+    let m = module_for(mut ev, file, NO_MODULE, true)
+    if m == NO_MODULE {
+        let message: str = "Cannot find module '"
+        message.push(file)
+        message.push("'")
+        return .Err(LoadError { message })
+    }
+    ev.root_module = m
+    if !is_stand_in {
+        ev.origin = m
+    }
+    if ev.modules[m].syntax_error.len() > 0 {
+        // Not an error: the parser may refuse what Node accepts.
+        let why: str = "syntax error: "
+        why.push(ev.modules[m].syntax_error)
+        ev.abort_reason = why.clone()
+        let value = opaque_why(mut ev, why)
+        ev.modules[m].has_result = true
+        ev.modules[m].result = value
+        return .Ok(value)
+    }
+    let start = mark(ev)
+    let packaged = ev.modules[m].in_node_modules
+    if packaged {
+        ev.loading_package += 1
+    }
+    let ran = try run_module(mut ev, m)
+    if packaged {
+        ev.loading_package -= 1
+    }
+    rewind(mut ev, start)
+    let r: Result<u32, Signal> = match ran {
+        .Ok(_) => .Ok(loaded_value(mut ev, m)),
+        .Err(signal) => .Err(signal),
+    }
+    if ev.modules[m].state == M_RUNNING {
+        ev.modules[m].state = M_DONE
+    }
+    let out = outcome(mut ev, r)
+    settle_rejections(mut ev)
+    ev.modules[m].has_result = true
+    match out {
+        .Ok(value) => {
+            ev.modules[m].result = value
+            .Ok(value)
+        },
+        .Err(e) => {
+            ev.modules[m].error = e.message.clone()
+            .Err(e)
+        },
+    }
+}
+
+/// What the embedder gets for a run that ended with `r`: the value, awaited and with its
+/// getters run; an error when the program certainly threw; an unknown value when the
+/// evaluator gave up or may have caused the throw itself.
+priv fn outcome(mut ev: Evaluator, r: Result<u32, Signal>) -> Result<u32, LoadError> needs { std.sys.Fs } {
+    let signal = Signal.Throw
+    match r {
+        .Ok(returned) => {
+            // The embedder awaits what it gets: an object with a `then` method is asked
+            // for its value.
+            let v = returned
+            let waits = ev.doc.kind(v) == .Opaque && ev.doc.tag(v) == TAG_PROMISE && ev.doc.tag_b(v) == PROMISE_WAITS
+            if waits || (ev.doc.kind(v) == .Object && ev.doc.kind(ev.doc.get(v, "then")) == .Func) {
+                let start = mark(ev)
+                match try await_value(mut ev, v) {
+                    .Ok(awaited) => {
+                        v = awaited
+                    },
+                    .Err(s) => {
+                        rewind(mut ev, start)
+                        return outcome(mut ev, .Err(s))
+                    },
+                }
+            }
+            if !is_rejected(ev, v) {
+                finish(mut ev, v)
+                return .Ok(settle(mut ev, v))
+            }
+            handle_promise(mut ev, v)
+            ev.thrown = ev.doc.tag_a(v)
+            ev.thrown_certain = ev.doc.tag_b(v) == 1
+            ev.load_error = ""
+        },
+        .Err(s) => {
+            signal = s
+        },
+    }
+    if signal == Signal.Throw && ev.load_error.len() > 0 {
+        return .Err(LoadError { message: ev.load_error.clone() })
+    }
+    if signal == Signal.Throw && ev.thrown_certain {
+        return .Err(LoadError { message: error_message(mut ev, ev.thrown) })
+    }
+    if signal == Signal.Throw {
+        let why: str = "threw: "
+        why.push(error_message(mut ev, ev.thrown))
+        ev.abort_reason = why.clone()
+        return .Ok(opaque_why(mut ev, why))
+    }
+    let why = ev.abort_reason.clone()
+    .Ok(opaque_why(mut ev, why))
+}
+
+/// Gives the evaluator the text of a module that is not on disk: `load(path)` then
+/// evaluates `source` as if it were the file at `path` (its extension says what language
+/// it is, its folder is where its imports resolve from). For the stand-in objects a
+/// plugin passes to a configuration function, written in JavaScript. It stays defined
+/// across `reset`; other modules cannot import it.
+pub fn Evaluator.define_module(mut ev: Evaluator, path: str, source: str) {
+    ev.sources.insert(fknip.vfs.normalize(path), source.clone())
+}
+
+/// `obj[name] = value`, as the program would do it: also a property of a function (a
+/// host function included) and a setter of a class instance.
+pub fn Evaluator.set(mut ev: Evaluator, obj: u32, name: str, value: u32) needs { std.sys.Fs } {
+    begin_run(mut ev)
+    let start = mark(ev)
+    let key = intern(mut ev, name)
+    let r = try set_member(mut ev, obj, key, value)
+    if r is .Err(_) {
+        rewind(mut ev, start)
+    }
+}
+
+/// Makes an instance of class or function value `f`: `new f(...args)`. An unknown value
+/// when the constructor threw or the evaluator gave up.
+pub fn Evaluator.construct(mut ev: Evaluator, f: u32, args: [u32]) -> u32 needs { std.sys.Fs } {
+    begin_run(mut ev)
+    let start = mark(ev)
+    let r = try construct(mut ev, f, args)
+    rewind(mut ev, start)
+    match outcome(mut ev, r) {
+        .Ok(v) => v,
+        .Err(e) => opaque_why(mut ev, e.message),
+    }
+}
+
+/// Calls function value `f` (a `Func` of `ev.doc`) with `args` and returns its result,
+/// awaited. An unknown value when the call threw or the evaluator gave up.
+pub fn Evaluator.call(mut ev: Evaluator, f: u32, args: [u32]) -> u32 needs { std.sys.Fs } {
+    match ev.try_call(f, 0, args) {
+        .Ok(v) => v,
+        .Err(e) => opaque_why(mut ev, e.message),
+    }
+}
+
+/// Like `call`, with a `this` value, and telling a call that threw (as Node would) from
+/// one that returned: the error carries the message of what was thrown.
+pub fn Evaluator.try_call(mut ev: Evaluator, f: u32, this_val: u32, args: [u32]) -> Result<u32, LoadError> needs { std.sys.Fs } {
+    begin_run(mut ev)
+    let start = mark(ev)
+    let r = try call_value(mut ev, f, this_val, args)
+    rewind(mut ev, start)
+    let out = outcome(mut ev, r)
+    settle_rejections(mut ev)
+    out
+}
+
+/// `obj[name]`, running getters: what a reader of a configuration object gets where plain
+/// `Doc.get` would miss a class member.
+pub fn Evaluator.get(mut ev: Evaluator, obj: u32, name: str) -> u32 needs { std.sys.Fs } {
+    begin_run(mut ev)
+    let start = mark(ev)
+    let key = intern(mut ev, name)
+    let r = try get_member(mut ev, obj, key)
+    rewind(mut ev, start)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+}
+
+/// Starts the budgets of one `load` or `call`.
+priv fn begin_run(mut ev: Evaluator) {
+    ev.steps = 0
+    ev.step_limit = ev.max_steps
+    ev.byte_limit = ev.doc.byte_size() + ev.max_bytes
+    ev.depth = 0
+    ev.pause_floor = 0
+    ev.uncertain = 0
+    ev.short = false
+    forget_order(mut ev)
+    ev.abort_reason = ""
+    ev.load_error = ""
+    ev.cur = 0
+    ev.scope = 0
+}
+
+/// The message of a thrown value: `error.message`, or the value as text.
+priv fn error_message(mut ev: Evaluator, thrown: u32) -> str {
+    let out: str = ""
+    let k = ev.doc.kind(thrown)
+    let m = if k == .Opaque && ev.doc.tag(thrown) == TAG_ERROR {
+        ev.doc.get(ev.doc.tag_a(thrown), "message")
+    } else if k == .Object {
+        ev.doc.get(thrown, "message")
+    } else {
+        thrown
+    }
+    let s = to_str(mut ev, m)
+    if ev.doc.kind(s) == .Str {
+        out.push(ev.doc.as_str(s))
+    }
+    out
+}
+
+/// What knip's loader makes of the exports of module `m`: `exports.default ?? exports`,
+/// through the wrapper jiti puts around every module.
+priv fn loaded_value(mut ev: Evaluator, m: u32) -> u32 {
+    let exports = exports_of(ev, m)
+    let world = ev.modules[m].world
+    if world == W_NODE_CJS {
+        // Node imports the file: the default export is `module.exports`, whatever is in it.
+        if is_es_exports(ev, exports) {
+            let inner = own_default(ev, exports)
+            if ev.doc.kind(inner) == .Func {
+                return inner
+            }
+        }
+        return exports
+    }
+    let def = own_default(ev, exports)
+    if ev.doc.is_nullish(def) {
+        return exports
+    }
+    if world == W_JITI && is_es_exports(ev, exports) {
+        let inner = own_default(ev, def)
+        if ev.doc.kind(inner) == .Func {
+            return inner
+        }
+    }
+    def
+}
+
+/// The own property `default` of an exports value; `undefined` when it has none.
+priv fn own_default(ev: Evaluator, exports: u32) -> u32 {
+    let k = ev.doc.kind(exports)
+    if k == .Object {
+        return ev.doc.get(exports, "default")
+    }
+    if k == .Func {
+        let rec = func_rec(ev, exports)
+        if rec.props != 0 {
+            return ev.doc.get(rec.props, "default")
+        }
+    }
+    0
+}
+
+/// True for exports that say they come from an ES module: the exports of a file with
+/// `import`/`export` statements, or an object with a true `__esModule`.
+priv fn is_es_exports(ev: Evaluator, exports: u32) -> bool {
+    if ev.doc.kind(exports) != .Object {
+        return false
+    }
+    if ev.doc.is_marked(exports) {
+        if ev.extras.get_view(exports) is .Some(extra) {
+            if extra.fallback {
+                return true
+            }
+        }
+    }
+    let flag = ev.doc.get(exports, "__esModule")
+    flag != 0 && is_truthy(ev, flag)
+}
+
+/// Decides who runs the file at `path` in knip (see the `W_*` constants). `importer` is
+/// the module that asks for it (`NO_MODULE` for the loaded file), `is_async` says it is
+/// asked with `import()` or is the loaded file.
+priv fn world_of(mut ev: Evaluator, path: str, src: str, ast: fknip.syntax.Ast, importer: u32, is_async: bool) -> u8 needs { std.sys.Fs } {
+    let ext = fknip.vfs.extname(path)
+    let esm = ast.has_module_syntax
+    if importer != NO_MODULE && ev.modules[importer].world != W_JITI {
+        // Node loads what its modules ask for.
+        if ext == ".cjs" || ext == ".cts" {
+            return W_NODE_CJS
+        }
+        if ext == ".mjs" || ext == ".mts" {
+            return W_NODE_ESM
+        }
+        if is_module_package(mut ev, path) || esm {
+            return W_NODE_ESM
+        }
+        return W_NODE_CJS
+    }
+    if ext == ".cjs" {
+        return W_NODE_CJS
+    }
+    let typescript = ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".cts" || ext == ".mtsx" || ext == ".ctsx"
+    if typescript || ext == ".jsx" {
+        return W_JITI
+    }
+    let module = ext == ".mjs" || (ext == ".js" && is_module_package(mut ev, path))
+    if module && is_async && esm && node_can_link(path, src, ast) {
+        return W_NODE_ESM
+    }
+    if module || esm {
+        return W_JITI
+    }
+    W_NODE_CJS
+}
+
+/// True when the nearest `package.json` above `path` says `"type": "module"`.
+priv fn is_module_package(mut ev: Evaluator, path: str) -> bool needs { std.sys.Fs } {
+    let dir: str = ""
+    dir.push(fknip.vfs.dirname(path))
+    if ev.module_dirs.lookup(dir) is .Some(known) {
+        return known
+    }
+    let answer = false
+    let at = dir.clone()
+    for _ in 0..64 {
+        let manifest = fknip.vfs.join(at, "package.json")
+        if fknip.vfs.read_text(manifest) is .Some(body) {
+            if (try fknip.data.parse_json(body)) is .Ok(doc) {
+                answer = doc.as_str(doc.get(doc.root, "type")) == "module"
+            }
+            break
+        }
+        let up: str = ""
+        up.push(fknip.vfs.dirname(at))
+        if up == at || up.len() == 0 {
+            break
+        }
+        at = up
+    }
+    ev.module_dirs.insert(dir, answer)
+    answer
+}
+
+/// False when Node cannot link the ES module at `path` itself: one of its relative
+/// imports names no file as written (no extension, a directory) or names a JSON file.
+/// jiti then compiles the file, and resolves such imports its own way.
+priv fn node_can_link(path: str, src: str, ast: fknip.syntax.Ast) -> bool needs { std.sys.Fs } {
+    let dir: str = ""
+    dir.push(fknip.vfs.dirname(path))
+    for s in ast.list(ast.root, fknip.syntax.Field.Body) {
+        let k = ast.nodes[s.to_u64()].kind
+        if k != .ImportDeclaration && k != .ExportNamedDeclaration && k != .ExportAllDeclaration {
+            continue
+        }
+        let source = ast.child(s, fknip.syntax.Field.Source)
+        if source == 0 {
+            continue
+        }
+        let spec: str = ""
+        spec.push(ast.string_value(src, source))
+        if spec.ends_with(".json") {
+            return false
+        }
+        if spec.starts_with("./") || spec.starts_with("../") {
+            if !fknip.vfs.is_file(fknip.vfs.resolve(dir, spec)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The exports of module `m` as they are now.
+priv fn exports_of(ev: Evaluator, m: u32) -> u32 {
+    ev.doc.get(ev.modules[m].module_obj, "exports")
+}
+
+/// The module record of the file at `path`, read and parsed on first use. `NO_MODULE`
+/// when the file cannot be read.
+priv fn module_for(mut ev: Evaluator, path: str, importer: u32, is_async: bool) -> u32 needs { std.sys.Fs } {
+    if ev.module_ids.lookup(path) is .Some(known) {
+        return known
+    }
+    let in_node_modules = fknip.vfs.is_in_node_modules(path)
+    let limit = if !in_node_modules { MAX_PROJECT_BYTES } else if ev.is_script { MAX_SCRIPT_PACKAGE_BYTES } else { MAX_PACKAGE_BYTES }
+    let src: str = ""
+    let too_large = false
+    if ev.sources.lookup(path) is .Some(given) {
+        src = given
+    } else if stand_in_source(path) is .Some(given) {
+        src = given
+    } else if in_node_modules && fknip.vfs.file_size(path) > limit {
+        too_large = true
+    } else if fknip.vfs.read_text(path) is .Some(read) {
+        src = read
+    } else {
+        return NO_MODULE
+    }
+    let lang = fknip.syntax.Lang.of_path(path)
+    let ast = fknip.syntax.Ast.new()
+    let state = M_NEW
+    let syntax_error: str = ""
+    if too_large || src.len() > limit || lang == fknip.syntax.Lang.Dts {
+        state = M_UNKNOWN
+    } else {
+        fknip.syntax.parse(src, lang, mut ast)
+        if ast.errors.len() > 0 && lang == fknip.syntax.Lang.Js {
+            // knip's loader accepts JSX in a `.js` file.
+            let with_jsx = fknip.syntax.Ast.new()
+            fknip.syntax.parse(src, fknip.syntax.Lang.Jsx, mut with_jsx)
+            if with_jsx.errors.len() == 0 {
+                ast = with_jsx
+            }
+        }
+        if ast.errors.len() > 0 {
+            state = M_UNKNOWN
+            syntax_error.push(ast.errors[0].message)
+        }
+    }
+    let m = ev.modules.len().to_u32()
+    let scope = ev.scopes.len().to_u32()
+    ev.scopes.push(Scope { parent: 0, head: 0, module: m, function: true })
+    let exports = new_object(mut ev)
+    let esm = ast.has_module_syntax
+    if esm {
+        ev.doc.mark(exports)
+        ev.extras.insert(exports, Extra { fallback: true })
+    }
+    let world = if state == M_UNKNOWN { W_JITI } else { world_of(mut ev, path, src, ast, importer, is_async) }
+    ev.doc.begin_object()
+    ev.doc.entry("exports", exports)
+    ev.doc.entry_str("id", path)
+    ev.doc.entry_str("filename", path)
+    let module_obj = ev.doc.end_object()
+    let nodes = ast.nodes.len()
+    ev.modules.push(Module {
+        path: path.clone(),
+        src: move src,
+        ast: move ast,
+        state,
+        scope,
+        module_obj,
+        esm,
+        typescript: lang.is_ts(),
+        in_node_modules,
+        world,
+        export_names: [],
+        cjs_view: 0,
+        importer,
+        sym_cache: Vec.filled(nodes, 0u32),
+        literals: Vec.filled(nodes, 0u32),
+        memo: Vec.filled(nodes, 0u8),
+        meta: 0,
+        has_result: false,
+        result: 0,
+        error: "",
+        syntax_error,
+    })
+    ev.module_ids.insert(path.clone(), m)
+    if state == M_UNKNOWN {
+        let why: str = "import:"
+        why.push(path)
+        let unknown = opaque_why(mut ev, why)
+        ev.doc.set(module_obj, "exports", unknown)
+        return m
+    }
+    declare_in(mut ev, scope, S_MODULE, module_obj)
+    declare_in(mut ev, scope, S_EXPORTS, exports)
+    let require = ns_function(mut ev, NS_GLOBAL, S_REQUIRE)
+    declare_in(mut ev, scope, S_REQUIRE, require)
+    if ev.is_script {
+        ev.doc.set(module_obj, "require", require)
+    }
+    let filename = ev.doc.add_str(path)
+    declare_in(mut ev, scope, S_UU_FILENAME, filename)
+    let dirname = ev.doc.add_str(fknip.vfs.dirname(path))
+    declare_in(mut ev, scope, S_UU_DIRNAME, dirname)
+    m
+}
+
+/// Runs the top level of module `m` once.
+priv fn run_module(mut ev: Evaluator, m: u32) needs { std.sys.Fs } fails { Signal } {
+    if ev.modules[m].state != M_NEW {
+        return
+    }
+    ev.modules[m].state = M_RUNNING
+    enter(mut ev)?
+    let saved_cur = ev.cur
+    let saved_scope = ev.scope
+    ev.cur = m
+    ev.scope = ev.modules[m].scope
+    let body = run(ev, ev.modules[m].ast.root, .Body)
+    if !ev.modules[m].esm {
+        // `this` at the top of a CommonJS module is its exports.
+        declare(mut ev, S_THIS, exports_of(ev, m))
+    }
+    if ev.modules[m].esm {
+        // The exported names exist from the start, in sorted order: that is the order of
+        // the keys of what the module exports.
+        let names = own_export_names(mut ev, body)
+        let exports = exports_of(ev, m)
+        for name in names {
+            if !ev.doc.has(exports, ev.sym_names[name]) {
+                ev.doc.set(exports, ev.sym_names[name], 0)
+            }
+        }
+        ev.modules[m].export_names = names
+    }
+    hoist_vars(mut ev, 0, body)
+    // Imports and function declarations come first, wherever they are written.
+    for i in 0..body.len {
+        let s = at(ev, body, i)
+        let k = kind_at(ev, s)
+        if k == .ImportDeclaration {
+            declare_import(mut ev, s)?
+        } else if k == .FunctionDeclaration {
+            hoist_function(mut ev, s, 0)
+        } else if k == .ExportNamedDeclaration {
+            let d = kid(ev, s, .Declaration)
+            if d != 0 && kind_at(ev, d) == .FunctionDeclaration {
+                hoist_function(mut ev, d, 1)
+            }
+        } else if k == .ExportDefaultDeclaration {
+            let d = kid(ev, s, .Declaration)
+            if kind_at(ev, d) == .FunctionDeclaration {
+                hoist_function(mut ev, d, 2)
+            }
+        }
+    }
+    let may_defer = !ev.modules[m].esm
+    for i in 0..body.len {
+        let s = at(ev, body, i)
+        if may_defer && kind_at(ev, s) == .VariableDeclaration && defer_requires(mut ev, s) {
+            continue
+        }
+        exec(mut ev, s)?
+    }
+    // `export { a }` written above the declaration of `a`.
+    for i in 0..body.len {
+        let s = at(ev, body, i)
+        if kind_at(ev, s) == .ExportNamedDeclaration && kid(ev, s, .Declaration) == 0 && kid(ev, s, .Source) == 0 {
+            export_locals(mut ev, s)?
+        }
+    }
+    if ev.is_script && ev.getter_objects > 0 {
+        // `Object.defineProperty(module, "exports", { get })`.
+        settle_getters(mut ev, ev.modules[m].module_obj)
+    }
+    if ev.getter_objects > 0 && ev.doc.kind(exports_of(ev, m)) == .Object {
+        settle_getters(mut ev, exports_of(ev, m))
+    }
+    if ev.modules[m].world == W_NODE_ESM {
+        // The names of a namespace of Node are sorted, those of `export *` included.
+        let exports = exports_of(ev, m)
+        if ev.doc.kind(exports) == .Object && ev.doc.len(exports) > ev.modules[m].export_names.len() {
+            sort_keys(mut ev, exports)
+        }
+    }
+    ev.modules[m].state = M_DONE
+    ev.cur = saved_cur
+    ev.scope = saved_scope
+    ev.depth -= 1
+}
+
+/// The names the module with top-level statements `body` exports itself, sorted: its
+/// declarations, `export { a as b }` with or without `from`, `export * as ns`, `default`.
+priv fn own_export_names(mut ev: Evaluator, body: Run) -> Vec<u32> {
+    let names: Vec<u32> = []
+    for i in 0..body.len {
+        let s = at(ev, body, i)
+        let node = nd(ev, s)
+        if (node.flags & fknip.syntax.FLAG_TYPE_ONLY) != 0 {
+            continue
+        }
+        if node.kind == .ExportDefaultDeclaration {
+            let dk = kind_at(ev, kid(ev, s, .Declaration))
+            if dk != .TSInterfaceDeclaration && dk != .TSDeclareFunction {
+                names.push(S_DEFAULT)
+            }
+        } else if node.kind == .ExportAllDeclaration {
+            let exported = kid(ev, s, .Exported)
+            if exported != 0 {
+                names.push(node_sym(mut ev, exported))
+            }
+        } else if node.kind == .ExportNamedDeclaration {
+            let d = kid(ev, s, .Declaration)
+            if d != 0 {
+                let dnode = nd(ev, d)
+                if (dnode.flags & fknip.syntax.FLAG_DECLARE) != 0 {
+                    continue
+                }
+                if dnode.kind == .VariableDeclaration {
+                    let decls = run(ev, d, .Declarations)
+                    for j in 0..decls.len {
+                        pattern_names(mut ev, kid(ev, at(ev, decls, j), .Id), mut names)
+                    }
+                } else if dnode.kind == .ClassDeclaration || dnode.kind == .TSEnumDeclaration || dnode.kind == .TSModuleDeclaration || (dnode.kind == .FunctionDeclaration && kid(ev, d, .Body) != 0) {
+                    let id = kid(ev, d, .Id)
+                    if id != 0 && kind_at(ev, id) == .Identifier {
+                        names.push(node_sym(mut ev, id))
+                    }
+                }
+                continue
+            }
+            let specifiers = run(ev, s, .Specifiers)
+            for j in 0..specifiers.len {
+                let item = at(ev, specifiers, j)
+                if (nd(ev, item).flags & fknip.syntax.FLAG_TYPE_ONLY) == 0 {
+                    names.push(node_sym(mut ev, kid(ev, item, .Exported)))
+                }
+            }
+        }
+    }
+    // Insertion sort by name: a module exports a handful of names.
+    for i in 1..names.len() {
+        let j = i
+        while j > 0 && std.text.cmp(ev.sym_names[names[j - 1]], ev.sym_names[names[j]]) == .Greater {
+            let t = names[j]
+            names[j] = names[j - 1]
+            names[j - 1] = t
+            j -= 1
+        }
+    }
+    names
+}
+
+/// Puts the entries of object `obj` in the order of their names.
+priv fn sort_keys(mut ev: Evaluator, obj: u32) {
+    let n = ev.doc.len(obj)
+    let keys: Vec<str> = []
+    let values: Vec<u32> = []
+    for i in 0..n {
+        keys.push(owned_key(ev, obj, i))
+        values.push(ev.doc.value(obj, i))
+    }
+    let order: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+        let j = i
+        while j > 0 && std.text.cmp(keys[order[j - 1]], keys[order[j]]) == .Greater {
+            let t = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = t
+            j -= 1
+        }
+    }
+    for i in 0..n {
+        ev.doc.remove(obj, keys[i])
+    }
+    for i in 0..n {
+        ev.doc.set(obj, keys[order[i]], values[order[i]])
+    }
+}
+
+/// Declares function declaration `d` of the module's top level. `exported`: 0 no, 1 under
+/// its name, 2 as the default export.
+priv fn hoist_function(mut ev: Evaluator, d: u32, exported: u32) {
+    if kid(ev, d, .Body) == 0 {
+        return
+    }
+    let f = make_function(mut ev, d, false)
+    let id = kid(ev, d, .Id)
+    if id != 0 {
+        let name = node_sym(mut ev, id)
+        declare(mut ev, name, f)
+        if exported == 1 {
+            mark_exported(mut ev, name, name)
+            export_value(mut ev, name, f)
+        }
+    }
+    if exported == 2 {
+        name_function(mut ev, f, S_DEFAULT)
+        export_value(mut ev, S_DEFAULT, f)
+    }
+}
+
+/// Sets export `name` of the current module.
+priv fn export_value(mut ev: Evaluator, name: u32, value: u32) {
+    let exports = exports_of(ev, ev.cur)
+    if ev.doc.kind(exports) == .Object {
+        ev.doc.set(exports, ev.sym_names[name], value)
+    } else if ev.doc.kind(exports) == .Func {
+        set_func_prop(mut ev, exports, name, value)
+    }
+}
+
+/// Records that variable `local` of the current scope is exported as `name`, so that
+/// later assignments reach the exports.
+priv fn mark_exported(mut ev: Evaluator, local: u32, name: u32) {
+    let v = find_var(ev, local)
+    if v != 0 && ev.vars[v - 1].link == 0 {
+        ev.vars[v - 1].link = LINK_EXPORT | name
+    }
+}
+
+/// An `import` declaration: its names become variables that read the module's exports.
+/// A TypeScript file loads the module when one of the names is first used, because the
+/// compiler drops imports that are only used as types; other files load it right away.
+priv fn declare_import(mut ev: Evaluator, s: u32) needs { std.sys.Fs } fails { Signal } {
+    let node = nd(ev, s)
+    if (node.flags & fknip.syntax.FLAG_TYPE_ONLY) != 0 {
+        return
+    }
+    let specifiers = run(ev, s, .Specifiers)
+    let rec = ev.imports.len().to_u32()
+    ev.imports.push(ImportRec { from: ev.cur, source: kid(ev, s, .Source), done: false, module: NO_MODULE, value: 0 })
+    let names: u64 = 0
+    for i in 0..specifiers.len {
+        let spec = at(ev, specifiers, i)
+        let snode = nd(ev, spec)
+        let local = node_sym(mut ev, kid(ev, spec, .Local))
+        let imported = if snode.kind == .ImportDefaultSpecifier {
+            S_DEFAULT
+        } else if snode.kind == .ImportNamespaceSpecifier {
+            S_STAR
+        } else {
+            if (snode.flags & fknip.syntax.FLAG_TYPE_ONLY) != 0 {
+                continue
+            }
+            node_sym(mut ev, kid(ev, spec, .Imported))
+        }
+        let scope = ev.scope
+        let head = ev.scopes[scope].head
+        ev.vars.push(Var { sym: local, value: rec, next: head, link: LINK_IMPORT | imported })
+        ev.scopes[scope].head = ev.vars.len().to_u32()
+        names += 1
+    }
+    if specifiers.len > 0 && names == 0 {
+        // Only types were imported.
+        return
+    }
+    if names == 0 || !ev.modules[ev.cur].typescript {
+        if names > 0 {
+            let spec: str = ev.modules[ev.cur].ast.string_value(ev.modules[ev.cur].src, kid(ev, s, .Source)).to_owned()
+            if can_wait(mut ev, spec, true) {
+                return
+            }
+        }
+        resolve_import(mut ev, rec)?
+    }
+}
+
+/// Loads the module of import record `rec`.
+priv fn resolve_import(mut ev: Evaluator, rec: u32) needs { std.sys.Fs } fails { Signal } {
+    let r = ev.imports[rec]
+    if r.done {
+        return
+    }
+    ev.imports[rec].done = true
+    let saved = ev.cur
+    ev.cur = r.from
+    let spec: str = ""
+    spec.push(ev.modules[r.from].ast.string_value(ev.modules[r.from].src, r.source))
+    // jiti turns `import` statements into awaited imports: they resolve like `import()`.
+    let outcome = try import_target(mut ev, spec, true)
+    ev.cur = saved
+    match outcome {
+        .Ok(target) => {
+            ev.imports[rec].module = target.module
+            ev.imports[rec].value = target.value
+        },
+        .Err(signal) => {
+            ev.imports[rec].done = false
+            fail signal
+        },
+    }
+}
+
+/// Reads binding `name` (`S_DEFAULT`, `S_STAR` or an export name) of import record `rec`.
+priv fn import_read(mut ev: Evaluator, rec: u32, name: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if !ev.imports[rec].done {
+        if name != S_STAR {
+            if read_passed_on(mut ev, rec, name)? is .Some(value) {
+                return value
+            }
+        }
+        resolve_import(mut ev, rec)?
+    }
+    let r = ev.imports[rec]
+    let exports = if r.module != NO_MODULE { exports_of(ev, r.module) } else { r.value }
+    let from_node = ev.modules[r.from].world == W_NODE_ESM
+    let target_cjs = r.module != NO_MODULE && ev.modules[r.module].world == W_NODE_CJS
+    if name == S_STAR {
+        if target_cjs {
+            return cjs_namespace(mut ev, r.module, !from_node)
+        }
+        return exports
+    }
+    if target_cjs {
+        // Node imported a CommonJS file: its default export is `module.exports`. jiti
+        // then takes `module.exports.default` when that is a function of a module that
+        // says `__esModule`.
+        if name != S_DEFAULT {
+            if ev.doc.is_nullish(exports) {
+                return 0
+            }
+            return get_member(mut ev, exports, name)?
+        }
+        if !from_node && is_es_exports(ev, exports) {
+            let inner = own_default(ev, exports)
+            if ev.doc.kind(inner) == .Func {
+                return inner
+            }
+        }
+        return exports
+    }
+    if from_node && ev.doc.kind(exports) == .Object {
+        // Node's own linking of two ES modules: nothing is looked up on a default export.
+        return ev.doc.get(exports, ev.sym_names[name])
+    }
+    import_get(mut ev, exports, name)?
+}
+
+/// Export `name` of an exports value, as code compiled by jiti reads it: `default` of a
+/// module without one is the module itself, and a name the module lacks is looked up on
+/// its default export.
+priv fn import_get(mut ev: Evaluator, exports: u32, name: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let k = ev.doc.kind(exports)
+    if k == .Opaque {
+        let tag = ev.doc.tag(exports)
+        if tag == TAG_NAMESPACE && name == S_DEFAULT {
+            return exports
+        }
+        return get_member(mut ev, exports, name)?
+    }
+    if name == S_DEFAULT {
+        let def = own_default(ev, exports)
+        if ev.doc.is_nullish(def) {
+            return exports
+        }
+        if is_es_exports(ev, exports) {
+            let inner = own_default(ev, def)
+            if ev.doc.kind(inner) == .Func {
+                return inner
+            }
+        }
+        return def
+    }
+    if ev.doc.is_nullish(exports) {
+        return 0
+    }
+    let v = get_member(mut ev, exports, name)?
+    if v == 0 && k == .Object && !ev.doc.is_marked(exports) {
+        let def = ev.doc.get(exports, "default")
+        if ev.doc.kind(def) == .Object {
+            return get_member(mut ev, def, name)?
+        }
+    }
+    v
+}
+
+/// What a specifier leads to: a file's module, or a value (a built-in, JSON, unknown).
+@derive(Copy)
+priv struct Target {
+    module: u32
+    value: u32
+}
+
+/// The exports that `require(spec)` or `import(spec)` gives in the current module.
+priv fn import_value(mut ev: Evaluator, spec: str, import_first: bool) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let target = import_target(mut ev, spec, import_first)?
+    if target.module != NO_MODULE {
+        return exports_of(ev, target.module)
+    }
+    target.value
+}
+
+/// Resolves `spec` from the current module and evaluates what it names.
+priv fn import_target(mut ev: Evaluator, spec: str, import_first: bool) -> Target needs { std.sys.Fs } fails { Signal } {
+    let builtin = builtin_namespace(spec)
+    if builtin != NS_NONE {
+        return Target { module: NO_MODULE, value: ns_value(mut ev, builtin) }
+    }
+    if spec == "@rushstack/eslint-config/patch/modern-module-resolution" || spec == "@rushstack/eslint-patch/modern-module-resolution" {
+        // knip gives jiti an empty module for these two.
+        return Target { module: NO_MODULE, value: new_object(mut ev) }
+    }
+    let from = ev.cur
+    let path = resolve_specifier(mut ev, spec, import_first)
+    if path.len() == 0 {
+        let relative = spec.starts_with(".") || spec.starts_with("/")
+        if relative || ev.missing_package_fails {
+            throw_not_found(mut ev, spec)?
+        }
+        let why: str = "import:"
+        why.push(spec)
+        return Target { module: NO_MODULE, value: opaque_why(mut ev, why) }
+    }
+    if path.ends_with(".json") {
+        return Target { module: NO_MODULE, value: json_module(mut ev, path, spec)? }
+    }
+    let ext = fknip.vfs.extname(path)
+    if !is_script_extension(ext) {
+        let why: str = "import:"
+        why.push(spec)
+        return Target { module: NO_MODULE, value: opaque_why(mut ev, why) }
+    }
+    let m = module_for(mut ev, path, from, import_first)
+    if m == NO_MODULE {
+        throw_not_found(mut ev, spec)?
+    }
+    if ev.modules[m].state == M_UNKNOWN {
+        name_unknown_exports(mut ev, m, spec)
+    }
+    if ev.modules[m].state == M_NEW {
+        run_dependency(mut ev, m, spec)?
+    }
+    Target { module: m, value: 0 }
+}
+
+priv fn is_script_extension(ext: str) -> bool {
+    ext == ".js" || ext == ".mjs" || ext == ".cjs" || ext == ".ts" || ext == ".mts" || ext == ".cts" || ext == ".jsx" || ext == ".tsx" || ext == ".mtsx" || ext == ".ctsx" || ext == ""
+}
+
+/// Gives the exports of a module that was not evaluated the specifier it was asked by, so
+/// that calls of its functions can be recognised by name.
+priv fn name_unknown_exports(mut ev: Evaluator, m: u32, spec: str) {
+    let why: str = "import:"
+    why.push(spec)
+    let unknown = opaque_why(mut ev, why)
+    ev.unknown_modules.insert(ev.doc.tag_b(unknown), m)
+    let module_obj = ev.modules[m].module_obj
+    ev.doc.set(module_obj, "exports", unknown)
+}
+
+/// Runs module `m`, asked for as `spec`, within a budget of its own. A package that the
+/// evaluator cannot get through becomes unknown instead of failing its importer.
+priv fn run_dependency(mut ev: Evaluator, m: u32, spec: str) needs { std.sys.Fs } fails { Signal } {
+    let start = mark(ev)
+    let limit = ev.step_limit
+    let packaged = ev.modules[m].in_node_modules
+    let allowance = if ev.is_script { SCRIPT_PACKAGE_STEPS } else { PACKAGE_STEPS }
+    if packaged && ev.steps + allowance < limit {
+        ev.step_limit = ev.steps + allowance
+    }
+    let uncertain = ev.uncertain
+    ev.uncertain = 0
+    if packaged {
+        ev.loading_package += 1
+    }
+    let r = try run_module(mut ev, m)
+    if packaged {
+        ev.loading_package -= 1
+    }
+    ev.step_limit = limit
+    if r is .Err(signal) {
+        rewind(mut ev, start)
+        ev.uncertain = uncertain
+        if signal == Signal.Abort {
+            if ev.steps >= limit || ev.has_exited {
+                fail signal
+            }
+            ev.abort_reason = ""
+            ev.modules[m].state = M_UNKNOWN
+            name_unknown_exports(mut ev, m, spec)
+            return
+        }
+        if ev.load_error.len() > 0 {
+            if ev.modules[m].state == M_RUNNING {
+                ev.modules[m].state = M_DONE
+            }
+            fail signal
+        }
+        if packaged {
+            ev.modules[m].state = M_UNKNOWN
+            name_unknown_exports(mut ev, m, spec)
+            return
+        }
+        ev.modules[m].state = M_DONE
+        fail signal
+    }
+    ev.uncertain = uncertain
+}
+
+/// The file `spec` names from the current module, as jiti resolves it; empty when there
+/// is none.
+priv fn resolve_specifier(mut ev: Evaluator, spec: str, import_first: bool) -> str needs { std.sys.Fs } {
+    // Taken here once: the modules that run because of this import resolve from themselves.
+    let from = std.mem.replace(mut ev.resolve_base, "")
+    if from.len() == 0 {
+        from = ev.modules[ev.cur].path.clone()
+    }
+    let out: str = ""
+    let target = spec.clone()
+    if target.starts_with("file://") {
+        target = file_url_path(target)
+    }
+    let first = if import_first { try ev.resolver.resolve_from_file(ev.import_options, from, target) } else { try ev.resolver.resolve_from_file(ev.require_options, from, target) }
+    if first is .Ok(id) {
+        out.push(ev.resolver.paths.text(id))
+        return out
+    }
+    let second = if import_first { try ev.resolver.resolve_from_file(ev.require_options, from, target) } else { try ev.resolver.resolve_from_file(ev.import_options, from, target) }
+    if second is .Ok(id) {
+        out.push(ev.resolver.paths.text(id))
+    }
+    out
+}
+
+/// Throws Node's "Cannot find module" for `spec`, asked by the current module.
+priv fn throw_not_found(mut ev: Evaluator, spec: str) fails { Signal } {
+    let message: str = "Cannot find module '"
+    message.push(spec)
+    message.push("'\nRequire stack:")
+    let at = ev.cur
+    for _ in 0..32 {
+        if at == NO_MODULE {
+            break
+        }
+        message.push("\n- ")
+        message.push(ev.modules[at].path)
+        at = ev.modules[at].importer
+    }
+    ev.thrown = make_error(mut ev, S_ERROR_CLASS, message)
+    ev.doc.set(ev.doc.tag_a(ev.thrown), "code", ev.doc.add_str("MODULE_NOT_FOUND"))
+    ev.thrown_certain = ev.uncertain == 0
+    if ev.thrown_certain {
+        ev.load_error = message.clone()
+    }
+    fail Signal.Throw
+}
+
+/// The value of a JSON file that a module imports.
+priv fn json_module(mut ev: Evaluator, path: str, spec: str) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let key: str = "json:"
+    key.push(path)
+    if ev.module_ids.lookup(key) is .Some(known) {
+        return known
+    }
+    let .Some(src) = fknip.vfs.read_text(path) else {
+        throw_not_found(mut ev, spec)?
+        return 0
+    }
+    let body: str = ""
+    body.push(fknip.vfs.strip_bom(src))
+    let parsed = try fknip.data.parse_json_into(mut ev.doc, body)
+    let value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => {
+            let message: str = ""
+            message.push(path)
+            message.push(": invalid JSON")
+            ev.thrown = make_error(mut ev, S_SYNTAX_ERROR, message)
+            ev.thrown_certain = ev.uncertain == 0
+            if ev.thrown_certain {
+                ev.load_error = message.clone()
+            }
+            fail Signal.Throw
+        },
+    }
+    if ev.doc.kind(value) == .Object && !ev.doc.has(value, "default") {
+        // jiti gives a JSON module a `default` that listings do not show.
+        hide_property(mut ev, value, S_DEFAULT, value)
+    }
+    ev.module_ids.insert(key, value)
+    value
+}
+
+/// `import.meta` of the current module.
+priv fn import_meta(mut ev: Evaluator) -> u32 {
+    let c = ev.cur
+    if ev.modules[c].meta != 0 {
+        return ev.modules[c].meta
+    }
+    let path = ev.modules[c].path.clone()
+    let url = path_to_file_url(path)
+    ev.doc.begin_object()
+    ev.doc.entry_str("url", url)
+    ev.doc.entry_str("filename", path)
+    ev.doc.entry_str("dirname", fknip.vfs.dirname(path))
+    let env = new_object_inline(mut ev)
+    ev.doc.entry("env", env)
+    let from = ev.doc.add_str(path)
+    let resolve = new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: NS_REQUIRE, node: S_IMPORT, scope: 0, this_val: from, name: S_RESOLVE, props: 0, extra: 0, home: 0 })
+    ev.doc.entry("resolve", resolve)
+    let meta = ev.doc.end_object()
+    ev.modules[c].meta = meta
+    meta
+}
+
+/// An empty object made while another container is being built.
+priv fn new_object_inline(mut ev: Evaluator) -> u32 {
+    ev.doc.begin_object()
+    ev.doc.end_object()
+}
+
+/// Runs an `export` statement or one of TypeScript's module statements.
+priv fn exec_module_item(mut ev: Evaluator, s: u32) -> Flow needs { std.sys.Fs } fails { Signal } {
+    let node = nd(ev, s)
+    if node.kind == .ExportNamedDeclaration {
+        if (node.flags & fknip.syntax.FLAG_TYPE_ONLY) != 0 {
+            return Flow.Normal
+        }
+        let d = kid(ev, s, .Declaration)
+        if d != 0 {
+            let dk = kind_at(ev, d)
+            if dk == .FunctionDeclaration {
+                return Flow.Normal
+            }
+            exec(mut ev, d)?
+            let names: Vec<u32> = []
+            if dk == .VariableDeclaration {
+                let decls = run(ev, d, .Declarations)
+                for j in 0..decls.len {
+                    pattern_names(mut ev, kid(ev, at(ev, decls, j), .Id), mut names)
+                }
+            } else if dk == .ClassDeclaration || dk == .TSEnumDeclaration || dk == .TSModuleDeclaration {
+                let id = kid(ev, d, .Id)
+                if id != 0 && kind_at(ev, id) == .Identifier {
+                    names.push(node_sym(mut ev, id))
+                }
+            }
+            for name in names {
+                let v = find_var(ev, name)
+                if v != 0 {
+                    mark_exported(mut ev, name, name)
+                    export_value(mut ev, name, ev.vars[v - 1].value)
+                }
+            }
+            return Flow.Normal
+        }
+        let source = kid(ev, s, .Source)
+        if source == 0 {
+            export_locals(mut ev, s)?
+            return Flow.Normal
+        }
+        let spec: str = ""
+        spec.push(ev.modules[ev.cur].ast.string_value(ev.modules[ev.cur].src, source))
+        let exports = import_value(mut ev, spec, true)?
+        let specifiers = run(ev, s, .Specifiers)
+        for i in 0..specifiers.len {
+            let item = at(ev, specifiers, i)
+            if (nd(ev, item).flags & fknip.syntax.FLAG_TYPE_ONLY) != 0 {
+                continue
+            }
+            let local = node_sym(mut ev, kid(ev, item, .Local))
+            let exported = node_sym(mut ev, kid(ev, item, .Exported))
+            let v = import_get(mut ev, exports, local)?
+            export_value(mut ev, exported, v)
+        }
+        return Flow.Normal
+    }
+    if node.kind == .ExportDefaultDeclaration {
+        let d = kid(ev, s, .Declaration)
+        let dk = kind_at(ev, d)
+        if dk == .FunctionDeclaration || dk == .TSInterfaceDeclaration || dk == .TSDeclareFunction {
+            return Flow.Normal
+        }
+        let v = if dk == .ClassDeclaration {
+            let class = make_class(mut ev, d)?
+            let id = kid(ev, d, .Id)
+            if id != 0 {
+                declare(mut ev, node_sym(mut ev, id), class)
+            }
+            class
+        } else {
+            eval(mut ev, d)?
+        }
+        ev.short = false
+        name_function(mut ev, v, S_DEFAULT)
+        export_value(mut ev, S_DEFAULT, v)
+        return Flow.Normal
+    }
+    if node.kind == .ExportAllDeclaration {
+        if (node.flags & fknip.syntax.FLAG_TYPE_ONLY) != 0 {
+            return Flow.Normal
+        }
+        let source = kid(ev, s, .Source)
+        let spec: str = ""
+        spec.push(ev.modules[ev.cur].ast.string_value(ev.modules[ev.cur].src, source))
+        let exports = import_value(mut ev, spec, true)?
+        let exported = kid(ev, s, .Exported)
+        if exported != 0 {
+            export_value(mut ev, node_sym(mut ev, exported), exports)
+            return Flow.Normal
+        }
+        let mine = exports_of(ev, ev.cur)
+        if ev.doc.kind(exports) == .Object && ev.doc.kind(mine) == .Object {
+            for i in 0..ev.doc.len(exports) {
+                let key = owned_key(ev, exports, i)
+                if key == "default" || key == "__esModule" {
+                    continue
+                }
+                let value = ev.doc.value(exports, i)
+                if ev.doc.has(mine, key) {
+                    // A name the module exports itself wins; the same binding met twice
+                    // is fine; two different ones are an error in the code jiti makes.
+                    let own = ev.modules[ev.cur].export_names.contains(known_sym(ev, key))
+                    if own || strict_equals(ev, ev.doc.get(mine, key), value) || ev.modules[ev.cur].world != W_JITI {
+                        continue
+                    }
+                    let message: str = "Cannot redefine property: "
+                    message.push(key)
+                    throw_error(mut ev, S_TYPE_ERROR, message)?
+                }
+                ev.doc.set(mine, key, value)
+            }
+        }
+        return Flow.Normal
+    }
+    if node.kind == .TSExportAssignment {
+        let v = eval(mut ev, kid(ev, s, .Expression))?
+        ev.short = false
+        let module_obj = ev.modules[ev.cur].module_obj
+        ev.doc.set(module_obj, "exports", v)
+        return Flow.Normal
+    }
+    if node.kind == .TSImportEqualsDeclaration {
+        if (node.flags & fknip.syntax.FLAG_TYPE_ONLY) != 0 {
+            return Flow.Normal
+        }
+        let reference = kid(ev, s, .ModuleReference)
+        let id = kid(ev, s, .Id)
+        if kind_at(ev, reference) == .TSExternalModuleReference {
+            let source = kid(ev, reference, .Expression)
+            let spec: str = ""
+            spec.push(ev.modules[ev.cur].ast.string_value(ev.modules[ev.cur].src, source))
+            let exports = import_value(mut ev, spec, false)?
+            declare(mut ev, node_sym(mut ev, id), exports)
+        }
+        return Flow.Normal
+    }
+    Flow.Normal
+}
+
+/// `export { a, b as c }`: exports the variables as they are now.
+priv fn export_locals(mut ev: Evaluator, s: u32) needs { std.sys.Fs } fails { Signal } {
+    let specifiers = run(ev, s, .Specifiers)
+    for i in 0..specifiers.len {
+        let item = at(ev, specifiers, i)
+        if (nd(ev, item).flags & fknip.syntax.FLAG_TYPE_ONLY) != 0 {
+            continue
+        }
+        let local = node_sym(mut ev, kid(ev, item, .Local))
+        let exported = node_sym(mut ev, kid(ev, item, .Exported))
+        let v = find_var(ev, local)
+        if v == 0 {
+            continue
+        }
+        let value = read_var(mut ev, v)?
+        mark_exported(mut ev, local, exported)
+        export_value(mut ev, exported, value)
+    }
+}
+
+/// What `import(spec)` gives in the current module: the exports of an ES module; for a
+/// CommonJS module an object whose `default` is its `module.exports`.
+priv fn dynamic_import(mut ev: Evaluator, spec: str) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let target = import_target(mut ev, spec, true)?
+    if target.module == NO_MODULE {
+        return target.value
+    }
+    let exports = exports_of(ev, target.module)
+    if ev.doc.kind(exports) == .Opaque || ev.modules[target.module].world != W_NODE_CJS {
+        return exports
+    }
+    cjs_namespace(mut ev, target.module, ev.modules[ev.cur].world == W_JITI)
+}
+
+/// The namespace an importer gets for CommonJS module `m` that Node runs: `default` and
+/// `module.exports` are its exports, and the names of its exports come along. Through
+/// jiti (`through_jiti`), `default` is `exports.default` when that is a function of a
+/// module that says `__esModule`.
+priv fn cjs_namespace(mut ev: Evaluator, m: u32, through_jiti: bool) -> u32 {
+    if through_jiti && ev.modules[m].cjs_view != 0 {
+        return ev.modules[m].cjs_view
+    }
+    let exports = exports_of(ev, m)
+    let view = new_object(mut ev)
+    if ev.doc.kind(exports) == .Object {
+        for i in 0..ev.doc.len(exports) {
+            let key = owned_key(ev, exports, i)
+            ev.doc.set(view, key, ev.doc.value(exports, i))
+        }
+    }
+    let def = exports
+    if is_es_exports(ev, exports) {
+        ev.doc.set(view, "__esModule", fknip.data.TRUE)
+        let inner = own_default(ev, exports)
+        if through_jiti && ev.doc.kind(inner) == .Func {
+            def = inner
+        }
+    }
+    ev.doc.set(view, "default", def)
+    ev.doc.set(view, "module.exports", exports)
+    sort_keys(mut ev, view)
+    if through_jiti {
+        ev.modules[m].cjs_view = view
+    }
+    view
+}
+
+/// What `require` of ES module `m` gives a CommonJS module that Node runs: its namespace,
+/// with `__esModule: true` when it has a default export.
+priv fn required_namespace(mut ev: Evaluator, m: u32) -> u32 {
+    let exports = exports_of(ev, m)
+    if ev.doc.kind(exports) != .Object || !ev.doc.has(exports, "default") {
+        return exports
+    }
+    if ev.modules[m].cjs_view != 0 {
+        return ev.modules[m].cjs_view
+    }
+    let view = new_object(mut ev)
+    for i in 0..ev.doc.len(exports) {
+        let key = owned_key(ev, exports, i)
+        ev.doc.set(view, key, ev.doc.value(exports, i))
+    }
+    ev.doc.set(view, "__esModule", fknip.data.TRUE)
+    sort_keys(mut ev, view)
+    ev.modules[m].cjs_view = view
+    view
+}

@@ -1,0 +1,166 @@
+namespace fknip.extract
+
+/// knip's `_addLocalRef`: `n` is an identifier used as a value or a type in this file.
+priv fn add_local_ref(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32) {
+    if n == 0 {
+        return
+    }
+    let kind = a.nodes[n].kind
+    if kind != .Identifier && kind != .JSXIdentifier {
+        return
+    }
+    let id = name_id(mut w, a.name(s, n))
+    if is_shadowed(w, id, a.start(n)) {
+        return
+    }
+    if w.info[id].local != NONE {
+        set_flag(mut w, id, NF_IMPORTED_REF)
+    } else {
+        set_flag(mut w, id, NF_LOCAL_REF)
+    }
+}
+
+/// `add_local_ref` for an expression position: JSX names do not count there.
+@inline
+priv fn ref_expr(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32) {
+    if n != 0 && a.nodes[n].kind == .Identifier {
+        add_local_ref(mut w, a, s, n)
+    }
+}
+
+/// A type name counts as a local reference unless it is an import.
+priv fn ref_type_name(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32) {
+    if n == 0 || a.nodes[n].kind != .Identifier {
+        return
+    }
+    let id = name_find(w, a.name(s, n))
+    if id != NONE && w.info[id].local != NONE {
+        return
+    }
+    add_local_ref(mut w, a, s, n)
+}
+
+/// knip's `localRefsVisitorObject`: which names node `n` refers to. Runs only when
+/// `ignoreExportsUsedInFile` is on.
+priv fn local_refs_node(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, kind: fknip.syntax.Kind) {
+    match kind {
+        .MemberExpression => {
+            ref_expr(mut w, a, s, a.child(n, .Object))
+            if a.has_flag(n, fknip.syntax.FLAG_COMPUTED) {
+                ref_expr(mut w, a, s, a.child(n, .Property))
+            }
+        },
+        .CallExpression => {
+            ref_expr(mut w, a, s, a.child(n, .Callee))
+            for arg in a.list(n, .Arguments) {
+                ref_expr(mut w, a, s, arg)
+            }
+        },
+        .NewExpression => {
+            ref_expr(mut w, a, s, a.child(n, .Callee))
+            for arg in a.list(n, .Arguments) {
+                ref_expr(mut w, a, s, arg)
+            }
+        },
+        .Property => ref_expr(mut w, a, s, a.child(n, .Value)),
+        .PropertyDefinition => ref_expr(mut w, a, s, a.child(n, .Value)),
+        .VariableDeclarator => ref_expr(mut w, a, s, a.child(n, .Init)),
+        .ExpressionStatement => ref_expr(mut w, a, s, a.child(n, .Expression)),
+        .ReturnStatement => ref_expr(mut w, a, s, a.child(n, .Argument)),
+        .SpreadElement => ref_expr(mut w, a, s, a.child(n, .Argument)),
+        .UnaryExpression => ref_expr(mut w, a, s, a.child(n, .Argument)),
+        .ThrowStatement => ref_expr(mut w, a, s, a.child(n, .Argument)),
+        .YieldExpression => ref_expr(mut w, a, s, a.child(n, .Argument)),
+        .AwaitExpression => ref_expr(mut w, a, s, a.child(n, .Argument)),
+        .AssignmentExpression => ref_expr(mut w, a, s, a.child(n, .Right)),
+        .AssignmentPattern => ref_expr(mut w, a, s, a.child(n, .Right)),
+        .ForInStatement => ref_expr(mut w, a, s, a.child(n, .Right)),
+        .ForOfStatement => ref_expr(mut w, a, s, a.child(n, .Right)),
+        .BinaryExpression => {
+            ref_expr(mut w, a, s, a.child(n, .Left))
+            ref_expr(mut w, a, s, a.child(n, .Right))
+        },
+        .LogicalExpression => {
+            ref_expr(mut w, a, s, a.child(n, .Left))
+            ref_expr(mut w, a, s, a.child(n, .Right))
+        },
+        .ConditionalExpression => {
+            ref_expr(mut w, a, s, a.child(n, .Test))
+            ref_expr(mut w, a, s, a.child(n, .Consequent))
+            ref_expr(mut w, a, s, a.child(n, .Alternate))
+        },
+        .IfStatement => ref_expr(mut w, a, s, a.child(n, .Test)),
+        .WhileStatement => ref_expr(mut w, a, s, a.child(n, .Test)),
+        .DoWhileStatement => ref_expr(mut w, a, s, a.child(n, .Test)),
+        .SwitchStatement => {
+            ref_expr(mut w, a, s, a.child(n, .Discriminant))
+            for c in a.list(n, .Cases) {
+                ref_expr(mut w, a, s, a.child(c, .Test))
+            }
+        },
+        .ArrayExpression => {
+            for el in a.list(n, .Elements) {
+                ref_expr(mut w, a, s, el)
+            }
+        },
+        .TemplateLiteral => {
+            for e in a.list(n, .Expressions) {
+                ref_expr(mut w, a, s, e)
+            }
+        },
+        .SequenceExpression => {
+            for e in a.list(n, .Expressions) {
+                ref_expr(mut w, a, s, e)
+            }
+        },
+        .ArrowFunctionExpression => ref_expr(mut w, a, s, a.child(n, .Body)),
+        .TSAsExpression => ref_expr(mut w, a, s, a.child(n, .Expression)),
+        .TSSatisfiesExpression => ref_expr(mut w, a, s, a.child(n, .Expression)),
+        .TSNonNullExpression => ref_expr(mut w, a, s, a.child(n, .Expression)),
+        .TSTypeAssertion => ref_expr(mut w, a, s, a.child(n, .Expression)),
+        .ParenthesizedExpression => ref_expr(mut w, a, s, a.child(n, .Expression)),
+        .JSXExpressionContainer => ref_expr(mut w, a, s, a.child(n, .Expression)),
+        .TaggedTemplateExpression => ref_expr(mut w, a, s, a.child(n, .Tag)),
+        .JSXOpeningElement => {
+            let name = a.child(n, .Name)
+            if a.nodes[name].kind == .JSXIdentifier {
+                add_local_ref(mut w, a, s, name)
+            }
+            for attr in a.list(n, .Attributes) {
+                if a.nodes[attr].kind == .JSXSpreadAttribute {
+                    ref_expr(mut w, a, s, a.child(attr, .Argument))
+                }
+            }
+        },
+        .ClassDeclaration => {
+            ref_expr(mut w, a, s, a.child(n, .SuperClass))
+            for impl in a.list(n, .Implements) {
+                ref_expr(mut w, a, s, a.child(impl, .Expression))
+            }
+        },
+        .TSInterfaceDeclaration => {
+            for ext in a.list(n, .Extends) {
+                ref_expr(mut w, a, s, a.child(ext, .Expression))
+            }
+        },
+        .TSTypeReference => ref_type_name(mut w, a, s, a.child(n, .TypeName)),
+        .TSTypeQuery => ref_type_name(mut w, a, s, a.child(n, .ExprName)),
+        .TSQualifiedName => {
+            let parts: u32 = 0
+            let left = n
+            while a.nodes[left].kind == .TSQualifiedName {
+                if is_id(a, a.child(left, .Right)) {
+                    parts += 1
+                }
+                left = a.child(left, .Left)
+            }
+            if is_id(a, left) && parts > 0 {
+                let id = name_id(mut w, a.name(s, left))
+                if w.info[id].local == NONE && !is_shadowed(w, id, a.start(left)) {
+                    set_flag(mut w, id, NF_LOCAL_REF)
+                }
+            }
+        },
+        _ => {},
+    }
+}

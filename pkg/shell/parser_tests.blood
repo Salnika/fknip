@@ -1,0 +1,996 @@
+namespace fknip.shell
+
+// The tree of each script, as `Script.dump` prints it. The expected texts are what
+// unbash 6.0.6 gives for the same script (`tools/layers/shell/oracle.mjs`).
+
+/// The dump of `script`.
+priv fn dump_of(script: str) -> str {
+    let tree = parse_script(script)
+    let out: Vec<u8> = []
+    tree.dump(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "parse: simple command with assignments and redirects" {
+    let expected = ""
+    expected.push("Script 0 42 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 42 background=0\n")
+    expected.push("  Command 0 42 prefix=2 name=1 suffix=5\n")
+    expected.push("   Assignment 0 3 text=\"A=1\" name=\"A\" append=0 index=0\n")
+    expected.push("    Word 2 3 text=\"1\" value=\"1\" parts=none\n")
+    expected.push("   Assignment 4 8 text=\"B+=x\" name=\"B\" append=1 index=0\n")
+    expected.push("    Word 7 8 text=\"x\" value=\"x\" parts=none\n")
+    expected.push("   Word 9 12 text=\"cmd\" value=\"cmd\" parts=none\n")
+    expected.push("   Word 13 16 text=\"arg\" value=\"arg\" parts=none\n")
+    expected.push("   Word 17 22 text=\"'q r'\" value=\"q r\" parts=1\n")
+    expected.push("    SingleQuoted 17 22 text=\"'q r'\" value=\"q r\"\n")
+    expected.push("   Redirect 23 28 operator=\">\" descriptor=0 target=1\n")
+    expected.push("    Word 25 28 text=\"out\" value=\"out\" parts=none\n")
+    expected.push("   Redirect 29 33 operator=\">&\" descriptor=1 target=1\n")
+    expected.push("    FileDescriptor 29 30 value=2\n")
+    expected.push("    Word 32 33 text=\"1\" value=\"1\" parts=none\n")
+    expected.push("   Redirect 34 42 operator=\"<\" descriptor=1 target=1\n")
+    expected.push("    FileDescriptorVariable 34 38 name=\"fd\"\n")
+    expected.push("    Word 40 42 text=\"in\" value=\"in\" parts=none\n")
+    assert dump_of("A=1 B+=x cmd arg 'q r' > out 2>&1 {fd}< in") == expected
+}
+
+test "parse: pipelines, negation and time" {
+    let expected = ""
+    expected.push("Script 0 26 commands=2 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 12 background=0\n")
+    expected.push("  Pipeline 0 12 prefixes=1 commands=3 operators=[\"|\",\"|&\"]\n")
+    expected.push("   Negation 0 1\n")
+    expected.push("   Command 2 3 prefix=0 name=1 suffix=0\n")
+    expected.push("    Word 2 3 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("   Command 6 7 prefix=0 name=1 suffix=0\n")
+    expected.push("    Word 6 7 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("   Command 11 12 prefix=0 name=1 suffix=0\n")
+    expected.push("    Word 11 12 text=\"c\" value=\"c\" parts=none\n")
+    expected.push(" Statement 14 26 background=0\n")
+    expected.push("  Pipeline 14 26 prefixes=1 commands=1 operators=[]\n")
+    expected.push("   Time 14 24 keywordEnd=18 posix=19-21 endOfOptions=22-24\n")
+    expected.push("   Command 25 26 prefix=0 name=1 suffix=0\n")
+    expected.push("    Word 25 26 text=\"d\" value=\"d\" parts=none\n")
+    assert dump_of("! a | b |& c; time -p -- d") == expected
+}
+
+test "parse: and-or lists and separators" {
+    let expected = ""
+    expected.push("Script 0 20 commands=4 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 11 background=0\n")
+    expected.push("  AndOr 0 11 commands=3 operators=[\"&&\",\"||\"]\n")
+    expected.push("   Command 0 1 prefix=0 name=1 suffix=0\n")
+    expected.push("    Word 0 1 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("   Command 5 6 prefix=0 name=1 suffix=0\n")
+    expected.push("    Word 5 6 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("   Command 10 11 prefix=0 name=1 suffix=0\n")
+    expected.push("    Word 10 11 text=\"c\" value=\"c\" parts=none\n")
+    expected.push(" Statement 13 16 background=1\n")
+    expected.push("  Command 13 14 prefix=0 name=1 suffix=0\n")
+    expected.push("   Word 13 14 text=\"d\" value=\"d\" parts=none\n")
+    expected.push(" Statement 17 18 background=0\n")
+    expected.push("  Command 17 18 prefix=0 name=1 suffix=0\n")
+    expected.push("   Word 17 18 text=\"e\" value=\"e\" parts=none\n")
+    expected.push(" Statement 19 20 background=0\n")
+    expected.push("  Command 19 20 prefix=0 name=1 suffix=0\n")
+    expected.push("   Word 19 20 text=\"f\" value=\"f\" parts=none\n")
+    assert dump_of("a && b || c; d & e\nf") == expected
+}
+
+test "parse: subshell and brace group" {
+    let expected = ""
+    expected.push("Script 0 28 commands=2 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 12 background=0\n")
+    expected.push("  Redirected 0 12 redirects=1\n")
+    expected.push("   Subshell 0 6\n")
+    expected.push("    CompoundList 1 5 commands=2\n")
+    expected.push("     Statement 1 2 background=0\n")
+    expected.push("      Command 1 2 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 1 2 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("     Statement 4 5 background=0\n")
+    expected.push("      Command 4 5 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 4 5 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("   Redirect 7 12 operator=\">\" descriptor=0 target=1\n")
+    expected.push("    Word 9 12 text=\"log\" value=\"log\" parts=none\n")
+    expected.push(" Statement 14 28 background=0\n")
+    expected.push("  Redirected 14 28 redirects=1\n")
+    expected.push("   BraceGroup 14 23\n")
+    expected.push("    CompoundList 16 20 commands=2\n")
+    expected.push("     Statement 16 17 background=0\n")
+    expected.push("      Command 16 17 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 16 17 text=\"c\" value=\"c\" parts=none\n")
+    expected.push("     Statement 19 20 background=0\n")
+    expected.push("      Command 19 20 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 19 20 text=\"d\" value=\"d\" parts=none\n")
+    expected.push("   Redirect 24 28 operator=\">&\" descriptor=1 target=1\n")
+    expected.push("    FileDescriptor 24 25 value=2\n")
+    expected.push("    Word 27 28 text=\"1\" value=\"1\" parts=none\n")
+    assert dump_of("(a; b) > log; { c; d; } 2>&1") == expected
+}
+
+test "parse: if with elif and else" {
+    let expected = ""
+    expected.push("Script 0 40 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 40 background=0\n")
+    expected.push("  If 0 40 elif=1 else=1\n")
+    expected.push("   CompoundList 3 4 commands=1\n")
+    expected.push("    Statement 3 4 background=0\n")
+    expected.push("     Command 3 4 prefix=0 name=1 suffix=0\n")
+    expected.push("      Word 3 4 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("   CompoundList 11 12 commands=1\n")
+    expected.push("    Statement 11 12 background=0\n")
+    expected.push("     Command 11 12 prefix=0 name=1 suffix=0\n")
+    expected.push("      Word 11 12 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("   Elif 14 28\n")
+    expected.push("    CompoundList 19 20 commands=1\n")
+    expected.push("     Statement 19 20 background=0\n")
+    expected.push("      Command 19 20 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 19 20 text=\"c\" value=\"c\" parts=none\n")
+    expected.push("    CompoundList 27 28 commands=1\n")
+    expected.push("     Statement 27 28 background=0\n")
+    expected.push("      Command 27 28 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 27 28 text=\"d\" value=\"d\" parts=none\n")
+    expected.push("   CompoundList 35 36 commands=1\n")
+    expected.push("    Statement 35 36 background=0\n")
+    expected.push("     Command 35 36 prefix=0 name=1 suffix=0\n")
+    expected.push("      Word 35 36 text=\"e\" value=\"e\" parts=none\n")
+    assert dump_of("if a; then b; elif c; then d; else e; fi") == expected
+}
+
+test "parse: for with a word list" {
+    let expected = ""
+    expected.push("Script 0 38 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 38 background=0\n")
+    expected.push("  For 0 38 wordlist=3\n")
+    expected.push("   Word 4 5 text=\"x\" value=\"x\" parts=none\n")
+    expected.push("   Word 9 10 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("   Word 11 15 text=\"\\\"$$b\\\"\" value=\"$$b\" parts=1\n")
+    expected.push("    DoubleQuoted 11 15 text=\"\\\"$$b\\\"\" parts=1\n")
+    expected.push("     SimpleExpansion 12 14 text=\"$$b\"\n")
+    expected.push("   Word 16 20 text=\"*.js\" value=\"*.js\" parts=2\n")
+    expected.push("    Glob 16 17 kind=\"star\" text=\"*\" value=\"*\" parts=none\n")
+    expected.push("    Literal 17 20 text=\".js\" value=\".js\"\n")
+    expected.push("   CompoundList 25 32 commands=1\n")
+    expected.push("    Statement 25 32 background=0\n")
+    expected.push("     Command 25 32 prefix=0 name=1 suffix=1\n")
+    expected.push("      Word 25 29 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("      Word 30 32 text=\"$$x\" value=\"$$x\" parts=1\n")
+    expected.push("       SimpleExpansion 30 32 text=\"$$x\"\n")
+    assert dump_of("for x in a \"$$b\" *.js; do echo $$x; done") == expected
+}
+
+test "parse: for without a word list and select" {
+    let expected = ""
+    expected.push("Script 0 46 commands=2 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 17 background=0\n")
+    expected.push("  For 0 17 wordlist=none\n")
+    expected.push("   Word 4 5 text=\"x\" value=\"x\" parts=none\n")
+    expected.push("   CompoundList 10 11 commands=1\n")
+    expected.push("    Statement 10 11 background=0\n")
+    expected.push("     Command 10 11 prefix=0 name=1 suffix=0\n")
+    expected.push("      Word 10 11 text=\":\" value=\":\" parts=none\n")
+    expected.push(" Statement 19 46 background=0\n")
+    expected.push("  Select 19 46 wordlist=2\n")
+    expected.push("   Word 26 27 text=\"y\" value=\"y\" parts=none\n")
+    expected.push("   Word 31 32 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("   Word 33 34 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("   CompoundList 39 40 commands=1\n")
+    expected.push("    Statement 39 40 background=0\n")
+    expected.push("     Command 39 40 prefix=0 name=1 suffix=0\n")
+    expected.push("      Word 39 40 text=\":\" value=\":\" parts=none\n")
+    assert dump_of("for x; do :; done; select y in a b; do :; done") == expected
+}
+
+test "parse: c style for" {
+    let expected = ""
+    expected.push("Script 0 39 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 39 background=0\n")
+    expected.push("  ArithmeticFor 0 39 initialize=1 test=1 update=1\n")
+    expected.push("   ArithmeticBinary 6 9 operator=\"=\"\n")
+    expected.push("    ArithmeticWord 6 7 value=\"i\" parts=none\n")
+    expected.push("    ArithmeticWord 8 9 value=\"0\" parts=none\n")
+    expected.push("   ArithmeticBinary 11 14 operator=\"<\"\n")
+    expected.push("    ArithmeticWord 11 12 value=\"i\" parts=none\n")
+    expected.push("    ArithmeticWord 13 14 value=\"n\" parts=none\n")
+    expected.push("   ArithmeticUnary 16 19 operator=\"++\" prefix=0\n")
+    expected.push("    ArithmeticWord 16 17 value=\"i\" parts=none\n")
+    expected.push("   CompoundList 26 33 commands=1\n")
+    expected.push("    Statement 26 33 background=0\n")
+    expected.push("     Command 26 33 prefix=0 name=1 suffix=1\n")
+    expected.push("      Word 26 30 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("      Word 31 33 text=\"$$i\" value=\"$$i\" parts=1\n")
+    expected.push("       SimpleExpansion 31 33 text=\"$$i\"\n")
+    assert dump_of("for ((i=0; i<n; i++)); do echo $$i; done") == expected
+}
+
+test "parse: while and until" {
+    let expected = ""
+    expected.push("Script 0 44 commands=2 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 19 background=0\n")
+    expected.push("  While 0 19 kind=\"while\"\n")
+    expected.push("   CompoundList 6 7 commands=1\n")
+    expected.push("    Statement 6 7 background=0\n")
+    expected.push("     Command 6 7 prefix=0 name=1 suffix=0\n")
+    expected.push("      Word 6 7 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("   CompoundList 12 13 commands=1\n")
+    expected.push("    Statement 12 13 background=0\n")
+    expected.push("     Command 12 13 prefix=0 name=1 suffix=0\n")
+    expected.push("      Word 12 13 text=\"b\" value=\"b\" parts=none\n")
+    expected.push(" Statement 21 44 background=0\n")
+    expected.push("  Redirected 21 44 redirects=1\n")
+    expected.push("   While 21 40 kind=\"until\"\n")
+    expected.push("    CompoundList 27 28 commands=1\n")
+    expected.push("     Statement 27 28 background=0\n")
+    expected.push("      Command 27 28 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 27 28 text=\"c\" value=\"c\" parts=none\n")
+    expected.push("    CompoundList 33 34 commands=1\n")
+    expected.push("     Statement 33 34 background=0\n")
+    expected.push("      Command 33 34 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 33 34 text=\"d\" value=\"d\" parts=none\n")
+    expected.push("   Redirect 41 44 operator=\"<\" descriptor=0 target=1\n")
+    expected.push("    Word 43 44 text=\"f\" value=\"f\" parts=none\n")
+    assert dump_of("while a; do b; done; until c; do d; done < f") == expected
+}
+
+test "parse: case with every terminator" {
+    let expected = ""
+    expected.push("Script 0 49 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 49 background=0\n")
+    expected.push("  Case 0 49 items=4\n")
+    expected.push("   Word 5 7 text=\"$$x\" value=\"$$x\" parts=1\n")
+    expected.push("    SimpleExpansion 5 7 text=\"$$x\"\n")
+    expected.push("   CaseItem 11 20 pattern=2 terminator=\";;\"\n")
+    expected.push("    Word 11 12 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("    Word 13 14 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("    CompoundList 16 17 commands=1\n")
+    expected.push("     Statement 16 17 background=0\n")
+    expected.push("      Command 16 17 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 16 17 text=\"c\" value=\"c\" parts=none\n")
+    expected.push("   CaseItem 21 29 pattern=1 terminator=\";&\"\n")
+    expected.push("    Word 22 23 text=\"d\" value=\"d\" parts=none\n")
+    expected.push("    CompoundList 25 26 commands=1\n")
+    expected.push("     Statement 25 26 background=0\n")
+    expected.push("      Command 25 26 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 25 26 text=\"e\" value=\"e\" parts=none\n")
+    expected.push("   CaseItem 30 38 pattern=1 terminator=\";;&\"\n")
+    expected.push("    Word 30 31 text=\"f\" value=\"f\" parts=none\n")
+    expected.push("    CompoundList 33 34 commands=1\n")
+    expected.push("     Statement 33 34 background=0\n")
+    expected.push("      Command 33 34 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 33 34 text=\"g\" value=\"g\" parts=none\n")
+    expected.push("   CaseItem 39 43 pattern=1 terminator=none\n")
+    expected.push("    Word 39 40 text=\"*\" value=\"*\" parts=1\n")
+    expected.push("     Glob 39 40 kind=\"star\" text=\"*\" value=\"*\" parts=none\n")
+    expected.push("    CompoundList 42 43 commands=1\n")
+    expected.push("     Statement 42 43 background=0\n")
+    expected.push("      Command 42 43 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 42 43 text=\"h\" value=\"h\" parts=none\n")
+    assert dump_of("case $$x in a|b) c ;; (d) e ;& f) g ;;& *) h; esac") == expected
+}
+
+test "parse: functions in both spellings" {
+    let expected = ""
+    expected.push("Script 0 53 commands=3 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 17 background=0\n")
+    expected.push("  Function 0 17\n")
+    expected.push("   Word 9 10 text=\"f\" value=\"f\" parts=none\n")
+    expected.push("   BraceGroup 11 17\n")
+    expected.push("    CompoundList 13 14 commands=1\n")
+    expected.push("     Statement 13 14 background=0\n")
+    expected.push("      Command 13 14 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 13 14 text=\"a\" value=\"a\" parts=none\n")
+    expected.push(" Statement 18 33 background=0\n")
+    expected.push("  Function 18 33\n")
+    expected.push("   Word 18 19 text=\"g\" value=\"g\" parts=none\n")
+    expected.push("   Redirected 22 33 redirects=1\n")
+    expected.push("    Subshell 22 27\n")
+    expected.push("     CompoundList 24 25 commands=1\n")
+    expected.push("      Statement 24 25 background=0\n")
+    expected.push("       Command 24 25 prefix=0 name=1 suffix=0\n")
+    expected.push("        Word 24 25 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("    Redirect 28 33 operator=\">\" descriptor=0 target=1\n")
+    expected.push("     Word 30 33 text=\"out\" value=\"out\" parts=none\n")
+    expected.push(" Statement 34 53 background=0\n")
+    expected.push("  Function 34 53\n")
+    expected.push("   Word 43 44 text=\"h\" value=\"h\" parts=none\n")
+    expected.push("   BraceGroup 47 53\n")
+    expected.push("    CompoundList 49 50 commands=1\n")
+    expected.push("     Statement 49 50 background=0\n")
+    expected.push("      Command 49 50 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 49 50 text=\"c\" value=\"c\" parts=none\n")
+    assert dump_of("function f { a; }\ng() ( b ) > out\nfunction h() { c; }") == expected
+}
+
+test "parse: coproc" {
+    let expected = ""
+    expected.push("Script 0 30 commands=2 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 18 background=0\n")
+    expected.push("  Coproc 0 18 name=1\n")
+    expected.push("   Word 7 11 text=\"NAME\" value=\"NAME\" parts=none\n")
+    expected.push("   BraceGroup 12 18\n")
+    expected.push("    CompoundList 14 15 commands=1\n")
+    expected.push("     Statement 14 15 background=0\n")
+    expected.push("      Command 14 15 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 14 15 text=\"a\" value=\"a\" parts=none\n")
+    expected.push(" Statement 20 30 background=0\n")
+    expected.push("  Coproc 20 30 name=0\n")
+    expected.push("   Command 27 30 prefix=0 name=1 suffix=1\n")
+    expected.push("    Word 27 28 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("    Word 29 30 text=\"c\" value=\"c\" parts=none\n")
+    assert dump_of("coproc NAME { a; }; coproc b c") == expected
+}
+
+test "parse: test command" {
+    let expected = ""
+    expected.push("Script 0 57 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 57 background=0\n")
+    expected.push("  TestCommand 0 57\n")
+    expected.push("   TestLogical 3 54 operator=\"&&\" operands=3\n")
+    expected.push("    TestUnary 3 8 operator=\"-f\"\n")
+    expected.push("     Word 6 8 text=\"$$a\" value=\"$$a\" parts=1\n")
+    expected.push("      SimpleExpansion 6 8 text=\"$$a\"\n")
+    expected.push("    TestGroup 12 35\n")
+    expected.push("     TestLogical 14 33 operator=\"||\" operands=2\n")
+    expected.push("      TestBinary 14 22 operator=\"==\"\n")
+    expected.push("       Word 14 16 text=\"$$b\" value=\"$$b\" parts=1\n")
+    expected.push("        SimpleExpansion 14 16 text=\"$$b\"\n")
+    expected.push("       Word 20 22 text=\"c*\" value=\"c*\" parts=2\n")
+    expected.push("        Literal 20 21 text=\"c\" value=\"c\"\n")
+    expected.push("        Glob 21 22 kind=\"star\" text=\"*\" value=\"*\" parts=none\n")
+    expected.push("      TestNot 26 33 negations=1\n")
+    expected.push("       Negation 26 27\n")
+    expected.push("       TestUnary 28 33 operator=\"-z\"\n")
+    expected.push("        Word 31 33 text=\"$$d\" value=\"$$d\" parts=1\n")
+    expected.push("         SimpleExpansion 31 33 text=\"$$d\"\n")
+    expected.push("    TestBinary 39 54 operator=\"=~\"\n")
+    expected.push("     Word 39 41 text=\"$$e\" value=\"$$e\" parts=1\n")
+    expected.push("      SimpleExpansion 39 41 text=\"$$e\"\n")
+    expected.push("     Word 45 54 text=\"^x(y|z)+$$\" value=\"^x(y|z)+$$\" parts=none\n")
+    assert dump_of("[[ -f $$a && ( $$b == c* || ! -z $$d ) && $$e =~ ^x(y|z)+$$ ]]") == expected
+}
+
+test "parse: arithmetic command" {
+    let expected = ""
+    expected.push("Script 0 45 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 45 background=0\n")
+    expected.push("  ArithmeticCommand 0 45 body=\" a = b > 3 ? c++ : -d ** 2, e[1] += $$(f) \" expression=1\n")
+    expected.push("   ArithmeticBinary 3 42 operator=\",\"\n")
+    expected.push("    ArithmeticBinary 3 28 operator=\"=\"\n")
+    expected.push("     ArithmeticWord 3 4 value=\"a\" parts=none\n")
+    expected.push("     ArithmeticTernary 7 28\n")
+    expected.push("      ArithmeticBinary 7 12 operator=\">\"\n")
+    expected.push("       ArithmeticWord 7 8 value=\"b\" parts=none\n")
+    expected.push("       ArithmeticWord 11 12 value=\"3\" parts=none\n")
+    expected.push("      ArithmeticUnary 15 18 operator=\"++\" prefix=0\n")
+    expected.push("       ArithmeticWord 15 16 value=\"c\" parts=none\n")
+    expected.push("      ArithmeticBinary 21 28 operator=\"**\"\n")
+    expected.push("       ArithmeticUnary 21 23 operator=\"-\" prefix=1\n")
+    expected.push("        ArithmeticWord 22 23 value=\"d\" parts=none\n")
+    expected.push("       ArithmeticWord 27 28 value=\"2\" parts=none\n")
+    expected.push("    ArithmeticBinary 30 42 operator=\"+=\"\n")
+    expected.push("     ArithmeticWord 30 34 value=\"e[1]\" parts=none\n")
+    expected.push("     ArithmeticCommandExpansion 38 42 text=\"$$(f)\" script=1\n")
+    expected.push("      Script 40 41 commands=1 shebang=none source=none errors=0\n")
+    expected.push("       Statement 40 41 background=0\n")
+    expected.push("        Command 40 41 prefix=0 name=1 suffix=0\n")
+    expected.push("         Word 40 41 text=\"f\" value=\"f\" parts=none\n")
+    assert dump_of("(( a = b > 3 ? c++ : -d ** 2, e[1] += $$(f) ))") == expected
+}
+
+test "parse: here documents" {
+    let expected = ""
+    expected.push("Script 0 68 commands=2 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 19 background=0\n")
+    expected.push("  Pipeline 0 19 prefixes=0 commands=2 operators=[\"|\"]\n")
+    expected.push("   Command 0 9 prefix=0 name=1 suffix=1\n")
+    expected.push("    Word 0 3 text=\"cat\" value=\"cat\" parts=none\n")
+    expected.push("    HereDoc 4 9 operator=\"<<\" descriptor=0 delimiter=1 closing=42-45\n")
+    expected.push("     HereDocDelimiter 6 9 text=\"EOF\" value=\"EOF\" quoted=0\n")
+    expected.push("     HereDocBody 20 42 text=\"hello $$name `cmd` \\\\$$x\\n\" parts=5\n")
+    expected.push("      Literal 20 26 text=\"hello \" value=\"hello \"\n")
+    expected.push("      SimpleExpansion 26 31 text=\"$$name\"\n")
+    expected.push("      Literal 31 32 text=\" \" value=\" \"\n")
+    expected.push("      CommandExpansion 32 37 text=\"`cmd`\" script=1\n")
+    expected.push("       Script 33 36 commands=1 shebang=none source=none errors=0\n")
+    expected.push("        Statement 33 36 background=0\n")
+    expected.push("         Command 33 36 prefix=0 name=1 suffix=0\n")
+    expected.push("          Word 33 36 text=\"cmd\" value=\"cmd\" parts=none\n")
+    expected.push("      Literal 37 42 text=\" \\\\$$x\\n\" value=\" $$x\\n\"\n")
+    expected.push("   Command 12 19 prefix=0 name=1 suffix=1\n")
+    expected.push("    Word 12 15 text=\"tee\" value=\"tee\" parts=none\n")
+    expected.push("    Word 16 19 text=\"out\" value=\"out\" parts=none\n")
+    expected.push(" Statement 46 56 background=0\n")
+    expected.push("  Command 46 56 prefix=0 name=1 suffix=1\n")
+    expected.push("   Word 46 49 text=\"cat\" value=\"cat\" parts=none\n")
+    expected.push("   HereDoc 50 56 operator=\"<<-\" descriptor=0 delimiter=1 closing=66-67\n")
+    expected.push("    HereDocDelimiter 53 56 text=\"'E'\" value=\"E\" quoted=1\n")
+    expected.push("    HereDocBody 57 65 text=\"\\traw $$x\\n\" parts=none\n")
+    assert dump_of("cat <<EOF | tee out\nhello $$name `cmd` \\$$x\nEOF\ncat <<-'E'\n\traw $$x\n\tE\n") == expected
+}
+
+test "parse: here string" {
+    let expected = ""
+    expected.push("Script 0 14 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 14 background=0\n")
+    expected.push("  Command 0 14 prefix=0 name=1 suffix=1\n")
+    expected.push("   Word 0 3 text=\"cmd\" value=\"cmd\" parts=none\n")
+    expected.push("   HereString 4 14 operator=\"<<<\" descriptor=0 target=1\n")
+    expected.push("    Word 8 14 text=\"\\\"a $$b\\\"\" value=\"a $$b\" parts=1\n")
+    expected.push("     DoubleQuoted 8 14 text=\"\\\"a $$b\\\"\" parts=2\n")
+    expected.push("      Literal 9 11 text=\"a \" value=\"a \"\n")
+    expected.push("      SimpleExpansion 11 13 text=\"$$b\"\n")
+    assert dump_of("cmd <<< \"a $$b\"") == expected
+}
+
+test "parse: comments and continuations" {
+    let expected = ""
+    expected.push("Script 0 23 commands=2 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 1 background=0\n")
+    expected.push("  Command 0 1 prefix=0 name=1 suffix=0\n")
+    expected.push("   Word 0 1 text=\"a\" value=\"a\" parts=none\n")
+    expected.push(" Statement 8 14 background=0\n")
+    expected.push("  Command 8 14 prefix=0 name=1 suffix=1\n")
+    expected.push("   Word 8 9 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("   Word 13 14 text=\"c\" value=\"c\" parts=none\n")
+    assert dump_of("a # one\nb \\\n c #two\n#!x") == expected
+}
+
+test "parse: shebang" {
+    let expected = ""
+    expected.push("Script 0 17 commands=1 shebang=\"#!/bin/sh\" source=none errors=0\n")
+    expected.push(" Statement 10 17 background=0\n")
+    expected.push("  Command 10 17 prefix=0 name=1 suffix=1\n")
+    expected.push("   Word 10 14 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("   Word 15 17 text=\"hi\" value=\"hi\" parts=none\n")
+    assert dump_of("#!/bin/sh\necho hi") == expected
+}
+
+test "parse: quoting" {
+    let expected = ""
+    expected.push("Script 0 49 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 49 background=0\n")
+    expected.push("  Command 0 49 prefix=0 name=1 suffix=5\n")
+    expected.push("   Word 0 4 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("   Word 5 10 text=\"'a b'\" value=\"a b\" parts=1\n")
+    expected.push("    SingleQuoted 5 10 text=\"'a b'\" value=\"a b\"\n")
+    expected.push("   Word 11 22 text=\"\\\"c $$d \\\\\\\" e\\\"\" value=\"c $$d \\\" e\" parts=1\n")
+    expected.push("    DoubleQuoted 11 22 text=\"\\\"c $$d \\\\\\\" e\\\"\" parts=3\n")
+    expected.push("     Literal 12 14 text=\"c \" value=\"c \"\n")
+    expected.push("     SimpleExpansion 14 16 text=\"$$d\"\n")
+    expected.push("     Literal 16 21 text=\" \\\\\\\" e\" value=\" \\\" e\"\n")
+    expected.push("   Word 23 39 text=\"$$'f\\\\n\\\\x41\\\\u00e9'\" value=\"f\\nAé\" parts=1\n")
+    expected.push("    AnsiCQuoted 23 39 text=\"$$'f\\\\n\\\\x41\\\\u00e9'\" value=\"f\\nAé\"\n")
+    expected.push("   Word 40 44 text=\"$$\\\"g\\\"\" value=\"g\" parts=1\n")
+    expected.push("    LocaleString 40 44 text=\"$$\\\"g\\\"\" parts=1\n")
+    expected.push("     Literal 42 43 text=\"g\" value=\"g\"\n")
+    expected.push("   Word 45 49 text=\"h\\\\ i\" value=\"h i\" parts=none\n")
+    assert dump_of("echo 'a b' \"c $$d \\\" e\" $$'f\\n\\x41\\u00e9' $$\"g\" h\\ i") == expected
+}
+
+test "parse: parameter expansions" {
+    let expected = ""
+    expected.push("Script 0 124 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 124 background=0\n")
+    expected.push("  Command 0 124 prefix=0 name=1 suffix=16\n")
+    expected.push("   Word 0 4 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("   Word 5 9 text=\"$${a}\" value=\"$${a}\" parts=1\n")
+    expected.push("    ParameterExpansion 5 9 text=\"$${a}\" parameter=\"a\" parameterPos=7 parameterEnd=8 prefix=none index=0 operation=0\n")
+    expected.push("   Word 10 17 text=\"$${b:-c}\" value=\"$${b:-c}\" parts=1\n")
+    expected.push("    ParameterExpansion 10 17 text=\"$${b:-c}\" parameter=\"b\" parameterPos=12 parameterEnd=13 prefix=none index=0 operation=1\n")
+    expected.push("     Default 13 16 operatorEnd=15 operator=\":-\"\n")
+    expected.push("      Word 15 16 text=\"c\" value=\"c\" parts=none\n")
+    expected.push("   Word 18 28 text=\"$${d:=$${e}}\" value=\"$${d:=$${e}}\" parts=1\n")
+    expected.push("    ParameterExpansion 18 28 text=\"$${d:=$${e}}\" parameter=\"d\" parameterPos=20 parameterEnd=21 prefix=none index=0 operation=1\n")
+    expected.push("     Default 21 27 operatorEnd=23 operator=\":=\"\n")
+    expected.push("      Word 23 27 text=\"$${e}\" value=\"$${e}\" parts=1\n")
+    expected.push("       ParameterExpansion 23 27 text=\"$${e}\" parameter=\"e\" parameterPos=25 parameterEnd=26 prefix=none index=0 operation=0\n")
+    expected.push("   Word 29 35 text=\"$${f#g}\" value=\"$${f#g}\" parts=1\n")
+    expected.push("    ParameterExpansion 29 35 text=\"$${f#g}\" parameter=\"f\" parameterPos=31 parameterEnd=32 prefix=none index=0 operation=1\n")
+    expected.push("     Remove 32 34 operatorEnd=33 operator=\"#\"\n")
+    expected.push("      Word 33 34 text=\"g\" value=\"g\" parts=none\n")
+    expected.push("   Word 36 43 text=\"$${h%%i}\" value=\"$${h%%i}\" parts=1\n")
+    expected.push("    ParameterExpansion 36 43 text=\"$${h%%i}\" parameter=\"h\" parameterPos=38 parameterEnd=39 prefix=none index=0 operation=1\n")
+    expected.push("     Remove 39 42 operatorEnd=41 operator=\"%%\"\n")
+    expected.push("      Word 41 42 text=\"i\" value=\"i\" parts=none\n")
+    expected.push("   Word 44 52 text=\"$${j/k/l}\" value=\"$${j/k/l}\" parts=1\n")
+    expected.push("    ParameterExpansion 44 52 text=\"$${j/k/l}\" parameter=\"j\" parameterPos=46 parameterEnd=47 prefix=none index=0 operation=1\n")
+    expected.push("     Replace 47 51 operatorEnd=48 operator=\"/\"\n")
+    expected.push("      Word 48 49 text=\"k\" value=\"k\" parts=none\n")
+    expected.push("      Word 50 51 text=\"l\" value=\"l\" parts=none\n")
+    expected.push("   Word 53 60 text=\"$${m//n}\" value=\"$${m//n}\" parts=1\n")
+    expected.push("    ParameterExpansion 53 60 text=\"$${m//n}\" parameter=\"m\" parameterPos=55 parameterEnd=56 prefix=none index=0 operation=1\n")
+    expected.push("     Replace 56 59 operatorEnd=58 operator=\"//\"\n")
+    expected.push("      Word 58 59 text=\"n\" value=\"n\" parts=none\n")
+    expected.push("      Word 59 59 text=\"\" value=\"\" parts=none\n")
+    expected.push("   Word 61 67 text=\"$${o^^}\" value=\"$${o^^}\" parts=1\n")
+    expected.push("    ParameterExpansion 61 67 text=\"$${o^^}\" parameter=\"o\" parameterPos=63 parameterEnd=64 prefix=none index=0 operation=1\n")
+    expected.push("     CaseModification 64 66 operatorEnd=66 operator=\"^^\" operand=0\n")
+    expected.push("   Word 68 73 text=\"$${p,}\" value=\"$${p,}\" parts=1\n")
+    expected.push("    ParameterExpansion 68 73 text=\"$${p,}\" parameter=\"p\" parameterPos=70 parameterEnd=71 prefix=none index=0 operation=1\n")
+    expected.push("     CaseModification 71 72 operatorEnd=72 operator=\",\" operand=0\n")
+    expected.push("   Word 74 82 text=\"$${q:1:2}\" value=\"$${q:1:2}\" parts=1\n")
+    expected.push("    ParameterExpansion 74 82 text=\"$${q:1:2}\" parameter=\"q\" parameterPos=76 parameterEnd=77 prefix=none index=0 operation=1\n")
+    expected.push("     Slice 77 81 operatorEnd=78 operator=\":\" length=1\n")
+    expected.push("      Word 78 79 text=\"1\" value=\"1\" parts=none\n")
+    expected.push("      Word 80 81 text=\"2\" value=\"2\" parts=none\n")
+    expected.push("   Word 83 88 text=\"$${#r}\" value=\"$${#r}\" parts=1\n")
+    expected.push("    ParameterExpansion 83 88 text=\"$${#r}\" parameter=\"r\" parameterPos=86 parameterEnd=87 prefix=\"#\" index=0 operation=0\n")
+    expected.push("   Word 89 94 text=\"$${!s}\" value=\"$${!s}\" parts=1\n")
+    expected.push("    ParameterExpansion 89 94 text=\"$${!s}\" parameter=\"s\" parameterPos=92 parameterEnd=93 prefix=\"!\" index=0 operation=0\n")
+    expected.push("   Word 95 101 text=\"$${!t*}\" value=\"$${!t*}\" parts=1\n")
+    expected.push("    ParameterExpansion 95 101 text=\"$${!t*}\" parameter=\"t\" parameterPos=98 parameterEnd=99 prefix=\"!\" index=0 operation=1\n")
+    expected.push("     Names 99 100 operatorEnd=100 operator=\"*\"\n")
+    expected.push("   Word 102 109 text=\"$${u[@]}\" value=\"$${u[@]}\" parts=1\n")
+    expected.push("    ParameterExpansion 102 109 text=\"$${u[@]}\" parameter=\"u\" parameterPos=104 parameterEnd=105 prefix=none index=1 operation=0\n")
+    expected.push("     Word 106 107 text=\"@\" value=\"@\" parts=none\n")
+    expected.push("   Word 110 116 text=\"$${v@Q}\" value=\"$${v@Q}\" parts=1\n")
+    expected.push("    ParameterExpansion 110 116 text=\"$${v@Q}\" parameter=\"v\" parameterPos=112 parameterEnd=113 prefix=none index=0 operation=1\n")
+    expected.push("     Transform 113 115 operatorEnd=114 operator=\"@\"\n")
+    expected.push("      Word 114 115 text=\"Q\" value=\"Q\" parts=none\n")
+    expected.push("   Word 117 124 text=\"$${w:?x}\" value=\"$${w:?x}\" parts=1\n")
+    expected.push("    ParameterExpansion 117 124 text=\"$${w:?x}\" parameter=\"w\" parameterPos=119 parameterEnd=120 prefix=none index=0 operation=1\n")
+    expected.push("     Default 120 123 operatorEnd=122 operator=\":?\"\n")
+    expected.push("      Word 122 123 text=\"x\" value=\"x\" parts=none\n")
+    assert dump_of("echo $${a} $${b:-c} $${d:=$${e}} $${f#g} $${h%%i} $${j/k/l} $${m//n} $${o^^} $${p,} $${q:1:2} $${#r} $${!s} $${!t*} $${u[@]} $${v@Q} $${w:?x}") == expected
+}
+
+test "parse: command substitution" {
+    let expected = ""
+    expected.push("Script 0 34 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 34 background=0\n")
+    expected.push("  Command 0 34 prefix=0 name=1 suffix=3\n")
+    expected.push("   Word 0 4 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("   Word 5 13 text=\"$$(a | b)\" value=\"$$(a | b)\" parts=1\n")
+    expected.push("    CommandExpansion 5 13 text=\"$$(a | b)\" script=1\n")
+    expected.push("     Script 7 12 commands=1 shebang=none source=none errors=0\n")
+    expected.push("      Statement 7 12 background=0\n")
+    expected.push("       Pipeline 7 12 prefixes=0 commands=2 operators=[\"|\"]\n")
+    expected.push("        Command 7 8 prefix=0 name=1 suffix=0\n")
+    expected.push("         Word 7 8 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("        Command 11 12 prefix=0 name=1 suffix=0\n")
+    expected.push("         Word 11 12 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("   Word 14 23 text=\"`c \\\\`d\\\\``\" value=\"`c \\\\`d\\\\``\" parts=1\n")
+    expected.push("    CommandExpansion 14 23 text=\"`c \\\\`d\\\\``\" script=1\n")
+    expected.push("     Script 0 5 commands=1 shebang=none source=\"c `d`\" errors=0\n")
+    expected.push("      Statement 0 5 background=0\n")
+    expected.push("       Command 0 5 prefix=0 name=1 suffix=1\n")
+    expected.push("        Word 0 1 text=\"c\" value=\"c\" parts=none\n")
+    expected.push("        Word 2 5 text=\"`d`\" value=\"`d`\" parts=1\n")
+    expected.push("         CommandExpansion 2 5 text=\"`d`\" script=1\n")
+    expected.push("          Script 3 4 commands=1 shebang=none source=none errors=0\n")
+    expected.push("           Statement 3 4 background=0\n")
+    expected.push("            Command 3 4 prefix=0 name=1 suffix=0\n")
+    expected.push("             Word 3 4 text=\"d\" value=\"d\" parts=none\n")
+    expected.push("   Word 24 34 text=\"\\\"$$(e \\\"f\\\")\\\"\" value=\"$$(e \\\"f\\\")\" parts=1\n")
+    expected.push("    DoubleQuoted 24 34 text=\"\\\"$$(e \\\"f\\\")\\\"\" parts=1\n")
+    expected.push("     CommandExpansion 25 33 text=\"$$(e \\\"f\\\")\" script=1\n")
+    expected.push("      Script 27 32 commands=1 shebang=none source=none errors=0\n")
+    expected.push("       Statement 27 32 background=0\n")
+    expected.push("        Command 27 32 prefix=0 name=1 suffix=1\n")
+    expected.push("         Word 27 28 text=\"e\" value=\"e\" parts=none\n")
+    expected.push("         Word 29 32 text=\"\\\"f\\\"\" value=\"f\" parts=1\n")
+    expected.push("          DoubleQuoted 29 32 text=\"\\\"f\\\"\" parts=1\n")
+    expected.push("           Literal 30 31 text=\"f\" value=\"f\"\n")
+    assert dump_of("echo $$(a | b) `c \\`d\\`` \"$$(e \"f\")\"") == expected
+}
+
+test "parse: arithmetic expansion" {
+    let expected = ""
+    expected.push("Script 0 43 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 43 background=0\n")
+    expected.push("  Command 0 43 prefix=0 name=1 suffix=2\n")
+    expected.push("   Word 0 4 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("   Word 5 26 text=\"$$((1 + 2 * (a - $$b)))\" value=\"$$((1 + 2 * (a - $$b)))\" parts=1\n")
+    expected.push("    ArithmeticExpansion 5 26 text=\"$$((1 + 2 * (a - $$b)))\" expression=1\n")
+    expected.push("     ArithmeticBinary 8 24 operator=\"+\"\n")
+    expected.push("      ArithmeticWord 8 9 value=\"1\" parts=none\n")
+    expected.push("      ArithmeticBinary 12 24 operator=\"*\"\n")
+    expected.push("       ArithmeticWord 12 13 value=\"2\" parts=none\n")
+    expected.push("       ArithmeticGroup 16 24\n")
+    expected.push("        ArithmeticBinary 17 23 operator=\"-\"\n")
+    expected.push("         ArithmeticWord 17 18 value=\"a\" parts=none\n")
+    expected.push("         ArithmeticWord 21 23 value=\"$$b\" parts=none\n")
+    expected.push("   Word 27 43 text=\"$$(( x ? y : z ))\" value=\"$$(( x ? y : z ))\" parts=1\n")
+    expected.push("    ArithmeticExpansion 27 43 text=\"$$(( x ? y : z ))\" expression=1\n")
+    expected.push("     ArithmeticTernary 31 40\n")
+    expected.push("      ArithmeticWord 31 32 value=\"x\" parts=none\n")
+    expected.push("      ArithmeticWord 35 36 value=\"y\" parts=none\n")
+    expected.push("      ArithmeticWord 39 40 value=\"z\" parts=none\n")
+    assert dump_of("echo $$((1 + 2 * (a - $$b))) $$(( x ? y : z ))") == expected
+}
+
+test "parse: process substitution" {
+    let expected = ""
+    expected.push("Script 0 16 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 16 background=0\n")
+    expected.push("  Command 0 16 prefix=0 name=1 suffix=2\n")
+    expected.push("   Word 0 4 text=\"diff\" value=\"diff\" parts=none\n")
+    expected.push("   Word 5 9 text=\"<(a)\" value=\"<(a)\" parts=1\n")
+    expected.push("    ProcessSubstitution 5 9 text=\"<(a)\" operator=\"<\" script=1\n")
+    expected.push("     Script 7 8 commands=1 shebang=none source=none errors=0\n")
+    expected.push("      Statement 7 8 background=0\n")
+    expected.push("       Command 7 8 prefix=0 name=1 suffix=0\n")
+    expected.push("        Word 7 8 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("   Word 10 16 text=\">(b c)\" value=\">(b c)\" parts=1\n")
+    expected.push("    ProcessSubstitution 10 16 text=\">(b c)\" operator=\">\" script=1\n")
+    expected.push("     Script 12 15 commands=1 shebang=none source=none errors=0\n")
+    expected.push("      Statement 12 15 background=0\n")
+    expected.push("       Command 12 15 prefix=0 name=1 suffix=1\n")
+    expected.push("        Word 12 13 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("        Word 14 15 text=\"c\" value=\"c\" parts=none\n")
+    assert dump_of("diff <(a) >(b c)") == expected
+}
+
+test "parse: brace expansion, tilde and globs" {
+    let expected = ""
+    expected.push("Script 0 56 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 56 background=0\n")
+    expected.push("  Command 0 56 prefix=0 name=1 suffix=8\n")
+    expected.push("   Word 0 4 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("   Word 5 15 text=\"{a,b{c,d}}\" value=\"{a,b{c,d}}\" parts=1\n")
+    expected.push("    BraceExpansion 5 15 text=\"{a,b{c,d}}\" parts=none\n")
+    expected.push("   Word 16 22 text=\"{1..3}\" value=\"{1..3}\" parts=1\n")
+    expected.push("    BraceExpansion 16 22 text=\"{1..3}\" parts=none\n")
+    expected.push("   Word 23 26 text=\"~/x\" value=\"~/x\" parts=none\n")
+    expected.push("   Word 27 31 text=\"*.js\" value=\"*.js\" parts=2\n")
+    expected.push("    Glob 27 28 kind=\"star\" text=\"*\" value=\"*\" parts=none\n")
+    expected.push("    Literal 28 31 text=\".js\" value=\".js\"\n")
+    expected.push("   Word 32 38 text=\"?[a-z]\" value=\"?[a-z]\" parts=2\n")
+    expected.push("    Glob 32 33 kind=\"question\" text=\"?\" value=\"?\" parts=none\n")
+    expected.push("    Glob 33 38 kind=\"bracket\" text=\"[a-z]\" value=\"[a-z]\" parts=1\n")
+    expected.push("     Literal 34 37 text=\"a-z\" value=\"a-z\"\n")
+    expected.push("   Word 39 44 text=\"[!x]*\" value=\"[!x]*\" parts=2\n")
+    expected.push("    Glob 39 43 kind=\"bracket\" text=\"[!x]\" value=\"[!x]\" parts=1\n")
+    expected.push("     Literal 40 42 text=\"!x\" value=\"!x\"\n")
+    expected.push("    Glob 43 44 kind=\"star\" text=\"*\" value=\"*\" parts=none\n")
+    expected.push("   Word 45 51 text=\"@(a|b)\" value=\"@(a|b)\" parts=1\n")
+    expected.push("    ExtendedGlob 45 51 text=\"@(a|b)\" operator=\"@\" pattern=\"a|b\" parts=none\n")
+    expected.push("   Word 52 56 text=\"+(c)\" value=\"+(c)\" parts=1\n")
+    expected.push("    ExtendedGlob 52 56 text=\"+(c)\" operator=\"+\" pattern=\"c\" parts=none\n")
+    assert dump_of("echo {a,b{c,d}} {1..3} ~/x *.js ?[a-z] [!x]* @(a|b) +(c)") == expected
+}
+
+test "parse: array assignment" {
+    let expected = ""
+    expected.push("Script 0 38 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 38 background=0\n")
+    expected.push("  Command 0 38 prefix=2 name=0 suffix=0\n")
+    expected.push("   Assignment 0 31 text=\"a=(1 'b c' [k]=v [2]+=w $$x *.y)\" name=\"a\" append=0 index=0\n")
+    expected.push("    ArrayValue 2 31 elements=6\n")
+    expected.push("     Word 3 4 text=\"1\" value=\"1\" parts=none\n")
+    expected.push("     Word 5 10 text=\"'b c'\" value=\"b c\" parts=1\n")
+    expected.push("      SingleQuoted 5 10 text=\"'b c'\" value=\"b c\"\n")
+    expected.push("     Word 11 16 text=\"[k]=v\" value=\"[k]=v\" parts=none\n")
+    expected.push("     Word 17 23 text=\"[2]+=w\" value=\"[2]+=w\" parts=none\n")
+    expected.push("     Word 24 26 text=\"$$x\" value=\"$$x\" parts=1\n")
+    expected.push("      SimpleExpansion 24 26 text=\"$$x\"\n")
+    expected.push("     Word 27 30 text=\"*.y\" value=\"*.y\" parts=2\n")
+    expected.push("      Glob 27 28 kind=\"star\" text=\"*\" value=\"*\" parts=none\n")
+    expected.push("      Literal 28 30 text=\".y\" value=\".y\"\n")
+    expected.push("   Assignment 32 38 text=\"b[1]=z\" name=\"b\" append=0 index=1\n")
+    expected.push("    Word 34 35 text=\"1\" value=\"1\" parts=none\n")
+    expected.push("    Word 37 38 text=\"z\" value=\"z\" parts=none\n")
+    assert dump_of("a=(1 'b c' [k]=v [2]+=w $$x *.y) b[1]=z") == expected
+}
+
+test "parse: declarations" {
+    let expected = ""
+    expected.push("Script 0 44 commands=3 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 18 background=0\n")
+    expected.push("  Command 0 18 prefix=0 name=1 suffix=2\n")
+    expected.push("   Word 0 6 text=\"export\" value=\"export\" parts=none\n")
+    expected.push("   Assignment 7 10 text=\"A=1\" name=\"A\" append=0 index=0\n")
+    expected.push("    Word 9 10 text=\"1\" value=\"1\" parts=none\n")
+    expected.push("   Assignment 11 18 text=\"B=(x y)\" name=\"B\" append=0 index=0\n")
+    expected.push("    ArrayValue 13 18 elements=2\n")
+    expected.push("     Word 14 15 text=\"x\" value=\"x\" parts=none\n")
+    expected.push("     Word 16 17 text=\"y\" value=\"y\" parts=none\n")
+    expected.push(" Statement 20 32 background=0\n")
+    expected.push("  Command 20 32 prefix=0 name=1 suffix=1\n")
+    expected.push("   Word 20 25 text=\"local\" value=\"local\" parts=none\n")
+    expected.push("   Assignment 26 32 text=\"c=$$(d)\" name=\"c\" append=0 index=0\n")
+    expected.push("    Word 28 32 text=\"$$(d)\" value=\"$$(d)\" parts=1\n")
+    expected.push("     CommandExpansion 28 32 text=\"$$(d)\" script=1\n")
+    expected.push("      Script 30 31 commands=1 shebang=none source=none errors=0\n")
+    expected.push("       Statement 30 31 background=0\n")
+    expected.push("        Command 30 31 prefix=0 name=1 suffix=0\n")
+    expected.push("         Word 30 31 text=\"d\" value=\"d\" parts=none\n")
+    expected.push(" Statement 34 44 background=0\n")
+    expected.push("  Command 34 44 prefix=0 name=1 suffix=1\n")
+    expected.push("   Word 34 42 text=\"readonly\" value=\"readonly\" parts=none\n")
+    expected.push("   Word 43 44 text=\"E\" value=\"E\" parts=none\n")
+    assert dump_of("export A=1 B=(x y); local c=$$(d); readonly E") == expected
+}
+
+test "parse: nested scripts" {
+    let expected = ""
+    expected.push("Script 0 25 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 25 background=0\n")
+    expected.push("  Command 0 25 prefix=0 name=1 suffix=2\n")
+    expected.push("   Word 0 1 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("   Word 2 15 text=\"$$(b $$(c `d`))\" value=\"$$(b $$(c `d`))\" parts=1\n")
+    expected.push("    CommandExpansion 2 15 text=\"$$(b $$(c `d`))\" script=1\n")
+    expected.push("     Script 4 14 commands=1 shebang=none source=none errors=0\n")
+    expected.push("      Statement 4 14 background=0\n")
+    expected.push("       Command 4 14 prefix=0 name=1 suffix=1\n")
+    expected.push("        Word 4 5 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("        Word 6 14 text=\"$$(c `d`)\" value=\"$$(c `d`)\" parts=1\n")
+    expected.push("         CommandExpansion 6 14 text=\"$$(c `d`)\" script=1\n")
+    expected.push("          Script 8 13 commands=1 shebang=none source=none errors=0\n")
+    expected.push("           Statement 8 13 background=0\n")
+    expected.push("            Command 8 13 prefix=0 name=1 suffix=1\n")
+    expected.push("             Word 8 9 text=\"c\" value=\"c\" parts=none\n")
+    expected.push("             Word 10 13 text=\"`d`\" value=\"`d`\" parts=1\n")
+    expected.push("              CommandExpansion 10 13 text=\"`d`\" script=1\n")
+    expected.push("               Script 11 12 commands=1 shebang=none source=none errors=0\n")
+    expected.push("                Statement 11 12 background=0\n")
+    expected.push("                 Command 11 12 prefix=0 name=1 suffix=0\n")
+    expected.push("                  Word 11 12 text=\"d\" value=\"d\" parts=none\n")
+    expected.push("   Word 16 25 text=\"<(e $$(f))\" value=\"<(e $$(f))\" parts=1\n")
+    expected.push("    ProcessSubstitution 16 25 text=\"<(e $$(f))\" operator=\"<\" script=1\n")
+    expected.push("     Script 18 24 commands=1 shebang=none source=none errors=0\n")
+    expected.push("      Statement 18 24 background=0\n")
+    expected.push("       Command 18 24 prefix=0 name=1 suffix=1\n")
+    expected.push("        Word 18 19 text=\"e\" value=\"e\" parts=none\n")
+    expected.push("        Word 20 24 text=\"$$(f)\" value=\"$$(f)\" parts=1\n")
+    expected.push("         CommandExpansion 20 24 text=\"$$(f)\" script=1\n")
+    expected.push("          Script 22 23 commands=1 shebang=none source=none errors=0\n")
+    expected.push("           Statement 22 23 background=0\n")
+    expected.push("            Command 22 23 prefix=0 name=1 suffix=0\n")
+    expected.push("             Word 22 23 text=\"f\" value=\"f\" parts=none\n")
+    assert dump_of("a $$(b $$(c `d`)) <(e $$(f))") == expected
+}
+
+test "parse: non ascii text" {
+    let expected = ""
+    expected.push("Script 0 40 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 40 background=0\n")
+    expected.push("  Command 0 40 prefix=0 name=1 suffix=4\n")
+    expected.push("   Word 0 4 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("   Word 5 7 text=\"é\" value=\"é\" parts=none\n")
+    expected.push("   Word 8 19 text=\"'日本語'\" value=\"日本語\" parts=1\n")
+    expected.push("    SingleQuoted 8 19 text=\"'日本語'\" value=\"日本語\"\n")
+    expected.push("   Word 20 29 text=\"\\\"😀 $$x\\\"\" value=\"😀 $$x\" parts=1\n")
+    expected.push("    DoubleQuoted 20 29 text=\"\\\"😀 $$x\\\"\" parts=2\n")
+    expected.push("     Literal 21 26 text=\"😀 \" value=\"😀 \"\n")
+    expected.push("     SimpleExpansion 26 28 text=\"$$x\"\n")
+    expected.push("   Word 30 40 text=\"$$(echo ü)\" value=\"$$(echo ü)\" parts=1\n")
+    expected.push("    CommandExpansion 30 40 text=\"$$(echo ü)\" script=1\n")
+    expected.push("     Script 32 39 commands=1 shebang=none source=none errors=0\n")
+    expected.push("      Statement 32 39 background=0\n")
+    expected.push("       Command 32 39 prefix=0 name=1 suffix=1\n")
+    expected.push("        Word 32 36 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("        Word 37 39 text=\"ü\" value=\"ü\" parts=none\n")
+    assert dump_of("echo é '日本語' \"😀 $$x\" $$(echo ü)") == expected
+}
+
+test "parse: unterminated quotes" {
+    let expected = ""
+    expected.push("Script 0 15 commands=1 shebang=none source=none errors=1\n")
+    expected.push(" !error 5 \"unterminated single quote\"\n")
+    expected.push(" Statement 0 15 background=0\n")
+    expected.push("  Command 0 15 prefix=0 name=1 suffix=1\n")
+    expected.push("   Word 0 4 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("   Word 5 15 text=\"'a\\necho \\\"b\" value=\"a\\necho \\\"b\" parts=1\n")
+    expected.push("    SingleQuoted 5 15 text=\"'a\\necho \\\"b\" value=\"a\\necho \\\"b\"\n")
+    assert dump_of("echo 'a\necho \"b") == expected
+}
+
+test "parse: unterminated substitutions" {
+    let expected = ""
+    expected.push("Script 0 25 commands=1 shebang=none source=none errors=1\n")
+    expected.push(" !error 5 \"unterminated command substitution\"\n")
+    expected.push(" Statement 0 25 background=0\n")
+    expected.push("  Command 0 25 prefix=0 name=1 suffix=1\n")
+    expected.push("   Word 0 4 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("   Word 5 25 text=\"$$(a\\necho $${b\\necho `c\" value=\"$$(a\\necho $${b\\necho `c\" parts=1\n")
+    expected.push("    CommandExpansion 5 25 text=\"$$(a\\necho $${b\\necho `c\" script=1\n")
+    expected.push("     Script 7 25 commands=2 shebang=none source=none errors=1\n")
+    expected.push("      !error 14 \"unterminated parameter expansion\"\n")
+    expected.push("      Statement 7 8 background=0\n")
+    expected.push("       Command 7 8 prefix=0 name=1 suffix=0\n")
+    expected.push("        Word 7 8 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("      Statement 9 25 background=0\n")
+    expected.push("       Command 9 25 prefix=0 name=1 suffix=1\n")
+    expected.push("        Word 9 13 text=\"echo\" value=\"echo\" parts=none\n")
+    expected.push("        Word 14 25 text=\"$${b\\necho `c\" value=\"$${b\\necho `c\" parts=1\n")
+    expected.push("         ParameterExpansion 14 25 text=\"$${b\\necho `c\" parameter=\"b\" parameterPos=16 parameterEnd=17 prefix=none index=0 operation=1\n")
+    expected.push("          Unknown 17 25 operatorEnd=25 operator=\"\\necho `c\"\n")
+    assert dump_of("echo $$(a\necho $${b\necho `c") == expected
+}
+
+test "parse: missing closers" {
+    let expected = ""
+    expected.push("Script 0 50 commands=1 shebang=none source=none errors=5\n")
+    expected.push(" !error 50 \"expected 'esac' to close 'case'\"\n")
+    expected.push(" !error 50 \"expected '}' to close brace group\"\n")
+    expected.push(" !error 50 \"expected ')' to close subshell\"\n")
+    expected.push(" !error 50 \"expected 'done' to close 'while'\"\n")
+    expected.push(" !error 50 \"expected 'fi' to close 'if'\"\n")
+    expected.push(" Statement 0 0 background=0\n")
+    expected.push("  If 0 0 elif=0 else=0\n")
+    expected.push("   CompoundList 3 4 commands=1\n")
+    expected.push("    Statement 3 4 background=0\n")
+    expected.push("     Command 3 4 prefix=0 name=1 suffix=0\n")
+    expected.push("      Word 3 4 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("   CompoundList 11 13 commands=2\n")
+    expected.push("    Statement 11 12 background=0\n")
+    expected.push("     Command 11 12 prefix=0 name=1 suffix=0\n")
+    expected.push("      Word 11 12 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("    Statement 13 13 background=0\n")
+    expected.push("     While 13 13 kind=\"while\"\n")
+    expected.push("      CompoundList 19 20 commands=1\n")
+    expected.push("       Statement 19 20 background=0\n")
+    expected.push("        Command 19 20 prefix=0 name=1 suffix=0\n")
+    expected.push("         Word 19 20 text=\"c\" value=\"c\" parts=none\n")
+    expected.push("      CompoundList 25 27 commands=2\n")
+    expected.push("       Statement 25 26 background=0\n")
+    expected.push("        Command 25 26 prefix=0 name=1 suffix=0\n")
+    expected.push("         Word 25 26 text=\"d\" value=\"d\" parts=none\n")
+    expected.push("       Statement 27 27 background=0\n")
+    expected.push("        Subshell 27 27\n")
+    expected.push("         CompoundList 29 31 commands=2\n")
+    expected.push("          Statement 29 30 background=0\n")
+    expected.push("           Command 29 30 prefix=0 name=1 suffix=0\n")
+    expected.push("            Word 29 30 text=\"e\" value=\"e\" parts=none\n")
+    expected.push("          Statement 31 31 background=0\n")
+    expected.push("           BraceGroup 31 31\n")
+    expected.push("            CompoundList 33 36 commands=2\n")
+    expected.push("             Statement 33 34 background=0\n")
+    expected.push("              Command 33 34 prefix=0 name=1 suffix=0\n")
+    expected.push("               Word 33 34 text=\"f\" value=\"f\" parts=none\n")
+    expected.push("             Statement 36 36 background=0\n")
+    expected.push("              Case 36 36 items=1\n")
+    expected.push("               Word 41 42 text=\"g\" value=\"g\" parts=none\n")
+    expected.push("               CaseItem 46 50 pattern=1 terminator=none\n")
+    expected.push("                Word 46 47 text=\"h\" value=\"h\" parts=none\n")
+    expected.push("                CompoundList 49 50 commands=1\n")
+    expected.push("                 Statement 49 50 background=0\n")
+    expected.push("                  Command 49 50 prefix=0 name=1 suffix=0\n")
+    expected.push("                   Word 49 50 text=\"i\" value=\"i\" parts=none\n")
+    assert dump_of("if a; then b\nwhile c; do d\n( e\n{ f;\ncase g in h) i") == expected
+}
+
+test "parse: stray tokens" {
+    let expected = ""
+    expected.push("Script 0 15 commands=1 shebang=none source=none errors=1\n")
+    expected.push(" !error 2 \"unexpected token ';;'\"\n")
+    expected.push(" Statement 0 1 background=0\n")
+    expected.push("  Command 0 1 prefix=0 name=1 suffix=0\n")
+    expected.push("   Word 0 1 text=\"a\" value=\"a\" parts=none\n")
+    assert dump_of("a ;; b\n) c\nfi\n}") == expected
+}
+
+test "parse: missing commands" {
+    let expected = ""
+    expected.push("Script 0 21 commands=1 shebang=none source=none errors=2\n")
+    expected.push(" !error 5 \"unexpected token '|'\"\n")
+    expected.push(" !error 6 \"expected command after '&&'\"\n")
+    expected.push(" Statement 0 1 background=0\n")
+    expected.push("  AndOr 0 1 commands=1 operators=[]\n")
+    expected.push("   Command 0 1 prefix=0 name=1 suffix=0\n")
+    expected.push("    Word 0 1 text=\"a\" value=\"a\" parts=none\n")
+    assert dump_of("a &&\n| b\nif; then; fi") == expected
+}
+
+test "parse: redirect without target" {
+    let expected = ""
+    expected.push("Script 0 15 commands=3 shebang=none source=none errors=3\n")
+    expected.push(" !error 4 \"expected redirect target\"\n")
+    expected.push(" !error 9 \"expected redirect target\"\n")
+    expected.push(" !error 15 \"expected redirect target\"\n")
+    expected.push(" Statement 0 4 background=0\n")
+    expected.push("  Command 0 4 prefix=0 name=1 suffix=1\n")
+    expected.push("   Word 0 1 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("   Redirect 2 4 operator=\">\" descriptor=0 target=0\n")
+    expected.push(" Statement 5 9 background=0\n")
+    expected.push("  Command 5 9 prefix=0 name=1 suffix=1\n")
+    expected.push("   Word 5 6 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("   HereDoc 7 9 operator=\"<<\" descriptor=0 delimiter=0 closing=none\n")
+    expected.push("    HereDocBody 9 9 text=\"\" parts=none\n")
+    expected.push(" Statement 10 15 background=0\n")
+    expected.push("  Command 10 15 prefix=0 name=1 suffix=1\n")
+    expected.push("   Word 10 11 text=\"c\" value=\"c\" parts=none\n")
+    expected.push("   HereString 12 15 operator=\"<<<\" descriptor=0 target=0\n")
+    assert dump_of("a > \nb <<\nc <<<") == expected
+}
+
+test "parse: bad for headers" {
+    let expected = ""
+    expected.push("Script 0 40 commands=2 shebang=none source=none errors=2\n")
+    expected.push(" !error 9 \"expected three arithmetic expressions in for header\"\n")
+    expected.push(" !error 28 \"expected word after 'for'\"\n")
+    expected.push(" Statement 0 23 background=0\n")
+    expected.push("  ArithmeticFor 0 23 initialize=1 test=1 update=0\n")
+    expected.push("   ArithmeticWord 6 7 value=\"a\" parts=none\n")
+    expected.push("   ArithmeticWord 8 9 value=\"b\" parts=none\n")
+    expected.push("   CompoundList 16 17 commands=1\n")
+    expected.push("    Statement 16 17 background=0\n")
+    expected.push("     Command 16 17 prefix=0 name=1 suffix=0\n")
+    expected.push("      Word 16 17 text=\":\" value=\":\" parts=none\n")
+    expected.push(" Statement 25 40 background=0\n")
+    expected.push("  For 25 40 wordlist=none\n")
+    expected.push("   Word 28 28 text=\"\" value=\"\" parts=none\n")
+    expected.push("   CompoundList 33 34 commands=1\n")
+    expected.push("    Statement 33 34 background=0\n")
+    expected.push("     Command 33 34 prefix=0 name=1 suffix=0\n")
+    expected.push("      Word 33 34 text=\":\" value=\":\" parts=none\n")
+    assert dump_of("for ((a;b)); do :; done; for; do :; done") == expected
+}
+
+test "parse: bad test expressions" {
+    let expected = ""
+    expected.push("Script 0 41 commands=1 shebang=none source=none errors=2\n")
+    expected.push(" !error 11 \"unexpected token '[['\"\n")
+    expected.push(" !error 13 \"expected ']]' to close '[['\"\n")
+    expected.push(" Statement 0 0 background=0\n")
+    expected.push("  TestCommand 0 0\n")
+    expected.push("   TestBinary 3 10 operator=\"==\"\n")
+    expected.push("    Word 3 4 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("    Word 8 10 text=\"]]\" value=\"]]\" parts=none\n")
+    assert dump_of("[[ a == ]]\n[[ -f ]]\n[[ ( a ]]\n[[ a < < ]]") == expected
+}
+
+test "parse: bad case patterns" {
+    let expected = ""
+    expected.push("Script 0 37 commands=1 shebang=none source=none errors=1\n")
+    expected.push(" !error 12 \"unexpected token 'b'\"\n")
+    expected.push(" Statement 0 37 background=0\n")
+    expected.push("  Case 0 37 items=3\n")
+    expected.push("   Word 5 6 text=\"x\" value=\"x\" parts=none\n")
+    expected.push("   CaseItem 10 18 pattern=2 terminator=\";;\"\n")
+    expected.push("    Word 10 11 text=\"a\" value=\"a\" parts=none\n")
+    expected.push("    Word 12 13 text=\"b\" value=\"b\" parts=none\n")
+    expected.push("    CompoundList 15 16 commands=1\n")
+    expected.push("     Statement 15 16 background=0\n")
+    expected.push("      Command 15 16 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 15 16 text=\"c\" value=\"c\" parts=none\n")
+    expected.push("   CaseItem 19 26 pattern=1 terminator=\";;\"\n")
+    expected.push("    Word 20 21 text=\"d\" value=\"d\" parts=none\n")
+    expected.push("    CompoundList 23 24 commands=1\n")
+    expected.push("     Statement 23 24 background=0\n")
+    expected.push("      Command 23 24 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 23 24 text=\"e\" value=\"e\" parts=none\n")
+    expected.push("   CaseItem 27 32 pattern=0 terminator=\";;\"\n")
+    expected.push("    CompoundList 29 30 commands=1\n")
+    expected.push("     Statement 29 30 background=0\n")
+    expected.push("      Command 29 30 prefix=0 name=1 suffix=0\n")
+    expected.push("       Word 29 30 text=\"f\" value=\"f\" parts=none\n")
+    assert dump_of("case x in a b) c;; |d) e;; ) f;; esac") == expected
+}
+
+test "parse: empty input" {
+    let expected = ""
+    expected.push("Script 0 0 commands=0 shebang=none source=none errors=0\n")
+    assert dump_of("") == expected
+}
+
+test "parse: only blanks and comments" {
+    let expected = ""
+    expected.push("Script 0 8 commands=0 shebang=none source=none errors=0\n")
+    assert dump_of("  \n# x\n\t") == expected
+}
+
+test "parse: npm script" {
+    let expected = ""
+    expected.push("Script 0 123 commands=1 shebang=none source=none errors=0\n")
+    expected.push(" Statement 0 123 background=0\n")
+    expected.push("  AndOr 0 123 commands=3 operators=[\"&&\",\"||\"]\n")
+    expected.push("   Command 0 66 prefix=0 name=1 suffix=4\n")
+    expected.push("    Word 0 9 text=\"cross-env\" value=\"cross-env\" parts=none\n")
+    expected.push("    Word 10 29 text=\"NODE_ENV=production\" value=\"NODE_ENV=production\" parts=none\n")
+    expected.push("    Word 30 37 text=\"webpack\" value=\"webpack\" parts=none\n")
+    expected.push("    Word 38 46 text=\"--config\" value=\"--config\" parts=none\n")
+    expected.push("    Word 47 66 text=\"./webpack.config.js\" value=\"./webpack.config.js\" parts=none\n")
+    expected.push("   Command 70 113 prefix=0 name=1 suffix=2\n")
+    expected.push("    Word 70 74 text=\"node\" value=\"node\" parts=none\n")
+    expected.push("    Word 75 90 text=\"scripts/post.js\" value=\"scripts/post.js\" parts=none\n")
+    expected.push("    Word 91 113 text=\"\\\"$$npm_package_version\\\"\" value=\"$$npm_package_version\" parts=1\n")
+    expected.push("     DoubleQuoted 91 113 text=\"\\\"$$npm_package_version\\\"\" parts=1\n")
+    expected.push("      SimpleExpansion 92 112 text=\"$$npm_package_version\"\n")
+    expected.push("   Command 117 123 prefix=0 name=1 suffix=1\n")
+    expected.push("    Word 117 121 text=\"exit\" value=\"exit\" parts=none\n")
+    expected.push("    Word 122 123 text=\"1\" value=\"1\" parts=none\n")
+    assert dump_of("cross-env NODE_ENV=production webpack --config ./webpack.config.js && node scripts/post.js \"$$npm_package_version\" || exit 1") == expected
+}

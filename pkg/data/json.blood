@@ -1,0 +1,344 @@
+namespace fknip.data
+
+/// A reader refuses text longer than this: offsets into `Doc.text` are 32 bits, and a reader
+/// stores the text plus, at worst, one more copy of it.
+priv const MAX_TEXT: u64 = 0x7fff_0000
+
+/// Reads strict JSON: accepts exactly what JavaScript's `JSON.parse` accepts and gives the
+/// same value. `Doc.root` is that value. A byte order mark at the very start is skipped,
+/// as knip strips it before parsing.
+pub fn parse_json(text: str) -> Doc fails { Error } {
+    let d = Doc.new()
+    parse_json_into(mut d, text)?
+    d
+}
+
+/// `parse_json` into a document that already exists, to reuse its memory (`Doc.reset`) or
+/// to keep several values side by side. Returns the id of the value and makes it the root.
+/// On failure the document keeps what it had.
+pub fn parse_json_into(mut d: Doc, text: str) -> u32 fails { Error } {
+    json_into(mut d, text, true)?
+}
+
+/// What knip does with a `.json` file: strict JSON first, and when that fails JSON with
+/// comments and trailing commas (`parse_jsonc`). A byte order mark at the start is skipped.
+pub fn parse_json_or_jsonc(text: str) -> Doc fails { Error } {
+    let d = Doc.new()
+    parse_json_or_jsonc_into(mut d, text)?
+    d
+}
+
+/// `parse_json_or_jsonc` into a document that already exists.
+pub fn parse_json_or_jsonc_into(mut d: Doc, text: str) -> u32 fails { Error } {
+    match try json_into(mut d, text, true) {
+        .Ok(v) => v,
+        .Err(strict) => {
+            let bytes: [u8] = text
+            let bom: u64 = if has_bom(bytes) { 3 } else { 0 }
+            match try parse_jsonc_into(mut d, text[bom..]) {
+                .Ok(v) => v,
+                // The first complaint is the one about the text as it was written.
+                .Err(_) => fail strict,
+            }
+        },
+    }
+}
+
+/// True when `bytes` starts with the UTF-8 byte order mark.
+@inline
+priv fn has_bom(bytes: [u8]) -> bool {
+    bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf
+}
+
+/// Reads JSON text into `d`, makes the value the root and returns its id. `skip_bom` lets
+/// a byte order mark start the text. On failure the document keeps what it had.
+priv fn json_into(mut d: Doc, text: str, skip_bom: bool) -> u32 fails { Error } {
+    let frames = d.frames.len()
+    let stack = d.stack.len()
+    match try json_document(mut d, text, skip_bom) {
+        .Ok(v) => {
+            d.root = v
+            v
+        },
+        .Err(e) => {
+            d.frames.truncate(frames)
+            d.stack.truncate(stack)
+            fail e
+        },
+    }
+}
+
+/// One pass over the bytes. The text is copied once into `Doc.text`, so a string without
+/// escapes is only a span of that copy; containers being read live on the document's
+/// builder stack, so nesting depth costs no machine stack.
+priv fn json_document(mut d: Doc, text: str, skip_bom: bool) -> u32 fails { Error } {
+    let src: [u8] = text
+    let n = src.len()
+    let base = d.text.len()
+    if base + n * 2 > MAX_TEXT {
+        fail error_at(src, 0, "the text is too large")
+    }
+    d.text.push(text)
+    let outer = d.frames.len()
+    let i: u64 = 0
+    if skip_bom && has_bom(src) {
+        i = 3
+    }
+    loop {
+        // A value starts here.
+        i = std.json.skip_ws(src, i)
+        if i >= n {
+            fail error_at(src, i, "unexpected end of JSON input")
+        }
+        let c = src[i]
+        let v: u32 = 0
+        let opened = false
+        if c == '"' {
+            let (from, len) = json_string(mut d, text, base, mut i)?
+            v = add_str_span(mut d, from, len)
+        } else if c == '{' {
+            d.begin_object()
+            i = std.json.skip_ws(src, i + 1)
+            if i < n && src[i] == '}' {
+                i += 1
+                v = d.end_object()
+            } else {
+                json_key(mut d, text, base, mut i)?
+                opened = true
+            }
+        } else if c == '[' {
+            d.begin_array()
+            i = std.json.skip_ws(src, i + 1)
+            if i < n && src[i] == ']' {
+                i += 1
+                v = d.end_array()
+            } else {
+                opened = true
+            }
+        } else if c == '-' || (c >= '0' && c <= '9') {
+            v = json_number(mut d, src, mut i)?
+        } else if c == 't' && n - i >= 4 && src[i + 1] == 'r' && src[i + 2] == 'u' && src[i + 3] == 'e' {
+            i += 4
+            v = TRUE
+        } else if c == 'f' && n - i >= 5 && src[i + 1] == 'a' && src[i + 2] == 'l' && src[i + 3] == 's' && src[i + 4] == 'e' {
+            i += 5
+            v = FALSE
+        } else if c == 'n' && n - i >= 4 && src[i + 1] == 'u' && src[i + 2] == 'l' && src[i + 3] == 'l' {
+            i += 4
+            v = NULL
+        } else {
+            fail error_at(src, i, "unexpected token in JSON")
+        }
+        // A value is complete: it goes to the container around it, which may be complete too.
+        while !opened {
+            if d.frames.len() == outer {
+                i = std.json.skip_ws(src, i)
+                if i < n {
+                    fail error_at(src, i, "unexpected non-whitespace character after JSON")
+                }
+                return v
+            }
+            d.stack.push(v)
+            i = std.json.skip_ws(src, i)
+            if i >= n {
+                fail error_at(src, i, "unexpected end of JSON input")
+            }
+            let object = (d.frames[d.frames.len() - 1] & FRAME_OBJECT) != 0
+            let c = src[i]
+            if c == ',' {
+                i += 1
+                if object {
+                    i = std.json.skip_ws(src, i)
+                    json_key(mut d, text, base, mut i)?
+                }
+                opened = true
+            } else if c == '}' && object {
+                i += 1
+                v = d.end_object()
+            } else if c == ']' && !object {
+                i += 1
+                v = d.end_array()
+            } else if object {
+                fail error_at(src, i, "expected ',' or '}' after property value in JSON")
+            } else {
+                fail error_at(src, i, "expected ',' or ']' after array element in JSON")
+            }
+        }
+    }
+}
+
+/// Reads `"name" :` at `i`, names the next entry of the object being built, and leaves `i`
+/// after the colon.
+priv fn json_key(mut d: Doc, text: str, base: u64, mut i: u64) fails { Error } {
+    let src: [u8] = text
+    let n = src.len()
+    if i >= n {
+        fail error_at(src, i, "unexpected end of JSON input")
+    }
+    if src[i] != '"' {
+        fail error_at(src, i, "expected double-quoted property name in JSON")
+    }
+    let (from, len) = json_string(mut d, text, base, mut i)?
+    field_span(mut d, from, len)
+    i = std.json.skip_ws(src, i)
+    if i >= n {
+        fail error_at(src, i, "unexpected end of JSON input")
+    }
+    if src[i] != ':' {
+        fail error_at(src, i, "expected ':' after property name in JSON")
+    }
+    i += 1
+}
+
+/// Reads the string whose opening quote is at `i` and leaves `i` after its closing quote.
+/// Returns where its value is in `Doc.text` (offset, length): inside the copy of the source
+/// that starts at `base` when the string has no escapes, appended at the end otherwise.
+priv fn json_string(mut d: Doc, text: str, base: u64, mut i: u64) -> (u64, u64) fails { Error } {
+    let src: [u8] = text
+    let n = src.len()
+    let start = i + 1
+    let j = std.json.find_escape(src, start)
+    if j < n && src[j] == '"' {
+        i = j + 1
+        return (base + start, j - start)
+    }
+    let from = d.text.len()
+    let run = start
+    loop {
+        if j > run {
+            let plain: view str = text[run..j]
+            d.text.push(plain)
+        }
+        if j >= n {
+            fail error_at(src, n, "unterminated string in JSON")
+        }
+        let c = src[j]
+        if c == '"' {
+            i = j + 1
+            return (from, d.text.len() - from)
+        }
+        if c != '\\' {
+            fail error_at(src, j, "bad control character in string literal in JSON")
+        }
+        if j + 1 >= n {
+            fail error_at(src, n, "unterminated string in JSON")
+        }
+        let e = src[j + 1]
+        j += 2
+        if e == 'u' {
+            let unit = json_hex4(src, j)?
+            j += 4
+            if unit >= 0xd800 && unit <= 0xdbff && j + 6 <= n && src[j] == '\\' && src[j + 1] == 'u' {
+                // A high surrogate: with a low one right behind it, the two are one character.
+                let low = json_hex4(src, j + 2) ?? 0
+                if low >= 0xdc00 && low <= 0xdfff {
+                    d.text.push_scalar(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00))
+                    j += 6
+                    unit = 0xffff_ffff
+                }
+            }
+            if unit != 0xffff_ffff {
+                if unit >= 0xd800 && unit <= 0xdfff {
+                    note_lone_surrogate(mut d, d.text.len(), unit)
+                    d.text.push_scalar(0xfffd)
+                } else {
+                    d.text.push_scalar(unit)
+                }
+            }
+        } else if e == '"' || e == '\\' || e == '/' {
+            d.text.push_byte(e)
+        } else if e == 'n' {
+            d.text.push_byte('\n')
+        } else if e == 't' {
+            d.text.push_byte('\t')
+        } else if e == 'r' {
+            d.text.push_byte('\r')
+        } else if e == 'b' {
+            d.text.push_byte(8)
+        } else if e == 'f' {
+            d.text.push_byte(12)
+        } else {
+            fail error_at(src, j - 1, "bad escaped character in JSON")
+        }
+        run = j
+        j = std.json.find_escape(src, run)
+    }
+}
+
+/// The value of the four hexadecimal digits at `at`.
+priv fn json_hex4(src: [u8], at: u64) -> u32 fails { Error } {
+    if at + 4 > src.len() {
+        fail error_at(src, src.len(), "bad Unicode escape in JSON")
+    }
+    let unit: u32 = 0
+    for k in 0..4u64 {
+        let h = hex_value(src[at + k])
+        if h == 255 {
+            fail error_at(src, at + k, "bad Unicode escape in JSON")
+        }
+        unit = (unit << 4) | h.to_u32()
+    }
+    unit
+}
+
+/// Reads the number at `i`, adds it, and leaves `i` after it. An integer of at most 15
+/// digits is converted on the spot; any other spelling goes through the exact decimal parser.
+priv fn json_number(mut d: Doc, src: [u8], mut i: u64) -> u32 fails { Error } {
+    let n = src.len()
+    let start = i
+    let negative = src[i] == '-'
+    if negative {
+        i += 1
+    }
+    if i >= n || src[i] < '0' || src[i] > '9' {
+        fail error_at(src, i, "no number after minus sign in JSON")
+    }
+    let whole: u64 = 0
+    let first = i
+    if src[i] == '0' {
+        // A leading zero stands alone; a digit after it is refused by the caller, which
+        // expects a separator next.
+        i += 1
+    } else {
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            if i - first < 15 {
+                whole = whole * 10 + (src[i] - '0').to_u64()
+            }
+            i += 1
+        }
+    }
+    let integer = true
+    let short = i - first <= 15
+    if i < n && src[i] == '.' {
+        integer = false
+        i += 1
+        if i >= n || src[i] < '0' || src[i] > '9' {
+            fail error_at(src, i, "unterminated fractional number in JSON")
+        }
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            i += 1
+        }
+    }
+    if i < n && (src[i] == 'e' || src[i] == 'E') {
+        integer = false
+        i += 1
+        if i < n && (src[i] == '+' || src[i] == '-') {
+            i += 1
+        }
+        if i >= n || src[i] < '0' || src[i] > '9' {
+            fail error_at(src, i, "exponent part is missing a number in JSON")
+        }
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            i += 1
+        }
+    }
+    if integer && short {
+        let x = whole.to_f64()
+        return add_int_f64(mut d, if negative { -x } else { x })
+    }
+    let x = decimal_value(src[start..i])
+    if integer {
+        return add_int_f64(mut d, x)
+    }
+    d.add_num(x)
+}

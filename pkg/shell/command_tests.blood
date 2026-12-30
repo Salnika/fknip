@@ -1,0 +1,98 @@
+namespace fknip.shell
+
+test "command: name, arguments and redirects" {
+    let s = parse_script("A=1 2>err node --flag b=c 'x y' > out")
+    let commands = s.collect_commands(s.root)
+    assert commands.len() == 1
+    let c = commands[0]
+    assert s.kind(c) == .Command
+    assert s.value(s.name(c)) == "node"
+    assert s.prefix(c).len() == 2
+    assert s.suffix(c).len() == 4
+    assert s.word_values(s.args(c)) == ["--flag", "b=c", "x y"]
+    assert s.word_values(s.command_words(c)) == ["--flag", "b=c", "x y"]
+    assert s.command_redirects(c).len() == 2
+    assert s.text(s.command_words(c)[2]) == "'x y'"
+    assert s.has_parts(s.command_words(c)[2])
+    assert !s.has_parts(s.command_words(c)[0])
+}
+
+test "command: declarations keep their assignments out of the words" {
+    let s = parse_script("export A=1 B")
+    let c = s.collect_commands(s.root)[0]
+    assert s.args(c).len() == 2
+    assert s.command_words(c).len() == 1
+    assert s.assignment_name(s.args(c)[0]) == "A"
+    assert s.value(s.assigned(s.args(c)[0])) == "1"
+}
+
+test "command: collect_commands stays out of substitutions" {
+    let s = parse_script("a $(b) | c <(d); if e; then f `g`; fi")
+    let names: Vec<str> = []
+    for c in s.collect_commands(s.root) {
+        names.push(s.value(s.name(c)).to_owned())
+    }
+    assert names == ["a", "c", "e", "f"]
+    // The substitution owns a script of its own.
+    let a = s.collect_commands(s.root)[0]
+    let word = s.command_words(a)[0]
+    let part = s.parts(word)[0]
+    assert s.kind(part) == .CommandExpansion
+    assert is_script_expansion(s.kind(part))
+    let inner = s.script(part)
+    assert s.kind(inner) == .Script
+    assert s.value(s.name(s.collect_commands(inner)[0])) == "b"
+}
+
+test "command: statements, pipelines and functions" {
+    let s = parse_script("a | b |& c &\nf() { d; }")
+    let statements = s.commands(s.root)
+    assert statements.len() == 2
+    assert s.background(statements[0])
+    assert !s.background(statements[1])
+    let pipeline = s.command(statements[0])
+    assert s.kind(pipeline) == .Pipeline
+    assert s.operator_count(pipeline) == 2
+    assert s.operator_at(pipeline, 0) == .Pipe
+    assert s.operator_at(pipeline, 1) == .PipeAmp
+    let function = s.command(statements[1])
+    assert s.kind(function) == .Function
+    assert s.text(s.name(function)) == "f"
+    let seen: Vec<Kind> = []
+    s.for_each_child(function, { child => seen.push(s.kind(child)) })
+    assert seen == [.Word, .BraceGroup]
+}
+
+test "command: to_shell_command quotes every element" {
+    assert to_shell_command(["node", "a b", "it's", ""]) == "'node' 'a b' 'it'\\''s' ''"
+    let empty: Vec<str> = []
+    assert to_shell_command(empty) == ""
+}
+
+test "parse: the tree is reused and errors are kept per script" {
+    let s = Script.new()
+    parse("echo $(a", mut s)
+    assert s.errors_of(s.root).len() == 1
+    assert s.errors_of(s.root)[0].message == "unterminated command substitution"
+    parse("echo ok", mut s)
+    assert s.errors_of(s.root).len() == 0
+    assert s.commands(s.root).len() == 1
+    assert !s.failed
+}
+
+test "parse: nesting past the limit fails instead of overflowing the stack" {
+    let script = ""
+    for i in 0..40 {
+        script.push("echo \"$$(")
+        for j in 0..200 {
+            script.push("{ ")
+        }
+    }
+    let s = parse_script(script)
+    assert s.failed
+    let deep = ""
+    for i in 0..5000 {
+        deep.push("f() ")
+    }
+    assert parse_script(deep).failed
+}

@@ -1,0 +1,26 @@
+namespace fknip.plugins.changesets
+
+/// knip: `resolveConfig`: the modules that write the changelog and the commit messages,
+/// each a name or `[name, options]`, and the package a `$schema` inside `node_modules`
+/// belongs to.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for option in [ctx.get(config, "changelog"), ctx.get(config, "commit")] {
+        let value = if ctx.is_array(option) { ctx.item(option, 0) } else { option }
+        if !ctx.is_str(value) {
+            continue
+        }
+        let name = ctx.str(value)
+        if fknip.vfs.is_internal(name) {
+            out.module(name)
+        } else {
+            out.dependency(name)
+        }
+    }
+    let schema = ctx.str(ctx.get(config, "$$schema"))
+    if schema.contains("node_modules/") {
+        let package_name = fknip.resolve.package_name_from_file_path(schema)
+        if package_name.len() > 0 {
+            out.dependency(package_name)
+        }
+    }
+}

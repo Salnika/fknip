@@ -1,0 +1,486 @@
+namespace fknip.syntax
+
+// `import` and `export` declarations, with their TypeScript forms.
+
+/// At `type`, `source` or `defer` right after `import`: true when the word is a
+/// modifier of the import and not the name of its default binding.
+/// `import type T from`, `import type { T }`, `import type * as T`, but not
+/// `import type from "x"` or `import type, { a } from "x"`.
+priv fn import_modifier_ahead(mut p: Parser) -> bool {
+    let is_type = p.tok == .Type
+    let s = lex_state(p)
+    next(mut p)
+    let t1 = p.tok
+    let yes = false
+    if t1 == .LBrace || t1 == .Star {
+        yes = true
+    } else if t1.is_ident() {
+        if t1 != .From {
+            yes = true
+        } else {
+            // `import type from from "x"`, `import type from = require("x")`
+            next(mut p)
+            yes = p.tok == .From || (is_type && p.tok == .Eq)
+        }
+    }
+    lex_restore(mut p, s)
+    yes
+}
+
+/// At `type` inside the braces of an import or export: true when it is the `type`
+/// modifier of the specifier and not its name. `{ type T }`, `{ type as }` and
+/// `{ type as as T }` have the modifier; `{ type }`, `{ type as T }` and `{ type as as }`
+/// name something `type`.
+priv fn specifier_type_modifier(mut p: Parser) -> bool {
+    let s = lex_state(p)
+    next(mut p)
+    let t1 = p.tok
+    let yes = false
+    if t1 == .As {
+        next(mut p)
+        let t2 = p.tok
+        if t2 == .As {
+            next(mut p)
+            yes = p.tok.is_word() || p.tok == .String
+        } else {
+            yes = !(t2.is_word() || t2 == .String)
+        }
+    } else {
+        yes = t1.is_word() || t1 == .String
+    }
+    lex_restore(mut p, s)
+    yes
+}
+
+/// Parses the name of an imported or exported binding as the module spells it: any
+/// word, or a string.
+priv fn parse_module_export_name(mut p: Parser) -> u32 {
+    if p.tok == .String {
+        return parse_string(mut p)
+    }
+    if p.tok.is_word() {
+        return parse_ident_name(mut p)
+    }
+    unexpected(mut p)
+    0
+}
+
+/// Parses `with { key: "value" }` (or the older `assert { ... }`) after a module
+/// source, when it is there. `semicolons` says a `;` may separate the entries too (the
+/// `with` of a TypeScript module declaration).
+priv fn parse_import_attributes(mut p: Parser, semicolons: bool) -> List {
+    if p.tok != .With && !(p.tok == .Assert && !nl_before(p)) {
+        return List { from: 0, len: 0 }
+    }
+    next(mut p)
+    expect(mut p, .LBrace)
+    let mark = p.scratch.len()
+    while p.tok != .RBrace && p.tok != .Eof {
+        let start = p.start
+        let key = parse_module_export_name(mut p)
+        expect(mut p, .Colon)
+        if p.tok != .String {
+            unexpected(mut p)
+            break
+        }
+        let value = parse_string(mut p)
+        let n = node2(mut p, .ImportAttribute, start, p.prev_end, key, value)
+        p.scratch.push(n)
+        if p.tok != .Comma && !(semicolons && p.tok == .Semi) {
+            break
+        }
+        next(mut p)
+    }
+    expect(mut p, .RBrace)
+    take_list(mut p, mark)
+}
+
+/// Parses the string after `from`.
+priv fn parse_module_source(mut p: Parser) -> u32 {
+    if p.tok != .String {
+        unexpected(mut p)
+        return 0
+    }
+    parse_string(mut p)
+}
+
+/// Parses an `import` declaration; the current token is `import`.
+priv fn parse_import(mut p: Parser) -> u32 {
+    let start = p.start
+    if !p.ts && p.depth != 1 {
+        error_at(mut p, start, "'import statement' declaration can only be used at the top level of a module")
+    }
+    next(mut p)
+    let mark = p.scratch.len()
+    let flags: u16 = 0
+    let phase = PHASE_NONE
+    if p.tok == .String {
+        // `import "x"`
+        p.ast.has_module_syntax = p.ast.has_module_syntax || (p.ctx & CTX_TOP_LEVEL) != 0
+    } else {
+        if p.tok == .Type && p.ts {
+            if import_modifier_ahead(mut p) {
+                flags = FLAG_TYPE_ONLY
+                next(mut p)
+            }
+        } else if p.tok == .Source || p.tok == .Defer {
+            if import_modifier_ahead(mut p) {
+                phase = if p.tok == .Source { PHASE_SOURCE } else { PHASE_DEFER }
+                next(mut p)
+            }
+        }
+        let more = true
+        if p.tok.is_ident() {
+            let from = p.start
+            let local = parse_binding_ident(mut p)
+            if p.tok == .Eq {
+                typescript_only(mut p, start, "'import ... =' can only be used in TypeScript files.")
+                return parse_import_equals(mut p, start, local, flags)
+            }
+            let spec = node1(mut p, .ImportDefaultSpecifier, from, p.prev_end, local)
+            p.scratch.push(spec)
+            if p.tok == .Comma {
+                next(mut p)
+            } else {
+                more = false
+            }
+        }
+        p.ast.has_module_syntax = p.ast.has_module_syntax || (p.ctx & CTX_TOP_LEVEL) != 0
+        if more {
+            if p.tok == .Star {
+                let from = p.start
+                next(mut p)
+                expect(mut p, .As)
+                let local = parse_binding_ident(mut p)
+                let spec = node1(mut p, .ImportNamespaceSpecifier, from, p.prev_end, local)
+                p.scratch.push(spec)
+            } else if p.tok == .LBrace {
+                parse_import_specifiers(mut p)
+            } else {
+                unexpected(mut p)
+            }
+        }
+        if p.tok != .From {
+            unexpected(mut p)
+            return 0
+        }
+        next(mut p)
+    }
+    let source = parse_module_source(mut p)
+    let attributes = parse_import_attributes(mut p, false)
+    semicolon(mut p)
+    let specifiers = take_list(mut p, mark)
+    let n = p.ast.begin(.ImportDeclaration, start, p.prev_end, phase, flags)
+    p.ast.put_list(specifiers)
+    p.ast.put(source)
+    p.ast.put_list(attributes)
+    n
+}
+
+/// Parses `{ a, b as c, type d }` of an import and pushes the specifiers on scratch.
+priv fn parse_import_specifiers(mut p: Parser) {
+    next(mut p)
+    while p.tok != .RBrace && p.tok != .Eof {
+        let start = p.start
+        let flags: u16 = 0
+        if p.tok == .Type && p.ts && specifier_type_modifier(mut p) {
+            flags = FLAG_TYPE_ONLY
+            next(mut p)
+        }
+        let name_tok = p.tok
+        let name_start = p.start
+        let name_end = p.end
+        let escaped = (p.tok_flags & TF_ESCAPE) != 0
+        let imported = parse_module_export_name(mut p)
+        let local: u32 = 0
+        if p.tok == .As {
+            next(mut p)
+            local = parse_binding_ident(mut p)
+        } else if name_tok == .String {
+            unexpected(mut p)
+            return
+        } else {
+            if name_tok == .Await {
+                note_await_name(mut p)
+            }
+            local = if escaped { clone_ident(mut p, imported) } else { p.ast.add_ident(name_start, name_end - name_start) }
+        }
+        let n = p.ast.begin(.ImportSpecifier, start, p.prev_end, 0, flags)
+        p.ast.put(imported)
+        p.ast.put(local)
+        p.scratch.push(n)
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    expect(mut p, .RBrace)
+}
+
+/// Parses the rest of `import x = require("y")` or `import x = A.B.C` from the `=` on.
+priv fn parse_import_equals(mut p: Parser, start: u32, id: u32, flags: u16) -> u32 {
+    next(mut p)
+    let reference: u32 = 0
+    if p.tok == .Require && peek(mut p) == .LParen {
+        if (p.ctx & CTX_NAMESPACE) != 0 {
+            error_at(mut p, p.start, "Import declarations in a namespace cannot reference a module.")
+        }
+        p.ast.has_module_syntax = p.ast.has_module_syntax || (p.ctx & CTX_TOP_LEVEL) != 0
+        let from = p.start
+        next(mut p)
+        next(mut p)
+        let source = parse_module_source(mut p)
+        expect(mut p, .RParen)
+        reference = node1(mut p, .TSExternalModuleReference, from, p.prev_end, source)
+    } else {
+        reference = parse_entity_name(mut p)
+    }
+    semicolon(mut p)
+    let n = p.ast.begin(.TSImportEqualsDeclaration, start, p.prev_end, 0, flags)
+    p.ast.put(id)
+    p.ast.put(reference)
+    n
+}
+
+/// Parses an `export` declaration; the current token is `export`. `decorators` are the
+/// ones written before `export`, for the class that follows.
+priv fn parse_export(mut p: Parser, decorators: List, decorators_start: u32) -> u32 {
+    let start = p.start
+    if !p.ts && p.depth != 1 {
+        error_at(mut p, start, "'export statement' declaration can only be used at the top level of a module")
+    }
+    next(mut p)
+    if (p.ctx & CTX_NAMESPACE) == 0 {
+        p.ast.has_module_syntax = p.ast.has_module_syntax || (p.ctx & CTX_TOP_LEVEL) != 0
+    }
+    let t = p.tok
+    if t == .Default {
+        return parse_export_default(mut p, start, decorators)
+    }
+    if t == .Star {
+        return parse_export_all(mut p, start, 0)
+    }
+    if t == .LBrace {
+        return parse_export_named(mut p, start, 0)
+    }
+    if p.ts {
+        if t == .Eq {
+            next(mut p)
+            let e = parse_expression(mut p)
+            semicolon(mut p)
+            return node1(mut p, .TSExportAssignment, start, p.prev_end, e)
+        }
+        if t == .As {
+            next(mut p)
+            if p.tok != .Namespace {
+                unexpected(mut p)
+                return 0
+            }
+            next(mut p)
+            let id = parse_ident_name(mut p)
+            semicolon(mut p)
+            return node1(mut p, .TSNamespaceExportDeclaration, start, p.prev_end, id)
+        }
+        if t == .Type {
+            let after = peek(mut p)
+            if after == .LBrace {
+                next(mut p)
+                return parse_export_named(mut p, start, FLAG_TYPE_ONLY)
+            }
+            if after == .Star {
+                next(mut p)
+                return parse_export_all(mut p, start, FLAG_TYPE_ONLY)
+            }
+        }
+        if t == .Import {
+            // `export import a = b.c`
+            let from = p.start
+            next(mut p)
+            let flags: u16 = 0
+            if p.tok == .Type && peek(mut p) != .Eq {
+                flags = FLAG_TYPE_ONLY
+                next(mut p)
+            }
+            let id = parse_binding_ident(mut p)
+            if p.tok != .Eq {
+                unexpected(mut p)
+                return 0
+            }
+            let declaration = parse_import_equals(mut p, from, id, flags)
+            return export_named(mut p, start, declaration, List { from: 0, len: 0 }, 0, List { from: 0, len: 0 }, 0)
+        }
+    }
+    // `export` of a declaration.
+    let from = p.start
+    let declaration: u32 = 0
+    if t == .Class {
+        declaration = parse_class(mut p, from, decorators, true, 0)
+    } else if t == .At {
+        let own = parse_decorators(mut p)
+        if p.tok == .Abstract && p.ts {
+            next(mut p)
+            if p.tok != .Class {
+                unexpected(mut p)
+                return 0
+            }
+            declaration = parse_class(mut p, from, own, true, FLAG_ABSTRACT)
+        } else if p.tok == .Class {
+            declaration = parse_class(mut p, from, own, true, 0)
+        } else {
+            unexpected(mut p)
+            return 0
+        }
+    } else if t == .Abstract && p.ts && decorators.len != 0 {
+        next(mut p)
+        if p.tok != .Class {
+            unexpected(mut p)
+            return 0
+        }
+        declaration = parse_class(mut p, from, decorators, true, FLAG_ABSTRACT)
+    } else {
+        if t != .Var && t != .Const && t != .Function && t != .Enum && !t.is_ident() {
+            unexpected(mut p)
+            return 0
+        }
+        declaration = parse_statement(mut p, false)
+        let kind = p.ast.nodes[declaration].kind
+        if kind == .ExpressionStatement || kind == .LabeledStatement {
+            // `export foo;` is no declaration.
+            fail_at(mut p, from, "Unexpected token")
+            return 0
+        }
+    }
+    let node = p.ast.nodes[declaration]
+    let type_only = node.kind == .TSInterfaceDeclaration || node.kind == .TSTypeAliasDeclaration || ((node.flags & FLAG_DECLARE) != 0 && declares(node.kind))
+    export_named(mut p, start, declaration, List { from: 0, len: 0 }, 0, List { from: 0, len: 0 }, if type_only { FLAG_TYPE_ONLY } else { 0u16 })
+}
+
+/// True for the kinds of declaration that `FLAG_DECLARE` marks as ambient.
+priv fn declares(kind: Kind) -> bool {
+    kind == .VariableDeclaration || kind == .TSDeclareFunction || kind == .FunctionDeclaration || kind == .ClassDeclaration || kind == .TSModuleDeclaration || kind == .TSEnumDeclaration
+}
+
+/// Builds an `ExportNamedDeclaration` that starts at `start` and ends where the
+/// parser is.
+priv fn export_named(mut p: Parser, start: u32, declaration: u32, specifiers: List, source: u32, attributes: List, flags: u16) -> u32 {
+    let n = p.ast.begin(.ExportNamedDeclaration, start, p.prev_end, 0, flags)
+    p.ast.put(declaration)
+    p.ast.put_list(specifiers)
+    p.ast.put(source)
+    p.ast.put_list(attributes)
+    n
+}
+
+/// Parses `* from "x"` or `* as ns from "x"` after `export`.
+priv fn parse_export_all(mut p: Parser, start: u32, flags: u16) -> u32 {
+    next(mut p)
+    let exported: u32 = 0
+    if p.tok == .As {
+        next(mut p)
+        exported = parse_module_export_name(mut p)
+    }
+    if p.tok != .From {
+        unexpected(mut p)
+        return 0
+    }
+    next(mut p)
+    let source = parse_module_source(mut p)
+    let attributes = parse_import_attributes(mut p, false)
+    semicolon(mut p)
+    let n = p.ast.begin(.ExportAllDeclaration, start, p.prev_end, 0, flags)
+    p.ast.put(exported)
+    p.ast.put(source)
+    p.ast.put_list(attributes)
+    n
+}
+
+/// Parses `{ a, b as c } from "x"` after `export`.
+priv fn parse_export_named(mut p: Parser, start: u32, flags: u16) -> u32 {
+    next(mut p)
+    let mark = p.scratch.len()
+    while p.tok != .RBrace && p.tok != .Eof {
+        let from = p.start
+        let spec_flags: u16 = 0
+        if p.tok == .Type && p.ts && specifier_type_modifier(mut p) {
+            spec_flags = FLAG_TYPE_ONLY
+            next(mut p)
+        }
+        let name_tok = p.tok
+        let name_start = p.start
+        let name_end = p.end
+        let escaped = (p.tok_flags & TF_ESCAPE) != 0
+        let local = parse_module_export_name(mut p)
+        let exported: u32 = 0
+        if p.tok == .As {
+            next(mut p)
+            if p.tok == .Default {
+                note_default_export(mut p, p.start)
+            }
+            exported = parse_module_export_name(mut p)
+        } else if name_tok == .String {
+            exported = p.ast.add_with(.Literal, name_start, name_end, LIT_STRING, 0)
+            let node = p.ast.nodes[local]
+            p.ast.nodes[exported].flags = node.flags
+            p.ast.nodes[exported].data = node.data
+        } else {
+            exported = if escaped { clone_ident(mut p, local) } else { p.ast.add_ident(name_start, name_end - name_start) }
+        }
+        let n = p.ast.begin(.ExportSpecifier, from, p.prev_end, 0, spec_flags)
+        p.ast.put(local)
+        p.ast.put(exported)
+        p.scratch.push(n)
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    expect(mut p, .RBrace)
+    let source: u32 = 0
+    let attributes = List { from: 0, len: 0 }
+    if p.tok == .From {
+        next(mut p)
+        source = parse_module_source(mut p)
+        attributes = parse_import_attributes(mut p, false)
+    }
+    semicolon(mut p)
+    let specifiers = take_list(mut p, mark)
+    export_named(mut p, start, 0, specifiers, source, attributes, flags)
+}
+
+/// Parses what follows `export default`; the current token is `default`.
+priv fn parse_export_default(mut p: Parser, start: u32, decorators: List) -> u32 {
+    note_default_export(mut p, p.start)
+    next(mut p)
+    let from = p.start
+    let t = p.tok
+    let declaration: u32 = 0
+    if t == .Function {
+        declaration = parse_function(mut p, from, FN_DEFAULT, false, 0)
+    } else if t == .Async && peek_same_line_is(mut p, .Function) {
+        next(mut p)
+        declaration = parse_function(mut p, from, FN_DEFAULT, true, 0)
+    } else if t == .Class {
+        declaration = parse_class(mut p, from, decorators, true, 0)
+    } else if t == .At {
+        let own = parse_decorators(mut p)
+        let flags: u16 = 0
+        if p.tok == .Abstract && p.ts {
+            flags = FLAG_ABSTRACT
+            next(mut p)
+        }
+        if p.tok != .Class {
+            unexpected(mut p)
+            return 0
+        }
+        declaration = parse_class(mut p, from, own, true, flags)
+    } else if t == .Abstract && p.ts && peek_same_line_is(mut p, .Class) {
+        next(mut p)
+        declaration = parse_class(mut p, from, decorators, true, FLAG_ABSTRACT)
+    } else if t == .Interface && p.ts && interface_ahead(mut p) {
+        declaration = parse_ts_interface(mut p, from, 0)
+    } else {
+        declaration = parse_assign(mut p)
+        semicolon(mut p)
+    }
+    node1(mut p, .ExportDefaultDeclaration, start, p.prev_end, declaration)
+}

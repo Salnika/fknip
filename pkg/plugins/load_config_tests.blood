@@ -1,0 +1,70 @@
+namespace fknip.plugins
+
+priv fn loader_ctx() -> Ctx {
+    Ctx.new(fknip.shell.ManifestTable.new())
+}
+
+test "get_dotted: a path of keys, undefined when a step is missing" {
+    let doc = fknip.data.parse_json("{\"a\":{\"b\":{\"c\":1}},\"x\":2}")?
+    assert doc.as_num(get_dotted(doc, doc.root, "a.b.c")) == 1.0
+    assert doc.as_num(get_dotted(doc, doc.root, "x")) == 2.0
+    assert doc.is_undefined(get_dotted(doc, doc.root, "a.z.c"))
+}
+
+test "load_file: JSON, JSON with comments, YAML and TOML by extension" {
+    provide { std.sys.MemFs } {
+        fixture_put("/p/a.json", "{\"name\":\"json\"}")?
+        fixture_put("/p/a.jsonc", "{ /* c */ \"name\": \"jsonc\", }")?
+        fixture_put("/p/a.yaml", "name: yaml\n")?
+        fixture_put("/p/a.toml", "name = \"toml\"\n")?
+        let ctx = loader_ctx()
+        for kind in ["json", "jsonc", "yaml", "toml"] {
+            let value = load_file(mut ctx, "/p/a.$kind")?
+            assert ctx.str(ctx.get(value, "name")) == kind
+        }
+    }
+}
+
+test "load_file: an rc file is JSON with comments first, YAML second" {
+    provide { std.sys.MemFs } {
+        fixture_put("/p/.toolrc", "// c\n{\"a\":\"json\"}")?
+        fixture_put("/q/.toolrc", "a: yaml\n")?
+        let ctx = loader_ctx()
+        let first = load_file(mut ctx, "/p/.toolrc")?
+        assert ctx.str(ctx.get(first, "a")) == "json"
+        let second = load_file(mut ctx, "/q/.toolrc")?
+        assert ctx.str(ctx.get(second, "a")) == "yaml"
+    }
+}
+
+test "load_file: a JavaScript file is evaluated, not run" {
+    provide { std.sys.MemFs } {
+        fixture_put("/p/tool.config.js", "const name = 'js'\nmodule.exports = { name, list: ['a', 'b'].map(x => x + '!') }\n")?
+        let ctx = loader_ctx()
+        let value = load_file(mut ctx, "/p/tool.config.js")?
+        assert ctx.str(ctx.get(value, "name")) == "js"
+        assert ctx.strs(ctx.get(value, "list")) == ["a!", "b!"]
+    }
+}
+
+test "load_file: a file that does not parse fails with the cause" {
+    provide { std.sys.MemFs } {
+        fixture_put("/p/a.json", "{\"name\":")?
+        let ctx = loader_ctx()
+        let r = try load_file(mut ctx, "/p/a.json")
+        assert r is .Err(_)
+    }
+}
+
+test "Ctx readers: specifiers, one_or_many and deep search" {
+    let ctx = loader_ctx()
+    let v = ctx.json("{\"plugins\":[\"a\",[\"b\",{\"x\":1}],{\"c\":2}],\"one\":\"x\",\"deep\":{\"at\":{\"key\":\"found\"}}}")
+    assert ctx.specifiers(ctx.get(v, "plugins")) == ["a", "b"]
+    assert ctx.one_or_many(ctx.get(v, "one")).len() == 1
+    assert ctx.one_or_many(ctx.get(v, "plugins")).len() == 3
+    let holders = ctx.find_by_key_deep(v, "key")
+    assert holders.len() == 1
+    assert ctx.str(ctx.get(holders[0], "key")) == "found"
+    assert ctx.is_undefined(ctx.get(v, "missing"))
+    assert !ctx.truthy(ctx.get(v, "missing"))
+}

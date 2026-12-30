@@ -1,0 +1,577 @@
+namespace fknip.resolve
+
+/// The id that stands for "no path".
+pub const NO_PATH: u32 = 0
+
+/// What stands at a path once symbolic links are followed.
+pub const KIND_UNKNOWN: u8 = 0
+pub const KIND_MISSING: u8 = 1
+pub const KIND_FILE: u8 = 2
+pub const KIND_DIR: u8 = 3
+pub const KIND_OTHER: u8 = 4
+
+priv const LINK_UNKNOWN: u8 = 0
+priv const LINK_NO: u8 = 1
+priv const LINK_YES: u8 = 2
+
+priv const FLAG_IS_NODE_MODULES: u8 = 1
+priv const FLAG_IN_NODE_MODULES: u8 = 2
+
+/// `PathNode.listing`: not asked yet, and "cannot be listed" (missing, not a directory,
+/// unreadable or empty: its children are asked for one by one).
+priv const LISTING_UNKNOWN: u32 = 0
+priv const LISTING_NONE: u32 = 1
+
+/// Slot values shared by the per-directory caches of the resolver (`package`, `tsconfig`,
+/// `node_modules`): not computed yet, computed and there is none, computed and it is broken.
+/// Anything from `SLOT_FIRST` on is an index plus `SLOT_FIRST`.
+pub const SLOT_UNKNOWN: u32 = 0
+pub const SLOT_NONE: u32 = 1
+pub const SLOT_BROKEN: u32 = 2
+pub const SLOT_FIRST: u32 = 3
+
+/// What is remembered about one path.
+@derive(Copy)
+priv struct PathNode {
+    priv parent: u32
+    /// Byte offset of the last segment in the path text.
+    priv name_at: u32
+    priv kind: u8
+    priv link: u8
+    priv flags: u8
+    /// The path with every symbolic link resolved; `NO_PATH` until asked.
+    priv canonical: u32
+    priv listing: u32
+    /// `SLOT_*`, or the id of `path/node_modules` when that is a directory.
+    priv node_modules: u32
+    /// `SLOT_*`: the nearest `package.json` at or above this directory.
+    priv package: u32
+    /// `SLOT_*`: the `tsconfig.json` (or else `jsconfig.json`) of this directory.
+    priv tsconfig: u32
+    /// `SLOT_*`: the tsconfig that governs this file with automatic discovery.
+    priv owner_auto: u32
+    /// `SLOT_*`: the same when one tsconfig is configured.
+    priv owner_manual: u32
+}
+
+/// Every path the resolver has looked at, each with a small number as its name, and what
+/// the disk said about it. A question is put to the disk once: a directory is listed the
+/// first time one of its entries is asked for, and the listing answers for all of them.
+///
+/// Paths are absolute and normalized (`intern` sees to it). One table belongs to one
+/// thread.
+pub struct PathTable {
+    /// Path text to id. The position of a key is its id; id 0 is the empty text.
+    priv ids: Map<str, u32>
+    priv nodes: Vec<PathNode>
+    priv listings: Vec<Vec<fknip.vfs.Entry>>
+    priv scratch: std.bytes.Bytes
+    /// The symbolic links being followed, to notice a circle.
+    priv following: Vec<u32>
+}
+
+pub fn PathTable.new() -> PathTable {
+    let t = PathTable { ids: Map.new(), nodes: [], listings: [], scratch: std.bytes.Bytes.new(), following: [] }
+    t.ids.insert("", 0)
+    t.nodes.push(blank_node(0, 0, 0))
+    t
+}
+
+priv fn blank_node(parent: u32, name_at: u32, flags: u8) -> PathNode {
+    PathNode {
+        parent,
+        name_at,
+        kind: KIND_UNKNOWN,
+        link: LINK_UNKNOWN,
+        flags,
+        canonical: NO_PATH,
+        listing: LISTING_UNKNOWN,
+        node_modules: SLOT_UNKNOWN,
+        package: SLOT_UNKNOWN,
+        tsconfig: SLOT_UNKNOWN,
+        owner_auto: SLOT_UNKNOWN,
+        owner_manual: SLOT_UNKNOWN,
+    }
+}
+
+/// How many paths are known.
+pub fn PathTable.len(t: PathTable) -> u64 {
+    t.nodes.len() - 1
+}
+
+/// The text of a path. Empty for `NO_PATH`.
+@inline
+pub fn PathTable.text(t: PathTable, id: u32) -> view str from { t } {
+    t.ids.keys_view()[id.to_u64()]
+}
+
+/// The last segment of a path.
+pub fn PathTable.name(t: PathTable, id: u32) -> view str from { t } {
+    let text: view str = t.ids.keys_view()[id.to_u64()]
+    text[t.nodes[id.to_u64()].name_at.to_u64()..]
+}
+
+/// The directory a path is in; `NO_PATH` for the root.
+@inline
+pub fn PathTable.parent(t: PathTable, id: u32) -> u32 {
+    t.nodes[id.to_u64()].parent
+}
+
+/// True when the last segment is `node_modules`.
+@inline
+pub fn PathTable.is_node_modules(t: PathTable, id: u32) -> bool {
+    t.nodes[id.to_u64()].flags & FLAG_IS_NODE_MODULES != 0
+}
+
+/// True when some segment is `node_modules`.
+@inline
+pub fn PathTable.in_node_modules(t: PathTable, id: u32) -> bool {
+    t.nodes[id.to_u64()].flags & FLAG_IN_NODE_MODULES != 0
+}
+
+/// True when `path` is absolute and has no `.`, `..` or empty segment and no trailing slash.
+priv fn is_normalized(b: [u8]) -> bool {
+    let n = b.len()
+    if n == 0 || b[0] != '/' {
+        return false
+    }
+    if n == 1 {
+        return true
+    }
+    if b[n - 1] == '/' {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if b[i] == '/' {
+            let j = i + 1
+            if j < n && b[j] == '/' {
+                return false
+            }
+            if j < n && b[j] == '.' {
+                if j + 1 == n || b[j + 1] == '/' {
+                    return false
+                }
+                if b[j + 1] == '.' && (j + 2 == n || b[j + 2] == '/') {
+                    return false
+                }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+/// `path` without `.`, `..` and empty segments, the way Rust's `Path` components read it:
+/// `..` at the root stays at the root. A path that is not absolute is read from the root.
+pub fn normalize_absolute(path: str) -> str {
+    let b: [u8] = path
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && b[i] == '/' {
+            i += 1
+        }
+        let from = i
+        while i < n && b[i] != '/' {
+            i += 1
+        }
+        if i == from {
+            break
+        }
+        let len = i - from
+        if len == 1 && b[from] == '.' {
+            continue
+        }
+        if len == 2 && b[from] == '.' && b[from + 1] == '.' {
+            if starts.len() > 0 {
+                starts.truncate(starts.len() - 1)
+                ends.truncate(ends.len() - 1)
+            }
+            continue
+        }
+        starts.push(from)
+        ends.push(i)
+    }
+    if starts.len() == 0 {
+        return "/"
+    }
+    let out: str = ""
+    for k in 0..starts.len() {
+        out.push("/")
+        let part: view str = path[starts[k]..ends[k]]
+        out.push(part)
+    }
+    out
+}
+
+/// The id of `path`, an absolute path; it is normalized first when it needs to be.
+/// `NO_PATH` for an empty text.
+pub fn PathTable.intern(mut t: PathTable, path: str) -> u32 {
+    if path.len() == 0 {
+        return NO_PATH
+    }
+    if t.ids.lookup_str(path) is .Some(id) {
+        return id
+    }
+    if !is_normalized(path) {
+        let fixed = normalize_absolute(path)
+        return intern_normalized(mut t, fixed)
+    }
+    intern_normalized(mut t, path)
+}
+
+priv fn intern_normalized(mut t: PathTable, path: str) -> u32 {
+    if t.ids.lookup_str(path) is .Some(id) {
+        return id
+    }
+    let b: [u8] = path
+    if b.len() == 1 {
+        return add_node(mut t, path.clone(), NO_PATH, 1)
+    }
+    let cut = b.len() - 1
+    while b[cut] != '/' {
+        cut -= 1
+    }
+    let parent = if cut == 0 {
+        intern_normalized(mut t, "/")
+    } else {
+        let head: view str = path[..cut]
+        intern_normalized(mut t, head)
+    }
+    add_node(mut t, path.clone(), parent, (cut + 1).to_u32())
+}
+
+priv fn add_node(mut t: PathTable, move text: str, parent: u32, name_at: u32) -> u32 {
+    let id = t.nodes.len().to_u32()
+    let flags: u8 = 0
+    {
+        let name: view str = text[name_at.to_u64()..]
+        if name == "node_modules" {
+            flags = FLAG_IS_NODE_MODULES | FLAG_IN_NODE_MODULES
+        }
+    }
+    if parent != NO_PATH && t.nodes[parent.to_u64()].flags & FLAG_IN_NODE_MODULES != 0 {
+        flags = flags | FLAG_IN_NODE_MODULES
+    }
+    t.ids.insert(move text, id)
+    t.nodes.push(blank_node(parent, name_at, flags))
+    id
+}
+
+/// Looks the scratch text up and adds it when it is new.
+priv fn scratch_id(mut t: PathTable, parent: u32, name_at: u64) -> u32 {
+    if t.ids.lookup_bytes(t.scratch) is .Some(id) {
+        return id
+    }
+    let text = std.text.from_utf8_lossy(t.scratch)
+    add_node(mut t, move text, parent, name_at.to_u32())
+}
+
+/// The path `dir/name`, where `name` is one plain segment.
+pub fn PathTable.child(mut t: PathTable, dir: u32, name: str) -> u32 {
+    let at = fill_scratch_dir(mut t, dir)
+    t.scratch.push_str(name)
+    scratch_id(mut t, dir, at)
+}
+
+/// Puts `dir/` in the scratch buffer and returns its length.
+priv fn fill_scratch_dir(mut t: PathTable, dir: u32) -> u64 {
+    let buf = std.mem.take(mut t.scratch)
+    buf.clear()
+    buf.push_str(t.ids.keys_view()[dir.to_u64()])
+    if buf.len() != 1 {
+        buf.push_byte('/')
+    }
+    let at = buf.len()
+    t.scratch = buf
+    at
+}
+
+/// The path `dir/name` + `ext`: one lookup for `index` + `.ts`.
+pub fn PathTable.child_with(mut t: PathTable, dir: u32, name: str, ext: str) -> u32 {
+    let at = fill_scratch_dir(mut t, dir)
+    t.scratch.push_str(name)
+    t.scratch.push_str(ext)
+    scratch_id(mut t, dir, at)
+}
+
+/// The path whose text is that of `id` followed by `suffix` (`/a/b` + `.ts`).
+pub fn PathTable.with_suffix(mut t: PathTable, id: u32, suffix: str) -> u32 {
+    let node = t.nodes[id.to_u64()]
+    let buf = std.mem.take(mut t.scratch)
+    buf.clear()
+    buf.push_str(t.ids.keys_view()[id.to_u64()])
+    buf.push_str(suffix)
+    t.scratch = buf
+    let parent = if node.parent == NO_PATH { id } else { node.parent }
+    scratch_id(mut t, parent, node.name_at.to_u64())
+}
+
+/// The path of `id` with its last `cut` bytes replaced by `suffix`.
+pub fn PathTable.with_tail(mut t: PathTable, id: u32, cut: u64, suffix: str) -> u32 {
+    let node = t.nodes[id.to_u64()]
+    let buf = std.mem.take(mut t.scratch)
+    buf.clear()
+    {
+        let text: view str = t.ids.keys_view()[id.to_u64()]
+        let keep: view str = text[..text.len() - cut]
+        buf.push_str(keep)
+    }
+    buf.push_str(suffix)
+    t.scratch = buf
+    let parent = if node.parent == NO_PATH { id } else { node.parent }
+    scratch_id(mut t, parent, node.name_at.to_u64())
+}
+
+/// `sub` read from `base`, segment by segment: `.` stays, `..` goes up (not above the
+/// root). An absolute `sub` is itself. `NO_PATH` when `sub` is empty.
+pub fn PathTable.join(mut t: PathTable, base: u32, sub: str) -> u32 {
+    let b: [u8] = sub
+    let n = b.len()
+    if n == 0 {
+        return NO_PATH
+    }
+    if b[0] == '/' {
+        return t.intern(sub)
+    }
+    let at = base
+    let i: u64 = 0
+    while i < n {
+        while i < n && b[i] == '/' {
+            i += 1
+        }
+        let from = i
+        while i < n && b[i] != '/' {
+            i += 1
+        }
+        let len = i - from
+        if len == 0 || (len == 1 && b[from] == '.') {
+            continue
+        }
+        if len == 2 && b[from] == '.' && b[from + 1] == '.' {
+            let up = t.nodes[at.to_u64()].parent
+            if up != NO_PATH {
+                at = up
+            }
+            continue
+        }
+        let part: view str = sub[from..i]
+        at = t.child(at, part)
+    }
+    at
+}
+
+/// What stands at the path, links followed: one of the `KIND_*` values, never unknown.
+@inline
+pub fn PathTable.kind(mut t: PathTable, id: u32) -> u8 needs { std.sys.Fs } {
+    let k = t.nodes[id.to_u64()].kind
+    if k != KIND_UNKNOWN {
+        return k
+    }
+    probe(mut t, id)
+}
+
+/// True when the path is a regular file, or a link to one.
+@inline
+pub fn PathTable.is_file(mut t: PathTable, id: u32) -> bool needs { std.sys.Fs } {
+    id != NO_PATH && t.kind(id) == KIND_FILE
+}
+
+/// True when the path is a directory, or a link to one.
+@inline
+pub fn PathTable.is_dir(mut t: PathTable, id: u32) -> bool needs { std.sys.Fs } {
+    id != NO_PATH && t.kind(id) == KIND_DIR
+}
+
+priv fn kind_of_entry(kind: fknip.vfs.EntryKind) -> u8 {
+    match kind {
+        .File => KIND_FILE,
+        .Dir => KIND_DIR,
+        .Symlink => KIND_UNKNOWN,
+        .Other => KIND_OTHER,
+    }
+}
+
+/// Asks the disk about one path, through the listing of its directory when there is one.
+priv fn probe(mut t: PathTable, id: u32) -> u8 needs { std.sys.Fs } {
+    if id == NO_PATH {
+        return KIND_MISSING
+    }
+    let parent = t.nodes[id.to_u64()].parent
+    let kind = KIND_MISSING
+    let link = LINK_NO
+    if parent == NO_PATH {
+        kind = followed_kind(t.text(id))
+    } else {
+        let listing = listing_of(mut t, parent)
+        if listing == LISTING_NONE {
+            if t.nodes[parent.to_u64()].kind == KIND_DIR {
+                match fknip.vfs.lstat_kind(t.text(id)) {
+                    .None => {},
+                    .Some(seen) => {
+                        kind = kind_of_entry(seen)
+                        if kind == KIND_UNKNOWN {
+                            link = LINK_YES
+                            kind = followed_kind(t.text(id))
+                        }
+                    },
+                }
+            }
+        } else {
+            let entries: [fknip.vfs.Entry] = t.listings[(listing - 2).to_u64()]
+            if fknip.vfs.find_entry(entries, t.name(id)) is .Some(at) {
+                kind = kind_of_entry(entries[at].kind)
+                if kind == KIND_UNKNOWN {
+                    link = LINK_YES
+                    kind = followed_kind(t.text(id))
+                }
+            }
+        }
+    }
+    t.nodes[id.to_u64()].kind = kind
+    t.nodes[id.to_u64()].link = link
+    kind
+}
+
+priv fn followed_kind(path: str) -> u8 needs { std.sys.Fs } {
+    match fknip.vfs.stat_kind(path) {
+        .None => KIND_MISSING,
+        .Some(seen) => {
+            let kind = kind_of_entry(seen)
+            if kind == KIND_UNKNOWN { KIND_MISSING } else { kind }
+        },
+    }
+}
+
+/// The listing slot of a directory, reading it on the first call.
+priv fn listing_of(mut t: PathTable, dir: u32) -> u32 needs { std.sys.Fs } {
+    let slot = t.nodes[dir.to_u64()].listing
+    if slot != LISTING_UNKNOWN {
+        return slot
+    }
+    let found = LISTING_NONE
+    if t.kind(dir) == KIND_DIR {
+        let entries = fknip.vfs.read_dir(t.text(dir))
+        if entries.len() > 0 {
+            t.listings.push(move entries)
+            found = (t.listings.len() + 1).to_u32()
+        }
+    }
+    t.nodes[dir.to_u64()].listing = found
+    found
+}
+
+/// The path with every symbolic link in it resolved. A link is read and its target is
+/// put together by name (`..` in a target goes up in the text), as oxc-resolver does. A
+/// path that does not exist keeps its missing tail.
+pub fn PathTable.canonical(mut t: PathTable, id: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let known = t.nodes[id.to_u64()].canonical
+    if known != NO_PATH {
+        return known
+    }
+    match try canonical_walk(mut t, id) {
+        .Ok(found) => found,
+        .Err(why) => {
+            t.following.clear()
+            fail why
+        },
+    }
+}
+
+priv fn canonical_walk(mut t: PathTable, id: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    if id == NO_PATH {
+        fail .BrokenLink
+    }
+    let known = t.nodes[id.to_u64()].canonical
+    if known != NO_PATH {
+        return known
+    }
+    let parent = t.nodes[id.to_u64()].parent
+    if parent == NO_PATH {
+        t.nodes[id.to_u64()].canonical = id
+        return id
+    }
+    let real_parent = canonical_walk(mut t, parent)?
+    let plain = id
+    if real_parent != parent {
+        let at = fill_scratch_dir(mut t, real_parent)
+        let buf = std.mem.take(mut t.scratch)
+        buf.push_str(t.name(id))
+        t.scratch = buf
+        plain = scratch_id(mut t, real_parent, at)
+    }
+    let _ = t.kind(id)
+    let found = plain
+    if t.nodes[id.to_u64()].link == LINK_YES {
+        if t.following.contains(id) {
+            fail .BrokenLink
+        }
+        let link_path: str = t.text(plain).to_owned()
+        let .Ok(target) = try std.sys.Fs.read_link(link_path) else {
+            fail .BrokenLink
+        }
+        let next = if target.starts_with("/") { t.intern(target) } else { t.join(real_parent, target) }
+        t.following.push(id)
+        found = canonical_walk(mut t, next)?
+        t.following.truncate(t.following.len() - 1)
+    }
+    t.nodes[id.to_u64()].canonical = found
+    found
+}
+
+// --- The per-directory slots of the resolver.
+
+@inline
+pub fn PathTable.node_modules_slot(t: PathTable, id: u32) -> u32 {
+    t.nodes[id.to_u64()].node_modules
+}
+
+@inline
+pub fn PathTable.set_node_modules_slot(mut t: PathTable, id: u32, slot: u32) {
+    t.nodes[id.to_u64()].node_modules = slot
+}
+
+@inline
+pub fn PathTable.package_slot(t: PathTable, id: u32) -> u32 {
+    t.nodes[id.to_u64()].package
+}
+
+@inline
+pub fn PathTable.set_package_slot(mut t: PathTable, id: u32, slot: u32) {
+    t.nodes[id.to_u64()].package = slot
+}
+
+@inline
+pub fn PathTable.tsconfig_slot(t: PathTable, id: u32) -> u32 {
+    t.nodes[id.to_u64()].tsconfig
+}
+
+@inline
+pub fn PathTable.set_tsconfig_slot(mut t: PathTable, id: u32, slot: u32) {
+    t.nodes[id.to_u64()].tsconfig = slot
+}
+
+@inline
+pub fn PathTable.owner_slot(t: PathTable, id: u32, manual: bool) -> u32 {
+    if manual { t.nodes[id.to_u64()].owner_manual } else { t.nodes[id.to_u64()].owner_auto }
+}
+
+@inline
+pub fn PathTable.set_owner_slot(mut t: PathTable, id: u32, manual: bool, slot: u32) {
+    if manual {
+        t.nodes[id.to_u64()].owner_manual = slot
+    } else {
+        t.nodes[id.to_u64()].owner_auto = slot
+    }
+}
+
+/// Forgets which tsconfig governs each file under a configured tsconfig: called when
+/// another tsconfig file is configured.
+pub fn PathTable.clear_manual_owners(mut t: PathTable) {
+    for i in 0..t.nodes.len() {
+        t.nodes[i].owner_manual = SLOT_UNKNOWN
+    }
+}

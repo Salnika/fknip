@@ -1,0 +1,172 @@
+namespace fknip.data
+
+/// No comma is waiting to be judged trailing.
+priv const NO_COMMA: u64 = 0xffff_ffff_ffff_ffff
+
+/// Removes the `//` and `/* */` comments of JSON text the way the npm package
+/// `strip-json-comments` does by default: every character of a comment becomes a space and
+/// line ends stay, so a line and column in the result are the same place in `text`. With
+/// `trailing_commas`, a comma that only whitespace and comments separate from a closing `}`
+/// or `]` becomes a space too. Text that is not JSON goes through the same simple rules and
+/// comes out as that package leaves it.
+pub fn strip_json_comments(text: str, trailing_commas: bool) -> str {
+    strip_comments(text, trailing_commas, true)
+}
+
+/// `strip_json_comments` with the package's `whitespace: false`: comments and trailing commas
+/// are taken out, nothing is put in their place. This is the text knip parses.
+pub fn strip_json_comments_compact(text: str, trailing_commas: bool) -> str {
+    strip_comments(text, trailing_commas, false)
+}
+
+/// Reads JSON with comments and trailing commas: gives what knip gets from
+/// `JSON.parse(stripJsonComments(text, { trailingCommas: true, whitespace: false }))`.
+/// Unlike `parse_json` it refuses a byte order mark, as that call does.
+pub fn parse_jsonc(text: str) -> Doc fails { Error } {
+    let d = Doc.new()
+    parse_jsonc_into(mut d, text)?
+    d
+}
+
+/// `parse_jsonc` into a document that already exists. Returns the id of the value and makes
+/// it the root; on failure the document keeps what it had.
+pub fn parse_jsonc_into(mut d: Doc, text: str) -> u32 fails { Error } {
+    // Blanking the comments keeps every line and column where it was, and reads the same
+    // value as removing them whenever it can be read at all.
+    let blanked = strip_comments(text, true, true)
+    match try json_into(mut d, blanked, false) {
+        .Ok(v) => v,
+        .Err(e) => {
+            // Removing a comment joins what it separated (`tr/**/ue`): knip accepts that.
+            let compact = strip_comments(text, true, false)
+            match try json_into(mut d, compact, false) {
+                .Ok(v) => v,
+                .Err(_) => fail Error { at: offset_of(text, e.line, e.column), line: e.line, column: e.column, message: e.message },
+            }
+        },
+    }
+}
+
+/// What knip does with a file whose name ends in `rc`: JSON with comments first, and YAML
+/// when that fails.
+pub fn parse_jsonc_or_yaml(text: str) -> Doc fails { Error } {
+    match try parse_jsonc(text) {
+        .Ok(d) => d,
+        .Err(_) => parse_yaml(text)?,
+    }
+}
+
+/// The work behind both `strip_json_comments` forms: `blank` puts spaces where comments and
+/// trailing commas were, otherwise they are removed.
+priv fn strip_comments(text: str, trailing_commas: bool, blank: bool) -> str {
+    let b: [u8] = text
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    // `b[run..i]` is read and not yet written.
+    let run: u64 = 0
+    // Where in `out` the last comma is, while it may still turn out to be a trailing one.
+    let comma = NO_COMMA
+    while i < n {
+        let c = b[i]
+        if c == '"' {
+            // A quote opens a string unless an odd number of backslashes stands before it.
+            let k = i
+            while k > 0 && b[k - 1] == '\\' {
+                k -= 1
+            }
+            if (i - k) % 2 == 0 {
+                let j = i + 1
+                let closed = false
+                while j < n {
+                    j = std.json.find_escape(b, j)
+                    if j >= n {
+                        break
+                    }
+                    if b[j] == '"' {
+                        closed = true
+                        break
+                    }
+                    j += (if b[j] == '\\' { 2u64 } else { 1u64 })
+                }
+                if !closed {
+                    // The string never ends: the rest stays as it is.
+                    i = n
+                    break
+                }
+                i = j
+            }
+            comma = NO_COMMA
+            i += 1
+        } else if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            // A line comment runs up to the line feed, or to the end of the text.
+            let end = i + 2
+            while end < n && b[end] != '\n' {
+                end += 1
+            }
+            out.push_bytes(b[run..i])
+            if blank {
+                blank_out(mut out, b[i..end])
+            }
+            i = end
+            run = end
+        } else if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            let end = i + 2
+            while end + 1 < n && !(b[end] == '*' && b[end + 1] == '/') {
+                end += 1
+            }
+            if end + 1 >= n {
+                // The comment never ends: the rest stays as it is.
+                i = n
+                break
+            }
+            out.push_bytes(b[run..i])
+            if blank {
+                blank_out(mut out, b[i..end + 2])
+            }
+            i = end + 2
+            run = i
+        } else {
+            if trailing_commas {
+                if comma != NO_COMMA {
+                    if c == '}' || c == ']' {
+                        out.push_bytes(b[run..i])
+                        run = i
+                        if blank {
+                            out.set(comma, ' ')
+                        } else {
+                            out.copy_within(comma, comma + 1, out.len() - comma - 1)
+                            out.truncate(out.len() - 1)
+                        }
+                        comma = NO_COMMA
+                    } else if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+                        // Something else follows the comma, were it another comma: not trailing.
+                        comma = NO_COMMA
+                    }
+                } else if c == ',' {
+                    out.push_bytes(b[run..i])
+                    run = i
+                    comma = out.len()
+                }
+            }
+            i += 1
+        }
+    }
+    out.push_bytes(b[run..n])
+    out.into_str() ?? ""
+}
+
+/// Appends `span` with every character but space, tab and line ends replaced by a space,
+/// one per UTF-16 code unit as the JavaScript package counts them.
+priv fn blank_out(mut out: std.bytes.Bytes, span: [u8]) {
+    for c in span {
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            out.push_byte(c)
+        } else if c < 0x80 || (c >= 0xc0 && c < 0xf0) {
+            out.push_byte(' ')
+        } else if c >= 0xf0 {
+            out.push_byte(' ')
+            out.push_byte(' ')
+        }
+    }
+}

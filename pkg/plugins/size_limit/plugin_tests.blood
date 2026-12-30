@@ -1,0 +1,27 @@
+namespace fknip.plugins.size_limit
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("size-limit ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve: every listed @size-limit package" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"@size-limit/file":"1","react":"1"},"devDependencies":{"size-limit":"1","@size-limit/webpack":"1"},"peerDependencies":{"@size-limit/time":"1"}}"#)?
+        assert found()? == [
+            "size-limit entry:.size-limit",
+            "size-limit entry:.size-limit.{json,ts,js,cjs,mjs,mts,cts}",
+            "size-limit entry:size-limit.config.{ts,js,cjs,mjs,mts,cts}",
+            "size-limit dependency:@size-limit/file",
+            "size-limit dependency:@size-limit/webpack",
+        ]
+    }
+}

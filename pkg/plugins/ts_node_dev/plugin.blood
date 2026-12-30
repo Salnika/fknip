@@ -1,0 +1,12 @@
+namespace fknip.plugins.ts_node_dev
+
+/// knip: `args.args`: `--watch` and its value are dropped.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..args.len() {
+        if args[i] != "--watch" && (i == 0 || args[i - 1] != "--watch") {
+            out.push(args[i].clone())
+        }
+    }
+    out
+}

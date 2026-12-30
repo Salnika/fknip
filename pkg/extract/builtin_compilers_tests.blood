@@ -1,0 +1,60 @@
+namespace fknip.extract
+
+// knip's `test/util/compiler-registry.test.ts`, for what fknip has of it: the
+// configuration cannot hold compiler functions, so "a function is configured for the
+// extension" is the list `custom`.
+
+priv fn set_of(names: [str]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for n in names {
+        let _ = out.insert(n.clone())
+    }
+    out
+}
+
+test "compiler registry: extensions are normalized to one leading dot" {
+    assert normalize_compiler_extension("template") == ".template"
+    assert normalize_compiler_extension(".other") == ".other"
+    assert normalize_compiler_extension("..scss") == ".scss"
+    assert normalize_compiler_extension("") == "."
+}
+
+test "compiler registry: true turns a built-in compiler on without its dependency" {
+    let referenced: Vec<str> = []
+    let included = included_compilers([".scss"], [".template", ".other"], set_of([]), mut referenced)
+    assert included.for_extension(".scss") is .Some(_)
+    assert !(included.for_extension(".sass") is .Some(_))
+    assert !(included.for_extension(".template") is .Some(_))
+    assert referenced.len() == 0
+}
+
+test "compiler registry: configured compilers stay ahead of built-ins, dependencies are collected" {
+    let referenced: Vec<str> = []
+    let included = included_compilers([], [".scss"], set_of(["sass", "less"]), mut referenced)
+    assert !(included.for_extension(".scss") is .Some(_))
+    assert included.for_extension(".sass") == Option.Some(Builtin.Scss)
+    assert included.for_extension(".less") == Option.Some(Builtin.Less)
+    assert !(included.for_extension(".mdx") is .Some(_))
+    assert referenced.len() == 2
+    assert referenced[0] == "sass"
+    assert referenced[1] == "less"
+    let extensions = included.extensions()
+    assert extensions.len() == 2
+    assert extensions[0] == ".sass"
+    assert extensions[1] == ".less"
+}
+
+test "compiler registry: every present dependency of a compiler is referenced" {
+    let referenced: Vec<str> = []
+    let included = included_compilers([], [], set_of(["node-sass", "sass", "@mdx-js/react", "@tsrx/core", "stylus"]), mut referenced)
+    assert referenced.len() == 5
+    assert referenced[0] == "@mdx-js/react"
+    assert referenced[1] == "sass"
+    assert referenced[2] == "node-sass"
+    assert referenced[3] == "stylus"
+    assert referenced[4] == "@tsrx/core"
+    assert included.for_extension(".mdx") == Option.Some(Builtin.Mdx)
+    assert included.for_extension(".styl") == Option.Some(Builtin.Stylus)
+    assert included.for_extension(".stylus") == Option.Some(Builtin.Stylus)
+    assert included.for_extension(".tsrx") == Option.Some(Builtin.Tsrx)
+}

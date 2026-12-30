@@ -1,0 +1,23 @@
+namespace fknip.plugins.pre_commit
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("pre-commit ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve: the package that writes the git hook is in use" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"pre-commit":"1"},"devDependencies":{"@fastify/pre-commit":"1","pre-commit":"1"}}"#)?
+        assert found([])? == [
+            "pre-commit dependency:pre-commit",
+            "pre-commit dependency:@fastify/pre-commit",
+        ]
+    }
+}

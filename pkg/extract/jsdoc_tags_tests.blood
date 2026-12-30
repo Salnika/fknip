@@ -1,0 +1,86 @@
+namespace fknip.extract
+
+// knip's `test/util/comment-tags.test.ts`: which comment tags belong to an export.
+
+/// The tags of each `export` statement of `source`, as `@a,@b|...` (one part per
+/// statement; the tags of the nearest comment first, as knip's set lists them).
+priv fn export_tags(source: str) -> str {
+    let a = fknip.syntax.Ast.new()
+    fknip.syntax.parse(source, fknip.syntax.Lang.Ts, mut a)
+    assert a.errors.len() == 0
+    let w = Walk {}
+    walk_reset(mut w)
+    build_tag_sets(mut w, a, source)
+    let out = ""
+    let first = true
+    for stmt in a.list(a.root, .Body) {
+        if a.nodes[stmt].kind != .ExportNamedDeclaration {
+            continue
+        }
+        if !first {
+            out.push("|")
+        }
+        first = false
+        let tags = tag_set_texts(w, source, tags_at(w, a.start(stmt)))
+        for i in 0..tags.len() {
+            if i > 0 {
+                out.push(",")
+            }
+            out.push(tags[i])
+        }
+    }
+    out
+}
+
+test "comment tags: JSDoc tags" {
+    assert export_tags("/** @public */\nexport const value = 1;") == "@public"
+}
+
+test "comment tags: regular block tags" {
+    assert export_tags("/* @public */\nexport const value = 1;") == "@public"
+}
+
+test "comment tags: line tags" {
+    assert export_tags("// @public\nexport const value = 1;") == "@public"
+    assert export_tags("\t // @lintignore\nexport const value = 1;") == "@lintignore"
+}
+
+test "comment tags: stacked line tags" {
+    assert export_tags("// @internal\n// @public\nexport const value = 1;") == "@public,@internal"
+}
+
+test "comment tags: line tags around JSDoc" {
+    assert export_tags("/** @internal */\n// @public\nexport const value = 1;") == "@public,@internal"
+    assert export_tags("// @public\n/** Description */\nexport const value = 1;") == "@public"
+}
+
+test "comment tags: nearest comment first, nothing after a block comment on its line" {
+    assert export_tags("/** @a @b */\n/** @c */ // @d\n// @e @f\nexport const value = 1;") == "@e,@f,@c,@a,@b"
+}
+
+test "comment tags: intervening line comment" {
+    assert export_tags("// @public\n// Explanation\nexport const value = 1;") == "@public"
+    assert export_tags("// @public\r\n// Explanation\r\nexport const value = 1;") == "@public"
+    assert export_tags("// @public\r// Explanation\rexport const value = 1;") == "@public"
+}
+
+test "comment tags: blank line" {
+    assert export_tags("// @public\n\nexport const value = 1;") == "@public"
+}
+
+test "comment tags: trailing line tags belong to nothing" {
+    assert export_tags("export const first = 1; // @public\nexport const second = 2;") == "|"
+}
+
+test "comment tags: intervening code" {
+    assert export_tags("// @public\nconst local = 1;\nexport const value = local;") == ""
+}
+
+test "comment tags: only the next declaration" {
+    assert export_tags("// @public\nexport const first = 1;\nexport const second = 2;") == "@public|"
+}
+
+test "comment tags: string contents and untagged comments" {
+    assert export_tags("export const value = \"// @public\";") == ""
+    assert export_tags("// Description\nexport const value = 1;") == ""
+}

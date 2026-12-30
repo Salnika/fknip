@@ -1,0 +1,14 @@
+namespace fknip.plugins.commitizen
+
+/// knip: `resolveConfig`: the adapter: a package, or a file relative to the workspace.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let path = ctx.str(ctx.get(config, "path"))
+    if path.len() == 0 {
+        return
+    }
+    if fknip.vfs.is_internal(path) {
+        out.push(fknip.plugins.in_dir(fknip.model.to_module(path), ctx.cwd))
+    } else {
+        out.dependency(path)
+    }
+}

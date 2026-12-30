@@ -1,0 +1,128 @@
+namespace fknip.plugins.rspress
+
+/// The strings of a list option, or `fallback` when it is not given.
+priv fn list_or(ctx: fknip.plugins.Ctx, v: u32, fallback: [str]) -> Vec<str> {
+    if ctx.is_undefined(v) { fknip.plugins.copy_strs(fallback) } else { ctx.strs(v) }
+}
+
+/// A pattern that takes matches away, once.
+priv fn negated(pattern: str) -> str {
+    if pattern.starts_with("!") { pattern.clone() } else { "!$pattern" }
+}
+
+/// knip's `getDocPatterns`: the pages of the site, by the `route` options.
+priv fn page_patterns(ctx: fknip.plugins.Ctx, route: u32) -> Vec<str> {
+    let extensions: Vec<str> = []
+    for ext in list_or(ctx, ctx.get(route, "extensions"), ["js", "jsx", "ts", "tsx", "mdx"]) {
+        let name = if ext.starts_with(".") { "${ext[1..]}" } else { ext.clone() }
+        if name.len() > 0 && name != "md" {
+            extensions.push(name)
+        }
+    }
+    let patterns: Vec<str> = []
+    if extensions.len() == 1 {
+        patterns.push("**/*.${extensions[0]}")
+    } else if extensions.len() > 1 {
+        patterns.push("**/*.{${fknip.plugins.join_strs(extensions, ",")}}")
+    }
+    for pattern in list_or(ctx, ctx.get(route, "include"), []) {
+        patterns.push(pattern.clone())
+    }
+    for pattern in list_or(ctx, ctx.get(route, "exclude"), []) {
+        patterns.push(negated(pattern))
+    }
+    for pattern in list_or(ctx, ctx.get(route, "excludeConvention"), ["**/_[^_]*"]) {
+        patterns.push(negated(pattern))
+    }
+    patterns.push("!public/**")
+    patterns.push("!**/*.d.ts")
+    patterns
+}
+
+/// A file the configuration names, relative to the workspace.
+priv fn named_file(ctx: fknip.plugins.Ctx, path: str) -> fknip.model.Input {
+    fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_entry_path(path), ctx.cwd))
+}
+
+/// The directory option `name`, or `fallback` in the workspace.
+priv fn directory(ctx: fknip.plugins.Ctx, options: u32, name: str, fallback: str) -> str {
+    let given = ctx.str(ctx.get(options, name))
+    if given.len() > 0 { fknip.vfs.to_absolute(given, ctx.cwd) } else { fknip.vfs.join(ctx.cwd, fallback) }
+}
+
+/// What one configuration uses.
+priv fn site_inputs(mut ctx: fknip.plugins.Ctx, options: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let root = directory(ctx, options, "root", "docs")
+    for pattern in page_patterns(ctx, ctx.get(options, "route")) {
+        out.push(fknip.plugins.in_dir(fknip.model.to_production_entry(pattern), root))
+    }
+    let theme = directory(ctx, options, "themeDir", "theme")
+    out.push(fknip.plugins.in_dir(fknip.model.to_production_entry("index.{js,jsx,ts,tsx,mjs}"), theme))
+    out.push(fknip.plugins.in_dir(fknip.model.to_alias("@theme", ["$theme/index"]), ctx.cwd))
+    out.push(fknip.plugins.in_dir(fknip.model.to_alias("@theme/*", ["$theme/*"]), ctx.cwd))
+    let styles = ctx.str(ctx.get(options, "globalStyles"))
+    if styles.len() > 0 {
+        out.push(named_file(ctx, styles))
+    }
+    for component in ctx.specifiers(ctx.get(options, "globalUIComponents")) {
+        out.push(fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_module(component), ctx.cwd)))
+    }
+    let components = ctx.get_path(options, ["markdown", "globalComponents"])
+    if ctx.is_array(components) {
+        for component in ctx.strs(components) {
+            out.push(named_file(ctx, component))
+        }
+    }
+    let hooks = ctx.str(ctx.get_path(options, ["search", "searchHooks"]))
+    if hooks.len() > 0 {
+        out.push(named_file(ctx, hooks))
+    }
+    let builder = ctx.get(options, "builderConfig")
+    if ctx.truthy(builder) {
+        fknip.plugins.rsbuild.resolve_config(mut ctx, builder, mut out)?
+    }
+}
+
+/// knip: `resolveConfig`: the pages, the theme and the files named in a configuration. A
+/// configuration that is a function is called for each command, like Rsbuild's.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    if !ctx.is_func(config) {
+        if ctx.is_object_like(config) {
+            site_inputs(mut ctx, config, mut out)?
+        }
+        return
+    }
+    let configs: Vec<u32> = []
+    for text in fknip.plugins.rsbuild.CONFIG_PARAMS {
+        let params = ctx.json(text)
+        match ctx.ev.try_call(config, 0, [params]) {
+            .Ok(value) => configs.push(value),
+            .Err(e) => fail fknip.plugins.LoadFailure { message: e.message },
+        }
+    }
+    for options in configs {
+        if ctx.is_object_like(options) {
+            site_inputs(mut ctx, options, mut out)?
+        }
+    }
+}
+
+/// knip: `resolve`: React comes with Rspress, and pages import the theme by an alias.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    for name in ["react", "react-dom"] {
+        out.push(fknip.model.Input { optional: true, production: true, ..fknip.model.to_dependency(name) })
+    }
+    out.ignore("^@theme(-original)?(/|$$)", .Dependencies)
+}
+
+/// knip: `registerCompilers`: pages are MDX.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    if setup.has_dependency("@rspress/core") || setup.has_dependency("rspress") {
+        setup.register(".mdx", 0)
+    }
+}
+
+/// The MDX compiler.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_mdx(source)
+}

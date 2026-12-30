@@ -1,0 +1,41 @@
+namespace fknip.plugins.tanstack_router
+
+/// The configuration file is the router's own `tsr.config.json`, not Vite's.
+priv fn is_router_config(ctx: fknip.plugins.Ctx) -> bool {
+    ctx.config_file_name.ends_with(".json")
+}
+
+/// knip's `toInputs`: the generated route tree (`route_tree`, empty when no option names
+/// it) and the router's entry files in `dir`.
+priv fn router_inputs(route_tree: str, dir: str, mut out: fknip.plugins.Inputs) {
+    if route_tree.len() > 0 {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.to_absolute(route_tree, dir))))
+    } else {
+        out.push(fknip.plugins.in_dir(fknip.model.to_production_entry("src/routeTree.gen.{ts,js}"), dir))
+    }
+    out.push(fknip.plugins.in_dir(fknip.model.to_production_entry("src/{router,start,client,server}.{js,jsx,ts,tsx}"), dir))
+}
+
+/// knip: `isLoadConfig`: a Vite configuration is only read as text.
+pub fn is_load_config(ctx: fknip.plugins.Ctx) -> bool {
+    is_router_config(ctx)
+}
+
+/// knip: `resolveConfig`, for `tsr.config.json`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    router_inputs(ctx.str(ctx.get(config, "generatedRouteTree")), ctx.config_file_dir, mut out)
+    let virtual_routes = ctx.get(config, "virtualRouteConfig")
+    if ctx.is_str(virtual_routes) {
+        out.entry_path(fknip.vfs.join(ctx.config_file_dir, ctx.str(virtual_routes)))
+    }
+}
+
+/// knip: `resolveFromAST`, for a Vite configuration that calls the router's plugin.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    if is_router_config(ctx) {
+        return
+    }
+    let options = fknip.plugins.find_imported_call_arg(file, ["@tanstack/router-plugin/vite", "@tanstack/router-vite-plugin"])
+    let route_tree = fknip.plugins.string_or_empty(file, fknip.plugins.find_property(file, options, "generatedRouteTree"))
+    router_inputs(route_tree, fknip.plugins.vite.root_of(file, ctx.cwd), mut out)
+}

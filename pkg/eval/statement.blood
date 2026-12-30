@@ -1,0 +1,652 @@
+namespace fknip.eval
+
+/// What has to be put back when a failure is caught: where the program was.
+@derive(Copy)
+priv struct Mark {
+    cur: u32
+    scope: u32
+    depth: u32
+    uncertain: u32
+    frames: u64
+}
+
+priv fn mark(ev: Evaluator) -> Mark {
+    Mark { cur: ev.cur, scope: ev.scope, depth: ev.depth, uncertain: ev.uncertain, frames: ev.doc.open_frames() }
+}
+
+priv fn rewind(mut ev: Evaluator, m: Mark) {
+    ev.cur = m.cur
+    ev.scope = m.scope
+    ev.depth = m.depth
+    ev.uncertain = m.uncertain
+    ev.short = false
+    ev.doc.abandon(m.frames)
+}
+
+/// Runs statement node `n`.
+priv fn exec(mut ev: Evaluator, n: u32) -> Flow needs { std.sys.Fs } fails { Signal } {
+    enter(mut ev)?
+    let flow = exec_node(mut ev, n, 0)?
+    ev.depth -= 1
+    flow
+}
+
+/// Runs statement `n`; `label` is the symbol of the label right before it, or 0.
+priv fn exec_node(mut ev: Evaluator, n: u32, label: u32) -> Flow needs { std.sys.Fs } fails { Signal } {
+    let node = nd(ev, n)
+    match node.kind {
+        .ExpressionStatement => {
+            eval(mut ev, kid(ev, n, .Expression))?
+            ev.short = false
+            Flow.Normal
+        },
+        .VariableDeclaration => {
+            exec_declaration(mut ev, n)?
+            Flow.Normal
+        },
+        .ReturnStatement => {
+            let arg = kid(ev, n, .Argument)
+            ev.ret = if arg == 0 { 0 } else { eval(mut ev, arg)? }
+            ev.short = false
+            Flow.Return
+        },
+        .IfStatement => exec_if(mut ev, n)?,
+        .BlockStatement => exec_block(mut ev, n)?,
+        .ForStatement => exec_for(mut ev, n, label)?,
+        .ForOfStatement => exec_for_each(mut ev, n, label, true)?,
+        .ForInStatement => exec_for_each(mut ev, n, label, false)?,
+        .WhileStatement => {
+            let cond = kid(ev, n, .Test)
+            let body = kid(ev, n, .Body)
+            loop {
+                check_memory(mut ev)?
+                let t = eval_test(mut ev, cond)?
+                doubt_if_unknown(mut ev, t)
+                if is_unknown(ev, t) || !is_truthy(ev, t) {
+                    break Flow.Normal
+                }
+                let flow = exec(mut ev, body)?
+                if leaves_loop(mut ev, flow, label) {
+                    break loop_result(mut ev, flow, label)
+                }
+            }
+        },
+        .DoWhileStatement => {
+            let cond = kid(ev, n, .Test)
+            let body = kid(ev, n, .Body)
+            loop {
+                check_memory(mut ev)?
+                let flow = exec(mut ev, body)?
+                if leaves_loop(mut ev, flow, label) {
+                    break loop_result(mut ev, flow, label)
+                }
+                let t = eval_test(mut ev, cond)?
+                doubt_if_unknown(mut ev, t)
+                if is_unknown(ev, t) || !is_truthy(ev, t) {
+                    break Flow.Normal
+                }
+            }
+        },
+        .BreakStatement => {
+            let l = kid(ev, n, .Label)
+            ev.flow_label = if l == 0 { 0 } else { node_sym(mut ev, l) }
+            Flow.Break
+        },
+        .ContinueStatement => {
+            let l = kid(ev, n, .Label)
+            ev.flow_label = if l == 0 { 0 } else { node_sym(mut ev, l) }
+            Flow.Continue
+        },
+        .LabeledStatement => {
+            let l = node_sym(mut ev, kid(ev, n, .Label))
+            let flow = exec_node(mut ev, kid(ev, n, .Body), l)?
+            if flow == Flow.Break && ev.flow_label == l {
+                ev.flow_label = 0
+                Flow.Normal
+            } else {
+                flow
+            }
+        },
+        .SwitchStatement => exec_switch(mut ev, n)?,
+        .TryStatement => exec_try(mut ev, n)?,
+        .ThrowStatement => {
+            ev.thrown = eval(mut ev, kid(ev, n, .Argument))?
+            ev.thrown_certain = ev.uncertain == 0 && !is_unknown(ev, ev.thrown)
+            fail Signal.Throw
+        },
+        .FunctionDeclaration => Flow.Normal,
+        .ClassDeclaration => {
+            if (node.flags & fknip.syntax.FLAG_DECLARE) == 0 {
+                let v = make_class(mut ev, n)?
+                let id = kid(ev, n, .Id)
+                if id != 0 {
+                    declare(mut ev, node_sym(mut ev, id), v)
+                }
+            }
+            Flow.Normal
+        },
+        .TSEnumDeclaration => {
+            if (node.flags & fknip.syntax.FLAG_DECLARE) == 0 {
+                let v = make_enum(mut ev, n)?
+                declare(mut ev, node_sym(mut ev, kid(ev, n, .Id)), v)
+            }
+            Flow.Normal
+        },
+        .TSModuleDeclaration => {
+            exec_namespace(mut ev, n)?
+            Flow.Normal
+        },
+        .WithStatement => {
+            abort(mut ev, "with statement")?
+            Flow.Normal
+        },
+        .ImportDeclaration => Flow.Normal,
+        .ExportNamedDeclaration => exec_module_item(mut ev, n)?,
+        .ExportDefaultDeclaration => exec_module_item(mut ev, n)?,
+        .ExportAllDeclaration => exec_module_item(mut ev, n)?,
+        .TSExportAssignment => exec_module_item(mut ev, n)?,
+        .TSImportEqualsDeclaration => exec_module_item(mut ev, n)?,
+        // Empty statements, `debugger`, and declarations of types.
+        _ => Flow.Normal,
+    }
+}
+
+/// True when `flow` ends the loop labelled `label`: a `break` or `continue` meant for an
+/// outer statement, a `return`, or its own `break`.
+priv fn leaves_loop(mut ev: Evaluator, flow: Flow, label: u32) -> bool {
+    if flow == Flow.Normal {
+        return false
+    }
+    if flow == Flow.Continue && (ev.flow_label == 0 || ev.flow_label == label) {
+        ev.flow_label = 0
+        return false
+    }
+    true
+}
+
+/// What the loop statement itself ends with, once `leaves_loop` said it stops.
+priv fn loop_result(mut ev: Evaluator, flow: Flow, label: u32) -> Flow {
+    if flow == Flow.Break && (ev.flow_label == 0 || ev.flow_label == label) {
+        ev.flow_label = 0
+        return Flow.Normal
+    }
+    flow
+}
+
+priv fn exec_if(mut ev: Evaluator, n: u32) -> Flow needs { std.sys.Fs } fails { Signal } {
+    let cond = eval_test(mut ev, kid(ev, n, .Test))?
+    ev.short = false
+    let alternate = kid(ev, n, .Alternate)
+    if is_unknown(ev, cond) {
+        // Nobody knows: take the likelier branch, and if it throws take the other one.
+        doubt_value(mut ev, cond)
+        let first = kid(ev, n, .Consequent)
+        if is_unlikely(ev, cond) {
+            first = alternate
+            alternate = kid(ev, n, .Consequent)
+            if first == 0 {
+                return Flow.Normal
+            }
+        }
+        let m = mark(ev)
+        ev.uncertain += 1
+        let r = try exec(mut ev, first)
+        match r {
+            .Ok(flow) => {
+                ev.uncertain -= 1
+                return flow
+            },
+            .Err(signal) => {
+                if signal == Signal.Abort {
+                    fail signal
+                }
+                rewind(mut ev, m)
+                ev.load_error = ""
+                if alternate == 0 {
+                    return Flow.Normal
+                }
+                ev.uncertain += 1
+                let flow = exec(mut ev, alternate)?
+                ev.uncertain -= 1
+                return flow
+            },
+        }
+    }
+    if is_truthy(ev, cond) {
+        return exec(mut ev, kid(ev, n, .Consequent))?
+    }
+    if alternate != 0 {
+        return exec(mut ev, alternate)?
+    }
+    Flow.Normal
+}
+
+/// Runs a block statement in a scope of its own when it declares something.
+priv fn exec_block(mut ev: Evaluator, n: u32) -> Flow needs { std.sys.Fs } fails { Signal } {
+    let body = run(ev, n, .Body)
+    let saved = ev.scope
+    if declares(ev, body) {
+        ev.scope = push_scope(mut ev, saved, false)
+        hoist(mut ev, body)
+    }
+    let flow = exec_all(mut ev, body)?
+    ev.scope = saved
+    flow
+}
+
+/// Runs statements one after the other until one of them leaves.
+priv fn exec_all(mut ev: Evaluator, body: Run) -> Flow needs { std.sys.Fs } fails { Signal } {
+    for i in 0..body.len {
+        let flow = exec(mut ev, at(ev, body, i))?
+        if flow != Flow.Normal {
+            return flow
+        }
+    }
+    Flow.Normal
+}
+
+/// True when a list of statements declares a block-scoped name.
+priv fn declares(ev: Evaluator, body: Run) -> bool {
+    for i in 0..body.len {
+        let node = nd(ev, at(ev, body, i))
+        if node.kind == .FunctionDeclaration || node.kind == .ClassDeclaration || node.kind == .TSEnumDeclaration {
+            return true
+        }
+        if node.kind == .VariableDeclaration && node.op != fknip.syntax.VAR_VAR {
+            return true
+        }
+    }
+    false
+}
+
+/// Declares the functions of a list of statements before any of them runs.
+priv fn hoist(mut ev: Evaluator, body: Run) {
+    for i in 0..body.len {
+        let s = at(ev, body, i)
+        if kind_at(ev, s) == .FunctionDeclaration {
+            let id = kid(ev, s, .Id)
+            if id != 0 && kid(ev, s, .Body) != 0 {
+                let f = make_function(mut ev, s, false)
+                declare(mut ev, node_sym(mut ev, id), f)
+            }
+        }
+    }
+}
+
+priv fn exec_for(mut ev: Evaluator, n: u32, label: u32) -> Flow needs { std.sys.Fs } fails { Signal } {
+    let init = kid(ev, n, .Init)
+    let cond = kid(ev, n, .Test)
+    let update = kid(ev, n, .Update)
+    let body = kid(ev, n, .Body)
+    let saved = ev.scope
+    let lexical = init != 0 && kind_at(ev, init) == .VariableDeclaration && nd(ev, init).op != fknip.syntax.VAR_VAR
+    if lexical {
+        ev.scope = push_scope(mut ev, saved, false)
+    }
+    if init != 0 {
+        if kind_at(ev, init) == .VariableDeclaration {
+            exec_declaration(mut ev, init)?
+        } else {
+            eval(mut ev, init)?
+            ev.short = false
+        }
+    }
+    let result = loop {
+        check_memory(mut ev)?
+        if cond != 0 {
+            let t = eval_test(mut ev, cond)?
+            doubt_if_unknown(mut ev, t)
+            if is_unknown(ev, t) || !is_truthy(ev, t) {
+                break Flow.Normal
+            }
+        }
+        let closures = ev.funcs.len()
+        let flow = exec(mut ev, body)?
+        if leaves_loop(mut ev, flow, label) {
+            break loop_result(mut ev, flow, label)
+        }
+        if lexical && ev.funcs.len() != closures {
+            // A function made in the body keeps this round's variables: go on with copies.
+            let fresh = push_scope(mut ev, saved, false)
+            let v = ev.scopes[ev.scope].head
+            while v != 0 {
+                let item = ev.vars[v - 1]
+                declare_in(mut ev, fresh, item.sym, item.value)
+                v = item.next
+            }
+            ev.scope = fresh
+        }
+        if update != 0 {
+            eval(mut ev, update)?
+            ev.short = false
+        }
+    }
+    ev.scope = saved
+    result
+}
+
+/// `for (x of y)` when `of`, `for (x in y)` otherwise.
+priv fn exec_for_each(mut ev: Evaluator, n: u32, label: u32, of: bool) -> Flow needs { std.sys.Fs } fails { Signal } {
+    let left = kid(ev, n, .Left)
+    let source = eval(mut ev, kid(ev, n, .Right))?
+    ev.short = false
+    let body = kid(ev, n, .Body)
+    let items: Vec<u32> = []
+    if of {
+        if ev.doc.is_nullish(source) {
+            throw_error(mut ev, S_TYPE_ERROR, "undefined is not iterable")?
+        }
+        iterate(mut ev, source, mut items)?
+    } else {
+        doubt_if_unknown(mut ev, source)
+        own_keys(mut ev, source, mut items)
+    }
+    let saved = ev.scope
+    let declaration = kind_at(ev, left) == .VariableDeclaration
+    let mode = if declaration && nd(ev, left).op == fknip.syntax.VAR_VAR { BIND_VAR } else if declaration { BIND_LET } else { BIND_ASSIGN }
+    let target = if declaration { kid(ev, at(ev, run(ev, left, .Declarations), 0), .Id) } else { left }
+    let result = Flow.Normal
+    for item in items {
+        check_memory(mut ev)?
+        ev.scope = push_scope(mut ev, saved, false)
+        bind(mut ev, target, item, mode)?
+        let flow = exec(mut ev, body)?
+        if leaves_loop(mut ev, flow, label) {
+            result = loop_result(mut ev, flow, label)
+            break
+        }
+    }
+    ev.scope = saved
+    result
+}
+
+priv fn exec_switch(mut ev: Evaluator, n: u32) -> Flow needs { std.sys.Fs } fails { Signal } {
+    let d = eval(mut ev, kid(ev, n, .Discriminant))?
+    ev.short = false
+    let cases = run(ev, n, .Cases)
+    let start = cases.len
+    let fallback = cases.len
+    for i in 0..cases.len {
+        let c = at(ev, cases, i)
+        let cond = kid(ev, c, .Test)
+        if cond == 0 {
+            fallback = i
+            continue
+        }
+        let t = eval(mut ev, cond)?
+        doubt_if_unknown(mut ev, d)
+        doubt_if_unknown(mut ev, t)
+        if !is_unknown(ev, d) && !is_unknown(ev, t) && strict_equals(ev, d, t) {
+            start = i
+            break
+        }
+    }
+    if start == cases.len {
+        start = fallback
+    }
+    let saved = ev.scope
+    ev.scope = push_scope(mut ev, saved, false)
+    let result = Flow.Normal
+    let i = start
+    while i < cases.len {
+        let flow = exec_all(mut ev, run(ev, at(ev, cases, i), .Consequent))?
+        if flow == Flow.Break && ev.flow_label == 0 {
+            break
+        }
+        if flow != Flow.Normal {
+            result = flow
+            break
+        }
+        i += 1
+    }
+    ev.scope = saved
+    result
+}
+
+priv fn exec_try(mut ev: Evaluator, n: u32) -> Flow needs { std.sys.Fs } fails { Signal } {
+    let handler = kid(ev, n, .Handler)
+    let finalizer = kid(ev, n, .Finalizer)
+    let m = mark(ev)
+    let first = try exec(mut ev, kid(ev, n, .Block))
+    let outcome = first
+    if first is .Err(signal) {
+        if signal == Signal.Throw && handler != 0 {
+            rewind(mut ev, m)
+            ev.load_error = ""
+            let caught = ev.thrown
+            // An error Node may not have raised: what the handler does is as uncertain.
+            let unsure = !ev.thrown_certain
+            if unsure {
+                ev.uncertain += 1
+            }
+            ev.scope = push_scope(mut ev, m.scope, false)
+            let param = kid(ev, handler, .Param)
+            let second = try run_handler(mut ev, handler, param, caught)
+            if second is .Err(_) {
+                rewind(mut ev, m)
+            } else if unsure {
+                ev.uncertain -= 1
+            }
+            ev.scope = m.scope
+            outcome = second
+        } else if signal == Signal.Throw {
+            rewind(mut ev, m)
+        }
+    }
+    if finalizer != 0 {
+        if outcome is .Err(signal) {
+            if signal == Signal.Abort {
+                fail signal
+            }
+        }
+        let thrown = ev.thrown
+        let certain = ev.thrown_certain
+        let ret = ev.ret
+        let label = ev.flow_label
+        let flow = exec(mut ev, finalizer)?
+        if flow != Flow.Normal {
+            return flow
+        }
+        ev.thrown = thrown
+        ev.thrown_certain = certain
+        ev.ret = ret
+        ev.flow_label = label
+    }
+    match outcome {
+        .Ok(flow) => flow,
+        .Err(signal) => fail signal,
+    }
+}
+
+priv fn run_handler(mut ev: Evaluator, handler: u32, param: u32, caught: u32) -> Flow needs { std.sys.Fs } fails { Signal } {
+    if param != 0 {
+        bind(mut ev, param, caught, BIND_LET)?
+    }
+    exec(mut ev, kid(ev, handler, .Body))?
+}
+
+/// A TypeScript `enum`: an object with the members, and for numeric members the reverse
+/// entries, as the compiled code has them.
+priv fn make_enum(mut ev: Evaluator, n: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let members = run(ev, kid(ev, n, .Body), .Members)
+    let obj = new_object(mut ev)
+    let saved = ev.scope
+    ev.scope = push_scope(mut ev, saved, false)
+    let next: f64 = 0.0
+    for i in 0..members.len {
+        let member = at(ev, members, i)
+        let key = node_sym(mut ev, kid(ev, member, .Id))
+        let init = kid(ev, member, .Initializer)
+        let v = if init == 0 { num(mut ev, next) } else { eval(mut ev, init)? }
+        if ev.doc.kind(v) == .Num {
+            next = ev.doc.as_num(v) + 1.0
+            let reverse = to_key(mut ev, v)
+            let name = sym_text(mut ev, key)
+            ev.doc.set(obj, ev.sym_names[reverse], name)
+        }
+        ev.doc.set(obj, ev.sym_names[key], v)
+        declare(mut ev, key, v)
+    }
+    ev.scope = saved
+    obj
+}
+
+/// A TypeScript `namespace N { ... }` with code in it: an object holding what the body
+/// exports.
+priv fn exec_namespace(mut ev: Evaluator, n: u32) needs { std.sys.Fs } fails { Signal } {
+    let node = nd(ev, n)
+    let id = kid(ev, n, .Id)
+    let body = kid(ev, n, .Body)
+    if (node.flags & fknip.syntax.FLAG_DECLARE) != 0 || body == 0 || kind_at(ev, id) != .Identifier || kind_at(ev, body) != .TSModuleBlock {
+        return
+    }
+    let items = run(ev, body, .Body)
+    let code = false
+    for i in 0..items.len {
+        let k = kind_at(ev, at(ev, items, i))
+        if k != .TSInterfaceDeclaration && k != .TSTypeAliasDeclaration && k != .EmptyStatement {
+            let inner = if k == .ExportNamedDeclaration { kind_at(ev, kid(ev, at(ev, items, i), .Declaration)) } else { k }
+            if inner != .TSInterfaceDeclaration && inner != .TSTypeAliasDeclaration {
+                code = true
+            }
+        }
+    }
+    if !code {
+        return
+    }
+    let sym = node_sym(mut ev, id)
+    let existing = find_in(ev, ev.scope, sym)
+    let obj = if existing != 0 && ev.doc.kind(ev.vars[existing - 1].value) == .Object { ev.vars[existing - 1].value } else { new_object(mut ev) }
+    if existing == 0 {
+        declare(mut ev, sym, obj)
+    }
+    let saved = ev.scope
+    ev.scope = push_scope(mut ev, saved, true)
+    hoist(mut ev, items)
+    for i in 0..items.len {
+        let s = at(ev, items, i)
+        if kind_at(ev, s) == .ExportNamedDeclaration {
+            let d = kid(ev, s, .Declaration)
+            if d == 0 {
+                continue
+            }
+            let dk = kind_at(ev, d)
+            if dk == .FunctionDeclaration {
+                let fid = kid(ev, d, .Id)
+                let f = make_function(mut ev, d, false)
+                let name = node_sym(mut ev, fid)
+                declare(mut ev, name, f)
+                ev.doc.set(obj, ev.sym_names[name], f)
+                continue
+            }
+            exec(mut ev, d)?
+            let names: Vec<u32> = []
+            if dk == .VariableDeclaration {
+                let decls = run(ev, d, .Declarations)
+                for j in 0..decls.len {
+                    pattern_names(mut ev, kid(ev, at(ev, decls, j), .Id), mut names)
+                }
+            } else if kid(ev, d, .Id) != 0 && kind_at(ev, kid(ev, d, .Id)) == .Identifier {
+                names.push(node_sym(mut ev, kid(ev, d, .Id)))
+            }
+            for name in names {
+                let v = find_var(ev, name)
+                if v != 0 {
+                    ev.doc.set(obj, ev.sym_names[name], ev.vars[v - 1].value)
+                }
+            }
+        } else {
+            exec(mut ev, s)?
+        }
+    }
+    ev.scope = saved
+}
+
+/// Declares, as `undefined`, the names that `var` statements anywhere in `body` declare and
+/// that the current scope does not have. `owner` is the function or the module whose
+/// statements `body` holds. Only when programs are run for what they do: elsewhere a `var`
+/// exists from its statement on.
+priv fn hoist_vars(mut ev: Evaluator, owner: u32, body: Run) {
+    if !ev.is_script {
+        return
+    }
+    let key = (ev.cur.to_u64() << 32) | owner.to_u64()
+    let place: u64 = 0
+    if ev.var_runs.lookup(key) is .Some(known) {
+        place = known
+    } else {
+        let names: Vec<u32> = []
+        collect_vars(mut ev, body, mut names)
+        place = (ev.var_names.len() << 32) | names.len()
+        for name in names {
+            ev.var_names.push(name)
+        }
+        ev.var_runs.insert(key, place)
+    }
+    let start = place >> 32
+    for i in start..start + (place & 0xFFFF_FFFF) {
+        let name = ev.var_names[i]
+        if find_in(ev, ev.scope, name) == 0 {
+            declare(mut ev, name, 0)
+        }
+    }
+}
+
+/// Adds the names that the `var` statements of `body` declare to `out`, those of nested
+/// blocks included, those of nested functions not.
+priv fn collect_vars(mut ev: Evaluator, body: Run, mut out: Vec<u32>) {
+    for i in 0..body.len {
+        collect_vars_of(mut ev, at(ev, body, i), mut out)
+    }
+}
+
+priv fn collect_vars_of(mut ev: Evaluator, n: u32, mut out: Vec<u32>) {
+    if n == 0 {
+        return
+    }
+    match kind_at(ev, n) {
+        .VariableDeclaration => {
+            if nd(ev, n).op == fknip.syntax.VAR_VAR && (nd(ev, n).flags & fknip.syntax.FLAG_DECLARE) == 0 {
+                let decls = run(ev, n, .Declarations)
+                for i in 0..decls.len {
+                    pattern_names(mut ev, kid(ev, at(ev, decls, i), .Id), mut out)
+                }
+            }
+        },
+        .BlockStatement => collect_vars(mut ev, run(ev, n, .Body), mut out),
+        .IfStatement => {
+            collect_vars_of(mut ev, kid(ev, n, .Consequent), mut out)
+            collect_vars_of(mut ev, kid(ev, n, .Alternate), mut out)
+        },
+        .ForStatement => {
+            collect_vars_of(mut ev, kid(ev, n, .Init), mut out)
+            collect_vars_of(mut ev, kid(ev, n, .Body), mut out)
+        },
+        .ForOfStatement => {
+            collect_vars_of(mut ev, kid(ev, n, .Left), mut out)
+            collect_vars_of(mut ev, kid(ev, n, .Body), mut out)
+        },
+        .ForInStatement => {
+            collect_vars_of(mut ev, kid(ev, n, .Left), mut out)
+            collect_vars_of(mut ev, kid(ev, n, .Body), mut out)
+        },
+        .WhileStatement => collect_vars_of(mut ev, kid(ev, n, .Body), mut out),
+        .DoWhileStatement => collect_vars_of(mut ev, kid(ev, n, .Body), mut out),
+        .LabeledStatement => collect_vars_of(mut ev, kid(ev, n, .Body), mut out),
+        .TryStatement => {
+            collect_vars_of(mut ev, kid(ev, n, .Block), mut out)
+            let handler = kid(ev, n, .Handler)
+            if handler != 0 {
+                collect_vars_of(mut ev, kid(ev, handler, .Body), mut out)
+            }
+            collect_vars_of(mut ev, kid(ev, n, .Finalizer), mut out)
+        },
+        .SwitchStatement => {
+            let cases = run(ev, n, .Cases)
+            for i in 0..cases.len {
+                collect_vars(mut ev, run(ev, at(ev, cases, i), .Consequent), mut out)
+            }
+        },
+        _ => {},
+    }
+}

@@ -1,0 +1,12 @@
+namespace fknip.plugins.evalite
+
+/// knip: `resolveFromAST`: the evaluation files (unless the knip configuration names its
+/// own) and the modules of `setupFiles`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    if ctx.options.entry is .None {
+        out.entries(meta().entry)
+    }
+    for id in fknip.plugins.collect_property_values(file, "setupFiles") {
+        out.module(id)
+    }
+}

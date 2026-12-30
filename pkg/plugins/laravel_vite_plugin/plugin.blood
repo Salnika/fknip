@@ -1,0 +1,30 @@
+namespace fknip.plugins.laravel_vite_plugin
+
+/// knip's `addStringOrArray`: adds the text of a string node, or the texts of an array.
+priv fn add_strings(file: fknip.plugins.ConfigSource, node: u32, mut out: Vec<str>) {
+    if fknip.plugins.string_value(file, node) is .Some(text) {
+        if !out.contains(text) {
+            out.push(text)
+        }
+    }
+    for text in fknip.plugins.string_values(file, node) {
+        if !out.contains(text) {
+            out.push(text.clone())
+        }
+    }
+}
+
+/// knip: `resolveFromAST`: the entry files given to each `laravel(...)` call: the
+/// argument itself, or its `input` and `ssr` options.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    for call in fknip.plugins.find_imported_calls(file, ["laravel-vite-plugin"]) {
+        let arg = fknip.plugins.argument(file, call, 0)
+        let specifiers: Vec<str> = []
+        for node in [arg, fknip.plugins.find_property(file, arg, "input"), fknip.plugins.find_property(file, arg, "ssr")] {
+            add_strings(file, node, mut specifiers)
+        }
+        for id in specifiers {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.join(ctx.config_file_dir, id))))
+        }
+    }
+}

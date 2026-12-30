@@ -1,0 +1,52 @@
+namespace fknip.plugins.filesystem_routing
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: directories and extensions of each call" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"filesystem-routing":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import { fileRoutes as f } from "filesystem-routing/vite"; export default { root: "web[1]", plugins: [f(), f({ dir: "r/(x)", extensions: ["tsx"] }), f({ extensions: ["vue", x, "js"] }), f({ extensions: [] }), f({ extensions: ["a", "b", "a"] })] };"#)?
+        assert found("filesystem-routing", [])? == [
+            r#"entry:/p/web\[1\]/src/routes/**/*.{js,jsx,ts,tsx,tsrx} production"#,
+            r#"entry:/p/web\[1\]/r/\(x\)/**/*.tsx production"#,
+            r#"entry:/p/web\[1\]/src/routes/**/*.{vue,js,jsx,ts,tsx,tsrx} production"#,
+            r#"entry:/p/web\[1\]/src/routes/**/*.{a,b} production"#,
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: no call of the plugin" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"filesystem-routing":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"export default { root: "web" };"#)?
+        assert found("filesystem-routing", [])? == [
+            "entry:/p/web/src/routes/**/*.{js,jsx,ts,tsx,tsrx} production",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: nothing when the knip configuration sets the entries" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"filesystem-routing":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", "export default {};")?
+        fknip.plugins.fixture_put("/p/knip.json", r#"{"filesystem-routing":{"entry":["x.ts"]}}"#)?
+        assert found("filesystem-routing", [])? == [
+            "entry:x.ts",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}

@@ -1,0 +1,25 @@
+namespace fknip.syntax
+
+test "lang: of_path goes by the extension" {
+    assert Lang.of_path("a.js") == Lang.Js
+    assert Lang.of_path("dir/a.mjs") == Lang.Js
+    assert Lang.of_path("a.cjs") == Lang.Js
+    assert Lang.of_path("a.jsx") == Lang.Jsx
+    assert Lang.of_path("a.ts") == Lang.Ts
+    assert Lang.of_path("a.mts") == Lang.Ts
+    assert Lang.of_path("a.cts") == Lang.Ts
+    assert Lang.of_path("a.tsx") == Lang.Tsx
+    assert Lang.of_path("a.d.ts") == Lang.Dts
+    assert Lang.of_path("a.d.mts") == Lang.Dts
+    assert Lang.of_path("a.d.cts") == Lang.Dts
+    assert Lang.of_path("a.vue") == Lang.Ts
+    assert Lang.of_path("noextension") == Lang.Ts
+}
+
+test "lang: which grammars are on" {
+    assert !Lang.Js.is_ts() && !Lang.Js.is_jsx()
+    assert !Lang.Jsx.is_ts() && Lang.Jsx.is_jsx()
+    assert Lang.Ts.is_ts() && !Lang.Ts.is_jsx()
+    assert Lang.Tsx.is_ts() && Lang.Tsx.is_jsx()
+    assert Lang.Dts.is_ts() && !Lang.Dts.is_jsx()
+}

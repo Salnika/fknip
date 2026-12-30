@@ -1,0 +1,43 @@
+namespace fknip.plugins.nano_spawn
+
+/// A host that runs the visitor of this plugin alone.
+priv struct SpawnHost {}
+
+impl fknip.extract.Host for SpawnHost {
+    fn wants(_h: Self, kind: fknip.syntax.Kind) -> bool {
+        visitor_kinds().contains(kind)
+    }
+    fn visit(_h: Self, ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut ctx: fknip.extract.VisitContext) {
+        visit(ast, src, path, n, mut ctx)
+    }
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// The scripts found in `source`. The expected values below are the real knip's.
+priv fn scripts_of(source: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let scratch = fknip.extract.Scratch.new()
+        let facts = fknip.extract.analyze(mut scratch, SpawnHost {}, "/p/a.ts", source, fknip.extract.Params {}) { _specifier, _from =>
+            fknip.model.Resolved {}
+        }
+        facts.scripts.clone()
+    }
+}
+
+test "visit: the command and the arguments of a `spawn` call" {
+    assert scripts_of("await spawn('eslint', ['.', '--fix']); spawn('tsx'); spawn(`node`, [`./b.js`, x, ...y, '-r', 'z']);") == ["eslint . --fix", "tsx", "node ./b.js $$__knip__ -r z"]
+    assert scripts_of("spawn('npx', ['prettier', 3, 'a b'], {});") == ["npx prettier $$__knip__ $$__knip__"]
+}
+
+test "visit: arguments that are not a list are left out" {
+    assert scripts_of("spawn('git', cond ? ['a'] : ['b']);") == ["git"]
+}
+
+test "visit: a command that is not a plain text, or a method" {
+    assert scripts_of("spawn(cmd, ['a']); spawn(); spawn(...z); spawn('', ['e']); other.spawn('q'); spawn('x y', opts);") == []
+}

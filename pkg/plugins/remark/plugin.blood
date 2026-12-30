@@ -1,0 +1,69 @@
+namespace fknip.plugins.remark
+
+/// knip's `getCandidates` and `pickCandidate`: the package remark loads for the plugin
+/// name `identifier`: the name with the `remark-` prefix, or the name as it is when only
+/// that one is a dependency (https://github.com/wooorm/load-plugin). `is_dependency`
+/// answers whether the workspace lists a package.
+priv fn plugin_input(identifier: str, is_dependency: (view str) -> bool) -> fknip.model.Input {
+    if fknip.vfs.is_internal(identifier) {
+        return fknip.model.to_module(identifier)
+    }
+    let parts = identifier.split("/")
+    let is_scoped = identifier.starts_with("@")
+    let name_at: u64 = if is_scoped { 1 } else { 0 }
+    let name = if name_at < parts.len() { parts[name_at].clone() } else { "" }
+    if parts.len() > name_at + 1 {
+        return fknip.model.to_dependency(identifier)
+    }
+    if is_scoped && name.len() == 0 {
+        return fknip.model.to_dependency("${parts[0]}/remark-")
+    }
+    if name.starts_with("remark-") {
+        return fknip.model.to_dependency(identifier)
+    }
+    let prefixed = if is_scoped { "${parts[0]}/remark-$name" } else { "remark-$name" }
+    if !is_dependency(prefixed) && is_dependency(identifier) {
+        return fknip.model.to_dependency(identifier)
+    }
+    fknip.model.to_dependency(prefixed)
+}
+
+/// knip: `resolveConfig`: the plugins of a remark configuration: a list of names or
+/// `[name, options]`, or an object from names to options, where `false` switches the
+/// plugin off.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let plugins = ctx.get(config, "plugins")
+    let names: Vec<str> = []
+    let options: Vec<u32> = []
+    if ctx.is_array(plugins) {
+        for plugin in ctx.items(plugins) {
+            let name = if ctx.is_array(plugin) { ctx.item(plugin, 0) } else { plugin }
+            if ctx.is_str(name) {
+                names.push(ctx.str(name))
+                options.push(ctx.item(plugin, 1))
+            }
+        }
+    } else {
+        names = ctx.keys(plugins)
+        options = ctx.values(plugins)
+    }
+    for i in 0..names.len() {
+        let input = plugin_input(names[i], { name => ctx.has_dependency(name) })
+        if ctx.is_false(options[i]) && input.kind == .Dependency {
+            input.optional = true
+        }
+        out.push(move input)
+    }
+}
+
+/// knip: `args.resolveInputs`: the plugins of `--use name=options`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for value in parsed.get("use") {
+        if fknip.plugins.arg_truthy(value) {
+            let name = value.text.split("=")[0].clone()
+            out.push(plugin_input(name, { candidate => manifest.all_dependencies.contains(candidate) }))
+        }
+    }
+    out
+}

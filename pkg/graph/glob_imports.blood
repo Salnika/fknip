@@ -1,0 +1,129 @@
+namespace fknip.graph
+
+// The files a glob import stands for (knip: `typescript/glob-imports.ts`):
+// `import.meta.glob('./pages/*.ts')`, `require.context('./icons', true, /\.svg$/)`,
+// `fs.promises.glob('*.sql', { cwd })`.
+
+/// An ordered set of file paths.
+priv struct GlobimpFiles {
+    list: Vec<str>
+    seen: Set<str>
+}
+
+priv fn globimp_add(mut files: GlobimpFiles, path: str) {
+    if files.seen.insert(path.clone()) {
+        files.list.push(path.clone())
+    }
+}
+
+/// The directory a `base` names for a file in `dir`: relative to the file when it
+/// starts with a dot, itself when absolute, else the first existing directory a path
+/// alias leads to. `.None` when no alias serves it.
+priv fn globimp_base_dir(base: str, dir: str, setup: fknip.resolve.ModuleSetup) -> Option<str> needs { std.sys.Fs } {
+    if base.starts_with(".") {
+        return .Some(fknip.vfs.join(dir, base))
+    }
+    if fknip.vfs.is_absolute(base) {
+        return .Some(base.clone())
+    }
+    for resolved in fknip.resolve.resolve_glob_alias(setup, base, dir) {
+        if resolved != base && fknip.vfs.stat_kind(resolved) is .Some(_) {
+            return .Some(resolved.clone())
+        }
+    }
+    .None
+}
+
+/// The regular expression of a filter: its source (`\.svg$`), or a literal with flags
+/// (`/\.svg$/i`; the source of a literal never starts with a bare slash).
+priv fn globimp_filter(filter: str) -> Option<fknip.text.JsRegex> {
+    let b: [u8] = filter
+    if b.len() >= 2 && b[0] == '/' {
+        let end = b.len()
+        while end > 1 && b[end - 1] != '/' {
+            end -= 1
+        }
+        if end > 1 {
+            let source: str = "${filter[1..end - 1]}"
+            let flags: str = "${filter[end..]}"
+            if (try fknip.text.JsRegex.compile(source, flags)) is .Ok(re) {
+                return .Some(re)
+            }
+            return .None
+        }
+    }
+    match try fknip.text.JsRegex.compile(filter, "") {
+        .Ok(re) => .Some(re),
+        .Err(_) => .None,
+    }
+}
+
+/// knip's `resolveImportGlobs`: the files the glob imports of one source file match, as
+/// absolute paths, each once, in the order found. Ignored files (`.gitignore`) are left
+/// out.
+///
+/// - `items` are the glob imports of the file; only those whose `analyze_exports` equals
+///   `only_analyze_exports` are used (knip adds the files of the first kind to the
+///   program and those of the second as entry files).
+/// - An item with `cwd` is searched in that directory, relative to `workspace_root`.
+/// - An item with `base` is searched in that directory (relative to the file, absolute,
+///   or behind a path alias; skipped when the alias leads nowhere) and its `filter`, a
+///   regular expression, is tested against `./` and the path below the base.
+/// - Any other item is searched from the directory of `containing_file`: a pattern that
+///   starts with `/` is taken from `workspace_root`, the others go through the path
+///   aliases of `setup` (`@/pages/*.ts`).
+pub fn resolve_import_globs(items: [fknip.model.ImportGlob], only_analyze_exports: bool, containing_file: str, setup: fknip.resolve.ModuleSetup, workspace_root: str, mut globs: GlobState) -> Vec<str> needs { std.sys.Fs } {
+    let files = GlobimpFiles { list: [], seen: Set.new() }
+    let dir: str = fknip.vfs.dirname(containing_file).to_owned()
+    for item in items {
+        if item.analyze_exports != only_analyze_exports {
+            continue
+        }
+        if item.cwd.len() > 0 {
+            let cwd = fknip.vfs.to_absolute(item.cwd, workspace_root)
+            for file_path in globs.sync_glob(cwd, item.patterns, true) {
+                globimp_add(mut files, file_path)
+            }
+        } else if item.base.len() > 0 {
+            let .Some(cwd) = globimp_base_dir(item.base, dir, setup) else {
+                continue
+            }
+            let found = globs.sync_glob(cwd, item.patterns, true)
+            if item.filter.len() == 0 {
+                for file_path in found {
+                    globimp_add(mut files, file_path)
+                }
+                continue
+            }
+            let .Some(filter) = globimp_filter(item.filter) else {
+                continue
+            }
+            for file_path in found {
+                if filter.test("./${fknip.vfs.to_relative(file_path, cwd)}") {
+                    globimp_add(mut files, file_path)
+                }
+            }
+        } else {
+            let resolved: Vec<str> = []
+            for pattern in item.patterns {
+                let negated = pattern.starts_with("!")
+                let specifier: view str = if negated { pattern[1..] } else { pattern }
+                if specifier.starts_with("/") {
+                    let rooted = fknip.vfs.join(workspace_root, specifier.to_owned())
+                    resolved.push(if negated { "!$rooted" } else { rooted })
+                } else {
+                    for one in move fknip.resolve.resolve_glob_alias(setup, pattern, dir) {
+                        resolved.push(one)
+                    }
+                }
+            }
+            if resolved.len() == 0 {
+                continue
+            }
+            for file_path in globs.sync_glob(dir, resolved, true) {
+                globimp_add(mut files, file_path)
+            }
+        }
+    }
+    files.list
+}

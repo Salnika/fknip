@@ -1,0 +1,98 @@
+namespace fknip.cli
+
+/// What follows the analysis (knip: the rest of `runCLI`): the suppressions, `--fix`, the
+/// reporters, built in or written in JavaScript. What is printed goes to `sink`; returns the
+/// exit status.
+pub fn conclude(mut analysed: Analysed, project: fknip.config.Project, process: Process, mut sink: fknip.report.Sink) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { fknip.report.Error } {
+    let options: view fknip.model.Options = project.options
+    let results = results_of(mut analysed)
+    let state = fknip.report.read_and_apply_suppressions(mut results, options)?
+    let stale: u64 = 0
+    if !results.has_config_load_errors {
+        let considered = considered_files(analysed)
+        let outcome = fknip.report.write_suppressions(results, options, analysed.analysis.collector.workspace_filter(), state) { path =>
+            considered.contains(path)
+        }?
+        match outcome {
+            .Message { text } => {
+                sink.write(text)
+                return 0
+            },
+            .Stale { count } => {
+                stale = count
+            },
+        }
+    }
+    if uses_scripts(options) {
+        return report_with_scripts(move results, run_facts(analysed, process), options, process, stale, catalog_sources(project), mut sink)?
+    }
+    if options.is_fix {
+        fknip.report.fix(mut results, options, catalog_sources(project), process.cwd, process.env.lookup("HOME") ?? "")?
+    }
+    fknip.report.run_reporters(mut results, options, process.report_env(), mut sink)?
+    if stale > 0 {
+        sink.warn(fknip.report.stale_suppressions_message(stale))
+    }
+    fknip.report.exit_status(results, options, stale)
+}
+
+/// The results of the analysis as the reporters take them; the issues are moved out of it.
+priv fn results_of(mut analysed: Analysed) -> fknip.report.Results {
+    let results = fknip.report.Results.new()
+    results.issues = std.mem.replace(mut analysed.analysis.collector.issues, fknip.report.Issues.new())
+    results.counters = std.mem.replace(mut analysed.analysis.collector.counters, fknip.report.Counters.new())
+    results.tag_hints = std.mem.take(mut analysed.analysis.collector.tag_hints)
+    results.configuration_hints = std.mem.take(mut analysed.analysis.collector.configuration_hints)
+    results.has_config_load_errors = analysed.analysis.collector.has_config_load_errors
+    for i in analysed.chief.by_depth {
+        results.included_workspace_dirs.push(analysed.chief.workspaces[i].dir.clone())
+    }
+    results
+}
+
+/// What scripts are told about the run besides its results.
+priv fn run_facts(analysed: Analysed, process: Process) -> RunFacts {
+    let facts = RunFacts { selected_workspaces: analysed.chief.selected.clone(), is_tty: process.is_tty }
+    for enabled in analysed.analysis.enabled_plugins {
+        facts.enabled_plugins.push((enabled.workspace.clone(), enabled.plugins.clone()))
+    }
+    facts
+}
+
+/// The files the run took into account (knip: `scope.isConsidered`): those it analysed,
+/// those nothing leads to, the manifests.
+priv fn considered_files(analysed: Analysed) -> Set<str> {
+    let a: view fknip.graph.Analysis = analysed.analysis
+    let out: Set<str> = Set.new()
+    for file in a.analyzed_files.to_vec() {
+        let _ = out.insert(a.files.path(file).to_owned())
+    }
+    for file in a.unreferenced_files {
+        let _ = out.insert(a.files.path(file).to_owned())
+    }
+    for w in analysed.chief.workspaces {
+        let _ = out.insert(w.manifest_path.clone())
+    }
+    out
+}
+
+/// How many entries each catalog of the project has, for the fixer.
+priv fn catalog_sources(project: fknip.config.Project) -> Vec<fknip.report.CatalogSource> {
+    let out: Vec<fknip.report.CatalogSource> = []
+    for c in project.catalogs {
+        let source = fknip.report.CatalogSource { file_path: c.file_path.clone() }
+        let grouped = c.doc.get(c.catalog(), "entries")
+        if c.doc.is_object(grouped) {
+            source.default_entries = .Some(c.doc.len(grouped))
+        }
+        let named = c.catalogs()
+        if c.doc.is_object(named) {
+            for i in 0..c.doc.len(named) {
+                let catalog = c.doc.value(named, i)
+                source.named.push(fknip.report.NamedCatalog { name: c.doc.key(named, i).to_owned(), entries: c.doc.len(catalog) })
+            }
+        }
+        out.push(source)
+    }
+    out
+}

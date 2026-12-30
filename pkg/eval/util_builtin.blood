@@ -1,0 +1,266 @@
+namespace fknip.eval
+
+// The parts of `node:util`, `node:tty`, `node:crypto` and `node:perf_hooks` that programs
+// which print a report use.
+
+/// The functions of `node:util`; `NO_METHOD` for one the evaluator does not have.
+priv fn util_call(mut ev: Evaluator, key: u32, this_val: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = arg(args, 0)
+    match key {
+        S_INSPECT => {
+            let options = inspect_options(mut ev, arg(args, 1), InspectOptions {})
+            let shown = inspect_text(mut ev, first, options)?
+            text(mut ev, shown)
+        },
+        S_FORMAT => {
+            let shown = format_text(mut ev, args, InspectOptions {})?
+            text(mut ev, shown)
+        },
+        S_FORMAT_WITH_OPTIONS => {
+            let options = inspect_options(mut ev, first, InspectOptions {})
+            let shown = format_text(mut ev, args[min_of(1, args.len())..], options)?
+            text(mut ev, shown)
+        },
+        S_STRIP_VT_CONTROL_CHARACTERS => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            let plain = without_colors(text_arg(mut ev, first))
+            text(mut ev, plain)
+        },
+        S_STYLE_TEXT => style_text(mut ev, args)?,
+        S_PROMISIFY => {
+            if ev.doc.kind(first) != .Func {
+                return NO_METHOD
+            }
+            let rec = func_rec(ev, first)
+            if rec.kind == F_NS && rec.module == NS_FS {
+                // The functions of `node:fs` answer promises already.
+                return first
+            }
+            new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: NS_PROMISIFIED, node: S_PROMISIFY, scope: 0, this_val: first, name: rec.name, props: 0, extra: 0, home: 0 })
+        },
+        S_DEPRECATE => first,
+        S_IS_DEEP_STRICT_EQUAL => {
+            let second = arg(args, 1)
+            boolean(deep_equals(mut ev, first, second, 0)?)
+        },
+        _ => {
+            let _ = this_val
+            NO_METHOD
+        },
+    }
+}
+
+/// Calls `f(...args, callback)` and answers what the callback is given, as a function made
+/// by `util.promisify` does.
+priv fn promisified_call(mut ev: Evaluator, f: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let holder = new_object(mut ev)
+    let callback = new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: NS_RESOLVER, node: S_CALL, scope: 0, this_val: holder, name: 0, props: 0, extra: 0, home: 0 })
+    let all: Vec<u32> = []
+    for a in args {
+        all.push(a)
+    }
+    all.push(callback)
+    call_value(mut ev, f, 0, all)?
+    let promise = ev.doc.add_tagged(TAG_PROMISE, holder, PROMISE_WAITS)
+    if is_settled(ev, promise) { settled(mut ev, promise)? } else { promise }
+}
+
+/// The colours and styles of `util.styleText`: name, first number, closing number.
+priv fn style_codes(name: str) -> Option<(u32, u32)> {
+    let colors: [str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+    let base: str = ""
+    base.push(name)
+    let start: u32 = 30
+    let close: u32 = 39
+    if name.starts_with("bg") && name.len() > 2 {
+        let letter: str = ""
+        letter.push(name[2..3])
+        base = std.text.ascii_lower_str(letter)
+        base.push(name[3..])
+        start = 40
+        close = 49
+    }
+    let bright = base.ends_with("Bright")
+    if bright {
+        let plain: str = ""
+        plain.push(base[0..base.len() - 6])
+        base = plain
+        start += 60
+    }
+    for i in 0..colors.len() {
+        if colors[i] == base {
+            return .Some((start + i.to_u32(), close))
+        }
+    }
+    if base == "gray" || base == "grey" {
+        return .Some((start + 60, close))
+    }
+    match name {
+        "reset" => .Some((0, 0)),
+        "bold" => .Some((1, 22)),
+        "dim" => .Some((2, 22)),
+        "italic" => .Some((3, 23)),
+        "underline" => .Some((4, 24)),
+        "blink" => .Some((5, 25)),
+        "inverse" => .Some((7, 27)),
+        "hidden" => .Some((8, 28)),
+        "strikethrough" => .Some((9, 29)),
+        "doubleunderline" => .Some((21, 24)),
+        "framed" => .Some((51, 54)),
+        "overlined" => .Some((53, 55)),
+        _ => .None,
+    }
+}
+
+/// `util.styleText(format, text, { validateStream })`: colours only when standard output
+/// shows them, unless told not to look.
+priv fn style_text(mut ev: Evaluator, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let shown = arg(args, 1)
+    if is_unknown(ev, shown) {
+        return shown
+    }
+    let options = arg(args, 2)
+    let checks = !(ev.doc.kind(options) == .Object && ev.doc.get(options, "validateStream") == fknip.data.FALSE)
+    if checks && !ev.host.colors {
+        return shown
+    }
+    let names: Vec<u32> = []
+    if ev.doc.kind(arg(args, 0)) == .Array {
+        names = items_of(ev, args[0])
+    } else {
+        names.push(arg(args, 0))
+    }
+    let before = ""
+    let after = ""
+    for name in names {
+        let .Some(codes) = style_codes(text_arg(mut ev, name)) else {
+            throw_error(mut ev, S_TYPE_ERROR, "The argument 'format' must be one of the styles of util.inspect.colors")?
+            return 0
+        }
+        before.push("\u{1b}[${codes.0}m")
+        after = "\u{1b}[${codes.1}m$after"
+    }
+    let out = "$before${text_arg(mut ev, shown)}$after"
+    text(mut ev, out)
+}
+
+/// `util.isDeepStrictEqual(a, b)` for plain data.
+priv fn deep_equals(mut ev: Evaluator, a: u32, b: u32, level: u32) -> bool fails { Signal } {
+    doubt_if_unknown(mut ev, a)
+    doubt_if_unknown(mut ev, b)
+    charge(mut ev, 1)?
+    let k = ev.doc.kind(a)
+    if k != ev.doc.kind(b) || level > 200 {
+        return false
+    }
+    if k == .Num {
+        let x = ev.doc.as_num(a)
+        let y = ev.doc.as_num(b)
+        return x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
+    }
+    if k == .Array {
+        if ev.doc.len(a) != ev.doc.len(b) {
+            return false
+        }
+        for i in 0..ev.doc.len(a) {
+            if !deep_equals(mut ev, ev.doc.item(a, i), ev.doc.item(b, i), level + 1)? {
+                return false
+            }
+        }
+        return true
+    }
+    if k == .Object {
+        if ev.doc.len(a) != ev.doc.len(b) || instance_class(ev, a) != instance_class(ev, b) {
+            return false
+        }
+        for i in 0..ev.doc.len(a) {
+            let name = owned_key(ev, a, i)
+            if !ev.doc.has(b, name) || !deep_equals(mut ev, ev.doc.value(a, i), ev.doc.get(b, name), level + 1)? {
+                return false
+            }
+        }
+        return true
+    }
+    if k == .Opaque && a != b && ev.doc.tag(a) == ev.doc.tag(b) && (ev.doc.tag(a) == TAG_MAP || ev.doc.tag(a) == TAG_SET) {
+        return deep_equals(mut ev, ev.doc.tag_a(a), ev.doc.tag_a(b), level + 1)?
+    }
+    strict_equals(ev, a, b)
+}
+
+/// The functions of `node:tty`.
+priv fn tty_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 {
+    if key != S_ISATTY {
+        return NO_METHOD
+    }
+    if !ev.is_script {
+        return opaque_why(mut ev, "whether there is a terminal")
+    }
+    let fd = arg(args, 0)
+    // Standard error is taken for what standard output is.
+    boolean(ev.host.is_tty && ev.doc.kind(fd) == .Num && ev.doc.as_num(fd) > 0.0 && ev.doc.as_num(fd) < 3.0)
+}
+
+/// `createHash(algorithm)` of `node:crypto`: an object with `update` and `digest`, for the
+/// algorithms a report makes fingerprints with.
+priv fn crypto_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 {
+    if key != S_CREATE_HASH {
+        return NO_METHOD
+    }
+    let algorithm = if ev.doc.kind(arg(args, 0)) == .Str { std.text.ascii_lower_str(owned(ev, args[0])) } else { "" }
+    if algorithm != "md5" && algorithm != "sha1" && algorithm != "sha256" {
+        return NO_METHOD
+    }
+    let name = ev.doc.add_str(algorithm)
+    let state = new_object(mut ev)
+    ev.doc.set(state, "algorithm", name)
+    ev.doc.set(state, "data", ev.empty_str)
+    hash_object(mut ev, state)
+}
+
+/// The object `createHash` and `update` answer; `state` holds the algorithm and the text so
+/// far.
+priv fn hash_object(mut ev: Evaluator, state: u32) -> u32 {
+    let update = new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: NS_HASH, node: S_UPDATE, scope: 0, this_val: state, name: S_UPDATE, props: 0, extra: 0, home: 0 })
+    let digest = new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: NS_HASH, node: S_DIGEST, scope: 0, this_val: state, name: S_DIGEST, props: 0, extra: 0, home: 0 })
+    ev.doc.begin_object()
+    ev.doc.entry("update", update)
+    ev.doc.entry("digest", digest)
+    ev.doc.end_object()
+}
+
+/// `hash.update(data)` and `hash.digest(encoding)`.
+priv fn hash_call(mut ev: Evaluator, key: u32, state: u32, args: [u32]) -> u32 {
+    let first = arg(args, 0)
+    if is_unknown(ev, first) {
+        return first
+    }
+    if key == S_UPDATE {
+        let data = owned(ev, ev.doc.get(state, "data"))
+        data.push(text_arg(mut ev, first))
+        ev.doc.set(state, "data", ev.doc.add_str(data))
+        return hash_object(mut ev, state)
+    }
+    let encoding = if ev.doc.kind(first) == .Str { owned(ev, first) } else { "" }
+    if encoding != "hex" && encoding != "base64" {
+        return NO_METHOD
+    }
+    let data: [u8] = ev.doc.as_str(ev.doc.get(state, "data"))
+    let algorithm = ev.doc.as_str(ev.doc.get(state, "algorithm"))
+    let bytes: Vec<u8> = []
+    if algorithm == "md5" {
+        bytes.push_bytes(std.crypto.md5(data)[0..])
+    } else if algorithm == "sha1" {
+        bytes.push_bytes(std.crypto.sha1(data)[0..])
+    } else {
+        bytes.push_bytes(std.crypto.sha256(data)[0..])
+    }
+    let out = ""
+    if encoding == "hex" {
+        std.enc.push_hex(mut out, bytes, bytes.len())
+    } else {
+        out.push(std.enc.base64_str(bytes, std.enc.Base64.Standard))
+    }
+    ev.doc.add_str(out)
+}

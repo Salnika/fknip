@@ -1,0 +1,141 @@
+namespace fknip.plugins.cucumber
+
+/// The formatters Cucumber brings itself.
+priv const BUILT_IN_FORMATTERS: [str; 12] = ["html", "json", "junit", "message", "pretty", "progress", "progress-bar", "rerun", "snippets", "summary", "usage", "usage-json"]
+
+/// The files Cucumber loads from a directory of `import`, and of `require`.
+priv const IMPORT_FILES: str = ".@(js|cjs|mjs)"
+priv const REQUIRE_FILES: str = ".js"
+
+/// knip's `toFormatterName` for a text: the part before the first colon of
+/// `name:target`, or the name in double quotes of `"name":"target"`.
+priv fn formatter_name(format: str) -> str {
+    if format.starts_with("\"") {
+        if (try format.find_from("\"", 1)) is .Ok(end) {
+            return "${format[1..end]}"
+        }
+    }
+    format.split(":")[0].clone()
+}
+
+/// knip's `toFormatterModules` for one formatter name.
+priv fn add_formatter(name: str, cwd: str, mut out: fknip.plugins.Inputs) {
+    if !fknip.plugins.is_one_of(name, BUILT_IN_FORMATTERS) {
+        out.push(fknip.plugins.in_dir(fknip.model.to_module(name), cwd))
+    }
+}
+
+/// knip's `toSupportEntry`: support code: a file or a pattern, or everything in a
+/// directory that ends with `extension`.
+priv fn support_entry(id: str, is_dir: bool, extension: str) -> fknip.model.Input {
+    fknip.model.to_entry(if is_dir { "$id/**/*$extension" } else { id.clone() })
+}
+
+/// The list option `key` of a profile. knip fails on a value that is not a list, with
+/// the message of the JavaScript error.
+priv fn list_option(ctx: fknip.plugins.Ctx, profile: u32, key: str) -> Vec<u32> fails { fknip.plugins.LoadFailure } {
+    let value = ctx.get(profile, key)
+    if ctx.truthy(value) && !ctx.is_array(value) {
+        let subject = if key == "format" { "formats" } else { "(intermediate value)(intermediate value)(intermediate value)" }
+        fail fknip.plugins.LoadFailure { message: "$subject.map is not a function" }
+    }
+    ctx.items(value)
+}
+
+/// The texts of the list option `key` of a profile.
+priv fn text_options(ctx: fknip.plugins.Ctx, profile: u32, key: str) -> Vec<str> fails { fknip.plugins.LoadFailure } {
+    let out: Vec<str> = []
+    for item in list_option(ctx, profile, key)? {
+        if ctx.is_str(item) {
+            out.push(ctx.str(item))
+        }
+    }
+    out
+}
+
+/// knip's `resolveProfile`: the support code, modules and formatters of one profile;
+/// `profile` may be `undefined`.
+priv fn add_profile(mut ctx: fknip.plugins.Ctx, profile: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let cwd = ctx.cwd.clone()
+    let imports = text_options(ctx, profile, "import")?
+    if !ctx.truthy(ctx.get(profile, "import")) {
+        imports = meta().entry
+    }
+    for id in imports {
+        out.push(support_entry(id, ctx.is_dir(fknip.vfs.join(cwd, id)), IMPORT_FILES))
+    }
+    for id in text_options(ctx, profile, "require")? {
+        out.push(support_entry(id, ctx.is_dir(fknip.vfs.join(cwd, id)), REQUIRE_FILES))
+    }
+    for id in text_options(ctx, profile, "requireModule")? {
+        out.module(id)
+    }
+    for id in text_options(ctx, profile, "loader")? {
+        out.push(fknip.plugins.in_dir(fknip.model.to_module(id), cwd))
+    }
+    for format in list_option(ctx, profile, "format")? {
+        if ctx.is_array(format) {
+            add_formatter(ctx.str(ctx.item(format, 0)), cwd, mut out)
+        } else if ctx.is_str(format) {
+            add_formatter(formatter_name(ctx.str(format)), cwd, mut out)
+        }
+    }
+}
+
+/// knip: `resolveConfig`. A JSON or YAML file holds profiles by name, a module may export
+/// one configuration or its profiles. A file of profiles without `default` leaves the
+/// default profile as it is.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    if !ctx.is_object_like(config) {
+        add_profile(mut ctx, fknip.data.UNDEFINED, mut out)?
+        return
+    }
+    let has_default = ctx.has(config, "default")
+    if !has_default && !fknip.plugins.ends_with_any(ctx.config_file_name, [".json", ".yaml", ".yml"]) {
+        add_profile(mut ctx, config, mut out)?
+        return
+    }
+    if !has_default {
+        add_profile(mut ctx, fknip.data.UNDEFINED, mut out)?
+    }
+    for profile in ctx.values(config) {
+        add_profile(mut ctx, profile, mut out)?
+    }
+}
+
+/// knip's `compact([value].flat())` of a text option: its values, each once.
+priv fn option_values(parsed: fknip.shell.ParsedArgs, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in fknip.plugins.arg_texts(parsed, name) {
+        if value.len() > 0 && !out.contains(value) {
+            out.push(value.clone())
+        }
+    }
+    out
+}
+
+/// The paths `resolve_inputs` asks about: support code may be a directory.
+pub fn probe_paths(parsed: fknip.shell.ParsedArgs, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in ["import", "require"] {
+        for id in option_values(parsed, name) {
+            out.push(fknip.vfs.join(cwd, id))
+        }
+    }
+    out
+}
+
+/// knip: `args.resolveInputs`: `--import`, `--require` and `--format`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out = fknip.plugins.Inputs.new()
+    for id in option_values(parsed, "import") {
+        out.push(support_entry(id, facts.is_dir(fknip.vfs.join(cwd, id)), IMPORT_FILES))
+    }
+    for id in option_values(parsed, "require") {
+        out.push(support_entry(id, facts.is_dir(fknip.vfs.join(cwd, id)), REQUIRE_FILES))
+    }
+    for format in option_values(parsed, "format") {
+        add_formatter(formatter_name(format), cwd, mut out)
+    }
+    out.items
+}

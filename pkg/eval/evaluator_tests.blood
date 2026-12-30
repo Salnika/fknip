@@ -1,0 +1,420 @@
+namespace fknip.eval
+
+/// Writes file `path` of the test's file system.
+priv fn write_file(path: str, body: str) needs { std.sys.Fs } {
+    let dir: str = ""
+    dir.push(fknip.vfs.dirname(path))
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    std.sys.write_text(path, body) ?? ()
+}
+
+/// What `/p/config.ts` with source `source` loads as, in probe notation; `ERROR message`
+/// when the load fails.
+priv fn check_value(source: str) -> str needs { std.sys.Fs } {
+    write_file("/p/config.ts", source)
+    check_file("/p/config.ts")
+}
+
+/// What the file at `path` loads as, in probe notation, in working directory `/p`;
+/// `ERROR message` when the load fails.
+priv fn check_file(path: str) -> str needs { std.sys.Fs } {
+    let ev = Evaluator.new()
+    ev.cwd = "/p"
+    match ev.load(path) {
+        .Ok(v) => ev.to_probe_json(v),
+        .Err(e) => {
+            let out: str = "ERROR "
+            out.push(e.message)
+            out
+        },
+    }
+}
+
+/// What the generated tests compare: the probe notation of what the file at `path` loads
+/// as (working directory `/p`) with the names of functions left out, or `ERROR message`.
+/// `calls` is empty or a JSON array of `{"path":[...],"args":[...]}`: each is a call made
+/// on the loaded value, and its result is added after ` CALLS `, results separated by ` | `.
+priv fn check_case(path: str, calls: str) -> str needs { std.sys.Fs } {
+    check_with(path, calls, true)
+}
+
+/// `check_case` where importing a package that is not installed gives an unknown value.
+priv fn check_tolerant(path: str, calls: str) -> str needs { std.sys.Fs } {
+    check_with(path, calls, false)
+}
+
+priv fn check_with(path: str, calls: str, missing_package_fails: bool) -> str needs { std.sys.Fs } {
+    let ev = Evaluator.new()
+    ev.cwd = "/p"
+    ev.missing_package_fails = missing_package_fails
+    let out: str = ""
+    let v: u32 = 0
+    match ev.load(path) {
+        .Ok(loaded) => {
+            v = loaded
+            out.push(blank_function_names(ev.to_probe_json(v)))
+        },
+        .Err(e) => {
+            out.push("ERROR ")
+            out.push(e.message)
+            return out
+        },
+    }
+    if calls.len() == 0 {
+        return out
+    }
+    let .Ok(list) = try fknip.data.parse_json_into(mut ev.doc, calls) else { return "bad calls" }
+    out.push(" CALLS ")
+    for i in 0..ev.doc.len(list) {
+        if i > 0 {
+            out.push(" | ")
+        }
+        let call = ev.doc.item(list, i)
+        let names = ev.doc.get(call, "path")
+        let target = v
+        let this_val: u32 = 0
+        for j in 0..ev.doc.len(names) {
+            let name: str = ev.doc.as_str(ev.doc.item(names, j)).to_owned()
+            this_val = target
+            target = ev.get(target, name)
+        }
+        let args: Vec<u32> = []
+        let given = ev.doc.get(call, "args")
+        for j in 0..ev.doc.len(given) {
+            args.push(ev.doc.item(given, j))
+        }
+        match ev.try_call(target, this_val, args) {
+            .Ok(r) => out.push(blank_function_names(ev.to_probe_json(r))),
+            .Err(e) => {
+                out.push("ERROR ")
+                out.push(e.message)
+            },
+        }
+    }
+    out
+}
+
+/// `json` with every `{"$$function":"name"}` turned into `{"$$function":""}`.
+priv fn blank_function_names(json: str) -> str {
+    let marker = "{\"$$function\":\""
+    let b: [u8] = json
+    let out: str = ""
+    let from: u64 = 0
+    loop {
+        let .Ok(at) = try std.text.find(json[from..], marker) else { break }
+        let name = from + at + marker.len()
+        out.push(json[from..name])
+        let end = name
+        while end < b.len() && b[end] != '"' {
+            end += if b[end] == '\\' { 2 } else { 1 }
+        }
+        from = if end < b.len() { end } else { b.len() }
+    }
+    out.push(json[from..])
+    out
+}
+
+test "literals and arithmetic" {
+    provide { std.sys.MemFs } {
+        assert check_value("export default { a: 1 + 2, b: 'x' + 1, c: [1, , 3], d: null, e: true }") == "{\"a\":3,\"b\":\"x1\",\"c\":[1,{\"$$undefined\":true},3],\"d\":null,\"e\":true}"
+        assert check_value("module.exports = { a: 2 ** 10, b: 7 % 3, c: -5 % 3, d: 1 / 3 }") == "{\"a\":1024,\"b\":1,\"c\":-2,\"d\":0.3333333333333333}"
+    }
+}
+
+test "functions and closures" {
+    provide { std.sys.MemFs } {
+        assert check_value("const add = (a, b = 2) => a + b; function twice(f) { return x => f(f(x)) }; export default { v: twice(x => add(x))(1) }") == "{\"v\":5}"
+    }
+}
+
+test "runaway recursion and loops end as opaque values" {
+    provide { std.sys.MemFs } {
+        assert check_value("function f(n) { return f(n + 1) + 1 }; export default { v: f(0) }") == "{\"$$opaque\":\"nesting too deep\"}"
+        assert check_value("let i = 0; while (true) { i++ }; export default i") == "{\"$$opaque\":\"step budget spent\"}"
+        assert check_value("function f(n) { return n ? f(n - 1) + 1 : 0 }; export default { v: f(200) }") == "{\"v\":200}"
+    }
+}
+
+test "who runs a file decides what its default export is" {
+    provide { std.sys.MemFs } {
+        write_file("/p/package.json", "{}")
+        // A CommonJS file is imported by Node: `module.exports` is the value, `default` key or not.
+        write_file("/p/a.js", "module.exports = { default: { a: 1 }, other: 2 }")
+        write_file("/p/b.ts", "module.exports = { default: { a: 1 }, other: 2 }")
+        write_file("/p/c.ts", "export const b = 1; export const a = 2; export function f() {}")
+        assert check_file("/p/a.js") == "{\"default\":{\"a\":1},\"other\":2}"
+        assert check_file("/p/b.ts") == "{\"a\":1}"
+        assert check_file("/p/c.ts") == "{\"a\":2,\"b\":1,\"f\":{\"$$function\":\"f\"}}"
+    }
+}
+
+test "a loaded function is called later with the embedder's arguments" {
+    provide { std.sys.MemFs } {
+        write_file("/p/config.ts", "let calls = 0; export default async (env: any, argv: any) => ({ mode: argv.mode, prod: env.production === true, calls: ++calls })")
+        let ev = Evaluator.new()
+        ev.cwd = "/p"
+        let f = loaded(mut ev, "/p/config.ts")
+        assert ev.doc.kind(f) == fknip.data.Kind.Func
+        let env = fknip.data.parse_json_into(mut ev.doc, "{\"production\":true}") ?? 0
+        let argv = fknip.data.parse_json_into(mut ev.doc, "{\"mode\":\"production\"}") ?? 0
+        let first = ev.call(f, [env, argv])
+        assert ev.to_probe_json(first) == "{\"mode\":\"production\",\"prod\":true,\"calls\":1}"
+        // The module keeps its state between calls.
+        let second = ev.call(f, [argv, env])
+        assert ev.to_probe_json(second) == "{\"prod\":false,\"calls\":2}"
+        assert ev.doc.as_str(ev.doc.get(first, "mode")) == "production"
+    }
+}
+
+test "host functions stand for what a tool passes to a configuration function" {
+    provide { std.sys.MemFs } {
+        write_file("/p/babel.config.js", "module.exports = function (api) { api.cache(true); const test = api.env('test'); api.assertVersion(7); return { presets: [['@babel/preset-env', { targets: test ? { node: 'current' } : 'defaults' }]], plugins: [test && 'babel-plugin-istanbul', 'macros'].filter(Boolean), chained: api.addPlugin('x') === api } }")
+        let ev = Evaluator.new()
+        ev.cwd = "/p"
+        let f = loaded(mut ev, "/p/babel.config.js")
+        ev.doc.begin_object()
+        let api = ev.doc.end_object()
+        let cache = ev.host_function(HostMode.Value, 0)
+        let is_test = ev.host_function(HostMode.Value, fknip.data.TRUE)
+        let ignored = ev.host_function(HostMode.FirstArg, 0)
+        let chain = ev.host_function(HostMode.This, 0)
+        ev.doc.set(api, "cache", cache)
+        ev.doc.set(api, "env", is_test)
+        ev.doc.set(api, "assertVersion", ignored)
+        ev.doc.set(api, "addPlugin", chain)
+        let config = ev.call(f, [api])
+        assert ev.to_probe_json(config) == "{\"presets\":[[\"@babel/preset-env\",{\"targets\":{\"node\":\"current\"}}]],\"plugins\":[\"babel-plugin-istanbul\",\"macros\"],\"chained\":true}"
+        // Every call is recorded with its arguments.
+        assert ev.to_probe_json(ev.host_calls(cache)) == "[[true]]"
+        assert ev.to_probe_json(ev.host_calls(is_test)) == "[[\"test\"]]"
+        assert ev.to_probe_json(ev.host_calls(chain)) == "[[\"x\"]]"
+        assert ev.host_calls(config) == 0
+    }
+}
+
+test "try_call tells a call that throws from one that returns" {
+    provide { std.sys.MemFs } {
+        write_file("/p/config.ts", "export default { ok() { return this.name }, name: 'n', bad() { throw new Error('refused') }, get lazy() { return [1, 2] } }")
+        let ev = Evaluator.new()
+        ev.cwd = "/p"
+        let v = loaded(mut ev, "/p/config.ts")
+        let ok = ev.get(v, "ok")
+        match ev.try_call(ok, v, []) {
+            .Ok(r) => assert ev.to_probe_json(r) == "\"n\"",
+            .Err(_) => assert false,
+        }
+        match ev.try_call(ev.get(v, "bad"), v, []) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message == "refused",
+        }
+        // `call` turns the throw into an unknown value.
+        let unknown = ev.call(ev.get(v, "bad"), [])
+        assert ev.doc.kind(unknown) == fknip.data.Kind.Opaque && ev.doc.tag(unknown) == TAG_NONE
+        // The getters of the loaded value have run: readers of the document see plain data.
+        assert ev.to_probe_json(ev.doc.get(v, "lazy")) == "[1,2]"
+        assert ev.to_probe_json(ev.get(v, "missing")) == "{\"$$undefined\":true}"
+    }
+}
+
+test "globals set by the embedder and the ones knip defines" {
+    provide { std.sys.MemFs } {
+        write_file("/p/config.ts", "declare const __reactRouterAppDirectory: string; export default { dir: __reactRouterAppDirectory, viaGlobal: (globalThis as any).__reactRouterAppDirectory, nuxt: defineNuxtConfig({ a: 1 }), nitro: defineNitroConfig({ b: 2 }), t: typeof somethingElse }")
+        let ev = Evaluator.new()
+        ev.cwd = "/p"
+        let dir = ev.doc.add_str("/p/app")
+        ev.set_global("__reactRouterAppDirectory", dir)
+        let v = loaded(mut ev, "/p/config.ts")
+        assert ev.to_probe_json(v) == "{\"dir\":\"/p/app\",\"viaGlobal\":\"/p/app\",\"nuxt\":{\"a\":1},\"nitro\":{\"b\":2},\"t\":\"undefined\"}"
+    }
+}
+
+test "the environment and the working directory are the embedder's" {
+    provide { std.sys.MemFs } {
+        write_file("/p/sub/config.ts", "export default { env: process.env.NODE_ENV, missing: process.env.NOPE ?? 'unset', ci: !!process.env.CI, cwd: process.cwd(), platform: process.platform, keys: Object.keys(process.env) }")
+        let ev = Evaluator.new()
+        ev.cwd = "/p"
+        ev.platform = "linux"
+        ev.env.insert("NODE_ENV", "test")
+        ev.env.insert("CI", "1")
+        let v = loaded(mut ev, "/p/sub/config.ts")
+        assert ev.to_probe_json(v) == "{\"env\":\"test\",\"missing\":\"unset\",\"ci\":true,\"cwd\":\"/p\",\"platform\":\"linux\",\"keys\":[\"NODE_ENV\",\"CI\"]}"
+    }
+}
+
+test "a module is evaluated once and reset forgets it" {
+    provide { std.sys.MemFs } {
+        write_file("/p/shared.ts", "export const list: number[] = []")
+        write_file("/p/a.ts", "import { list } from './shared'; list.push(1); export default list")
+        write_file("/p/b.ts", "import { list } from './shared'; list.push(2); export default list")
+        let ev = Evaluator.new()
+        ev.cwd = "/p"
+        let a = loaded(mut ev, "/p/a.ts")
+        let b = loaded(mut ev, "/p/b.ts")
+        assert a == b
+        assert ev.to_probe_json(b) == "[1,2]"
+        // Loading a file again answers the same value.
+        assert loaded(mut ev, "/p/a.ts") == a
+        ev.reset()
+        ev.cwd = "/p"
+        write_file("/p/a.ts", "export default 'changed'")
+        let again = loaded(mut ev, "/p/a.ts")
+        assert ev.to_probe_json(again) == "\"changed\""
+    }
+}
+
+test "budgets end a load with an unknown value and a reason" {
+    provide { std.sys.MemFs } {
+        write_file("/p/config.ts", "const big: number[] = []; for (let i = 0; i < 100000; i++) big.push(i); export default { n: big.length }")
+        let ev = Evaluator.new()
+        ev.cwd = "/p"
+        ev.max_steps = 5000
+        let v = loaded(mut ev, "/p/config.ts")
+        assert ev.to_probe_json(v) == "{\"$$opaque\":\"step budget spent\"}"
+        assert ev.last_abort() == "step budget spent"
+        // The next load has its own budget.
+        write_file("/p/small.ts", "export default { ok: true }")
+        let small = loaded(mut ev, "/p/small.ts")
+        assert ev.to_probe_json(small) == "{\"ok\":true}"
+        assert ev.last_abort() == ""
+        // Text that is not a program is an unknown value, not a trap.
+        write_file("/p/broken.ts", "export default { a: [1, 2, }")
+        let broken = loaded(mut ev, "/p/broken.ts")
+        assert ev.doc.kind(broken) == fknip.data.Kind.Opaque
+        match ev.load("/p/absent.ts") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message == "Cannot find module '/p/absent.ts'",
+        }
+    }
+}
+
+test "explicit throws fail the load with their message" {
+    provide { std.sys.MemFs } {
+        assert check_value("if (!process.env.REQUIRED_SETTING) { throw new Error('REQUIRED_SETTING is not set') } export default {}") == "ERROR REQUIRED_SETTING is not set"
+        assert check_value("const fail = (m: string) => { throw new TypeError(m) }; export default { v: fail('bad value') }") == "ERROR bad value"
+        assert check_value("throw 'a string'") == "ERROR a string"
+        // A throw that depends on an unknown value may not happen in Node: no error.
+        assert check_tolerant_source("import { ready } from 'some-tool'; if (!ready()) { throw new Error('not ready') } export default { a: 1 }") == "{\"a\":1}"
+        // Nor does one that depends on it and on something known, or that is thrown again.
+        let head = "import { ready } from 'some-tool'; let n = 0; const off = !(ready() && true);"
+        assert check_tolerant_source("$head if (!ready() && true) { throw new Error('a') } if (off) { throw new Error('b') } while (ready() && n < 5) { n++ } export default { n }") == "{\"n\":0}"
+        assert check_tolerant_source("$head if (ready() && false) { n = 1 } if (!ready() || true) { n += 2 } export default { n }") == "{\"n\":2}"
+        assert std.text.contains(check_tolerant_source("import { make } from 'some-tool'; try { null.x } catch (e) { throw e } export default 1"), "$$opaque")
+    }
+}
+
+/// The value `path` loads as; 0 (`undefined`) when the load fails.
+priv fn loaded(mut ev: Evaluator, path: str) -> u32 needs { std.sys.Fs } {
+    match ev.load(path) {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+}
+
+/// What `/p/config.ts` with source `source` loads as when missing packages are tolerated.
+priv fn check_tolerant_source(source: str) -> str needs { std.sys.Fs } {
+    write_file("/p/config.ts", source)
+    check_tolerant("/p/config.ts", "")
+}
+
+test "what a program prints is kept for the embedder" {
+    provide { std.sys.MemFs } {
+        write_file("/p/preprocessor.js", "console.log('loading'); export default function (options) { console.log(`hi from $${options.chain} then sync preprocessor`); console.error('careful', 2); console.log('hi', 1, { a: 1, b: ['x'], 'c-d': { e: { f: { g: 1 } } } }, [1, 2], null, undefined, true, () => 1, function named() {}, -0); console.log('%s is %d and %i%%', 'x', 42, 3.7, 'extra', { k: 'v' }); return { ...options, seen: true } }")
+        let ev = Evaluator.new()
+        ev.cwd = "/p"
+        let f = loaded(mut ev, "/p/preprocessor.js")
+        let first = ev.take_console()
+        assert first.len() == 1 && first[0].text == "loading" && !first[0].err
+        let options = fknip.data.parse_json_into(mut ev.doc, "{\"chain\":\"first\"}") ?? 0
+        let result = ev.call(f, [options])
+        assert ev.to_probe_json(result) == "{\"chain\":\"first\",\"seen\":true}"
+        let lines = ev.take_console()
+        assert lines.len() == 4
+        assert lines[0].text == "hi from first then sync preprocessor"
+        assert lines[1].text == "careful 2" && lines[1].err
+        assert lines[2].text == "hi 1 { a: 1, b: [ 'x' ], 'c-d': { e: { f: [Object] } } } [ 1, 2 ] null undefined true [Function (anonymous)] [Function: named] -0"
+        assert lines[3].text == "x is 42 and 3% extra { k: 'v' }"
+        assert ev.take_console().len() == 0
+    }
+}
+
+test "stand-in objects written in JavaScript are modules of the embedder" {
+    provide { std.sys.MemFs } {
+        write_file("/p/karma.conf.js", "module.exports = function (config) { config.set({ frameworks: ['jasmine'], plugins: [require.resolve('./local-plugin')], logLevel: config.LOG_INFO }) }")
+        write_file("/p/local-plugin.js", "module.exports = {}")
+        let ev = Evaluator.new()
+        ev.cwd = "/p"
+        ev.define_module("/virtual/karma-stand-in.js", "export class InMemoryConfig { LOG_INFO = 'INFO'; set(config) { this.config = config } }")
+        let module = loaded(mut ev, "/virtual/karma-stand-in.js")
+        let stand_in = ev.construct(ev.get(module, "InMemoryConfig"), [])
+        let f = loaded(mut ev, "/p/karma.conf.js")
+        let returned = ev.call(f, [stand_in])
+        assert ev.doc.is_undefined(returned)
+        assert ev.to_probe_json(ev.get(stand_in, "config")) == "{\"frameworks\":[\"jasmine\"],\"plugins\":[\"/p/local-plugin.js\"],\"logLevel\":\"INFO\"}"
+        // A property of a host function: `api.cache.forever()`.
+        write_file("/p/babel.config.js", "module.exports = api => { api.cache.forever(); return { presets: ['x'] } }")
+        let cache = ev.host_function(HostMode.Value, 0)
+        let forever = ev.host_function(HostMode.This, 0)
+        ev.set(cache, "forever", forever)
+        ev.doc.begin_object()
+        ev.doc.entry("cache", cache)
+        let api = ev.doc.end_object()
+        let babel = loaded(mut ev, "/p/babel.config.js")
+        assert ev.to_probe_json(ev.call(babel, [api])) == "{\"presets\":[\"x\"]}"
+        assert ev.doc.len(ev.host_calls(forever)) == 1
+    }
+}
+
+// The deepest native recursion the evaluator allows has to fit the stack of the thread it
+// runs on: a test thread here, worker threads below.
+test "deep nesting of every kind ends as an unknown value, not a crash" {
+    provide { std.sys.MemFs } {
+        // An expression nested deeper than the evaluator follows.
+        let chain: str = "module.exports = 'a'"
+        for _ in 0..5000 {
+            chain.push(" + 'a'")
+        }
+        assert check_value(chain) == "{\"$$opaque\":\"nesting too deep\"}"
+        let calls: str = "const o = { b() { return this } }; module.exports = o"
+        for _ in 0..5000 {
+            calls.push(".b()")
+        }
+        assert check_value(calls) == "{\"$$opaque\":\"nesting too deep\"}"
+        // Recursion through getters, `toString`, class constructors and callbacks.
+        assert check_value("const o = { get a() { return o.a } }; module.exports = { v: o.a }") == "{\"$$opaque\":\"nesting too deep\"}"
+        assert check_value("const o = { toString() { return String(o) } }; module.exports = { v: `$${o}` }") == "{\"$$opaque\":\"nesting too deep\"}"
+        assert check_value("let C = class {}; for (let i = 0; i < 5000; i++) C = class extends C { constructor() { super() } }; module.exports = { v: new C() }") == "{\"$$opaque\":\"nesting too deep\"}"
+        assert check_value("const f = n => [n].map(x => f(x + 1))[0]; module.exports = f(0)") == "{\"$$opaque\":\"nesting too deep\"}"
+        assert check_value("const f = n => JSON.parse(JSON.stringify({ v: f(n + 1) })); module.exports = f(0)") == "{\"$$opaque\":\"nesting too deep\"}"
+        // Values nested deeper than anything prints.
+        assert check_value("let a = []; for (let i = 0; i < 100000; i++) a = [a]; module.exports = { n: 1, s: String(a) }") == "{\"n\":1,\"s\":{\"$$opaque\":\"nested too deep to print\"}}"
+        assert check_value("let a = []; for (let i = 0; i < 100000; i++) a = [a]; module.exports = JSON.stringify(a)") == "{\"$$opaque\":\"nesting too deep\"}"
+        assert check_value("let a = {}; for (let i = 0; i < 100000; i++) a = { a }; module.exports = structuredClone(a) === a").len() > 0
+        assert check_value("let a = {}; for (let i = 0; i < 100000; i++) a = { a }; module.exports = a").len() > 300
+        // A chain of modules, each importing the next.
+        for i in 0..3000 {
+            write_file("/p/chain/m$i.js", "module.exports = require('./m${i + 1}.js') + 1")
+        }
+        write_file("/p/chain/m3000.js", "module.exports = 0")
+        let deep = check_file("/p/chain/m0.js")
+        // The module where the nesting got too deep is unknown to the ones that import it.
+        assert deep.starts_with("{\"$$opaque\":") || deep == "3000"
+        assert check_file("/p/chain/m2900.js") == "100"
+    }
+}
+
+test "the evaluator runs on worker threads" {
+    let answers: Vec<str> = provide { std.tasks.PoolTasks } {
+        std.tasks.run_workers<str>(4, { worker =>
+            provide { std.sys.MemFs } {
+                let out: str = check_value("function f(n) { return f(n + 1) + 1 }; export default { v: f(0) }")
+                out.push(" ")
+                out.push(check_value("const f = n => n < 2 ? n : f(n - 1) + f(n - 2); export default { worker: $worker, fib: f(15) }"))
+                out
+            }
+        })
+    }
+    assert answers.len() == 4
+    for i in 0..4 {
+        assert answers[i] == "{\"$$opaque\":\"nesting too deep\"} {\"worker\":$i,\"fib\":610}"
+    }
+}

@@ -1,0 +1,18 @@
+# CODEOWNERS used by tools/layers/report/oracle.cjs to exercise the codeowners and json reporters.
+*                 @everyone
+*.ts              @ts-team @second-owner
+*.js              @js-team   # inline comment @not-an-owner
+/package.json     @root-manifest
+package.json      @manifests
+docs/             @docs
+/src/             @src-team
+src/**/index.ts   @index-owner
+packages/*        @packages-shallow
+/packages/lib/    @lib-team
+*.json
+!negated.ts       @negated
+**/fixtures/**    @fixtures
+
+  # indented comment
+/apps/web/**/*.tsx	@web	@web-two
+.github           @ci

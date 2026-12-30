@@ -1,0 +1,90 @@
+namespace fknip.plugins.react_router
+
+// `flatRoutes()` of `@react-router/fs-routes`, which many projects build their routes
+// with. knip runs the package; fknip lists the same files itself.
+
+/// The extensions of a route module inside a folder, in the package's order.
+priv const FOLDER_EXTENSIONS: [str; 6] = [".js", ".jsx", ".ts", ".tsx", ".md", ".mdx"]
+
+/// A route file and the package's id for it: the path without its extension, or the
+/// folder of a `route.tsx`.
+priv struct FileRoute {
+    id: str
+    file: str
+}
+
+/// The route module of the folder `dir`: `route.*`, or else `index.*`.
+priv fn folder_route(mut ctx: fknip.plugins.Ctx, dir: str) -> Option<str> needs { std.sys.Fs } {
+    for name in ["route", "index"] {
+        for ext in FOLDER_EXTENSIONS {
+            let path = "$dir/$name$ext"
+            if ctx.is_file(path) {
+                return .Some(path)
+            }
+        }
+    }
+    .None
+}
+
+/// The files of one call: every file of `app_dir/prefix` and the route module of every
+/// folder in it, without the ones `ignored` matches. Of two files with one id the first
+/// counts.
+priv fn call_routes(mut ctx: fknip.plugins.Ctx, app_dir: str, prefix: str, ignored: fknip.glob.Matcher, mut routes: Vec<FileRoute>) needs { std.sys.Fs } {
+    let dir = fknip.vfs.join(app_dir, prefix)
+    let names: Vec<str> = []
+    let is_folder: Vec<bool> = []
+    for entry in ctx.tree.list(dir) {
+        if (entry.kind == .File || entry.kind == .Dir) && !ignored.matches(fknip.vfs.join(prefix, entry.name)) {
+            names.push(entry.name.clone())
+            is_folder.push(entry.kind == .Dir)
+        }
+    }
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let file = "$dir/$name"
+        let id = name.clone()
+        if is_folder[i] {
+            let .Some(module) = folder_route(mut ctx, file) else {
+                continue
+            }
+            file = module
+        } else {
+            id = "${name[0..name.len() - fknip.vfs.extname(name).len()]}"
+        }
+        let known = false
+        for other in routes {
+            if other.id == id {
+                known = true
+            }
+        }
+        if !known {
+            routes.push(FileRoute { id, file })
+        }
+    }
+}
+
+/// The files that are routes because `routes.ts` (the file `path`) calls `flatRoutes()`,
+/// read from the text of the calls: `rootDirectory` and `ignoredRouteFiles` count when
+/// they are written as text. None when the file does not import the package.
+priv fn file_routes(mut ctx: fknip.plugins.Ctx, path: str, app_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = ctx.read_file(path)
+    if !text.contains("@react-router/fs-routes") {
+        return []
+    }
+    let ast = fknip.syntax.Ast.new()
+    fknip.syntax.parse(text, fknip.syntax.Lang.of_path(path), mut ast)
+    let file = fknip.plugins.ConfigSource { ast, src: text, path }
+    let out: Vec<str> = []
+    for call in fknip.plugins.find_imported_calls(file, ["@react-router/fs-routes"]) {
+        let options = fknip.plugins.argument(file, call, 0)
+        let prefix = fknip.plugins.string_value(file, fknip.plugins.find_property(file, options, "rootDirectory")) ?? "routes"
+        let patterns = fknip.plugins.string_values(file, fknip.plugins.find_property(file, options, "ignoredRouteFiles"))
+        patterns.push("**/.*")
+        let routes: Vec<FileRoute> = []
+        call_routes(mut ctx, app_dir, prefix, fknip.glob.Matcher.compile(patterns, fknip.glob.Options.new()), mut routes)
+        for route in routes {
+            out.push(route.file.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,18 @@
+namespace fknip.plugins.rslib
+
+/// knip: `resolveFromAST`: the entries of the libraries, whose exports are the package's.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    for id in fknip.plugins.collect_property_values(file, "entry") {
+        out.push(fknip.model.Input { production: true, allow_include_exports: true, ..fknip.model.to_entry(id) })
+    }
+}
+
+/// knip: `args.resolveInputs`: the file of `--config`, which is relative to `--root`: with
+/// that option knip leaves it out.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let config = parsed.get("config")
+    if config.len() != 1 || fknip.plugins.arg_is_list(parsed, "config") || config[0].kind != .Text || parsed.truthy("root") {
+        return []
+    }
+    [fknip.plugins.in_dir(fknip.model.to_config("rslib", config[0].text), cwd)]
+}

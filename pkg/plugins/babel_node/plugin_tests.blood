@@ -1,0 +1,36 @@
+namespace fknip.plugins.babel_node
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let manifests = fknip.shell.ManifestTable.new()
+    let text = fknip.vfs.read_text("/p/package.json") ?? ""
+    manifests.add("/p", fknip.model.Manifest.of(fknip.data.parse_json_or_jsonc(text) ?? fknip.data.Doc.new(), "/p/package.json"))
+    let ctx = fknip.plugins.Ctx.new(move manifests)
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "args: the configuration file, the presets and the script, also after `--`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@babel/node":"7"}}"#)?
+        assert used_by("babel-node --config-file ./b.json --config-file ./c.json --presets @babel/preset-env,foo -- src/a.js x") == [
+            "binary:babel-node",
+            "deferResolveEntry:src/a.js optional",
+            "config:./c.json dir=/p plugin=babel",
+            "deferResolve:@babel/preset-env",
+            "deferResolve:babel-preset-foo",
+        ]
+        assert used_by("babel-node src/b.js") == [
+            "binary:babel-node",
+            "deferResolveEntry:src/b.js optional",
+        ]
+        assert used_by("babel-node --plugins macros -e 'x'") == [
+            "binary:babel-node",
+            "deferResolve:babel-plugin-macros",
+        ]
+    }
+}

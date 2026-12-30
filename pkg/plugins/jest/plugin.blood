@@ -1,0 +1,308 @@
+namespace fknip.plugins.jest
+
+/// knip: `isEnabled`: the `jest` dependency, or a package named `jest-presets...`.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool {
+    o.has_enabler() || o.manifest.name().starts_with("jest-presets")
+}
+
+/// The base name of a configuration file, as a pattern.
+priv const CONFIG_PATTERN: str = "jest.config.{js,ts,mjs,mts,cjs,cts,json}"
+
+/// Manual mocks: entry files also when the configuration sets `testMatch`.
+priv const MOCKS: str = "**/__mocks__/**/*.[jt]s?(x)"
+
+/// How deep presets may name presets and projects may hold projects.
+priv const MAX_DEPTH: u32 = 32
+
+/// `text` with its first `<rootDir>` replaced by `dir`.
+priv fn replace_root_dir(text: str, dir: str) -> str {
+    match try text.find("<rootDir>") {
+        .Ok(at) => "${text[0..at]}$dir${text[at + 9..]}",
+        .Err(_) => text.clone(),
+    }
+}
+
+/// knip's `isInternal(id) ? toAbsolute(id, dir) : id`.
+priv fn internal_to_absolute(id: str, dir: str) -> str {
+    if fknip.vfs.is_internal(id) { fknip.vfs.to_absolute(id, dir) } else { id.clone() }
+}
+
+/// knip's `resolveWithPrefix`: `<prefix><id>` when that is an installed module, else `id`.
+priv fn with_prefix(mut ctx: fknip.plugins.Ctx, prefix: str, id: str, root_dir: str) -> str needs { std.sys.Fs } {
+    let name = "$prefix$id"
+    if (try ctx.resolver.resolve_from_dir(fknip.resolve.directory_options(), root_dir, name)) is .Ok(_) {
+        return name
+    }
+    id.clone()
+}
+
+/// JavaScript's `Object.assign({}, base, over)`.
+priv fn merge(mut ctx: fknip.plugins.Ctx, base: u32, over: u32) -> u32 {
+    let keys = ctx.keys(base)
+    let values = ctx.values(base)
+    for key in ctx.keys(over) {
+        let value = ctx.get(over, key)
+        let at: u64 = 0
+        while at < keys.len() && keys[at] != key {
+            at += 1
+        }
+        if at < keys.len() {
+            values[at] = value
+        } else {
+            keys.push(key.clone())
+            values.push(value)
+        }
+    }
+    ctx.add_object(keys, values)
+}
+
+/// `config` completed with the preset it names, when the preset is a file of the project.
+/// `dir` is the directory the preset is relative to.
+priv fn with_local_preset(mut ctx: fknip.plugins.Ctx, config: u32, dir: str, depth: u32) -> u32 needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let preset = ctx.str(ctx.get(config, "preset"))
+    if !fknip.vfs.is_internal(preset) || depth > MAX_DEPTH {
+        return config
+    }
+    let path = fknip.vfs.to_absolute(preset, dir)
+    let loaded = fknip.plugins.load_file(mut ctx, path)?
+    // knip: `resolveExtensibleConfig`: a preset may name a preset itself.
+    let base = with_local_preset(mut ctx, loaded, fknip.vfs.dirname(path), depth + 1)?
+    merge(mut ctx, base, config)
+}
+
+/// The name of a `runner`, `reporters` or `watchPlugins` item: `"name"` or
+/// `["name", options]`.
+priv fn item_name(ctx: fknip.plugins.Ctx, item: u32) -> str {
+    ctx.str(if ctx.is_array(item) { ctx.item(item, 0) } else { item })
+}
+
+/// Adds the module `v` names, when it is a string that is not empty.
+priv fn add_module(ctx: fknip.plugins.Ctx, v: u32, mut out: fknip.plugins.Inputs) {
+    let name = ctx.str(v)
+    if name.len() > 0 {
+        out.module(name)
+    }
+}
+
+/// knip's `getReportersDependencies`: the reporters that do not come with Jest, then the
+/// property files `jest-junit` reads.
+priv fn add_reporters(ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) fails { fknip.plugins.LoadFailure } {
+    let files: Vec<str> = []
+    for reporter in ctx.items(ctx.get(config, "reporters")) {
+        let name = item_name(ctx, reporter)
+        if ctx.is_array(reporter) && name == "jest-junit" {
+            let options = ctx.item(reporter, 1)
+            if ctx.is_nullish(options) {
+                let value = if ctx.is_undefined(options) { "undefined" } else { "null" }
+                fail fknip.plugins.LoadFailure { message: "Cannot destructure property 'testCasePropertiesFile' of 'reporter[1]' as it is $value." }
+            }
+            for kind in ["testCase", "testSuite"] {
+                let file = ctx.get(options, "${kind}PropertiesFile")
+                if ctx.truthy(file) {
+                    let fallback = if kind == "testCase" { "junitProperties.js" } else { "junitTestCaseProperties.js" }
+                    let dir = ctx.str_or(ctx.get(options, "${kind}PropertiesDirectory"), ctx.root_cwd)
+                    files.push(fknip.vfs.join(dir, ctx.str_or(file, fallback)))
+                }
+            }
+        }
+        if name.len() > 0 && name != "default" && name != "github-actions" && name != "summary" {
+            out.module(name)
+        }
+    }
+    for file in files {
+        out.module(file)
+    }
+}
+
+/// The configuration files a `projects` item written as a text stands for: a file, or
+/// the `jest.config.*` of a directory, both with wildcards.
+priv fn add_project_files(mut ctx: fknip.plugins.Ctx, project: str, root_dir: str, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let pattern = replace_root_dir(project, root_dir)
+    // knip leaves out what git ignores here, unlike in `ctx.glob`.
+    let dir = ctx.cwd.clone()
+    for file in ctx.glob_not_ignored(dir, [pattern, fknip.vfs.join(pattern, CONFIG_PATTERN)]) {
+        if fknip.plugins.is_one_of(fknip.vfs.extname(file), [".js", ".ts", ".mjs", ".mts", ".cjs", ".cts", ".json"]) {
+            out.config("jest", file)
+        }
+    }
+}
+
+/// knip's `isTestProject`: the project runs tests, in all the places `testMatch` names.
+priv fn is_test_project(ctx: fknip.plugins.Ctx, project: u32) -> bool {
+    let runner = ctx.get(project, "runner")
+    if ctx.truthy(runner) && ctx.str(runner) != "jest-runner" {
+        return false
+    }
+    if ctx.truthy(ctx.get(project, "roots")) || ctx.truthy(ctx.get(project, "testPathIgnorePatterns")) {
+        return false
+    }
+    for pattern in ctx.strs(ctx.get(project, "testMatch")) {
+        if pattern.starts_with("!") {
+            return false
+        }
+    }
+    true
+}
+
+/// A project written inside the configuration.
+priv fn add_inline_project(mut ctx: fknip.plugins.Ctx, project: u32, depth: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let root = ctx.str(ctx.get(project, "rootDir"))
+    let dir = if root.len() > 0 { fknip.vfs.to_absolute(replace_root_dir(root, ctx.config_file_dir), ctx.cwd) } else { ctx.config_file_dir.clone() }
+    if ctx.truthy(ctx.get(project, "testMatch")) && is_test_project(ctx, project) {
+        for pattern in ctx.strs(ctx.get(project, "testMatch")) {
+            out.push(fknip.plugins.in_dir(fknip.model.to_entry(replace_root_dir(pattern, dir)), dir))
+        }
+    }
+    let found = fknip.plugins.Inputs.new()
+    add_dependencies(mut ctx, project, dir, depth + 1, mut found)?
+    for input in move found.items {
+        let specifier = replace_root_dir(input.specifier, dir)
+        out.push(fknip.model.Input { specifier, ..input })
+    }
+}
+
+/// The `transform` values: a module, or `[module, options]`; the options of `babel-jest`
+/// are a Babel configuration.
+priv fn add_transforms(ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    for transformer in ctx.values(ctx.get(config, "transform")) {
+        let name = item_name(ctx, transformer)
+        add_module(ctx, if ctx.is_array(transformer) { ctx.item(transformer, 0) } else { transformer }, mut out)
+        if !ctx.is_array(transformer) || name != "babel-jest" {
+            continue
+        }
+        let options = ctx.item(transformer, 1)
+        if ctx.is_nullish(options) {
+            let value = if ctx.is_undefined(options) { "undefined" } else { "null" }
+            fail fknip.plugins.LoadFailure { message: "Cannot read properties of $value (reading 'presets')" }
+        }
+        fknip.plugins.babel.config_inputs(ctx, options, false, mut out)
+        let config_file = ctx.get(options, "configFile")
+        if ctx.is_str(config_file) {
+            let path = ctx.str(config_file)
+            out.config("babel", if path.contains("<rootDir>") { path } else { fknip.vfs.to_absolute(path, ctx.cwd) })
+        }
+    }
+}
+
+/// `/\$[0-9]/`: the text refers to a group of the pattern it is mapped from.
+priv fn has_group_reference(text: str) -> bool {
+    let b: [u8] = text
+    for i in 1..b.len() {
+        if b[i - 1] == '$' && b[i] >= '0' && b[i] <= '9' {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `resolveDependencies`: what a configuration (or a project in one) names, in
+/// knip's order. `<rootDir>` is left in the specifiers for the caller to replace.
+priv fn add_dependencies(mut ctx: fknip.plugins.Ctx, given: u32, root_dir: str, depth: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    if depth > MAX_DEPTH {
+        return
+    }
+    let config = with_local_preset(mut ctx, given, root_dir, 0)?
+
+    let preset = ctx.str(ctx.get(config, "preset"))
+    if preset.len() > 0 {
+        out.module(if fknip.vfs.is_internal(preset) { fknip.vfs.to_absolute(preset, root_dir) } else { fknip.vfs.join(preset, "jest-preset") })
+    }
+
+    for project in ctx.items(ctx.get(config, "projects")) {
+        if ctx.is_str(project) {
+            add_project_files(mut ctx, ctx.str(project), root_dir, mut out)
+        } else {
+            add_inline_project(mut ctx, project, depth, mut out)?
+        }
+    }
+
+    let runner = item_name(ctx, ctx.get(config, "runner"))
+    if runner.len() > 0 {
+        out.module(with_prefix(mut ctx, "jest-runner-", runner, root_dir))
+    }
+    let runtime = ctx.str(ctx.get(config, "runtime"))
+    if runtime.len() > 0 && runtime != "jest-circus" {
+        out.module(runtime)
+    }
+    let test_runner = ctx.str(ctx.get(config, "testRunner"))
+    if test_runner.len() > 0 && !fknip.plugins.is_one_of(test_runner, ["circus", "jest-circus", "jest-circus/runner"]) {
+        out.module(if test_runner == "jasmine2" { "jest-jasmine2" } else { test_runner })
+    }
+    let environment = ctx.str(ctx.get(config, "testEnvironment"))
+    if environment == "node" {
+        out.optional_dependency("jest-environment-node")
+    } else if environment == "jsdom" {
+        out.dependency("jest-environment-jsdom")
+    } else if environment.len() > 0 {
+        out.module(with_prefix(mut ctx, "jest-environment-", environment, root_dir))
+    }
+    add_module(ctx, ctx.get(config, "resolver"), mut out)
+    add_reporters(ctx, config, mut out)?
+    for plugin in ctx.items(ctx.get(config, "watchPlugins")) {
+        let name = item_name(ctx, plugin)
+        if name.len() > 0 {
+            out.module(with_prefix(mut ctx, "jest-watch-", name, root_dir))
+        }
+    }
+    for key in ["setupFiles", "setupFilesAfterEnv"] {
+        for file in ctx.items(ctx.get(config, key)) {
+            if ctx.is_str(file) {
+                out.module(internal_to_absolute(ctx.str(file), root_dir))
+            }
+        }
+    }
+    add_transforms(ctx, config, mut out)?
+    for mapper in ctx.values(ctx.get(config, "moduleNameMapper")) {
+        let target = if ctx.is_array(mapper) { ctx.item(mapper, 0) } else { mapper }
+        if ctx.is_str(target) && !has_group_reference(ctx.str(target)) {
+            out.module(ctx.str(target))
+        }
+    }
+    add_module(ctx, ctx.get(config, "testResultsProcessor"), mut out)
+    add_module(ctx, ctx.get(config, "snapshotResolver"), mut out)
+    for serializer in ctx.items(ctx.get(config, "snapshotSerializers")) {
+        if ctx.is_str(serializer) {
+            out.module(ctx.str(serializer))
+        }
+    }
+    let sequencer = ctx.str(ctx.get(config, "testSequencer"))
+    if sequencer.len() > 0 {
+        out.module(with_prefix(mut ctx, "jest-sequencer-", sequencer, root_dir))
+    }
+    let prettier = ctx.str(ctx.get(config, "prettierPath"))
+    if prettier.len() > 0 {
+        out.push(fknip.model.Input { optional: fknip.vfs.is_in_node_modules(prettier), ..fknip.model.to_module(prettier) })
+    }
+    add_module(ctx, ctx.get(config, "dependencyExtractor"), mut out)
+    add_module(ctx, ctx.get_path(config, ["haste", "hasteImplModulePath"]), mut out)
+    add_module(ctx, ctx.get(config, "globalSetup"), mut out)
+    add_module(ctx, ctx.get(config, "globalTeardown"), mut out)
+}
+
+/// knip: `resolveConfig`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let value = if ctx.is_func(config) { ctx.call(config, []) } else { config }
+    if ctx.is_nullish(value) {
+        let kind = if ctx.is_undefined(value) { "undefined" } else { "null" }
+        fail fknip.plugins.LoadFailure { message: "Cannot read properties of $kind (reading 'rootDir')" }
+    }
+    let root_dir = fknip.vfs.to_absolute(ctx.str_or(ctx.get(value, "rootDir"), ctx.config_file_dir), ctx.config_file_dir)
+    let found = fknip.plugins.Inputs.new()
+    add_dependencies(mut ctx, value, root_dir, 0, mut found)?
+
+    let test_match = ctx.get(value, "testMatch")
+    if ctx.truthy(test_match) {
+        for pattern in ctx.strs(test_match) {
+            out.entry(replace_root_dir(pattern, root_dir))
+        }
+        if ctx.options.entry is .None {
+            out.entry(MOCKS)
+        }
+    } else {
+        out.entries(meta().entry)
+    }
+    for input in move found.items {
+        let specifier = fknip.vfs.normalize(replace_root_dir(input.specifier, root_dir))
+        out.push(fknip.model.Input { specifier, ..input })
+    }
+}

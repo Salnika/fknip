@@ -1,0 +1,123 @@
+namespace fknip.plugins.serverless_framework
+
+/// `${file(path):key.path}` at the start of a text; `key` is empty when there is none.
+/// knip: `/^\$\{file\(([^()$]+)\)(?::([^\s,}]+))?/`.
+priv struct FileVariable {
+    path: str
+    key: str
+}
+
+priv fn file_variable(text: str) -> Option<FileVariable> {
+    if !text.starts_with("$${file(") {
+        return .None
+    }
+    let b: [u8] = text
+    let end: u64 = 7
+    while end < b.len() && b[end] != '(' && b[end] != ')' && b[end] != '$' {
+        end += 1
+    }
+    if end == 7 || end >= b.len() || b[end] != ')' {
+        return .None
+    }
+    let path = fknip.text.trim(text[7..end]).to_owned()
+    let from = end + 1
+    if from >= b.len() || b[from] != ':' {
+        return .Some(FileVariable { path, key: "" })
+    }
+    let to = from + 1
+    while to < b.len() && b[to] != ',' && b[to] != '}' && fknip.text.space_len(b, to) == 0 {
+        to += 1
+    }
+    .Some(FileVariable { path, key: "${text[from + 1..to]}" })
+}
+
+/// knip's `get(content, "a.b")`; a key of an array is an index.
+priv fn get_dotted(ctx: fknip.plugins.Ctx, content: u32, path: str) -> u32 {
+    let at = content
+    for key in path.split(".") {
+        if ctx.is_array(at) {
+            at = ctx.item(at, std.num.parse_u64(key) ?? std.u64.MAX)
+        } else {
+            at = ctx.get(at, key)
+        }
+    }
+    at
+}
+
+/// knip's `resolveFileVariable`: the value itself, or the one a `${file(...)}` text
+/// refers to; `undefined` when that file cannot be loaded.
+priv fn resolve_file_variable(mut ctx: fknip.plugins.Ctx, value: u32, dir: str) -> u32 needs { std.sys.Fs } {
+    let .Some(variable) = file_variable(ctx.str(value)) else {
+        return value
+    }
+    let .Ok(content) = try fknip.plugins.load_file(mut ctx, fknip.vfs.to_absolute(variable.path, dir)) else {
+        return fknip.data.UNDEFINED
+    }
+    if variable.key.len() > 0 { get_dotted(ctx, content, variable.key) } else { content }
+}
+
+/// The file of a handler `src/a.main`: what comes before the last dot (JavaScript's
+/// `slice(0, lastIndexOf('.'))`, which drops the last character when there is no dot).
+priv fn handler_file(handler: str) -> str {
+    let b: [u8] = handler
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '.' {
+            return "${handler[0..i]}"
+        }
+    }
+    if b.len() == 0 { "" } else { "${handler[0..handler.floor_char_boundary(b.len() - 1)]}" }
+}
+
+/// knip's `getFunctionEntries`: the files of the function handlers. The functions, each
+/// group of a list of them and each function may be in another file.
+priv fn add_functions(mut ctx: fknip.plugins.Ctx, functions: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let dir = ctx.config_file_dir.clone()
+    let resolved = resolve_file_variable(mut ctx, functions, dir)
+    for group in ctx.one_or_many(resolved) {
+        let found = resolve_file_variable(mut ctx, group, dir)
+        for value in ctx.values(found) {
+            let function = resolve_file_variable(mut ctx, value, dir)
+            let handler = ctx.get(function, "handler")
+            if ctx.is_str(handler) {
+                out.push(fknip.model.Input { production: true, dir: ctx.cwd.clone(), ..fknip.model.to_entry_path(handler_file(ctx.str(handler))) })
+            }
+        }
+    }
+}
+
+/// knip's `pluginToInput`: a file of the project, a plugin in `plugins.localPath`, or a
+/// package.
+priv fn add_plugin(ctx: fknip.plugins.Ctx, name: str, local_path: str, mut out: fknip.plugins.Inputs) {
+    if fknip.vfs.is_internal(name) {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.to_absolute(name, ctx.config_file_dir))))
+    } else if local_path.len() > 0 {
+        out.push(fknip.model.Input { production: true, dir: fknip.vfs.to_absolute(local_path, ctx.config_file_dir), ..fknip.model.to_entry_path(name) })
+    } else {
+        out.dependency(name)
+    }
+}
+
+/// knip: `resolveConfig`. The osls plugin (a fork of the framework) has the same one.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    add_functions(mut ctx, ctx.get(config, "functions"), mut out)
+    let dir = ctx.config_file_dir.clone()
+    let plugins = resolve_file_variable(mut ctx, ctx.get(config, "plugins"), dir)
+    let modules = if ctx.is_array(plugins) { plugins } else { ctx.get(plugins, "modules") }
+    let local_path = ctx.str(ctx.get(plugins, "localPath"))
+    for name in ctx.items(modules) {
+        if ctx.is_str(name) {
+            add_plugin(ctx, ctx.str(name), local_path, mut out)
+        }
+    }
+    let options: [u32; 2] = [ctx.get_path(config, ["custom", "esbuild"]), ctx.get_path(config, ["build", "esbuild"])]
+    if ctx.truthy(options[0]) || ctx.truthy(options[1]) {
+        out.optional_dependency("esbuild")
+    }
+    for esbuild in options {
+        for file in ctx.strs(ctx.get(esbuild, "inject")) {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.join(dir, file))))
+        }
+    }
+}

@@ -1,0 +1,324 @@
+namespace fknip.extract
+
+// Imports written in comments: JSDoc `import("x")` types and `@import` tags,
+// `@jsxImportSource`, `/// <reference>` and the test-environment pragmas
+// (knip's `comments.ts`).
+
+/// The patterns `comment_imports` searches with, compiled once per `Scratch`:
+/// `list[P_...]`. The list is complete or (if a pattern failed to compile, which the
+/// tests rule out) empty.
+priv struct CommentPatterns {
+    list: Vec<fknip.text.JsRegex>
+}
+
+priv const P_JSDOC_IMPORT: u64 = 0
+priv const P_TYPE_TAG: u64 = 1
+priv const P_JSX_IMPORT_SOURCE: u64 = 2
+priv const P_REFERENCE: u64 = 3
+priv const P_ENV_PRAGMA: u64 = 4
+
+priv fn comment_patterns() -> CommentPatterns {
+    let sources: [str; 5] = [
+        "import\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)(?:\\.(\\w+))?",
+        "@(?:type|typedef|callback|param|arg|argument|property|prop|returns?|yields?|throws?|exception|this|extends|augments|implements|enum|template|satisfies|const|constant|member|var|namespace|module)\\b",
+        "@jsxImportSource\\s+(\\S+)",
+        "^\\/\\s*<reference\\s+(types|path)\\s*=\\s*(['\"])(.+?)\\2[^/]*\\/>",
+        "@(vitest|jest)-environment\\s+([@\\w./-]+)",
+    ]
+    let list: Vec<fknip.text.JsRegex> = []
+    for i in 0..5 {
+        if (try fknip.text.JsRegex.compile(sources[i], if i == 0 || i == 4 { "g" } else { "" })) is .Ok(re) {
+            list.push(re)
+        }
+    }
+    if list.len() != 5 {
+        list.clear()
+    }
+    CommentPatterns { list }
+}
+
+priv const NOT_FOUND: u64 = 0xffff_ffff_ffff_ffff
+
+@inline
+priv fn is_space(c: u8) -> bool {
+    c == 9 || c == 10 || c == 13 || c == 32
+}
+
+@inline
+priv fn is_horizontal_space(c: u8) -> bool {
+    c == 9 || c == 13 || c == 32
+}
+
+/// The byte index after the last `\n` before `index` in `b`, or 0.
+priv fn line_start_before(b: [u8], index: u64) -> u64 {
+    let i = index
+    while i > 0 {
+        if b[i - 1] == '\n' {
+            return i
+        }
+        i -= 1
+    }
+    0
+}
+
+/// knip's `isJsDocTagStart`: the `@` at `index` is the first thing on its line, after an
+/// optional `*`.
+priv fn is_jsdoc_tag_start(text: str, index: u64) -> bool {
+    let b: [u8] = text
+    let n = b.len()
+    let pos = line_start_before(b, index)
+    while pos < n && is_space(b[pos]) {
+        pos += 1
+    }
+    if pos < n && b[pos] == '*' {
+        pos += 1
+        while pos < n && is_space(b[pos]) {
+            pos += 1
+        }
+    }
+    pos == index
+}
+
+/// knip's `getJsDocImportSource`: the text of a `@import` tag as an `import type`
+/// statement; the tag ends at the next line that starts with `@`.
+priv fn jsdoc_import_source(text: str, index: u64) -> str {
+    let b: [u8] = text
+    let n = b.len()
+    let source = "import type"
+    let pos = index + 7
+    while pos < n {
+        let line_end = pos
+        while line_end < n && b[line_end] != '\n' {
+            line_end += 1
+        }
+        if line_end >= n {
+            source.push(text[pos..])
+            return source
+        }
+        source.push(text[pos..line_end])
+        let next = line_end + 1
+        while next < n && is_horizontal_space(b[next]) {
+            next += 1
+        }
+        if next < n && b[next] == '*' {
+            next += 1
+            while next < n && is_horizontal_space(b[next]) {
+                next += 1
+            }
+        }
+        if next < n && b[next] == '@' {
+            return source
+        }
+        source.push("\n")
+        pos = next
+    }
+    source
+}
+
+/// knip's `isInJsDocTypeExpression`: the text at `index` is inside the `{...}` of a JSDoc
+/// tag that takes a type.
+priv fn in_jsdoc_type_expression(p: CommentPatterns, text: str, index: u64) -> bool {
+    let b: [u8] = text
+    let depth: u32 = 0
+    let pos = index
+    while pos > 0 {
+        pos -= 1
+        let c = b[pos]
+        if c == '}' {
+            depth += 1
+        } else if c == '{' {
+            if depth > 0 {
+                depth -= 1
+            } else {
+                let line: view str = text[line_start_before(b, pos)..pos]
+                if p.list[P_TYPE_TAG].test(line) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// knip's `resolveEnvironmentPragma`: the package or file a `@jest-environment x` or
+/// `@vitest-environment x` comment asks for; empty for the built-in `node`.
+priv fn environment_package(tool: str, value: str) -> str {
+    if value == "node" {
+        return ""
+    }
+    if value.starts_with(".") || value.starts_with("/") {
+        return own(value)
+    }
+    if tool == "jest" {
+        if value == "jsdom" {
+            return "jest-environment-jsdom"
+        }
+        return own(value)
+    }
+    if value == "edge-runtime" {
+        return "@edge-runtime/vm"
+    }
+    own(value)
+}
+
+/// knip's `extractImportsFromComments`. `first_statement` is the byte offset of the first
+/// statement (the source length when there is none): pragmas only count above it.
+///
+/// The position knip reports for an import found at index `i` of a comment's text is
+/// the comment's start plus `i`, although the text starts after the two characters of
+/// `//` or `/*`: positions are two columns left of the match. This is kept.
+priv fn comment_imports(mut w: Walk, p: CommentPatterns, mut jsdoc: fknip.syntax.Ast, a: fknip.syntax.Ast, s: str, first_statement: u32, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    if p.list.len() == 0 {
+        return
+    }
+    let source_bytes: [u8] = s
+    for c in a.comments {
+        let span = comment_value(c)
+        let from = span.start.to_u64()
+        let to = span.end.to_u64()
+        // Nearly every comment has none of the markers: look for them before anything else.
+        let has_at = false
+        let has_paren = false
+        let has_slash_lt = false
+        for i in from..to {
+            let ch = source_bytes[i]
+            if ch == '@' {
+                has_at = true
+            } else if ch == '(' {
+                has_paren = true
+            } else if ch == '<' {
+                has_slash_lt = true
+            }
+        }
+        if !has_at && !has_paren && !has_slash_lt {
+            continue
+        }
+        let text: view str = s[from..to]
+        let comment_units = unit_at(w, s, c.start)
+
+        if c.block {
+            if has_paren {
+                let at: u64 = 0
+                loop {
+                    let found = p.list[P_JSDOC_IMPORT].captures(text, at)
+                    let .Some(groups) = found else { break }
+                    let .Some(whole) = groups[0] else { break }
+                    at = if whole.end > whole.start { whole.end } else { whole.end + 1 }
+                    if !in_jsdoc_type_expression(p, text, whole.start) {
+                        continue
+                    }
+                    let specifier: view str = if groups[1] is .Some(g) { text[g.start..g.end] } else { text[0..0] }
+                    let member: view str = if groups.len() > 2 { if groups[2] is .Some(g) { text[g.start..g.end] } else { text[0..0] } } else { text[0..0] }
+                    let pos = comment_position(w, s, comment_units, text, whole.start)
+                    let _ = add_import_at(mut w, s, specifier, member, "", "", pos, fknip.model.IMPORT_TYPE_ONLY, fknip.model.Pos {}, NONE, resolve)
+                }
+            }
+            if has_at {
+                let at: u64 = 0
+                loop {
+                    let index = text.find_from("@import", at) ?? NOT_FOUND
+                    if index == NOT_FOUND {
+                        break
+                    }
+                    let next = index + 7
+                    at = next
+                    let tb: [u8] = text
+                    if next < tb.len() && is_space(tb[next]) && is_jsdoc_tag_start(text, index) {
+                        let statement = jsdoc_import_source(text, index)
+                        let pos = comment_position(w, s, comment_units, text, index)
+                        jsdoc_tag_import(mut w, mut jsdoc, s, statement, pos, resolve)
+                    }
+                }
+            }
+        }
+
+        if has_at {
+            if p.list[P_JSX_IMPORT_SOURCE].captures(text, 0) is .Some(groups) {
+                if groups[1] is .Some(g) {
+                    let pos = comment_position(w, s, comment_units, text, 0)
+                    let _ = add_import_at(mut w, s, text[g.start..g.end], "", "", "", pos, fknip.model.IMPORT_TYPE_ONLY, fknip.model.Pos {}, NONE, resolve)
+                }
+            }
+        }
+
+        if c.end > first_statement {
+            continue
+        }
+
+        if has_at {
+            let at: u64 = 0
+            loop {
+                let found = p.list[P_ENV_PRAGMA].captures(text, at)
+                let .Some(groups) = found else { break }
+                let .Some(whole) = groups[0] else { break }
+                at = if whole.end > whole.start { whole.end } else { whole.end + 1 }
+                let tool: view str = if groups[1] is .Some(g) { text[g.start..g.end] } else { text[0..0] }
+                let value: view str = if groups[2] is .Some(g) { text[g.start..g.end] } else { text[0..0] }
+                let id = environment_package(tool, value)
+                if id.len() == 0 {
+                    continue
+                }
+                let is_local = id.starts_with(".") || id.starts_with("/")
+                let pos = comment_position(w, s, comment_units, text, whole.start)
+                let _ = add_import_at(mut w, s, id, "", "", "", pos, if is_local { fknip.model.IMPORT_ENTRY } else { fknip.model.IMPORT_NONE }, fknip.model.Pos {}, NONE, resolve)
+            }
+        }
+
+        if !c.block && has_slash_lt {
+            if p.list[P_REFERENCE].captures(text, 0) is .Some(groups) {
+                let kind: view str = if groups[1] is .Some(g) { text[g.start..g.end] } else { text[0..0] }
+                if groups[3] is .Some(g) {
+                    let flags = fknip.model.IMPORT_TYPE_ONLY | (if kind == "path" { fknip.model.IMPORT_OPTIONAL } else { 0u32 })
+                    let pos = comment_position(w, s, comment_units, text, 0)
+                    let _ = add_import_at(mut w, s, text[g.start..g.end], "", "", "", pos, flags, fknip.model.Pos {}, NONE, resolve)
+                }
+            }
+        }
+    }
+}
+
+/// knip's `comment.start + index`: `comment_units` is the comment's UTF-16 offset,
+/// `index` a byte index into the comment's text.
+priv fn comment_position(w: Walk, s: str, comment_units: u32, text: str, index: u64) -> fknip.model.Pos {
+    let units = comment_units + fknip.text.byte_to_utf16(text, index).to_u32()
+    let byte = w.lines.byte_offset(s, units)
+    let p = w.lines.locate(s, byte)
+    // `units` may fall inside a surrogate pair's first half; knip's column is by units.
+    fknip.model.Pos { pos: units, line: p.line, col: p.col + (units - p.offset) }
+}
+
+/// knip's `parseJsDocImport` + `addJsDocImport`: parses the `import type ...` statement
+/// made from a `@import` tag and records what it imports.
+priv fn jsdoc_tag_import(mut w: Walk, mut jsdoc: fknip.syntax.Ast, s: str, statement: str, pos: fknip.model.Pos, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    fknip.syntax.parse(statement, .Ts, mut jsdoc)
+    let import: u32 = 0
+    for stmt in jsdoc.list(jsdoc.root, .Body) {
+        if jsdoc.nodes[stmt].kind == .ImportDeclaration {
+            import = stmt
+            break
+        }
+    }
+    if import == 0 {
+        return
+    }
+    let specifier = own(jsdoc.string_value(statement, jsdoc.child(import, .Source)))
+    if specifier.len() == 0 {
+        return
+    }
+    let specifiers = jsdoc.list(import, .Specifiers)
+    if specifiers.len() == 0 {
+        let _ = add_import_at(mut w, s, specifier, "", "", "", pos, fknip.model.IMPORT_TYPE_ONLY, fknip.model.Pos {}, NONE, resolve)
+        return
+    }
+    for spec in specifiers {
+        let kind = jsdoc.nodes[spec].kind
+        if kind == .ImportNamespaceSpecifier {
+            let _ = add_import_at(mut w, s, specifier, "", "", "", pos, fknip.model.IMPORT_TYPE_ONLY | fknip.model.IMPORT_OPAQUE, fknip.model.Pos {}, NONE, resolve)
+            continue
+        }
+        let local = own(jsdoc.name(statement, jsdoc.child(spec, .Local)))
+        let identifier = if kind == .ImportDefaultSpecifier { "default" } else { own(module_name(jsdoc, statement, jsdoc.child(spec, .Imported))) }
+        let alias = if local == identifier { "" } else { local }
+        let _ = add_import_at(mut w, s, specifier, identifier, alias, "", pos, fknip.model.IMPORT_TYPE_ONLY, fknip.model.Pos {}, NONE, resolve)
+    }
+}

@@ -1,0 +1,37 @@
+namespace fknip.plugins.next
+
+// The files Next.js finds by their name and place (knip: `getEntryFilePatterns`).
+
+/// The project folder or its `src` folder.
+priv const ROOT_OR_SRC: str = "{,src/}"
+
+/// Next.js looks for `pages` and `app` in the project folder first, then in `src`
+/// (knip: `getRouterDirPrefix`): the prefix of the one that is there, or of both when
+/// neither is.
+priv fn router_dir_prefix(mut ctx: fknip.plugins.Ctx, dir: str, name: str) -> str needs { std.sys.Fs } {
+    if ctx.is_dir(fknip.vfs.join(dir, name)) {
+        return ""
+    }
+    if ctx.is_dir(fknip.vfs.join3(dir, "src", name)) {
+        return "src/"
+    }
+    ROOT_OR_SRC.clone()
+}
+
+/// The patterns of the pages, routes and special files of the application in `dir`.
+/// `page_extensions` is the option of that name; empty for the usual ones.
+priv fn entry_patterns(mut ctx: fknip.plugins.Ctx, page_extensions: [str], dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let ext = if page_extensions.len() == 0 { "{js,jsx,ts,tsx}" } else if page_extensions.len() == 1 { page_extensions[0].clone() } else { "{${fknip.plugins.join_strs(page_extensions, ",")}}" }
+    let app = router_dir_prefix(mut ctx, dir, "app")
+    let pages = router_dir_prefix(mut ctx, dir, "pages")
+    [
+        "${app}app/{,[(]*[)]/}{manifest,robots}.{js,ts}",
+        "${app}app/**/sitemap.{js,ts}",
+        "${app}app/**/{icon,apple-icon,opengraph-image,twitter-image}.{js,jsx,ts,tsx}",
+        "$ROOT_OR_SRC{instrumentation,instrumentation-client,middleware,proxy}.$ext",
+        "${app}app/global-{error,not-found}.$ext",
+        "${app}app/**/{default,error,forbidden,loading,not-found,unauthorized}.$ext",
+        "${app}app/**/{layout,page,route,template}.$ext",
+        "${pages}pages/**/*.$ext",
+    ]
+}

@@ -1,0 +1,117 @@
+namespace fknip.graph
+
+/// The id that stands for "no file".
+pub const NO_FILE: u32 = 0xffff_ffff
+
+/// Every file path the run has met, each under a small number. The graph, the path sets
+/// and the import maps hold these numbers instead of the paths.
+pub struct FileTable {
+    /// The absolute path of each file, by id.
+    pub paths: Vec<str> = []
+    priv ids: Map<str, u32> = Map.new()
+}
+
+pub fn FileTable.new() -> FileTable {
+    FileTable {}
+}
+
+/// The id of `path`, given out on first sight.
+pub fn FileTable.intern(mut t: FileTable, path: str) -> u32 {
+    if t.ids.get_view_str(path) is .Some(id) {
+        return id
+    }
+    let id = t.paths.len().to_u32()
+    t.paths.push("$path")
+    t.ids.insert("$path", id)
+    id
+}
+
+/// The id of `path` when it was seen before.
+pub fn FileTable.find(t: FileTable, path: str) -> Option<u32> {
+    match t.ids.get_view_str(path) {
+        .Some(id) => .Some(id),
+        .None => .None,
+    }
+}
+
+/// The absolute path of the file `id`.
+pub fn FileTable.path(t: FileTable, id: u32) -> view str from { t } {
+    t.paths[id.to_u64()]
+}
+
+pub fn FileTable.len(t: FileTable) -> u64 {
+    t.paths.len()
+}
+
+/// A set of files that remembers the order they were added in, as a JavaScript `Set`
+/// does: a file that is removed and added again goes to the end.
+pub struct FileSet {
+    /// The members in insertion order; `NO_FILE` where one was removed.
+    priv items: Vec<u32> = []
+    /// By file id: 1 + the position in `items`, 0 for a file that is not a member.
+    priv slots: Vec<u32> = []
+    priv count: u64 = 0
+}
+
+pub fn FileSet.new() -> FileSet {
+    FileSet {}
+}
+
+pub fn FileSet.has(s: FileSet, file: u32) -> bool {
+    let i = file.to_u64()
+    i < s.slots.len() && s.slots[i] != 0
+}
+
+/// Adds `file`; false when it was a member already.
+pub fn FileSet.add(mut s: FileSet, file: u32) -> bool {
+    let i = file.to_u64()
+    while s.slots.len() <= i {
+        s.slots.push(0)
+    }
+    if s.slots[i] != 0 {
+        return false
+    }
+    s.items.push(file)
+    s.slots[i] = s.items.len().to_u32()
+    s.count += 1
+    true
+}
+
+/// Removes `file`; false when it was not a member.
+pub fn FileSet.remove(mut s: FileSet, file: u32) -> bool {
+    let i = file.to_u64()
+    if i >= s.slots.len() || s.slots[i] == 0 {
+        return false
+    }
+    s.items[(s.slots[i] - 1).to_u64()] = NO_FILE
+    s.slots[i] = 0
+    s.count -= 1
+    true
+}
+
+pub fn FileSet.len(s: FileSet) -> u64 {
+    s.count
+}
+
+/// The members in insertion order.
+pub fn FileSet.to_vec(s: FileSet) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.count)
+    for f in s.items {
+        if f != NO_FILE {
+            out.push(f)
+        }
+    }
+    out
+}
+
+/// How many slots `raw_at` can be asked for: members and the holes removals left.
+pub fn FileSet.raw_len(s: FileSet) -> u64 {
+    s.items.len()
+}
+
+/// The member at raw position `i`, or `NO_FILE` for a hole. Walking `0..raw_len()` and
+/// reading the length again on every step visits members added during the walk, as a
+/// JavaScript `for...of` over a `Set` does.
+pub fn FileSet.raw_at(s: FileSet, i: u64) -> u32 {
+    s.items[i]
+}

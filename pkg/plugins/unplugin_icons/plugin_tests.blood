@@ -1,0 +1,26 @@
+namespace fknip.plugins.unplugin_icons
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("unplugin-icons ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve: icon sets" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"@iconify-json/carbon":"1","unocss":"1"},"devDependencies":{"unplugin-icons":"1","@iconify/json":"1","@iconify-jsonx/y":"1","@iconify/utils":"1"},"peerDependencies":{"@iconify-json/mdi":"1","@iconify-json/carbon":"1"}}"#)?
+        assert found()? == [
+            "unplugin-icons ignore:~icons/.*",
+            "unplugin-icons dependency:@iconify-json/carbon",
+            "unplugin-icons dependency:@iconify/json",
+            "unplugin-icons dependency:@iconify-json/mdi",
+        ]
+    }
+}

@@ -1,0 +1,49 @@
+namespace fknip.plugins.sanity
+
+/// The part of a `defineCliConfig({...})` file that can be read as a literal, `shape`
+/// (JSON) saying which properties matter.
+priv fn cli_config(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, shape: str) -> Option<u32> {
+    let wanted = ctx.json(shape)
+    fknip.plugins.static_config(mut ctx, file, wanted, "sanity/cli", "defineCliConfig")
+}
+
+/// knip's `getDefineApplicationEntry`: the `entry` of `defineApplication({ entry })`;
+/// empty when there is none.
+priv fn application_entry(file: fknip.plugins.ConfigSource) -> str {
+    let names = fknip.plugins.named_import_locals(file.ast, file.src, "sanity/cli", ["defineApplication"])
+    for call in fknip.plugins.find_imported_calls(file, ["sanity/cli"]) {
+        if fknip.plugins.is_one_of(file.ast.name(file.src, file.ast.child(call, .Callee)), names) {
+            let options = fknip.plugins.resolve_object_arg(file, fknip.plugins.argument(file, call, 0))
+            return fknip.plugins.string_or_empty(file, fknip.plugins.find_property(file, options, "entry"))
+        }
+    }
+    ""
+}
+
+/// knip: `resolveFromAST`: the studio's own files, the entry of an app, and the React
+/// compiler the build uses.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    if ctx.options.entry is .None {
+        let declared = meta()
+        out.entries(declared.entry)
+        out.production_entries(declared.production)
+    }
+    if cli_config(mut ctx, file, "{\"app\":{\"entry\":true}}") is .Some(config) {
+        let app = ctx.get(config, "app")
+        if ctx.truthy(app) {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(ctx.str_or(ctx.get(app, "entry"), "./src/App"))))
+        }
+    } else {
+        let entry = application_entry(file)
+        if entry.len() > 0 {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(entry)))
+        }
+    }
+    if cli_config(mut ctx, file, "{\"reactCompiler\":{\"transform\":true}}") is .Some(config) {
+        let compiler = ctx.get(config, "reactCompiler")
+        if ctx.truthy(compiler) {
+            let is_oxc = ctx.str(ctx.get(compiler, "transform")) == "oxc"
+            out.dependency(if is_oxc { "oxc-transform-react" } else { "babel-plugin-react-compiler" })
+        }
+    }
+}

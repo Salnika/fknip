@@ -1,0 +1,68 @@
+namespace fknip.plugins.knex
+
+/// The per-file analysis with this visitor only.
+priv struct ClientVisitor {}
+
+impl fknip.extract.Host for ClientVisitor {
+    fn wants(_h: Self, kind: fknip.syntax.Kind) -> bool {
+        visitor_kinds().contains(kind)
+    }
+    fn visit(_h: Self, ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut ctx: fknip.extract.VisitContext) {
+        visit(ast, src, path, n, mut ctx)
+    }
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// The driver packages `source` uses, as `<package> <offset in the text>`.
+priv fn drivers(source: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let scratch = fknip.extract.Scratch.new()
+        let facts = fknip.extract.analyze(mut scratch, ClientVisitor {}, "/p/a.ts", source, fknip.extract.Params {}) { _specifier, _from =>
+            fknip.model.Resolved { found: true, path: "/p/x.ts" }
+        }
+        let out: Vec<str> = []
+        for i in facts.imports {
+            if i.specifier != "knex" {
+                out.push("${i.specifier} ${i.at.pos}")
+            }
+        }
+        out
+    }
+}
+
+// The expected values are the real knip's for the same text.
+
+test "visit: the client of a knex call, by every name of the function" {
+    assert drivers(r#"import knex, { knex as k2 } from 'knex'
+import * as ns from 'knex'
+import { Knex } from 'knex'
+const { knex: k3, other } = require('knex')
+const k4 = require("knex")
+knex({ client: 'pg' })
+k2({ connection: {}, client: 'mysql' })
+k3({ client: `sqlite3` })
+k4({ 'client': 'oracle' })
+k4.knex({ client: 'mssql' })
+k4['knex']({ client: 'pg' })
+ns({ client: 'tedious' })
+ns.knex({ client: 'tedious' })
+k2.knex({ client: 'pg' })
+knex({ client: name })
+knex({ ['client']: 'pg' })
+knex(config)
+knex({ client: 'nope', client: 'pg' })
+"#) == ["pg 171", "mysql 192", "mysql2 192", "sqlite3 232", "tedious 290"]
+}
+
+test "visit: calls before the import do not count, names inside functions do" {
+    assert drivers(r#"const early = knex({ client: 'pg' })
+const knex = require('knex')
+knex({ client: 'cockroachdb' })
+function f() { const inner = require('knex'); inner({ client: 'mysql2' }) }
+"#) == ["pg 71", "mysql2 150"]
+}

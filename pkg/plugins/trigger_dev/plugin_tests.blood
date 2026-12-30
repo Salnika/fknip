@@ -1,0 +1,38 @@
+namespace fknip.plugins.trigger_dev
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("trigger-dev ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: `dirs` of the configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@trigger.dev/sdk":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/trigger.config.ts", "export default defineConfig({dirs:['./src/trigger','jobs']})")?
+        assert found([])? == [
+            "trigger-dev entry:./src/trigger/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs} production dir=/p",
+            "trigger-dev entry:jobs/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs} production dir=/p",
+            "trigger-dev entry:!**/*.{test,spec}.{ts,mts,cts,js,mjs,cjs} production dir=/p",
+            "trigger-dev entry:/p/trigger.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: every directory called `trigger`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@trigger.dev/sdk":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/trigger.config.ts", "export default {}")?
+        assert found([])? == [
+            "trigger-dev entry:**/trigger/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs} production dir=/p",
+            "trigger-dev entry:!**/*.{test,spec}.{ts,mts,cts,js,mjs,cjs} production dir=/p",
+            "trigger-dev entry:/p/trigger.config.ts",
+        ]
+    }
+}

@@ -1,0 +1,50 @@
+namespace fknip.plugins
+
+priv fn test_compiler(ext: str, local: u32) -> Compiler {
+    Compiler { ext: ext.clone(), plugin: 0, local }
+}
+
+test "HostTable: a compiler is scoped to its workspace, the first registered one is the fallback" {
+    let t = HostTable.new()
+    t.add_compilers("packages/a", [test_compiler(".vue", 1)], [])
+    t.add_compilers("packages/b", [test_compiler(".vue", 2)], [])
+    assert (compiler_for(t, ".vue", "/p/packages/a/x.vue", "packages/a").get()?).local == 1
+    assert (compiler_for(t, ".vue", "/p/packages/b/x.vue", "packages/b").get()?).local == 2
+    assert (compiler_for(t, ".vue", "/p/x.vue", ".").get()?).local == 1
+    assert compiler_for(t, ".svelte", "/p/x.svelte", ".") is .None
+}
+
+test "HostTable: an entry compiler reads only the entry files added for its workspace" {
+    let t = HostTable.new()
+    t.add_compilers(".", [], [test_compiler(".html", 7)])
+    assert compiler_for(t, ".html", "/p/index.html", ".") is .None
+    assert !t.add_entry_path("packages/a", "/p/packages/a/index.html")
+    assert t.add_entry_path(".", "/p/index.html")
+    assert (compiler_for(t, ".html", "/p/index.html", ".").get()?).local == 7
+    t.remove_entry_path("/p/index.html")
+    assert compiler_for(t, ".html", "/p/index.html", ".") is .None
+}
+
+test "CompilerSetup: the first compiler of an extension wins, a taken extension is left alone" {
+    let deps: Set<str> = Set.new()
+    deps.insert("vue")
+    let taken: Set<str> = Set.new()
+    taken.insert(".mdx")
+    let setup = CompilerSetup { cwd: "/p", dependencies: deps, plugin: 3, plugin_enabled: true, taken }
+    assert setup.has_dependency("vue")
+    setup.register(".vue", 1)
+    setup.register(".vue", 2)
+    setup.register(".mdx", 3)
+    setup.register_entry(".html", 4)
+    assert setup.compilers.len() == 1
+    assert setup.compilers[0].local == 1 && setup.compilers[0].plugin == 3
+    assert setup.entry_compilers.len() == 1
+}
+
+test "Registry: names, ids and the hooks a folder defines" {
+    let id = plugin_id("eslint").get()?
+    assert plugin_name(id) == "eslint"
+    assert plugin_hooks(id) & HOOK_RESOLVE_CONFIG != 0
+    assert unported_hooks(id) == ""
+    assert plugin_id("no-such-plugin") is .None
+}

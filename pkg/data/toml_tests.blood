@@ -1,0 +1,50 @@
+namespace fknip.data
+
+/// What `parse_toml` makes of `text`, printed as JSON; `ERROR` when it refuses.
+priv fn toml_again(text: str) -> str {
+    match try parse_toml(text) {
+        .Ok(d) => to_json(d, d.root),
+        .Err(_) => "ERROR",
+    }
+}
+
+test "toml: tables and values" {
+    assert toml_again("") == "{}"
+    assert toml_again("a = 1\nb = 1.5\nc = true\nd = \"x\\ty\"\ne = 'lit\\n'\n") == "{\"a\":1,\"b\":1.5,\"c\":true,\"d\":\"x\\ty\",\"e\":\"lit\\\\n\"}"
+    assert toml_again("[a.b]\nc = 1\n[a]\nd = 2\n") == "{\"a\":{\"b\":{\"c\":1},\"d\":2}}"
+    assert toml_again("[[p]]\nn = 1\n[[p]]\nn = 2\n[p.q]\nr = 3\n") == "{\"p\":[{\"n\":1},{\"n\":2,\"q\":{\"r\":3}}]}"
+    assert toml_again("a.b.c = 1\na.d = { e = [1, [2, 3]], f = {} }\n") == "{\"a\":{\"b\":{\"c\":1},\"d\":{\"e\":[1,[2,3]],\"f\":{}}}}"
+    assert toml_again("s = \"\"\"\nline\n  two\\\n     joined\"\"\"\n") == "{\"s\":\"line\\n  twojoined\"}"
+    assert toml_again("\u{feff}a = 0x1F\nb = 0o17\nc = 0b11\nd = 1_000\ne = -0\n") == "{\"a\":31,\"b\":15,\"c\":3,\"d\":1000,\"e\":0}"
+}
+
+test "toml: numbers as smol-toml gives them" {
+    assert toml_again("a = inf\nb = -inf\nc = nan\nd = 1e3\ne = 6.02E23\n") == "{\"a\":null,\"b\":null,\"c\":null,\"d\":1000,\"e\":6.02e+23}"
+    assert toml_again("a = 9007199254740991") == "{\"a\":9007199254740991}"
+    assert toml_again("a = 9007199254740992") == "ERROR"
+}
+
+test "toml: dates become their ISO text" {
+    assert toml_again("a = 1979-05-27") == "{\"a\":\"1979-05-27\"}"
+    assert toml_again("a = 07:32:00") == "{\"a\":\"07:32:00.000\"}"
+    assert toml_again("a = 1979-05-27T07:32:00") == "{\"a\":\"1979-05-27T07:32:00.000\"}"
+    assert toml_again("a = 1979-05-27 07:32:00.5Z") == "{\"a\":\"1979-05-27T07:32:00.500Z\"}"
+    assert toml_again("a = 1979-05-27T00:32:00.999999-07:00") == "{\"a\":\"1979-05-27T00:32:00.999-07:00\"}"
+    assert toml_again("a = 2021-02-30") == "{\"a\":\"2021-03-02\"}"
+    assert toml_again("a = 2021-02-32") == "ERROR"
+}
+
+test "toml: line ends inside multi-line strings stay as written" {
+    assert toml_again("a = \"\"\"x\r\ny\"\"\"\r\nb = '''\r\np\r\nq'''\r\n") == "{\"a\":\"x\\r\\ny\",\"b\":\"p\\r\\nq\"}"
+}
+
+test "toml: what it refuses, and where" {
+    for text in ["a", "a = ", "a = 1\na = 2", "[a]\n[a]", "a = [1, 2", "a = 01", "a = 'x\ny'", "= 1"] {
+        assert toml_again(text) == "ERROR"
+    }
+    let line = match try parse_toml("a = 1\nb = \n") {
+        .Ok(_) => 0u32,
+        .Err(e) => e.line,
+    }
+    assert line == 2
+}

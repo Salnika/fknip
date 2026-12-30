@@ -1,0 +1,228 @@
+namespace fknip.plugins
+
+// The functions a plugin can have, as bits of `plugin_hooks(id)` (the ones the plugin's
+// folder defines) and `knip_hooks(id)` (the ones knip's plugin has).
+
+/// `is_enabled` (knip: `isEnabled`).
+pub const HOOK_IS_ENABLED: u32 = 1
+/// `config_patterns` (knip: `config` as a function).
+pub const HOOK_CONFIG_PATTERNS: u32 = 2
+/// `package_json_path` (knip: `packageJsonPath` as a function).
+pub const HOOK_PACKAGE_JSON_PATH: u32 = 4
+/// `setup`.
+pub const HOOK_SETUP: u32 = 8
+/// `is_load_config` (knip: `isLoadConfig`).
+pub const HOOK_IS_LOAD_CONFIG: u32 = 16
+/// `parse_config` (knip: `parseConfig`).
+pub const HOOK_PARSE_CONFIG: u32 = 32
+/// `resolve_config` (knip: `resolveConfig`).
+pub const HOOK_RESOLVE_CONFIG: u32 = 64
+/// `resolve`.
+pub const HOOK_RESOLVE: u32 = 128
+/// `resolve_from_ast` (knip: `resolveFromAST`).
+pub const HOOK_RESOLVE_FROM_AST: u32 = 256
+/// `resolve_out_dirs` (knip: `resolveOutDirs`).
+pub const HOOK_RESOLVE_OUT_DIRS: u32 = 512
+/// `register_compilers` and `compile` (knip: `registerCompilers`).
+pub const HOOK_REGISTER_COMPILERS: u32 = 1024
+/// `visitor_kinds` and `visit` (knip: `registerVisitors`).
+pub const HOOK_REGISTER_VISITORS: u32 = 2048
+/// `filter_args` (knip: `args.args`).
+pub const HOOK_FILTER_ARGS: u32 = 4096
+/// `wrapped_command` (knip: `args.fromArgs` as a function).
+pub const HOOK_WRAPPED_COMMAND: u32 = 8192
+/// `positionals` (knip: `args.positional` as a function).
+pub const HOOK_POSITIONALS: u32 = 16384
+/// `resolve_inputs` (knip: `args.resolveInputs`).
+pub const HOOK_RESOLVE_INPUTS: u32 = 32768
+/// `config_path` (knip: the function of an `args.config` item).
+pub const HOOK_CONFIG_PATH: u32 = 65536
+/// `probe_paths`: fknip's own, see `fknip.shell.PluginArgs.probe_paths`.
+pub const HOOK_PROBE_PATHS: u32 = 131072
+
+/// knip's names of the hooks, in bit order.
+pub const HOOK_NAMES: [str; 18] = ["isEnabled", "config", "packageJsonPath", "setup", "isLoadConfig", "parseConfig", "resolveConfig", "resolve", "resolveFromAST", "resolveOutDirs", "registerCompilers", "registerVisitors", "args.args", "args.fromArgs", "args.positional", "args.resolveInputs", "args.config", "probePaths"]
+
+/// Every plugin's declarations, by plugin id: the position of the plugin's name in
+/// `fknip.config.PLUGIN_NAMES`, which is knip's plugin order. Built once per run; it is
+/// also how `fknip.shell` asks the plugins about their binaries (`PluginArgs`).
+pub struct Registry {
+    /// `meta()` of each plugin.
+    pub metas: Vec<Meta>
+    /// The compiled `enabler_patterns` of each plugin.
+    priv enabler_regexes: Vec<Vec<fknip.text.JsRegex>>
+    /// The `args` of the plugins that have them, with `id` set to the plugin id.
+    priv specs: Vec<fknip.shell.ArgsSpec>
+    /// Index into `specs` by binary name (knip: `pluginArgsMap`).
+    priv binaries: Map<str, u32>
+    /// Per plugin: 1 when an `args` function that is not ported was needed.
+    priv missed: Vec<std.sync.Atomic<u64>>
+}
+
+pub fn Registry.new() -> Registry {
+    let metas: Vec<Meta> = []
+    let enabler_regexes: Vec<Vec<fknip.text.JsRegex>> = []
+    let specs: Vec<fknip.shell.ArgsSpec> = []
+    let binaries: Map<str, u32> = Map.new()
+    for id in 0..fknip.config.PLUGIN_COUNT {
+        let meta = plugin_meta(id)
+        let regexes: Vec<fknip.text.JsRegex> = []
+        for source in meta.enabler_patterns {
+            if (try fknip.text.JsRegex.compile(source, "")) is .Ok(re) {
+                regexes.push(re)
+            }
+        }
+        enabler_regexes.push(regexes)
+        if meta.args is .Some(declared) {
+            let spec = declared.clone()
+            spec.id = id.to_u32()
+            spec.probes_paths = plugin_hooks(id) & HOOK_PROBE_PATHS != 0
+            let slot = specs.len().to_u32()
+            if meta.binaries.len() > 0 {
+                for binary in meta.binaries {
+                    binaries.insert(binary.clone(), slot)
+                }
+            } else {
+                binaries.insert(fknip.config.PLUGIN_NAMES[id].clone(), slot)
+            }
+            specs.push(spec)
+        }
+        metas.push(meta)
+    }
+    let missed = std.Vec.zeroed_atomic_u64(fknip.config.PLUGIN_COUNT)
+    Registry { metas, enabler_regexes, specs, binaries, missed }
+}
+
+/// The id of the plugin called `name`.
+pub fn plugin_id(name: str) -> Option<u64> {
+    fknip.config.plugin_index(name)
+}
+
+/// The name of plugin `id` as knip spells it (`github-actions`).
+pub fn plugin_name(id: u64) -> str {
+    fknip.config.PLUGIN_NAMES[id].clone()
+}
+
+/// knip's `hasDependency(dependencies, enablers)` for the enablers of plugin `id`: one
+/// of the names is a dependency, or one of the patterns matches a dependency.
+pub fn Registry.has_enabler(r: Registry, id: u64, dependencies: Set<str>) -> bool {
+    for name in r.metas[id].enablers {
+        if dependencies.contains(name) {
+            return true
+        }
+    }
+    for re in r.enabler_regexes[id] {
+        for dependency in dependencies.items_view() {
+            if re.test(dependency) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The `args` functions that were needed and are not ported, as `plugin: hooks` lines;
+/// the notes are cleared. For the tools that compare with knip.
+pub fn Registry.take_missed(r: Registry) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in 0..r.missed.len() {
+        if r.missed[id].swap(0, .Relaxed) != 0 {
+            let args_hooks = HOOK_FILTER_ARGS | HOOK_WRAPPED_COMMAND | HOOK_POSITIONALS | HOOK_RESOLVE_INPUTS | HOOK_CONFIG_PATH | HOOK_PROBE_PATHS
+            out.push("${plugin_name(id)}: ${hook_names(knip_hooks(id) & ~plugin_hooks(id) & args_hooks)}")
+        }
+    }
+    out
+}
+
+/// knip's names of the hooks that knip's plugin `id` has and its folder does not define,
+/// separated by spaces; empty for a plugin that is ported completely.
+pub fn unported_hooks(id: u64) -> str {
+    hook_names(knip_hooks(id) & ~plugin_hooks(id))
+}
+
+/// Like `unported_hooks`, but only the hooks that change what `run_plugins` returns:
+/// not the compilers, the visitors and the output directories.
+pub fn unported_input_hooks(id: u64) -> str {
+    let aside = HOOK_REGISTER_COMPILERS | HOOK_REGISTER_VISITORS | HOOK_RESOLVE_OUT_DIRS
+    hook_names(knip_hooks(id) & ~plugin_hooks(id) & ~aside)
+}
+
+/// knip's names of the hooks in the bit set `missing`, separated by spaces.
+priv fn hook_names(missing: u32) -> str {
+    let out = ""
+    for bit in 0..HOOK_NAMES.len() {
+        let one: u32 = 1
+        if missing & (one << bit.to_u32()) != 0 {
+            if out.len() > 0 {
+                out.push(" ")
+            }
+            out.push(HOOK_NAMES[bit])
+        }
+    }
+    out
+}
+
+priv fn note_missed(r: Registry, id: u32) {
+    r.missed[id.to_u64()].store(1, .Relaxed)
+}
+
+priv fn has_hook(id: u32, hook: u32) -> bool {
+    plugin_hooks(id.to_u64()) & hook != 0
+}
+
+impl fknip.shell.PluginArgs for Registry {
+    fn args_of(p: Registry, binary: str) -> Option<view fknip.shell.ArgsSpec> {
+        match p.binaries.get_view(binary) {
+            .Some(slot) => .Some(p.specs[slot.to_u64()]),
+            .None => .None,
+        }
+    }
+    fn is_plugin_name(p: Registry, name: str) -> bool {
+        fknip.config.is_plugin_name(name)
+    }
+    fn filter_args(p: Registry, spec: fknip.shell.ArgsSpec, args: [str]) -> Vec<str> {
+        if has_hook(spec.id, HOOK_FILTER_ARGS) {
+            return call_filter_args(spec.id.to_u64(), args)
+        }
+        note_missed(p, spec.id)
+        let out: Vec<str> = []
+        for arg in args {
+            out.push(arg.clone())
+        }
+        out
+    }
+    fn wrapped_command(p: Registry, spec: fknip.shell.ArgsSpec, parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+        if has_hook(spec.id, HOOK_WRAPPED_COMMAND) {
+            return call_wrapped_command(spec.id.to_u64(), parsed, args, cwd, facts)
+        }
+        note_missed(p, spec.id)
+        .Words([])
+    }
+    fn positionals(p: Registry, spec: fknip.shell.ArgsSpec, parsed: fknip.shell.ParsedArgs) -> Vec<fknip.shell.ArgValue> {
+        if has_hook(spec.id, HOOK_POSITIONALS) {
+            return call_positionals(spec.id.to_u64(), parsed)
+        }
+        note_missed(p, spec.id)
+        []
+    }
+    fn resolve_inputs(p: Registry, spec: fknip.shell.ArgsSpec, parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+        if has_hook(spec.id, HOOK_RESOLVE_INPUTS) {
+            return call_resolve_inputs(spec.id.to_u64(), parsed, args, cwd, manifest, facts)
+        }
+        note_missed(p, spec.id)
+        []
+    }
+    fn config_path(p: Registry, spec: fknip.shell.ArgsSpec, option: str, value: str) -> str {
+        if has_hook(spec.id, HOOK_CONFIG_PATH) {
+            return call_config_path(spec.id.to_u64(), option, value)
+        }
+        note_missed(p, spec.id)
+        value.clone()
+    }
+    fn probe_paths(p: Registry, spec: fknip.shell.ArgsSpec, parsed: fknip.shell.ParsedArgs, cwd: str) -> Vec<str> {
+        if has_hook(spec.id, HOOK_PROBE_PATHS) {
+            return call_probe_paths(spec.id.to_u64(), parsed, cwd)
+        }
+        []
+    }
+}

@@ -1,0 +1,84 @@
+namespace fknip.plugins.vue_auto_import
+
+/// Adds `text` when it is not empty.
+priv fn push_part(mut parts: Vec<str>, move text: str) {
+    if text.len() > 0 {
+        parts.push(move text)
+    }
+}
+
+/// The strings of `list` as a set.
+priv fn set_of(list: [str]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for item in list {
+        if !out.contains(item) {
+            let _ = out.insert(item.clone())
+        }
+    }
+    out
+}
+
+/// The text to parse for the expression `source` of a template. knip parses it as a file of
+/// its own, in which `function (e) { ... }` is a function without its name; its parser goes
+/// on after that mistake, the one of fknip needs the brackets that make it an expression.
+priv fn expression_program(source: str) -> str {
+    let text: view str = fknip.text.trim(source)
+    let from: u64 = if text.starts_with("async ") { 6 } else { 0 }
+    let rest: view str = fknip.text.trim_start(text[from..])
+    if !rest.starts_with("function") || !fknip.text.trim_start(rest[8..]).starts_with("(") {
+        return source.clone()
+    }
+    let to = text.len()
+    let b: [u8] = text
+    while to > 0 && (b[to - 1] == ';' || is_space(b[to - 1])) {
+        to -= 1
+    }
+    "(${text[0..to]})"
+}
+
+/// The compiler of `.vue` files (knip: `compileVueSfc`): the scripts of the component, the
+/// imports of what it uses without importing it, the files its blocks name and the imports
+/// of its styles. `data` comes from `shared_data` or `project_data`.
+pub fn compile_vue(data: str, source: str, path: str) -> str {
+    let parts: Vec<str> = []
+    let .Some(section) = section_of(data, path) else {
+        push_part(mut parts, fknip.extract.script_bodies(source))
+        push_part(mut parts, linked_file_imports(source))
+        push_part(mut parts, fknip.extract.style_preprocessor_imports(source))
+        return fknip.plugins.join_strs(parts, ";\n")
+    }
+    let component = match section.compiler {
+        .Vue3 => read_vue3_component(source),
+        .Vue2 => read_vue2_component(source),
+        .Missing => Component { script: fknip.extract.script_bodies(source) },
+    }
+    let ast = fknip.syntax.Ast.new()
+    let identifiers: Set<str> = Set.new()
+    let imported_components: Vec<str> = []
+    if component.script.len() > 0 || component.setup_script.len() > 0 {
+        let scripts = component.script.clone()
+        if component.setup_script.len() > 0 {
+            if scripts.len() > 0 {
+                scripts.push("\n")
+            }
+            scripts.push(component.setup_script)
+        }
+        collect_identifiers(mut ast, scripts, path, mut identifiers, mut imported_components)
+    }
+    let no_imports: Vec<str> = []
+    for expression in component.expressions {
+        collect_identifiers(mut ast, expression_program(expression), "expr.ts", mut identifiers, mut no_imports)
+    }
+    for name in component.reads.items_view() {
+        if !identifiers.contains(name) {
+            let _ = identifiers.insert(name.clone())
+        }
+    }
+    push_part(mut parts, component.script.clone())
+    push_part(mut parts, component.setup_script.clone())
+    push_synthetic_imports(data, section, identifiers, set_of(component.tags), path, mut parts)
+    push_imported_components(data, section, imported_components, mut parts)
+    push_part(mut parts, linked_file_imports(source))
+    push_part(mut parts, fknip.extract.style_preprocessor_imports(source))
+    fknip.plugins.join_strs(parts, ";\n")
+}

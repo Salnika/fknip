@@ -1,0 +1,193 @@
+namespace fknip_plugins
+
+// `--inputs`: the jobs of `tools/layers/shell/inputs-diff.cjs` (scripts to analyse, as JSON
+// lines), answered with the plugin registry as `fknip.shell.PluginArgs`. The same text
+// as `apps/fknip-sh/inputs_job.blood`, which answers them with a stand-in for the
+// plugins; the job format is described there.
+
+priv fn manifest_from(job: fknip.data.Doc, node: u32) -> fknip.model.Manifest {
+    if !job.is_object(node) {
+        return fknip.model.Manifest.empty()
+    }
+    match try fknip.data.parse_json(fknip.data.to_json(job, node)) {
+        .Ok(doc) => fknip.model.Manifest.of(move doc, ""),
+        .Err(_) => fknip.model.Manifest.empty(),
+    }
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+    fknip.data.write_json_string(mut out, value)
+}
+
+priv fn job_kind_name(kind: fknip.model.InputKind) -> str {
+    match kind {
+        .Binary => "binary",
+        .Catalog => "catalog",
+        .Entry => "entry",
+        .Project => "project",
+        .Config => "config",
+        .Dependency => "dependency",
+        .DeferResolve => "deferResolve",
+        .DeferResolveEntry => "deferResolveEntry",
+        .Alias => "alias",
+        .Ignore => "ignore",
+    }
+}
+
+/// One input as knip's object, with the fields that are set.
+priv fn write_job_input(mut out: std.bytes.Bytes, input: fknip.model.Input) {
+    out.push_str("{\"type\":\"")
+    out.push_str(job_kind_name(input.kind))
+    out.push_str("\"")
+    push_field(mut out, "specifier", input.specifier)
+    if input.production {
+        out.push_str(",\"production\":true")
+    }
+    if input.optional {
+        out.push_str(",\"optional\":true")
+    }
+    if input.allow_include_exports {
+        out.push_str(",\"allowIncludeExports\":true")
+    }
+    if input.dir.len() > 0 {
+        push_field(mut out, "dir", input.dir)
+    }
+    if input.plugin_name.len() > 0 {
+        push_field(mut out, "pluginName", input.plugin_name)
+    }
+    if input.catalog_name.len() > 0 {
+        push_field(mut out, "catalogName", input.catalog_name)
+    }
+    if input.kind == .Alias {
+        out.push_str(",\"prefixes\":[")
+        for i in 0..input.prefixes.len() {
+            if i > 0 {
+                out.push_str(",")
+            }
+            fknip.data.write_json_string(mut out, input.prefixes[i])
+        }
+        out.push_str("]")
+    }
+    out.push_str("}")
+}
+
+priv fn write_job_strs(mut out: std.bytes.Bytes, values: [str]) {
+    out.push_str("[")
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        fknip.data.write_json_string(mut out, values[i])
+    }
+    out.push_str("]")
+}
+
+/// Runs one job and appends its result line.
+priv fn run_job(plugins: fknip.plugins.Registry, line: str, mut resolver: fknip.resolve.Resolver, mut analyzer: fknip.shell.Analyzer, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let .Ok(job) = try fknip.data.parse_json(line) else {
+        out.push_str("{\"error\":\"bad job\"}\n")
+        return
+    }
+    let root = job.root
+    let cwd = job.as_str(job.get(root, "cwd")).to_owned()
+    if job.is_str(job.get(root, "commands")) {
+        let commands = fknip.shell.script_commands(plugins, job.as_str(job.get(root, "commands")).to_owned(), cwd)
+        out.push_str("{\"commands\":[")
+        for i in 0..commands.len() {
+            if i > 0 {
+                out.push_str(",")
+            }
+            out.push_str("{\"binary\":")
+            fknip.data.write_json_string(mut out, commands[i].binary)
+            out.push_str(",\"args\":")
+            write_job_strs(mut out, commands[i].args)
+            out.push_str("}")
+        }
+        out.push_str("],\"unported\":")
+        write_job_strs(mut out, plugins.take_missed())
+        out.push_str("}\n")
+        return
+    }
+    let scripts = job.str_items(job.get(root, "scripts"))
+    let root_cwd = job.as_str(job.get(root, "rootCwd")).to_owned()
+    let options = fknip.shell.ScriptOptions {
+        cwd: cwd.clone(),
+        root_cwd: if root_cwd.len() > 0 { root_cwd } else { cwd.clone() },
+        containing_file_path: job.as_str(job.get(root, "containingFilePath")).to_owned(),
+        optional_binaries: job.truthy(job.get(root, "optionalBinaries")),
+        record_config_args: job.truthy(job.get(root, "record")),
+        is_forwarded_args: job.truthy(job.get(root, "isForwardedArgs")),
+        manifest_dir: job.as_str(job.get(root, "manifestDir")).to_owned(),
+    }
+    let manifest = manifest_from(job, job.get(root, "manifest"))
+    let table = fknip.shell.ManifestTable.new()
+    let others = job.get(root, "manifests")
+    if job.is_object(others) {
+        for i in 0..job.len(others) {
+            let dir = job.key(others, i).to_owned()
+            let value = job.value(others, i)
+            if job.is_object(value) {
+                table.add(dir, manifest_from(job, value))
+            } else {
+                table.add_missing(dir)
+            }
+        }
+    }
+    analyzer.config_args.clear()
+    analyzer.crashed = false
+    let inputs = fknip.shell.inputs_from_scripts(plugins, scripts, options, manifest, table, mut resolver, mut analyzer)
+    if analyzer.crashed {
+        out.push_str("{\"error\":\"input.specifier.startsWith is not a function\",\"unported\":")
+        write_job_strs(mut out, plugins.take_missed())
+        out.push_str("}\n")
+        return
+    }
+    out.push_str("{\"inputs\":[")
+    for i in 0..inputs.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        write_job_input(mut out, inputs[i])
+    }
+    out.push_str("],\"configArgs\":[")
+    for i in 0..analyzer.config_args.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        out.push_str("{\"plugin\":")
+        fknip.data.write_json_string(mut out, analyzer.config_args[i].plugin)
+        push_field(mut out, "cwd", analyzer.config_args[i].cwd)
+        out.push_str(",\"args\":")
+        let dumped: Vec<u8> = []
+        analyzer.config_args[i].args.dump(mut dumped)
+        out.push_bytes(dumped)
+        out.push_str("}")
+    }
+    out.push_str("],\"unported\":")
+    write_job_strs(mut out, plugins.take_missed())
+    out.push_str("}\n")
+}
+
+/// Runs the jobs of the file `path`, one per line, and prints the result lines. One
+/// analyzer serves all jobs, as it does in a run of fknip.
+pub fn run_input_jobs(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(text) = fknip.vfs.read_text(path) else {
+        std.sys.Stdio.write_out("fknip-plugins: cannot read the file\n") ?? ()
+        return 1
+    }
+    let plugins = fknip.plugins.Registry.new()
+    let out = std.bytes.Bytes.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    for line in text.split("\n") {
+        if line.len() == 0 {
+            continue
+        }
+        run_job(plugins, line, mut resolver, mut analyzer, mut out)
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}

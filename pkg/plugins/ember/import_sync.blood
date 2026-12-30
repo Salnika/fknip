@@ -1,0 +1,30 @@
+namespace fknip.plugins.ember
+
+// knip's `createImportSyncVisitor`: `importSync("./x")` of `@embroider/macros` counts as
+// an import.
+
+/// The node kinds the visitor looks at.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    [.Program, .CallExpression]
+}
+
+/// knip: the visitor's handlers. The local names of `importSync` are remembered in the
+/// notes of the file.
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    if ast.kind(n) == .Program {
+        for name in fknip.plugins.named_import_locals(ast, src, "@embroider/macros", ["importSync"]) {
+            fknip.plugins.note(mut vc, "ember.importSync", name)
+        }
+        return
+    }
+    let callee = ast.child(n, .Callee)
+    if ast.kind(callee) != .Identifier || !fknip.plugins.noted(vc, "ember.importSync", ast.name(src, callee)) {
+        return
+    }
+    let file = fknip.plugins.ConfigSource { ast, src, path }
+    let argument = fknip.plugins.argument(file, n, 0)
+    if fknip.plugins.is_string_literal(file, argument) {
+        vc.unless_shadowed(ast.name(src, callee), ast.start(callee))
+        vc.add_import(fknip.plugins.string_or_empty(file, argument), ast.start(argument), fknip.model.IMPORT_OPAQUE)
+    }
+}

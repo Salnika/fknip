@@ -1,0 +1,98 @@
+namespace fknip.plugins.marko
+
+/// Whether `dir` holds a tag called `name`.
+priv fn is_tag_dir(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    fknip.vfs.is_file(fknip.vfs.join(dir, "index.marko")) || fknip.vfs.is_file(fknip.vfs.join(dir, "$name.marko"))
+}
+
+/// Adds the tag a file `name.marko` defines.
+priv fn add_tag_file(file: str, mut tags: Set<str>) {
+    if file.ends_with(".marko") && file.len() > 6 {
+        let _ = tags.insert("${file[0..file.len() - 6]}")
+    }
+}
+
+/// The tags in a directory of tags, and in the directories one level below it that are
+/// not tags themselves (knip: `getTags`).
+priv fn tags_in(dir: str) -> Set<str> needs { std.sys.Fs } {
+    let tags: Set<str> = Set.new()
+    for entry in fknip.vfs.read_dir(dir) {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        if entry.kind == .File {
+            add_tag_file(entry.name, mut tags)
+            continue
+        }
+        if entry.kind != .Dir {
+            continue
+        }
+        let below = fknip.vfs.join(dir, entry.name)
+        if is_tag_dir(below, entry.name) {
+            let _ = tags.insert(entry.name.clone())
+            continue
+        }
+        if entry.name == "tags" || entry.name == "components" {
+            continue
+        }
+        for child in fknip.vfs.read_dir(below) {
+            if child.kind == .File {
+                add_tag_file(child.name, mut tags)
+            } else if child.kind == .Dir && is_tag_dir(fknip.vfs.join(below, child.name), child.name) {
+                let _ = tags.insert(child.name.clone())
+            }
+        }
+    }
+    tags
+}
+
+/// The directory of tags a package's `marko.json` names; empty when it cannot be read or
+/// names none.
+priv fn tags_dir(config_path: str) -> str needs { std.sys.Fs } {
+    let .Some(text) = fknip.vfs.read_text(config_path) else {
+        return ""
+    }
+    let .Ok(doc) = try fknip.data.parse_json_or_jsonc(if text.starts_with("\u{FEFF}") { "${text[3..]}" } else { text }) else {
+        return ""
+    }
+    for key in ["exports", "tags-dir"] {
+        let value = doc.get(doc.root, key)
+        if doc.is_object(doc.root) && doc.is_str(value) {
+            return doc.as_str(value).to_owned()
+        }
+    }
+    ""
+}
+
+/// Which packages the tags of a workspace may come from (knip: `getTaglibDependencies`),
+/// as text for the compiler: the first line has the packages whose tags are not known,
+/// separated by spaces; each other line has a tag and the packages that define it.
+priv fn tag_packages(setup: fknip.plugins.CompilerSetup) -> str needs { std.sys.Fs } {
+    let unknown: Vec<str> = []
+    let tags: Map<str, str> = Map.new()
+    let resolver = fknip.resolve.Resolver.new()
+    for package in setup.all_dependencies.items_view() {
+        let .Ok(found) = try resolver.resolve_from_dir(fknip.resolve.package_file_options(), setup.cwd, "$package/marko.json") else {
+            continue
+        }
+        let config_path = resolver.paths.text(found).to_owned()
+        let dir = tags_dir(config_path)
+        if dir.len() == 0 {
+            unknown.push(package.clone())
+            continue
+        }
+        let names = tags_in(fknip.vfs.join(fknip.vfs.dirname(config_path), dir))
+        for tag in names.items_view() {
+            let packages = tags.lookup(tag) ?? tag.clone()
+            packages.push(" ")
+            packages.push(package)
+            tags.insert(tag.clone(), packages)
+        }
+    }
+    let out = fknip.plugins.join_strs(unknown, " ")
+    for line in tags.values_view() {
+        out.push("\n")
+        out.push(line)
+    }
+    out
+}

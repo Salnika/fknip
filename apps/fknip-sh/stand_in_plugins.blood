@@ -1,0 +1,122 @@
+namespace fknip_sh
+
+// A stand-in for the plugins layer: the declarative `args` of every knip plugin
+// (`plugin_table.blood`, generated) and the functions of some (`plugin_hooks.blood`,
+// ported by hand). A function that is not ported is noted when it would have run, so
+// that a comparison with knip can tell "needs the plugin" from a real difference.
+
+pub struct StandIn {
+    specs: Vec<fknip.shell.ArgsSpec>
+    /// Index into `specs` by binary name.
+    binaries: Map<str, u32>
+    names: Set<str>
+    /// Per spec: 1 when a function that is not ported was needed.
+    missed: Vec<std.sync.Atomic<u64>>
+}
+
+pub fn StandIn.new() -> StandIn {
+    let specs = plugin_specs()
+    for i in 0..specs.len() {
+        // The plugins whose functions look at the file system.
+        if specs[i].plugin == "aws-cdk" || specs[i].plugin == "mocha" {
+            specs[i].probes_paths = true
+        }
+    }
+    let binaries: Map<str, u32> = Map.new()
+    for pair in PLUGIN_BINARIES {
+        binaries.insert(pair.0.clone(), pair.1)
+    }
+    let names: Set<str> = Set.new()
+    for name in PLUGIN_NAMES {
+        let _ = names.insert(name.clone())
+    }
+    let missed = std.Vec.zeroed_atomic_u64(specs.len())
+    StandIn { specs, binaries, names, missed }
+}
+
+/// The functions that were needed and are not ported, as `plugin.function` names; the
+/// notes are cleared.
+pub fn StandIn.take_missed(s: StandIn) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.specs.len() {
+        if s.missed[i].swap(0, .Relaxed) != 0 {
+            let name = s.specs[i].plugin.clone()
+            let which = ""
+            for pair in PLUGIN_HOOKS {
+                if pair.0 == name {
+                    which = pair.1.clone()
+                }
+            }
+            out.push("$name: $which")
+        }
+    }
+    out
+}
+
+priv fn note_missed(s: StandIn, spec: fknip.shell.ArgsSpec) {
+    s.missed[spec.id.to_u64()].store(1, .Relaxed)
+}
+
+impl fknip.shell.PluginArgs for StandIn {
+    fn args_of(p: StandIn, binary: str) -> Option<view fknip.shell.ArgsSpec> {
+        match p.binaries.get_view(binary) {
+            .Some(index) => .Some(p.specs[index.to_u64()]),
+            .None => .None,
+        }
+    }
+    fn is_plugin_name(p: StandIn, name: str) -> bool {
+        p.names.contains(name)
+    }
+    fn filter_args(p: StandIn, spec: fknip.shell.ArgsSpec, args: [str]) -> Vec<str> {
+        match hook_filter_args(spec.plugin, args) {
+            .Some(out) => out,
+            .None => {
+                note_missed(p, spec)
+                let out: Vec<str> = []
+                for arg in args {
+                    out.push(arg.clone())
+                }
+                out
+            },
+        }
+    }
+    fn wrapped_command(p: StandIn, spec: fknip.shell.ArgsSpec, parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+        match hook_wrapped_command(spec.plugin, parsed, args, cwd, facts) {
+            .Some(out) => out,
+            .None => {
+                note_missed(p, spec)
+                .Words([])
+            },
+        }
+    }
+    fn positionals(p: StandIn, spec: fknip.shell.ArgsSpec, parsed: fknip.shell.ParsedArgs) -> Vec<fknip.shell.ArgValue> {
+        match hook_positionals(spec.plugin, parsed) {
+            .Some(out) => out,
+            .None => {
+                note_missed(p, spec)
+                []
+            },
+        }
+    }
+    fn resolve_inputs(p: StandIn, spec: fknip.shell.ArgsSpec, parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+        match hook_resolve_inputs(spec.plugin, parsed, cwd, facts) {
+            .Some(out) => out,
+            .None => {
+                note_missed(p, spec)
+                []
+            },
+        }
+    }
+    fn config_path(p: StandIn, spec: fknip.shell.ArgsSpec, option: str, value: str) -> str {
+        match hook_config_path(spec.plugin, value) {
+            .Some(out) => out,
+            .None => {
+                note_missed(p, spec)
+                value.clone()
+            },
+        }
+    }
+    fn probe_paths(p: StandIn, spec: fknip.shell.ArgsSpec, parsed: fknip.shell.ParsedArgs, cwd: str) -> Vec<str> {
+        hook_probe_paths(spec.plugin, parsed, cwd)
+    }
+}

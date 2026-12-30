@@ -1,0 +1,816 @@
+namespace fknip.eval
+
+/// Why evaluation left its normal path. `Throw`: the program threw, the value is in
+/// `Evaluator.thrown`. `Abort`: the evaluator gave up (budget, depth, memory).
+@derive(Copy, Eq)
+pub enum Signal {
+    Throw
+    Abort
+}
+
+/// Why `load` has no value: knip prints `Error loading <file> (<message>)`.
+pub struct LoadError {
+    /// The message of the JavaScript error, as Node words it.
+    pub message: str
+}
+
+/// How a statement ended.
+@derive(Copy, Eq)
+priv enum Flow {
+    Normal
+    Break
+    Continue
+    Return
+}
+
+/// One scope: its variables are a linked list in `Evaluator.vars`.
+@derive(Copy)
+priv struct Scope {
+    parent: u32
+    /// Index + 1 of the newest variable; 0 when there is none.
+    head: u32
+    /// The module the scope belongs to.
+    module: u32
+    /// True for the scope of a function body or a module: where `var` lands.
+    function: bool
+}
+
+/// One variable. `link` says whether it is a plain slot, an import (read through the
+/// exporting module) or an exported local (writes also go to the module's exports).
+@derive(Copy)
+priv struct Var {
+    sym: u32
+    value: u32
+    next: u32
+    link: u32
+}
+
+priv const LINK_IMPORT: u32 = 0x8000_0000
+priv const LINK_EXPORT: u32 = 0x4000_0000
+priv const LINK_MASK: u32 = 0x3fff_ffff
+/// The variable waits for a declaration to run: the rest of `link` is its index in
+/// `Evaluator.deferred`.
+priv const LINK_DEFERRED: u32 = 0xc000_0000
+
+// --- Kinds of function records.
+/// A function or arrow function of a module: `node` is its syntax node.
+priv const F_JS: u8 = 0
+/// A class: `node` is its syntax node, `extra` the index in `Evaluator.classes`.
+priv const F_CLASS: u8 = 1
+/// A function of a built-in namespace (`path.join`, `parseInt`): `module` is the
+/// namespace, `node` the name.
+priv const F_NS: u8 = 2
+/// A method of a built-in type taken off a value (`const p = arr.push`): `module` is 0,
+/// `node` the name, `this_val` the value. Taken off a prototype (`Array.prototype.push`),
+/// `module` is the namespace and the value is the `this` of the call.
+priv const F_METHOD: u8 = 3
+/// `f.bind(this, ...args)`: `node` is `f`, `extra` the array of bound arguments.
+priv const F_BOUND: u8 = 4
+/// A function the embedder made with `host_function`: `module` is the mode, `node` a value.
+priv const F_HOST: u8 = 5
+
+/// What the evaluator knows about a function value: `Doc.func_payload` is the index of one.
+@derive(Copy)
+priv struct FuncRec {
+    kind: u8
+    /// The function is an arrow function: it has no `this` of its own.
+    arrow: bool
+    module: u32
+    node: u32
+    scope: u32
+    this_val: u32
+    /// Symbol of the name; 0 for an anonymous function.
+    name: u32
+    /// Object holding the properties set on the function (static members), or 0.
+    props: u32
+    extra: u32
+    /// The class whose method this is (a function value), for `super`; 0 otherwise.
+    home: u32
+}
+
+/// A class: where its members are.
+@derive(Copy)
+priv struct ClassRec {
+    /// The value after `extends`; 0 when there is none.
+    parent: u32
+    has_parent: bool
+    /// Object: method name to function.
+    methods: u32
+    /// Object: getter name to function.
+    getters: u32
+    /// Object: setter name to function.
+    setters: u32
+    /// Object: name of a static getter to its function, or 0.
+    static_getters: u32 = 0
+    /// Syntax node of the constructor's function, or 0.
+    ctor: u32
+    module: u32
+    node: u32
+    scope: u32
+}
+
+/// What a marked object has besides its entries.
+@derive(Copy)
+priv struct Extra {
+    /// The class it is an instance of (a function value), or 0.
+    class: u32 = 0
+    /// Object: getter name to function, or 0.
+    getters: u32 = 0
+    /// The exports of an ES module: a missing property is looked up on `default`.
+    fallback: bool = false
+    /// Object: the properties that are not enumerable (name to value), or 0.
+    hidden: u32 = 0
+    /// Object: its prototype, set with `{ __proto__: x }`, or 0. Reads fall back to it.
+    proto: u32 = 0
+    /// Object: setter name to function, or 0.
+    setters: u32 = 0
+}
+
+// --- States of a module.
+priv const M_NEW: u8 = 0
+priv const M_RUNNING: u8 = 1
+priv const M_DONE: u8 = 2
+/// Not evaluated (too large, syntax error, budget): its exports are unknown.
+priv const M_UNKNOWN: u8 = 3
+
+/// One source file.
+priv struct Module {
+    path: str
+    src: str
+    ast: fknip.syntax.Ast
+    state: u8
+    scope: u32
+    /// The object `module` of the CommonJS wrapper; its `exports` is what the file exports.
+    module_obj: u32
+    /// The file has `import`/`export`: its exports carry `__esModule`.
+    esm: bool
+    typescript: bool
+    in_node_modules: bool
+    /// Who runs the file in knip: one of the `W_*` constants.
+    world: u8
+    /// The names the file exports itself (not through `export *`), sorted.
+    export_names: Vec<u32>
+    /// What `require` of this ES module gives a CommonJS module that Node runs, made on
+    /// first use.
+    cjs_view: u32
+    /// The module that first asked for this one; `NO_MODULE` for the file given to `load`.
+    importer: u32
+    /// Symbol of each identifier-like node, filled on first use; 0 = not looked at yet.
+    sym_cache: Vec<u32>
+    /// The value of each string and number literal that was evaluated, by node; 0 for the
+    /// others.
+    literals: Vec<u32>
+    /// `import.meta`, made on first use.
+    meta: u32
+    /// One byte of `MEMO_*` bits per syntax node.
+    memo: Vec<u8>
+    /// What `load` answered for this file, once it was asked.
+    has_result: bool
+    result: u32
+    error: str
+    /// The first syntax error of the file; empty when it parsed.
+    syntax_error: str
+}
+
+priv const NO_MODULE: u32 = 0xffff_ffff
+
+// --- Who runs a module in knip. jiti compiles TypeScript files and files with `import`
+// or `export` to CommonJS and wraps what they export; Node itself runs the rest. The two
+// differ in what an importer sees and in the order of the exported names.
+/// Compiled and run by jiti.
+priv const W_JITI: u8 = 0
+/// A CommonJS file run by Node.
+priv const W_NODE_CJS: u8 = 1
+/// An ES module run by Node.
+priv const W_NODE_ESM: u8 = 2
+
+/// A pending or done `import` declaration of a module: its bindings load it on first use.
+@derive(Copy)
+priv struct ImportRec {
+    /// Module that has the declaration and the node of its source string.
+    from: u32
+    source: u32
+    done: bool
+    /// What the specifier evaluates to: the exports of a file, a built-in namespace, an
+    /// unknown value. For a file, `module` is its index and the exports are read each time.
+    module: u32
+    value: u32
+}
+
+/// What a `host_function` does when the program calls it.
+@derive(Copy, Eq)
+pub enum HostMode {
+    /// Returns the value given at creation.
+    Value
+    /// Returns its first argument.
+    FirstArg
+    /// Returns `this`.
+    This
+}
+
+/// The interpreter. It owns the `Doc` every value lives in, the modules it has read and
+/// the functions they made, so a function value stays callable after `load`.
+///
+/// One evaluator is used from one thread. `reset` empties it for the next project.
+pub struct Evaluator {
+    /// The heap: every value of the programs is an id of this document.
+    pub doc: fknip.data.Doc
+    pub resolver: fknip.resolve.Resolver
+    /// `process.env`: set it before the first `load` (see `use_process_env`).
+    pub env: Map<str, str>
+    /// `process.cwd()`.
+    pub cwd: str
+    /// `process.platform`.
+    pub platform: str
+    /// False: an import of a package that is not installed evaluates to an unknown value
+    /// instead of failing the load as Node does.
+    pub missing_package_fails: bool
+    /// Steps one `load` or `call` may take before its result is opaque.
+    pub max_steps: u64
+    /// Bytes the document may grow by during one `load` or `call`.
+    pub max_bytes: u64
+    priv require_options: fknip.resolve.Options
+    priv import_options: fknip.resolve.Options
+    priv modules: Vec<Module>
+    priv module_ids: Map<str, u32>
+    priv imports: Vec<ImportRec>
+    priv funcs: Vec<FuncRec>
+    priv classes: Vec<ClassRec>
+    priv extras: Map<u32, Extra>
+    priv scopes: Vec<Scope>
+    priv vars: Vec<Var>
+    priv syms: Map<str, u32>
+    priv sym_names: Vec<str>
+    /// Cached values: built-in namespaces by id, namespace functions by `(ns << 32) | name`.
+    priv ns_vals: Vec<u32>
+    priv ns_funcs: Map<u64, u32>
+    priv regexes: Vec<fknip.text.JsRegex>
+    priv regex_ids: Map<str, u32>
+    priv host_logs: Map<u32, u32>
+    /// The `raw` array of the strings array of each tagged template that was called.
+    priv raw_strings: Map<u32, u32>
+    /// The names that `var` declares in functions and modules, one after the other.
+    priv var_names: Vec<u32>
+    /// Where those of a function are: by module and node, the position of the first one and
+    /// how many there are, each in 32 bits.
+    priv var_runs: Map<u64, u64>
+    /// Symbol properties that `defineProperty` made without `enumerable`: object and name.
+    priv unlisted: Set<u64>
+    /// Lines printed so far.
+    priv printed: u64
+    /// The running asynchronous function waited for something (`await`), and printed after.
+    priv has_waited: bool
+    priv printed_after_wait: bool
+    /// Something was printed that Node prints later: when the code that runs now has ended or
+    /// waits (see `print_order.blood`).
+    priv printed_early: bool
+    /// The string values whose positions were asked for last, and which one to replace next.
+    priv texts: Vec<KnownText>
+    priv next_text: u64
+    /// Strings that stand for the second half of a surrogate pair (see `string_at`).
+    priv second_halves: Set<u32>
+    /// What `place_of` knows of large maps and sets, and which one is that of an array.
+    priv entry_indexes: Vec<EntryIndex>
+    priv entry_ids: Map<u32, u32>
+    /// The expression that names the method being called, for the message when there is none.
+    priv callee: u32
+    priv callee_module: u32
+    /// The functions given to `process.on("exit", ...)` that have not run.
+    priv exit_listeners: Vec<u32>
+    /// What `Math.random` was last computed from.
+    priv random: u64
+    /// What generator functions returned, by the array of what they yielded.
+    priv returns: Map<u32, u32>
+    /// The properties of values that are not objects of the program: for the array of a
+    /// regular expression match an object with its `index`, `input` and `groups`, for any
+    /// array or value of a built-in class what the program stored on it.
+    priv match_info: Map<u32, u32>
+    priv env_obj: u32
+    /// The file `require` resolves from while a function made by `createRequire` runs;
+    /// empty otherwise.
+    priv resolve_base: str
+    /// Globals the embedder defined (`set_global`): name to value.
+    priv host_globals: Map<u32, u32>
+    /// What the programs printed and the embedder has not taken yet.
+    priv console: Vec<ConsoleLine>
+    /// The modules of `define_module`: path to source text.
+    priv sources: Map<str, str>
+    /// The objects and arrays `Object.freeze` was called on.
+    priv frozen: Set<u32>
+    /// `Symbol.for` registry: an object from key to symbol value; 0 until first use.
+    priv symbol_registry: u32
+    /// How many objects with getters were made: when 0, results need no `finish`.
+    priv getter_objects: u64
+    /// The arrays that collect what running generator functions yield, innermost last.
+    priv yields: Vec<u32>
+    /// Whether the nearest `package.json` of a directory says `"type": "module"`.
+    priv module_dirs: Map<str, bool>
+    priv small_ints: u32
+    priv empty_str: u32
+    // --- State of the run.
+    priv cur: u32
+    priv scope: u32
+    priv depth: u32
+    priv steps: u64
+    priv step_limit: u64
+    priv byte_limit: u64
+    /// The value being thrown while a `Signal.Throw` travels.
+    priv thrown: u32
+    /// False when the throw may be the evaluator's doing: it ran under a condition it could
+    /// not decide, or it is an error Node may not have raised.
+    priv thrown_certain: bool
+    /// Above 0 while running code chosen by a condition whose value is unknown.
+    priv uncertain: u32
+    priv flow_label: u32
+    /// Set when an optional chain (`a?.b.c`) met `null` or `undefined`: the rest of the
+    /// chain is skipped and gives `undefined`.
+    priv short: bool
+    priv ret: u32
+    /// Labels of the statement being entered (`a: b: for (...)`).
+    priv pending_label: u32
+    /// Why the last abort happened, for `last_abort`.
+    priv abort_reason: str
+    priv load_error: str
+    priv root_module: u32
+    /// Reason of the unknown exports of a package to the module they are of.
+    priv unknown_modules: Map<u32, u32>
+    priv deferred: Vec<Deferred>
+    /// `record:name` of an import to the place of the value, for names passed on.
+    priv passed_on: Map<str, ExportPlace>
+    /// The reason of unknown truth values that are more likely false (see `is_unlikely`).
+    priv unlikely: u32
+    // --- Programs run for what they do (see script.blood).
+    priv is_script: bool
+    priv host: ScriptHost
+    priv doubt: str
+    /// Above 0 while a package is being loaded.
+    priv loading_package: u32
+    priv has_exited: bool
+    priv exit_code: u8
+    /// The callbacks of timers; those before `next_task` have run.
+    priv tasks: Vec<Task>
+    priv next_task: u64
+    // --- Rejected promises (see rejection.blood).
+    priv floating: Vec<Floating>
+    priv rejections: Vec<Rejection>
+    priv rejection_count: u64
+    /// Rejections with a lower number belong to code that is still running.
+    priv pause_floor: u64
+    /// The module `load` was last asked for; that of its timer while a callback runs.
+    priv origin: u32
+    /// The objects without a prototype.
+    priv bare_objects: Set<u32>
+    /// Columns `console.group` indents by.
+    priv group_indent: u64
+    priv console_counts: Map<str, u64>
+    /// Bytes printed so far.
+    priv printed_bytes: u64
+}
+
+priv const DEFAULT_MAX_STEPS: u64 = 10_000_000
+priv const DEFAULT_MAX_BYTES: u64 = 67_108_864
+/// Native recursion allowed (expressions, statements and calls together).
+priv const MAX_DEPTH: u32 = 1800
+/// A file of a package larger than this is not evaluated: its exports are unknown.
+priv const MAX_PACKAGE_BYTES: u64 = 262_144
+/// The same for a file of the project.
+priv const MAX_PROJECT_BYTES: u64 = 2_097_152
+/// Steps one imported package may take before it is given up as unknown.
+priv const PACKAGE_STEPS: u64 = 400_000
+/// The same two limits for the packages of a program that is run for what it does.
+priv const MAX_SCRIPT_PACKAGE_BYTES: u64 = 4_194_304
+priv const SCRIPT_PACKAGE_STEPS: u64 = 50_000_000
+
+pub fn Evaluator.new() -> Evaluator {
+    let ev = Evaluator {
+        doc: fknip.data.Doc.new(),
+        resolver: fknip.resolve.Resolver.new(),
+        env: Map.new(),
+        cwd: "/",
+        platform: "linux",
+        missing_package_fails: true,
+        max_steps: DEFAULT_MAX_STEPS,
+        max_bytes: DEFAULT_MAX_BYTES,
+        require_options: resolve_options("require"),
+        import_options: resolve_options("import"),
+        modules: [],
+        module_ids: Map.new(),
+        imports: [],
+        funcs: [],
+        classes: [],
+        extras: Map.new(),
+        scopes: [],
+        vars: [],
+        syms: Map.new(),
+        sym_names: [],
+        ns_vals: [],
+        ns_funcs: Map.new(),
+        regexes: [],
+        regex_ids: Map.new(),
+        host_logs: Map.new(),
+        raw_strings: Map.new(),
+        returns: Map.new(),
+        var_names: [],
+        var_runs: Map.new(),
+        unlisted: Set.new(),
+        printed: 0,
+        has_waited: false,
+        printed_after_wait: false,
+        printed_early: false,
+        texts: [],
+        next_text: 0,
+        second_halves: Set.new(),
+        entry_indexes: [],
+        entry_ids: Map.new(),
+        callee: 0,
+        callee_module: 0,
+        exit_listeners: [],
+        random: 0x2545_F491_4F6C_DD1D,
+        match_info: Map.new(),
+        env_obj: 0,
+        resolve_base: "",
+        host_globals: Map.new(),
+        console: [],
+        sources: Map.new(),
+        frozen: Set.new(),
+        symbol_registry: 0,
+        getter_objects: 0,
+        yields: [],
+        module_dirs: Map.new(),
+        small_ints: 0,
+        empty_str: 0,
+        cur: 0,
+        scope: 0,
+        depth: 0,
+        steps: 0,
+        step_limit: 0,
+        byte_limit: 0,
+        thrown: 0,
+        thrown_certain: false,
+        uncertain: 0,
+        flow_label: 0,
+        short: false,
+        ret: 0,
+        pending_label: 0,
+        abort_reason: "",
+        load_error: "",
+        root_module: NO_MODULE,
+        unknown_modules: Map.new(),
+        deferred: [],
+        passed_on: Map.new(),
+        unlikely: 0,
+        is_script: false,
+        host: ScriptHost {},
+        doubt: "",
+        loading_package: 0,
+        has_exited: false,
+        exit_code: 0,
+        tasks: [],
+        next_task: 0,
+        floating: [],
+        rejections: [],
+        rejection_count: 0,
+        pause_floor: 0,
+        origin: NO_MODULE,
+        bare_objects: Set.new(),
+        group_indent: 0,
+        console_counts: Map.new(),
+        printed_bytes: 0,
+    }
+    for i in 0..NAMES.len() {
+        ev.syms.insert(NAMES[i].clone(), i.to_u32())
+        ev.sym_names.push(NAMES[i].clone())
+    }
+    ev.unlikely = intern(mut ev, "comparison with an unknown value")
+    seed(mut ev)
+    ev
+}
+
+/// The options jiti resolves with: Node resolution with the conditions `node` and
+/// `condition` (it tries `require` then `import`, the other way round for `import()`), its
+/// list of extensions, the tsconfig `paths` of the importing file.
+priv fn resolve_options(condition: str) -> fknip.resolve.Options {
+    fknip.resolve.Options {
+        extensions: [".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".mtsx", ".ctsx", ".jsx", ".json"],
+        alias_from: [".js", ".mjs", ".cjs", ".jsx"],
+        alias_to: [[".js", ".ts"], [".mjs", ".mts"], [".cjs", ".cts"], [".jsx", ".tsx"]],
+        conditions: ["node", condition.clone(), "default"],
+        tsconfig: fknip.resolve.TsconfigMode.Auto,
+    }
+}
+
+/// Empties the evaluator and keeps its buffers: every value id and function of earlier
+/// loads is gone. The settings (`env`, `cwd`, limits) stay.
+pub fn Evaluator.reset(mut ev: Evaluator) {
+    ev.doc.reset()
+    ev.resolver = fknip.resolve.Resolver.new()
+    ev.modules.clear()
+    ev.module_ids = Map.new()
+    ev.imports.clear()
+    ev.funcs.clear()
+    ev.classes.clear()
+    ev.extras = Map.new()
+    ev.scopes.clear()
+    ev.vars.clear()
+    ev.ns_vals.clear()
+    ev.ns_funcs = Map.new()
+    ev.regexes.clear()
+    ev.regex_ids = Map.new()
+    ev.host_logs = Map.new()
+    ev.raw_strings = Map.new()
+    ev.returns = Map.new()
+    ev.unlisted = Set.new()
+    ev.texts.clear()
+    ev.next_text = 0
+    ev.second_halves = Set.new()
+    ev.entry_indexes.clear()
+    ev.entry_ids.clear()
+    ev.exit_listeners.clear()
+    ev.match_info = Map.new()
+    ev.env_obj = 0
+    ev.host_globals = Map.new()
+    ev.console.clear()
+    ev.frozen = Set.new()
+    ev.symbol_registry = 0
+    ev.getter_objects = 0
+    ev.yields.clear()
+    ev.module_dirs = Map.new()
+    ev.root_module = NO_MODULE
+    ev.unknown_modules = Map.new()
+    ev.deferred.clear()
+    ev.passed_on = Map.new()
+    ev.doubt = ""
+    ev.loading_package = 0
+    ev.has_exited = false
+    ev.tasks.clear()
+    ev.next_task = 0
+    ev.floating.clear()
+    ev.rejections.clear()
+    ev.pause_floor = 0
+    ev.origin = NO_MODULE
+    ev.bare_objects = Set.new()
+    ev.group_indent = 0
+    ev.console_counts = Map.new()
+    ev.printed_bytes = 0
+    seed(mut ev)
+}
+
+/// The values and tables every run starts with.
+priv fn seed(mut ev: Evaluator) {
+    ev.small_ints = ev.doc.add_int(0)
+    for i in 1..256 {
+        ev.doc.add_int(i.to_i64())
+    }
+    ev.empty_str = ev.doc.add_str("")
+    ev.scopes.push(Scope { parent: 0, head: 0, module: NO_MODULE, function: true })
+    // Function 0 is never a real function: a `Func` of a foreign document has payload 0.
+    ev.funcs.push(FuncRec { kind: F_HOST, arrow: false, module: 0, node: 0, scope: 0, this_val: 0, name: 0, props: 0, extra: 0, home: 0 })
+    ev.cur = 0
+    ev.scope = 0
+    ev.depth = 0
+    ev.uncertain = 0
+}
+
+/// The environment of this process, as `process.env` has it in Node.
+pub fn process_env() -> Map<str, str> needs { std.sys.Env } {
+    let env: Map<str, str> = Map.new()
+    for entry in std.os.environ_bytes() {
+        let text = std.text.from_utf8_lossy(entry.view_of())
+        if (try text.find("=")) is .Ok(at) {
+            let name: str = ""
+            name.push(text[0..at])
+            let value: str = ""
+            value.push(text[at + 1..])
+            env.insert(move name, move value)
+        }
+    }
+    env
+}
+
+/// Fills `env` with the environment of this process.
+pub fn Evaluator.use_process_env(mut ev: Evaluator) needs { std.sys.Env } {
+    ev.env = process_env()
+}
+
+/// Why the last `load` or `call` gave an opaque result because the evaluator gave up;
+/// empty when it did not.
+pub fn Evaluator.last_abort(ev: Evaluator) -> view str from { ev } {
+    ev.abort_reason
+}
+
+// --- Symbols.
+
+/// The number of `name`, given on first use.
+priv fn intern(mut ev: Evaluator, name: str) -> u32 {
+    if ev.syms.get_view(name) is .Some(id) {
+        return id
+    }
+    let id = ev.sym_names.len().to_u32()
+    let owned: str = ""
+    owned.push(name)
+    ev.syms.insert(owned.clone(), id)
+    ev.sym_names.push(move owned)
+    id
+}
+
+/// The symbol of `name` when it has one already.
+priv fn known_sym(ev: Evaluator, name: str) -> u32 {
+    if ev.syms.get_view(name) is .Some(id) {
+        return id
+    }
+    0xffff_ffff
+}
+
+// --- Making values.
+
+/// A number value. Small non-negative integers are shared.
+priv fn num(mut ev: Evaluator, x: f64) -> u32 {
+    if x >= 0.0 && x < 256.0 {
+        let i = x.to_u32()
+        if i.to_f64() == x && !(x == 0.0 && std.f64.to_bits(x) != 0) {
+            return ev.small_ints + i
+        }
+    }
+    if x == std.f64.trunc(x) && std.f64.abs(x) < 9007199254740992.0 && !(x == 0.0) {
+        return ev.doc.add_int(x.to_i64())
+    }
+    ev.doc.add_num(x)
+}
+
+priv fn num_u(mut ev: Evaluator, x: u64) -> u32 {
+    if x < 256 {
+        return ev.small_ints + x.to_u32()
+    }
+    ev.doc.add_int(x.to_i64())
+}
+
+priv fn boolean(b: bool) -> u32 {
+    if b { fknip.data.TRUE } else { fknip.data.FALSE }
+}
+
+priv fn text(mut ev: Evaluator, s: str) -> u32 {
+    if s.len() == 0 {
+        return ev.empty_str
+    }
+    ev.doc.add_str(s)
+}
+
+/// The string value of symbol `sym`.
+priv fn sym_text(mut ev: Evaluator, sym: u32) -> u32 {
+    ev.doc.add_str(ev.sym_names[sym])
+}
+
+/// An unknown value. `name` is the symbol it is known by (an import, a property), `why`
+/// a symbol holding the reason; both may be 0.
+priv fn opaque(mut ev: Evaluator, name: u32, why: u32) -> u32 {
+    ev.doc.add_tagged(TAG_NONE, name, why)
+}
+
+/// An unknown value with a reason given as text.
+priv fn opaque_why(mut ev: Evaluator, why: str) -> u32 {
+    let w = intern(mut ev, why)
+    ev.doc.add_tagged(TAG_NONE, 0, w)
+}
+
+priv fn new_object(mut ev: Evaluator) -> u32 {
+    ev.doc.begin_object()
+    ev.doc.end_object()
+}
+
+priv fn new_array(mut ev: Evaluator, items: [u32]) -> u32 {
+    ev.doc.add_array(items)
+}
+
+priv fn new_func(mut ev: Evaluator, rec: FuncRec) -> u32 {
+    let id = ev.funcs.len().to_u32()
+    ev.funcs.push(rec)
+    ev.doc.add_func(id)
+}
+
+/// The record of function value `f`.
+priv fn func_rec(ev: Evaluator, f: u32) -> FuncRec {
+    ev.funcs[ev.doc.func_payload(f)]
+}
+
+// --- Scopes.
+
+priv fn push_scope(mut ev: Evaluator, parent: u32, function: bool) -> u32 {
+    let id = ev.scopes.len().to_u32()
+    let module = ev.scopes[parent].module
+    ev.scopes.push(Scope { parent, head: 0, module, function })
+    id
+}
+
+/// Adds variable `sym` to scope `scope`.
+priv fn declare_in(mut ev: Evaluator, scope: u32, sym: u32, value: u32) {
+    let head = ev.scopes[scope].head
+    ev.vars.push(Var { sym, value, next: head, link: 0 })
+    ev.scopes[scope].head = ev.vars.len().to_u32()
+}
+
+priv fn declare(mut ev: Evaluator, sym: u32, value: u32) {
+    declare_in(mut ev, ev.scope, sym, value)
+}
+
+/// Index + 1 of variable `sym` in scope `scope` itself; 0 when it has none.
+priv fn find_in(ev: Evaluator, scope: u32, sym: u32) -> u32 {
+    let v = ev.scopes[scope].head
+    while v != 0 {
+        let item = ev.vars[v - 1]
+        if item.sym == sym {
+            return v
+        }
+        v = item.next
+    }
+    0
+}
+
+/// Index + 1 of the variable `sym` names from the current scope; 0 when there is none.
+priv fn find_var(ev: Evaluator, sym: u32) -> u32 {
+    let s = ev.scope
+    loop {
+        let v = ev.scopes[s].head
+        while v != 0 {
+            let item = ev.vars[v - 1]
+            if item.sym == sym {
+                return v
+            }
+            v = item.next
+        }
+        if s == 0 {
+            return 0
+        }
+        s = ev.scopes[s].parent
+    }
+}
+
+/// The nearest function or module scope at or above the current one.
+priv fn function_scope(ev: Evaluator) -> u32 {
+    let s = ev.scope
+    while !ev.scopes[s].function {
+        s = ev.scopes[s].parent
+    }
+    s
+}
+
+// --- Budget and failures.
+
+/// Counts one step and one level of native recursion; fails when a budget is spent.
+@inline
+priv fn enter(mut ev: Evaluator) fails { Signal } {
+    ev.steps += 1
+    ev.depth += 1
+    if ev.steps > ev.step_limit || ev.depth > MAX_DEPTH {
+        give_up(mut ev)?
+    }
+}
+
+@cold
+priv fn give_up(mut ev: Evaluator) fails { Signal } {
+    if ev.depth > MAX_DEPTH {
+        abort(mut ev, "nesting too deep")?
+    }
+    abort(mut ev, "step budget spent")?
+}
+
+priv fn abort(mut ev: Evaluator, why: str) fails { Signal } {
+    ev.abort_reason = why.clone()
+    fail Signal.Abort
+}
+
+/// Counts `units` of work a built-in does for the program (items copied, text scanned) as
+/// steps and checks the budgets, so that no single call can take long or grow without
+/// bound.
+priv fn charge(mut ev: Evaluator, units: u64) fails { Signal } {
+    ev.steps += units
+    if ev.steps > ev.step_limit {
+        give_up(mut ev)?
+    }
+    check_memory(mut ev)?
+}
+
+/// Checks the memory budget: called where a program can loop.
+priv fn check_memory(mut ev: Evaluator) fails { Signal } {
+    if ev.doc.byte_size() > ev.byte_limit || ev.vars.len() > 20_000_000 {
+        abort(mut ev, "memory budget spent")?
+    }
+}
+
+/// Throws a JavaScript error of class `class` (a symbol such as `S_TYPE_ERROR`) that the
+/// evaluator raises itself: Node may not have raised it, so it never becomes a load error.
+/// A program that is run for what it does is refused when it uses something the evaluator
+/// does not have, so there an error is what Node would raise too.
+priv fn throw_error(mut ev: Evaluator, class: u32, message: str) fails { Signal } {
+    ev.thrown = make_error(mut ev, class, message)
+    ev.thrown_certain = ev.is_script && ev.uncertain == 0 && ev.loading_package == 0 && ev.doubt.len() == 0
+    fail Signal.Throw
+}
+
+/// An error value: `new Error(message)`.
+priv fn make_error(mut ev: Evaluator, class: u32, message: str) -> u32 {
+    ev.doc.begin_object()
+    ev.doc.entry_str("message", message)
+    ev.doc.entry_str("name", ev.sym_names[class])
+    let fields = ev.doc.end_object()
+    ev.doc.add_tagged(TAG_ERROR, fields, 0)
+}

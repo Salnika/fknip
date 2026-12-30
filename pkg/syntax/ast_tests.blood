@@ -1,0 +1,30 @@
+namespace fknip.syntax
+
+test "ast: fields, lists and names round-trip" {
+    let src = "f(a, b)"
+    let a = Ast.new()
+    let callee = a.add_with(.Identifier, 0, 1, 0, 1)
+    let x = a.add_with(.Identifier, 2, 3, 0, 1)
+    let y = a.add_with(.Identifier, 5, 6, 0, 1)
+    let call = a.add(.CallExpression, 0, 7)
+    a.set_child(call, .Callee, callee)
+    a.set_list(call, .Arguments, [x, y])
+    assert a.kind(call) == Kind.CallExpression
+    assert a.child(call, .Callee) == callee
+    assert a.child(call, .TypeArguments) == 0
+    assert a.child(call, .Body) == 0
+    assert a.list(call, .Arguments).len() == 2
+    assert a.list(call, .Arguments)[1] == y
+    assert a.list(callee, .Arguments).len() == 0
+    assert a.name(src, callee) == "f"
+    assert a.name(src, y) == "b"
+    assert a.name(src, call) == ""
+    assert a.name(src, 0) == ""
+    assert a.is_ident(src, x, "a")
+    assert a.text(src, call) == "f(a, b)"
+    let seen: Vec<u32> = []
+    a.each_child(call, { c => seen.push(c) })
+    assert seen.len() == 3
+    assert seen[0] == callee && seen[2] == y
+    assert KIND_NAMES[std.arena.Ordinal.index(a.kind(call))] == "CallExpression"
+}

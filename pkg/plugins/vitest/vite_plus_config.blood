@@ -1,0 +1,41 @@
+namespace fknip.plugins.vitest
+
+// knip's `getTaskInputs` and `getPackInputs` of the vite-plus plugin: the sections
+// Vite+ adds to a Vite configuration.
+
+/// The commands of a value that is a command or a list of commands, each once.
+priv fn add_commands(ctx: fknip.plugins.Ctx, value: u32, mut commands: Vec<str>) {
+    for command in ctx.strs(value) {
+        if !commands.contains(command) {
+            commands.push(command.clone())
+        }
+    }
+}
+
+/// knip's `getTaskInputs`: what the commands of `run.tasks` and of `staged` use.
+pub fn task_inputs(mut ctx: fknip.plugins.Ctx, configs: [u32], mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let commands: Vec<str> = []
+    for config in configs {
+        for task in ctx.values(ctx.get_path(config, ["run", "tasks"])) {
+            let is_command = ctx.is_str(task) || ctx.is_array(task)
+            add_commands(ctx, if is_command { task } else { ctx.get(task, "command") }, mut commands)
+        }
+        for command in ctx.values(ctx.get(config, "staged")) {
+            add_commands(ctx, command, mut commands)
+        }
+    }
+    if commands.len() > 0 {
+        out.append(ctx.inputs_from_scripts(commands, fknip.plugins.ScriptRun { optional_binaries: true }))
+    }
+}
+
+/// knip's `getPackInputs`: the `pack` section holds options of tsdown (one object or a
+/// list), read the way the tsdown plugin reads its own configuration.
+pub fn pack_inputs(mut ctx: fknip.plugins.Ctx, configs: [u32], mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for config in configs {
+        let pack = ctx.get(config, "pack")
+        if !ctx.is_func(pack) {
+            fknip.plugins.tsdown.resolve_config(mut ctx, pack, mut out)
+        }
+    }
+}

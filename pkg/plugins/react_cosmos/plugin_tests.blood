@@ -1,0 +1,44 @@
+namespace fknip.plugins.react_cosmos
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("react-cosmos ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: directory suffix and plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"react-cosmos":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/cosmos.config.json", r#"{"fixturesDir":"stories","fixtureFileSuffix":"story","plugins":["react-cosmos-plugin-x","./plugins/y"]}"#)?
+        assert found()? == [
+            "react-cosmos entry:**/stories/**/*.{js,jsx,ts,tsx,md,mdx}",
+            "react-cosmos entry:**/*.story.{js,jsx,ts,tsx,md,mdx}",
+            "react-cosmos entry:**/story.{js,jsx,ts,tsx,md,mdx}",
+            "react-cosmos entry:**/cosmos.decorator.{js,jsx,ts,tsx}",
+            "react-cosmos deferResolve:react-cosmos-plugin-x",
+            "react-cosmos deferResolve:./plugins/y",
+            "react-cosmos entry:/p/cosmos.config.json",
+        ]
+    }
+}
+
+test "resolve_config: null directory" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"react-cosmos":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/cosmos.config.json", r#"{"fixturesDir":null}"#)?
+        assert found()? == [
+            "react-cosmos entry:**/null/**/*.{js,jsx,ts,tsx,md,mdx}",
+            "react-cosmos entry:**/*.fixture.{js,jsx,ts,tsx,md,mdx}",
+            "react-cosmos entry:**/fixture.{js,jsx,ts,tsx,md,mdx}",
+            "react-cosmos entry:**/cosmos.decorator.{js,jsx,ts,tsx}",
+            "react-cosmos entry:/p/cosmos.config.json",
+        ]
+    }
+}

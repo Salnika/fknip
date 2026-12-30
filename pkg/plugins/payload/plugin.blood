@@ -1,0 +1,15 @@
+namespace fknip.plugins.payload
+
+/// knip: `resolveConfig`: the import map Payload generates: the file the configuration
+/// names, else the two places where Payload looks for it.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let file = ctx.str(ctx.get_path(config, ["admin", "importMap", "importMapFile"]))
+    if file.len() > 0 {
+        out.push(fknip.model.Input { optional: true, ..fknip.model.to_module(file) })
+        return
+    }
+    let route = ctx.str_or(ctx.get_path(config, ["routes", "admin"]), "/admin")
+    for dir in ["app", "src/app"] {
+        out.push(fknip.model.Input { optional: true, ..fknip.model.to_module("$dir/(payload)$route/importMap.js") })
+    }
+}

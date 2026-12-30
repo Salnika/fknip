@@ -1,0 +1,522 @@
+namespace fknip.plugins.eslint
+
+/// knip: `isEnabled`: an ESLint dependency, or the package is itself a shareable
+/// configuration (`eslint-config-x`, `@scope/eslint-config`).
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool {
+    let name = o.manifest.name()
+    o.has_enabler() || name.starts_with("eslint-config") || name.contains("/eslint-config")
+}
+
+/// knip's `isFlatConfig`: the file name contains `eslint.config`.
+pub fn is_flat_config(file_name: str) -> bool {
+    file_name.contains("eslint.config")
+}
+
+/// knip: `isLoadConfig`: a flat configuration is read from its syntax tree, and the
+/// configuration of `next lint` with ESLint 9 cannot be loaded.
+pub fn is_load_config(ctx: fknip.plugins.Ctx) -> bool {
+    if is_flat_config(ctx.config_file_name) {
+        return false
+    }
+    if (ctx.major("eslint") ?? 0) == 9 && ctx.has_dependency("eslint-config-next") {
+        return false
+    }
+    true
+}
+
+/// knip's `isQualifiedSpecifier`: the name already says it is an ESLint config or plugin.
+priv fn is_qualified(specifier: str) -> bool {
+    if specifier == "eslint" || specifier.ends_with("/eslint-config") || specifier.ends_with("/eslint-plugin") {
+        return true
+    }
+    for kind in ["eslint-config", "eslint-plugin"] {
+        if specifier.contains("$kind-") {
+            return true
+        }
+        // `/.+eslint-(config|plugin)\//`: with at least one character before it.
+        if specifier.len() > 1 && specifier[1..].contains("$kind/") {
+            return true
+        }
+    }
+    false
+}
+
+/// `raw.replace(/(^plugin:|:.+$)/, '')`: without a leading `plugin:`, else without what
+/// follows the first colon that has something after it.
+priv fn strip_plugin_marks(raw: str) -> str {
+    if raw.starts_with("plugin:") {
+        return "${raw[7..]}"
+    }
+    let b: [u8] = raw
+    for i in 0..b.len() {
+        if b[i] == ':' && i + 1 < b.len() && !raw[i + 1..].contains("\n") {
+            return "${raw[0..i]}"
+        }
+    }
+    raw.clone()
+}
+
+/// knip's `resolveSpecifier`: the package an `extends` or `plugins` item stands for.
+/// `namespace_name` is `eslint-plugin` or `eslint-config`.
+priv fn resolve_specifier(namespace_name: str, raw: str) -> str {
+    let specifier = strip_plugin_marks(raw)
+    if is_qualified(specifier) {
+        return specifier
+    }
+    let is_plugin = raw.starts_with("plugin:")
+    if !specifier.starts_with("@") {
+        if is_plugin {
+            let name = fknip.resolve.package_name_from_specifier(specifier)
+            if name.len() == 0 {
+                return "$namespace_name-undefined"
+            }
+            return "$namespace_name-$name"
+        }
+        let before = match try specifier.find("/") {
+            .Ok(at) => "${specifier[0..at]}",
+            .Err(_) => specifier.clone(),
+        }
+        return "$namespace_name-$before"
+    }
+    let parts = specifier.split("/")
+    let scope = parts[0].clone()
+    if is_plugin && parts.len() <= 2 {
+        return "$scope/$namespace_name"
+    }
+    let out = scope
+    out.push("/")
+    if parts.len() > 1 && parts[1].len() > 0 {
+        out.push("$namespace_name-${parts[1]}")
+    } else {
+        out.push(namespace_name)
+    }
+    for i in 2..parts.len() {
+        out.push("/")
+        out.push(parts[i])
+    }
+    out
+}
+
+/// knip's `resolvePluginSpecifier`: the package of an item of `plugins`. The oxlint
+/// plugin reads its `jsPlugins` with it too.
+pub fn resolve_plugin_specifier(specifier: str) -> str {
+    resolve_specifier("eslint-plugin", specifier)
+}
+
+/// knip's `toParser`: `espree` comes with ESLint, so it may be missing.
+priv fn parser_input(name: str) -> fknip.model.Input {
+    fknip.model.Input { optional: name == "espree", ..fknip.model.to_module(name) }
+}
+
+/// knip's `getParsers`: the `parser` and `parserOptions.parser` of a configuration.
+priv fn add_parsers(ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for value in [ctx.get(config, "parser"), ctx.get_path(config, ["parserOptions", "parser"])] {
+        if ctx.is_str(value) {
+            out.push(parser_input(ctx.str(value)))
+        } else if ctx.is_object_like(value) && !ctx.is_func(ctx.get(value, "parseForESLint")) && !ctx.is_func(ctx.get(value, "parse")) {
+            for name in ctx.values(value) {
+                if ctx.is_str(name) {
+                    out.push(parser_input(ctx.str(name)))
+                }
+            }
+        }
+    }
+}
+
+/// knip's `importSettingKinds`: 1 for a resolver setting, 2 for a parsers setting, 0
+/// for any other key of `settings`.
+priv fn import_setting_kind(key: str) -> u8 {
+    if key == "import/resolver" || key == "import-x/resolver" || key == "import-x/resolver-legacy" {
+        return 1
+    }
+    if key == "import/parsers" || key == "import-x/parsers" {
+        return 2
+    }
+    0
+}
+
+/// knip's `getResolverNames`.
+priv fn add_resolver_names(ctx: fknip.plugins.Ctx, value: u32, depth: u32, mut names: Vec<str>) {
+    if ctx.is_str(value) {
+        names.push(ctx.str(value))
+    } else if ctx.is_array(value) {
+        if depth < 64 {
+            for item in ctx.items(value) {
+                add_resolver_names(ctx, item, depth + 1, mut names)
+            }
+        }
+    } else if ctx.is_object(value) {
+        if ctx.has(value, "name") && ctx.has(value, "resolver") {
+            return
+        }
+        for key in ctx.keys(value) {
+            names.push(key.clone())
+        }
+    }
+}
+
+/// knip's `getDependenciesFromSettings`, compacted: the packages the `import/resolver`
+/// and `import/parsers` settings name, each once.
+priv fn settings_dependencies(ctx: fknip.plugins.Ctx, settings: u32) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for key in ctx.keys(settings) {
+        let value = ctx.get(settings, key)
+        let kind = import_setting_kind(key)
+        let found: Vec<str> = []
+        if kind == 1 {
+            let names: Vec<str> = []
+            add_resolver_names(ctx, value, 0, mut names)
+            for name in names {
+                if name == "node" {
+                    continue
+                }
+                if fknip.vfs.is_internal(name) {
+                    found.push(name.clone())
+                } else if fknip.vfs.is_absolute(name) {
+                    found.push(fknip.resolve.package_name_from_file_path(name))
+                } else {
+                    found.push("eslint-import-resolver-$name")
+                }
+            }
+        } else if kind == 2 {
+            let names: Vec<str> = if ctx.is_str(value) { [ctx.str(value)] } else { ctx.keys(value) }
+            for name in names {
+                if fknip.vfs.is_absolute(name) {
+                    found.push(fknip.resolve.package_name_from_file_path(name))
+                } else {
+                    found.push(name.clone())
+                }
+            }
+        }
+        for name in found {
+            if name.len() > 0 && !out.contains(name) {
+                out.push(name.clone())
+            }
+        }
+    }
+    out
+}
+
+/// knip's `getInputsFromSettings`: the resolvers and parsers of a `settings` object, as
+/// modules that may be missing. The oxlint plugin calls it too.
+pub fn settings_inputs(ctx: fknip.plugins.Ctx, settings: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for name in settings_dependencies(ctx, settings) {
+        out.push(fknip.model.Input { optional: true, ..fknip.model.to_module(name) })
+    }
+}
+
+/// knip's `getInputsDeprecated`: what an eslintrc-style configuration object uses:
+/// the configurations it extends, its plugins, resolvers, parsers, the Babel options
+/// of its parser, and the same of its `overrides`.
+pub fn deprecated_inputs(ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    deprecated_inputs_at(ctx, config, 0, mut out)
+}
+
+priv fn deprecated_inputs_at(ctx: fknip.plugins.Ctx, config: u32, depth: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let extends = ctx.get(config, "extends")
+    let extends_list: Vec<u32> = if ctx.truthy(extends) { ctx.one_or_many(extends) } else { [] }
+    let specifiers: Vec<str> = []
+    for item in extends_list {
+        let text = ctx.str(item)
+        if fknip.vfs.is_internal(text) {
+            continue
+        }
+        let namespace_name = if text.starts_with("plugin:") { "eslint-plugin" } else { "eslint-config" }
+        let resolved = resolve_specifier(namespace_name, text)
+        if resolved.len() > 0 && !specifiers.contains(resolved) {
+            specifiers.push(resolved)
+        }
+    }
+    // eslint-plugin-prettier's recommended configuration extends eslint-config-prettier.
+    let has_prettier = false
+    for specifier in specifiers {
+        if specifier.starts_with("eslint-plugin-prettier") {
+            has_prettier = true
+        }
+    }
+    if has_prettier {
+        specifiers.push("eslint-config-prettier")
+    }
+    for item in extends_list {
+        let text = ctx.str(item)
+        if fknip.vfs.is_internal(text) {
+            out.config("eslint", text)
+        }
+    }
+    for specifier in specifiers {
+        out.config("eslint", specifier)
+    }
+    let dependencies: Vec<str> = []
+    for specifier in specifiers {
+        if !dependencies.contains(specifier) {
+            dependencies.push(specifier.clone())
+        }
+    }
+    let plugins = ctx.get(config, "plugins")
+    if ctx.truthy(plugins) {
+        for item in ctx.items(plugins) {
+            let resolved = resolve_plugin_specifier(ctx.str(item))
+            if resolved.len() > 0 && !dependencies.contains(resolved) {
+                dependencies.push(resolved)
+            }
+        }
+    }
+    for name in dependencies {
+        out.dependency(name)
+    }
+    let settings = ctx.get(config, "settings")
+    if ctx.truthy(settings) {
+        for name in settings_dependencies(ctx, settings) {
+            out.module(name)
+        }
+    }
+    add_parsers(ctx, config, mut out)
+    let babel_options = ctx.get_path(config, ["parserOptions", "babelOptions"])
+    if ctx.truthy(babel_options) {
+        fknip.plugins.babel.config_inputs(ctx, babel_options, false, mut out)
+    }
+    let overrides = ctx.get(config, "overrides")
+    if ctx.truthy(overrides) && depth < 64 {
+        for item in ctx.one_or_many(overrides) {
+            deprecated_inputs_at(ctx, item, depth + 1, mut out)
+        }
+    }
+}
+
+/// knip: `resolveConfig` (knip's `getInputs`). A flat configuration that is loaded
+/// after all (a `.json` file never is one) gives the resolvers of its settings.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if fknip.vfs.extname(ctx.config_file_name) == ".json" || !is_flat_config(ctx.config_file_name) {
+        deprecated_inputs(ctx, config, mut out)
+        return
+    }
+    let names: Vec<str> = []
+    for item in ctx.one_or_many(config) {
+        let settings = ctx.get(item, "settings")
+        if ctx.truthy(settings) {
+            for name in settings_dependencies(ctx, settings) {
+                if !names.contains(name) {
+                    names.push(name.clone())
+                }
+            }
+        }
+    }
+    if !names.contains("eslint-import-resolver-typescript") {
+        names.push("eslint-import-resolver-typescript")
+    }
+    for name in names {
+        out.push(fknip.model.Input { optional: true, ..fknip.model.to_module(name) })
+    }
+}
+
+/// knip's `addResolver` of `getInputsFromSettingsAST`. `kind` as `import_setting_kind`.
+priv fn add_resolver(kind: u8, resolver: str, mut out: fknip.plugins.Inputs) {
+    if resolver.len() == 0 || resolver == "node" || fknip.vfs.is_internal(resolver) {
+        return
+    }
+    let dep = if kind == 1 { "eslint-import-resolver-$resolver" } else { resolver.clone() }
+    out.push(fknip.model.Input { optional: true, ..fknip.model.to_module(dep) })
+}
+
+/// knip's `addResolvers`: the resolvers a settings value written as a literal names.
+priv fn add_resolvers(file: fknip.plugins.ConfigSource, kind: u8, node: u32, depth: u32, mut out: fknip.plugins.Inputs) {
+    let a = file.ast
+    if a.kind(node) == .ArrayExpression {
+        if depth < 64 {
+            for element in a.list(node, .Elements) {
+                add_resolvers(file, kind, element, depth + 1, mut out)
+            }
+        }
+    } else if a.kind(node) == .ObjectExpression {
+        if kind == 1 && fknip.plugins.find_property(file, node, "name") != 0 && fknip.plugins.find_property(file, node, "resolver") != 0 {
+            return
+        }
+        for prop in a.list(node, .Properties) {
+            if a.kind(prop) == .Property {
+                add_resolver(kind, fknip.plugins.property_key(file, prop) ?? "", mut out)
+            }
+        }
+    } else {
+        add_resolver(kind, fknip.plugins.string_or_empty(file, node), mut out)
+    }
+}
+
+/// knip's `isParserObjectExpression`: the object is a parser itself, not a map of parsers.
+priv fn is_parser_object(file: fknip.plugins.ConfigSource, node: u32) -> bool {
+    for prop in file.ast.list(node, .Properties) {
+        if file.ast.kind(prop) == .SpreadElement {
+            return true
+        }
+        let key = fknip.plugins.property_key(file, prop) ?? ""
+        if key == "parse" || key == "parseForESLint" {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `getInputsFromSettingsAST`: what a flat configuration uses, as far as its
+/// text shows: `FlatCompat` calls with eslintrc-style arguments, import resolver
+/// settings, Babel options and parsers written as literals.
+priv fn settings_ast_inputs(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let a = file.ast
+    let flat_compats: Vec<str> = []
+    let shape = ctx.json("{\"extends\":true,\"plugins\":true,\"parser\":true,\"overrides\":{\"extends\":true,\"plugins\":true,\"parser\":true}}")
+    for node in fknip.plugins.nodes_in_visit_order(file, a.root) {
+        let kind = a.kind(node)
+        if kind == .VariableDeclarator {
+            let id = a.child(node, .Id)
+            let init = a.child(node, .Init)
+            let callee = a.child(init, .Callee)
+            if a.kind(id) == .Identifier && a.kind(init) == .NewExpression && a.kind(callee) == .Identifier {
+                if fknip.plugins.is_imported_as(file, "@eslint/eslintrc", "FlatCompat", a.name(file.src, callee)) {
+                    flat_compats.push(a.name(file.src, id).to_owned())
+                }
+            }
+        } else if kind == .CallExpression {
+            let callee = a.child(node, .Callee)
+            let object = a.child(callee, .Object)
+            if a.kind(callee) != .MemberExpression || a.has_flag(callee, fknip.syntax.FLAG_COMPUTED) || a.kind(object) != .Identifier {
+                continue
+            }
+            if !fknip.plugins.is_one_of(a.name(file.src, object), flat_compats) {
+                continue
+            }
+            let method = a.name(file.src, a.child(callee, .Property)).to_owned()
+            if method == "extends" || method == "plugins" {
+                let items: Vec<u32> = []
+                for arg in a.list(node, .Arguments) {
+                    let value = fknip.plugins.string_or_empty(file, arg)
+                    if value.len() > 0 {
+                        items.push(ctx.add_str(value))
+                    }
+                }
+                let list = ctx.add_array(items)
+                let config = ctx.add_object([method], [list])
+                deprecated_inputs(ctx, config, mut out)
+            } else if method == "config" {
+                if fknip.plugins.static_shape_value(mut ctx, file, fknip.plugins.argument(file, node, 0), shape) is .Some(config) {
+                    deprecated_inputs(ctx, config, mut out)
+                }
+            }
+        } else if kind == .ObjectExpression {
+            let settings = fknip.plugins.find_property(file, node, "settings")
+            if a.kind(settings) == .ObjectExpression {
+                for prop in a.list(settings, .Properties) {
+                    if a.kind(prop) != .Property {
+                        continue
+                    }
+                    let setting = import_setting_kind(fknip.plugins.property_key(file, prop) ?? "")
+                    if setting != 0 {
+                        add_resolvers(file, setting, a.child(prop, .Value), 0, mut out)
+                    }
+                }
+            }
+            let babel_options = fknip.plugins.find_property(file, node, "babelOptions")
+            if a.kind(babel_options) == .ObjectExpression {
+                let plugins = fknip.plugins.string_values(file, fknip.plugins.find_property(file, babel_options, "plugins"))
+                let presets = fknip.plugins.string_values(file, fknip.plugins.find_property(file, babel_options, "presets"))
+                fknip.plugins.babel.named_inputs(presets, plugins, false, false, mut out)
+            }
+            let parser = fknip.plugins.find_property(file, fknip.plugins.find_property(file, node, "parserOptions"), "parser")
+            if a.kind(parser) == .ObjectExpression {
+                if is_parser_object(file, parser) {
+                    continue
+                }
+                for prop in a.list(parser, .Properties) {
+                    if a.kind(prop) == .Property {
+                        let name = fknip.plugins.string_or_empty(file, a.child(prop, .Value))
+                        if name.len() > 0 {
+                            out.push(parser_input(name))
+                        }
+                    }
+                }
+            } else {
+                let name = fknip.plugins.string_or_empty(file, parser)
+                if name.len() > 0 {
+                    out.push(parser_input(name))
+                }
+            }
+        }
+    }
+}
+
+/// knip's `isFlatConfigExport`: an eslintrc file exports an object, so a default export
+/// that is an array or a call is a flat configuration under any file name.
+priv fn is_flat_config_export(file: fknip.plugins.ConfigSource) -> bool {
+    let a = file.ast
+    for node in a.list(a.root, .Body) {
+        if a.kind(node) != .ExportDefaultDeclaration {
+            continue
+        }
+        let kind = a.kind(fknip.plugins.unwrap_expression(file, a.child(node, .Declaration)))
+        return kind == .ArrayExpression || kind == .CallExpression
+    }
+    false
+}
+
+/// knip's `getInputsFromFlatConfigAST`.
+priv fn flat_config_inputs(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    settings_ast_inputs(mut ctx, file, mut out)
+    out.push(fknip.model.Input { optional: true, ..fknip.model.to_dependency("eslint-import-resolver-typescript") })
+}
+
+/// knip: `resolveFromAST`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) -> fknip.plugins.AstOutcome needs { std.sys.Fs } {
+    if is_flat_config(ctx.config_file_name) {
+        flat_config_inputs(mut ctx, file, mut out)
+        return .Inputs
+    }
+    if is_flat_config_export(file) {
+        flat_config_inputs(mut ctx, file, mut out)
+        return .Object { is_load_config: false }
+    }
+    .Inputs
+}
+
+/// knip's `normalizeFormatterName`: the package of a formatter name.
+priv fn formatter_package(name: str) -> str {
+    if !name.starts_with("@") {
+        return if name.starts_with("eslint-formatter-") { name.clone() } else { "eslint-formatter-$name" }
+    }
+    let parts = name.split("/")
+    if parts.len() < 2 || parts[1].len() == 0 {
+        return "${parts[0]}/eslint-formatter"
+    }
+    if parts[1] == "eslint-formatter" || parts[1].starts_with("eslint-formatter-") {
+        return name.clone()
+    }
+    let at = name.find("/") ?? 0
+    "${name[0..at]}/eslint-formatter-${name[at + 1..]}"
+}
+
+/// knip's `resolveFormatters`: the inputs of `--format` values. `major` is the major
+/// version of ESLint in the manifest.
+pub fn formatter_inputs(formatters: [str], major: Option<u64>, mut out: Vec<fknip.model.Input>) {
+    let is_before_v9 = (major ?? 9) < 9
+    for raw in formatters {
+        let formatter = raw.replace("\\", "/")
+        if !formatter.starts_with("@") && formatter.contains("/") {
+            out.push(fknip.model.to_module(if fknip.vfs.is_internal(formatter) { formatter } else { "./$formatter" }))
+        } else {
+            let is_builtin = fknip.plugins.is_one_of(formatter, ["html", "json-with-metadata", "json", "stylish"]) || (is_before_v9 && fknip.plugins.is_one_of(formatter, ["checkstyle", "compact", "jslint-xml", "junit", "tap", "unix", "visualstudio"]))
+            out.push(fknip.model.Input { optional: is_builtin, ..fknip.model.to_dependency(formatter_package(formatter)) })
+        }
+    }
+}
+
+/// knip: `args.resolveInputs`: the config inspector, the formatters and the rules
+/// directories named on the command line.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    if parsed.truthy("inspect-config") {
+        out.push(fknip.model.Input { optional: true, ..fknip.model.to_dependency("@eslint/config-inspector") })
+    }
+    if parsed.truthy("format") {
+        formatter_inputs(fknip.plugins.arg_texts(parsed, "format"), manifest.major("eslint"), mut out)
+    }
+    for dir in fknip.plugins.arg_texts(parsed, "rulesdir") {
+        out.push(fknip.model.to_entry(fknip.vfs.join(dir, "*.js")))
+    }
+    out
+}

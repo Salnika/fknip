@@ -1,0 +1,744 @@
+namespace fknip_graph
+
+// The `build`, `graph`, `state` and `issues` events of `tools/probe`, written from what
+// `fknip.graph` holds, in the probe's notation (`{"$$set":[...]}`, `{"$$map":[[k,v]...]}`).
+
+priv fn key(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+priv fn comma_key(mut out: std.bytes.Bytes, name: str) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+priv fn text(mut out: std.bytes.Bytes, s: str) {
+    fknip.data.write_json_string(mut out, s)
+}
+
+priv fn boolean(mut out: std.bytes.Bytes, b: bool) {
+    out.push_str(if b { "true" } else { "false" })
+}
+
+priv fn texts(mut out: std.bytes.Bytes, list: [str]) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        text(mut out, list[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn text_set(mut out: std.bytes.Bytes, list: [str]) {
+    out.push_str("{\"$$set\":")
+    texts(mut out, list)
+    out.push_byte('}')
+}
+
+priv fn path_set(mut out: std.bytes.Bytes, files: fknip.graph.FileTable, ids: [u32]) {
+    out.push_str("{\"$$set\":[")
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        text(mut out, files.path(ids[i]))
+    }
+    out.push_str("]}")
+}
+
+priv fn position(mut out: std.bytes.Bytes, at: fknip.model.Pos) {
+    out.push_str("\"pos\":${at.pos},\"line\":${at.line},\"col\":${at.col}")
+}
+
+priv fn fix(mut out: std.bytes.Bytes, f: fknip.model.Fix) {
+    out.push_str("[${f.start},${f.end},${f.flags}]")
+}
+
+/// The `build` event: what knip's `build` returns besides the graph.
+pub fn build_event(a: fknip.graph.Analysis, mut out: std.bytes.Bytes) {
+    out.push_str("{\"t\":\"build\",\"entryPaths\":")
+    path_set(mut out, a.files, a.principal.entry_paths.to_vec())
+    out.push_str(",\"analyzedFiles\":")
+    path_set(mut out, a.files, a.analyzed_files.to_vec())
+    out.push_str(",\"unreferencedFiles\":")
+    path_set(mut out, a.files, a.unreferenced_files)
+    out.push_str(",\"enabledPlugins\":{\"$$map\":[")
+    for i in 0..a.enabled_plugins.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        text(mut out, a.enabled_plugins[i].workspace)
+        out.push_byte(',')
+        texts(mut out, a.enabled_plugins[i].plugins)
+        out.push_byte(']')
+    }
+    out.push_str("]}}\n")
+}
+
+priv fn import_record(mut out: std.bytes.Bytes, item: fknip.model.Import) {
+    out.push_byte('{')
+    if item.file_path.len() > 0 {
+        key(mut out, "filePath")
+        text(mut out, item.file_path)
+        out.push_byte(',')
+    }
+    key(mut out, "specifier")
+    text(mut out, item.specifier)
+    if item.identifier.len() > 0 {
+        comma_key(mut out, "identifier")
+        text(mut out, item.identifier)
+    }
+    if item.alias.len() > 0 {
+        comma_key(mut out, "alias")
+        text(mut out, item.alias)
+    }
+    out.push_byte(',')
+    position(mut out, item.at)
+    comma_key(mut out, "isTypeOnly")
+    boolean(mut out, item.is_type_only)
+    out.push_str(",\"modifiers\":${item.modifiers}")
+    if item.tags.len() > 0 {
+        comma_key(mut out, "jsDocTags")
+        text_set(mut out, item.tags)
+    }
+    out.push_byte('}')
+}
+
+priv fn import_records(mut out: std.bytes.Bytes, list: [fknip.model.Import]) {
+    out.push_str("{\"$$set\":[")
+    for i in 0..list.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        import_record(mut out, list[i])
+    }
+    out.push_str("]}")
+}
+
+/// Writes `"name":` before a part of an object, with a comma when it is not the first.
+priv fn part(mut out: std.bytes.Bytes, mut first: bool, name: str) {
+    if !first {
+        out.push_byte(',')
+    }
+    first = false
+    key(mut out, name)
+}
+
+/// `{"$$map":[[id,{"$$set":[self]}]...]}`: the ids a file takes, each taken by itself.
+priv fn own_ids(mut out: std.bytes.Bytes, ids: [str], own: str) {
+    out.push_str("{\"$$map\":[")
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        text(mut out, ids[i])
+        out.push_str(",{\"$$set\":[")
+        text(mut out, own)
+        out.push_str("]}]")
+    }
+    out.push_str("]}")
+}
+
+/// The same for renamed ids: `{"$$map":[[id,{"$$map":[[alias,{"$$set":[self]}]...]}]...]}`.
+priv fn own_renamed(mut out: std.bytes.Bytes, pairs: [fknip.model.Renamed], own: str) {
+    let ids: Vec<str> = []
+    for p in pairs {
+        let known = false
+        for id in ids {
+            if id == p.id {
+                known = true
+            }
+        }
+        if !known {
+            ids.push(p.id.clone())
+        }
+    }
+    out.push_str("{\"$$map\":[")
+    for i in 0..ids.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        text(mut out, ids[i])
+        out.push_str(",{\"$$map\":[")
+        let first = true
+        for p in pairs {
+            if p.id != ids[i] {
+                continue
+            }
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            out.push_byte('[')
+            text(mut out, p.alias)
+            out.push_str(",{\"$$set\":[")
+            text(mut out, own)
+            out.push_str("]}]")
+        }
+        out.push_str("]}]")
+    }
+    out.push_str("]}")
+}
+
+/// What a file takes from another one, as knip's `ImportMaps` of a forward import.
+priv fn uses_maps(mut out: std.bytes.Bytes, uses: fknip.model.Uses, own: str) {
+    out.push_byte('{')
+    let first = true
+    if uses.refs.len() > 0 {
+        part(mut out, mut first, "refs")
+        out.push_str("{\"$$set\":[")
+        let n: u64 = 0
+        for r in uses.refs.items_view() {
+            if n > 0 {
+                out.push_byte(',')
+            }
+            n += 1
+            text(mut out, r)
+        }
+        out.push_str("]}")
+    }
+    if uses.enumerated.len() > 0 {
+        part(mut out, mut first, "enumerated")
+        text_set(mut out, uses.enumerated)
+    }
+    if uses.import.len() > 0 {
+        part(mut out, mut first, "import")
+        own_ids(mut out, uses.import, own)
+    }
+    if uses.import_as.len() > 0 {
+        part(mut out, mut first, "importAs")
+        own_renamed(mut out, uses.import_as, own)
+    }
+    if uses.import_ns.len() > 0 {
+        part(mut out, mut first, "importNs")
+        own_ids(mut out, uses.import_ns, own)
+    }
+    if uses.re_export.len() > 0 {
+        part(mut out, mut first, "reExport")
+        own_ids(mut out, uses.re_export, own)
+    }
+    if uses.re_export_as.len() > 0 {
+        part(mut out, mut first, "reExportAs")
+        own_renamed(mut out, uses.re_export_as, own)
+    }
+    if uses.re_export_ns.len() > 0 {
+        part(mut out, mut first, "reExportNs")
+        own_ids(mut out, uses.re_export_ns, own)
+    }
+    out.push_byte('}')
+}
+
+priv fn id_files(mut out: std.bytes.Bytes, files: fknip.graph.FileTable, m: fknip.graph.IdFiles) {
+    out.push_str("{\"$$map\":[")
+    for i in 0..m.ids.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        text(mut out, m.ids[i])
+        out.push_byte(',')
+        path_set(mut out, files, m.files[i])
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+}
+
+priv fn id_ns_files(mut out: std.bytes.Bytes, files: fknip.graph.FileTable, m: fknip.graph.IdNsFiles) {
+    out.push_str("{\"$$map\":[")
+    for i in 0..m.ids.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        text(mut out, m.ids[i])
+        out.push_byte(',')
+        id_files(mut out, files, m.inner[i])
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+}
+
+priv fn imported_by(mut out: std.bytes.Bytes, files: fknip.graph.FileTable, b: fknip.graph.ImportedBy) {
+    out.push_byte('{')
+    let first = true
+    if b.refs.len() > 0 {
+        part(mut out, mut first, "refs")
+        out.push_str("{\"$$set\":[")
+        let n: u64 = 0
+        for r in b.refs.items_view() {
+            if n > 0 {
+                out.push_byte(',')
+            }
+            n += 1
+            text(mut out, r)
+        }
+        out.push_str("]}")
+    }
+    if b.enumerated.len() > 0 {
+        part(mut out, mut first, "enumerated")
+        out.push_str("{\"$$set\":[")
+        let n: u64 = 0
+        for r in b.enumerated.items_view() {
+            if n > 0 {
+                out.push_byte(',')
+            }
+            n += 1
+            text(mut out, r)
+        }
+        out.push_str("]}")
+    }
+    if b.import.len() > 0 {
+        part(mut out, mut first, "import")
+        id_files(mut out, files, b.import)
+    }
+    if b.import_as.len() > 0 {
+        part(mut out, mut first, "importAs")
+        id_ns_files(mut out, files, b.import_as)
+    }
+    if b.import_ns.len() > 0 {
+        part(mut out, mut first, "importNs")
+        id_files(mut out, files, b.import_ns)
+    }
+    if b.re_export.len() > 0 {
+        part(mut out, mut first, "reExport")
+        id_files(mut out, files, b.re_export)
+    }
+    if b.re_export_as.len() > 0 {
+        part(mut out, mut first, "reExportAs")
+        id_ns_files(mut out, files, b.re_export_as)
+    }
+    if b.re_export_ns.len() > 0 {
+        part(mut out, mut first, "reExportNs")
+        id_files(mut out, files, b.re_export_ns)
+    }
+    out.push_byte('}')
+}
+
+priv fn forward_imports(mut out: std.bytes.Bytes, node: fknip.graph.Node, own: str) {
+    out.push_str("{\"$$map\":[")
+    for i in 0..node.facts.internal.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        text(mut out, node.facts.internal[i].path)
+        out.push_byte(',')
+        uses_maps(mut out, node.facts.internal[i], own)
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+}
+
+priv fn export_record(mut out: std.bytes.Bytes, e: fknip.model.Export) {
+    out.push_byte('{')
+    key(mut out, "identifier")
+    text(mut out, e.identifier)
+    comma_key(mut out, "binding")
+    text(mut out, e.binding)
+    comma_key(mut out, "type")
+    text(mut out, e.kind.name())
+    comma_key(mut out, "members")
+    out.push_byte('[')
+    for m in 0..e.members.len() {
+        if m > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        key(mut out, "identifier")
+        text(mut out, e.members[m].identifier)
+        comma_key(mut out, "type")
+        text(mut out, e.members[m].kind.name())
+        out.push_byte(',')
+        position(mut out, e.members[m].at)
+        if e.members[m].fix is .Some(x) {
+            comma_key(mut out, "fix")
+            fix(mut out, x)
+        }
+        comma_key(mut out, "hasRefsInFile")
+        boolean(mut out, e.members[m].has_refs_in_file)
+        comma_key(mut out, "jsDocTags")
+        text_set(mut out, e.members[m].tags)
+        out.push_str(",\"flags\":${e.members[m].flags}}")
+    }
+    out.push_byte(']')
+    comma_key(mut out, "jsDocTags")
+    text_set(mut out, e.tags)
+    out.push_byte(',')
+    position(mut out, e.at)
+    comma_key(mut out, "hasRefsInFile")
+    boolean(mut out, e.has_refs_in_file)
+    comma_key(mut out, "isRegistered")
+    boolean(mut out, e.is_registered)
+    if e.referenced_in.len() > 0 {
+        comma_key(mut out, "referencedIn")
+        text_set(mut out, e.referenced_in)
+    }
+    comma_key(mut out, "fixes")
+    out.push_byte('[')
+    for x in 0..e.fixes.len() {
+        if x > 0 {
+            out.push_byte(',')
+        }
+        fix(mut out, e.fixes[x])
+    }
+    out.push_byte(']')
+    comma_key(mut out, "isReExport")
+    boolean(mut out, e.is_re_export)
+    comma_key(mut out, "isBindingReExport")
+    boolean(mut out, e.is_binding_re_export)
+    out.push_byte('}')
+}
+
+priv fn node_record(mut out: std.bytes.Bytes, files: fknip.graph.FileTable, node: fknip.graph.Node) {
+    let own: str = files.path(node.file).to_owned()
+    let f: view fknip.model.FileFacts = node.facts
+    out.push_byte('{')
+    key(mut out, "skipExports")
+    boolean(mut out, f.skip_exports)
+    comma_key(mut out, "imports")
+    if node.analyzed {
+        out.push_str("{\"internal\":")
+        forward_imports(mut out, node, own)
+        out.push_str(",\"external\":")
+        import_records(mut out, f.external)
+        out.push_str(",\"externalRefs\":{\"$$set\":[]},\"programFiles\":")
+        text_set(mut out, f.program_files)
+        out.push_str(",\"entryFiles\":")
+        text_set(mut out, f.entry_files)
+        out.push_str(",\"imports\":")
+        import_records(mut out, f.imports)
+        out.push_str(",\"unresolved\":")
+        import_records(mut out, f.unresolved)
+        if f.has_subpath_imports {
+            out.push_str(",\"subpathImports\":{\"$$map\":[")
+            for i in 0..f.subpath_imports.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                out.push_byte('[')
+                text(mut out, f.subpath_imports[i].id)
+                out.push_byte(',')
+                if f.subpath_imports[i].alias.len() > 0 {
+                    text(mut out, f.subpath_imports[i].alias)
+                } else {
+                    out.push_str("{\"$$undefined\":true}")
+                }
+                out.push_byte(']')
+            }
+            out.push_str("]}")
+        }
+        out.push_byte('}')
+    } else {
+        out.push_str("{\"internal\":{\"$$map\":[]},\"external\":{\"$$set\":[]},\"externalRefs\":{\"$$set\":[]},\"unresolved\":{\"$$set\":[]},\"programFiles\":{\"$$set\":[]},\"entryFiles\":{\"$$set\":[]},\"imports\":{\"$$set\":[]}}")
+    }
+    comma_key(mut out, "exports")
+    out.push_str("{\"$$map\":[")
+    for i in 0..f.exports.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        text(mut out, f.exports[i].identifier)
+        out.push_byte(',')
+        export_record(mut out, f.exports[i])
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+    comma_key(mut out, "duplicates")
+    if node.analyzed {
+        out.push_byte('[')
+        for g in 0..f.duplicates.len() {
+            if g > 0 {
+                out.push_byte(',')
+            }
+            out.push_byte('[')
+            for i in 0..f.duplicates[g].len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                out.push_byte('{')
+                key(mut out, "symbol")
+                text(mut out, f.duplicates[g][i].symbol)
+                out.push_byte(',')
+                position(mut out, f.duplicates[g][i].at)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+        out.push_byte(']')
+    } else {
+        out.push_str("{\"$$set\":[]}")
+    }
+    comma_key(mut out, "scripts")
+    text_set(mut out, f.scripts)
+    comma_key(mut out, "importGlobs")
+    out.push_byte('[')
+    for i in 0..f.import_globs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        key(mut out, "patterns")
+        texts(mut out, f.import_globs[i].patterns)
+        if f.import_globs[i].base.len() > 0 {
+            comma_key(mut out, "base")
+            text(mut out, f.import_globs[i].base)
+        }
+        if f.import_globs[i].cwd.len() > 0 {
+            comma_key(mut out, "cwd")
+            text(mut out, f.import_globs[i].cwd)
+        }
+        if f.import_globs[i].filter.len() > 0 {
+            comma_key(mut out, "filter")
+            text(mut out, f.import_globs[i].filter)
+        }
+        if f.import_globs[i].analyze_exports {
+            out.push_str(",\"analyzeExports\":true")
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if node.has_imported_by {
+        comma_key(mut out, "importedBy")
+        imported_by(mut out, files, node.imported_by)
+    }
+    if node.analyzed && node.keeps_forward {
+        comma_key(mut out, "internalImportCache")
+        forward_imports(mut out, node, own)
+    }
+    out.push_byte('}')
+}
+
+/// The `graph` event: every node of the module graph, in the graph's order.
+pub fn graph_event(a: fknip.graph.Analysis, mut out: std.bytes.Bytes) {
+    out.push_str("{\"t\":\"graph\",\"graph\":{\"$$map\":[")
+    for i in 0..a.graph.nodes.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        text(mut out, a.files.path(a.graph.nodes[i].file))
+        out.push_byte(',')
+        node_record(mut out, a.files, a.graph.nodes[i])
+        out.push_byte(']')
+    }
+    out.push_str("]}}\n")
+}
+
+priv fn severity_text(severity: fknip.model.Severity) -> str {
+    match severity {
+        .Error => "error",
+        .Warn => "warn",
+        .Off => "off",
+    }
+}
+
+/// One issue. The properties come in one fixed order: knip's order depends on where the
+/// issue was made, and nothing reads it.
+priv fn issue_record(mut out: std.bytes.Bytes, issue: fknip.model.Issue) {
+    out.push_byte('{')
+    key(mut out, "type")
+    text(mut out, issue.kind.key())
+    comma_key(mut out, "filePath")
+    text(mut out, issue.file_path)
+    comma_key(mut out, "workspace")
+    text(mut out, issue.workspace)
+    comma_key(mut out, "symbol")
+    text(mut out, issue.symbol)
+    if issue.symbols.len() > 0 {
+        comma_key(mut out, "symbols")
+        out.push_byte('[')
+        for i in 0..issue.symbols.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            out.push_byte('{')
+            key(mut out, "symbol")
+            text(mut out, issue.symbols[i].symbol)
+            if issue.symbols[i].kind.len() > 0 {
+                comma_key(mut out, "kind")
+                text(mut out, issue.symbols[i].kind)
+            }
+            if issue.symbols[i].specifier.len() > 0 {
+                comma_key(mut out, "specifier")
+                text(mut out, issue.symbols[i].specifier)
+            }
+            out.push_byte(',')
+            position(mut out, issue.symbols[i].at)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    if issue.symbol_type is .Some(kind) {
+        comma_key(mut out, "symbolType")
+        text(mut out, kind.name())
+    }
+    if issue.parent_symbol.len() > 0 {
+        comma_key(mut out, "parentSymbol")
+        text(mut out, issue.parent_symbol)
+    }
+    if issue.specifier.len() > 0 {
+        comma_key(mut out, "specifier")
+        text(mut out, issue.specifier)
+    }
+    if issue.at.line != 0 {
+        if issue.at.pos != fknip.model.NO_POS {
+            out.push_str(",\"pos\":${issue.at.pos}")
+        }
+        out.push_str(",\"line\":${issue.at.line},\"col\":${issue.at.col}")
+    }
+    comma_key(mut out, "fixes")
+    out.push_byte('[')
+    for x in 0..issue.fixes.len() {
+        if x > 0 {
+            out.push_byte(',')
+        }
+        fix(mut out, issue.fixes[x])
+    }
+    out.push_byte(']')
+    comma_key(mut out, "severity")
+    text(mut out, severity_text(issue.severity))
+    out.push_byte('}')
+}
+
+priv fn reason_text(reason: fknip.model.IgnoreReason) -> str {
+    match reason {
+        .None => "",
+        .NoIssues => "no-issues",
+        .Gitignored => "gitignored",
+        .NoMatches => "no-matches",
+    }
+}
+
+priv fn hint_record(mut out: std.bytes.Bytes, hint: fknip.model.ConfigurationHint) {
+    out.push_byte('{')
+    key(mut out, "type")
+    text(mut out, fknip.report.hint_type_name(hint.kind))
+    comma_key(mut out, "identifier")
+    if hint.is_regex {
+        out.push_str("{\"$$regexp\":")
+        text(mut out, hint.identifier)
+        out.push_str(",\"flags\":")
+        text(mut out, hint.regex_flags)
+        out.push_byte('}')
+    } else {
+        text(mut out, hint.identifier)
+    }
+    if hint.workspace_name.len() > 0 {
+        comma_key(mut out, "workspaceName")
+        text(mut out, hint.workspace_name)
+    }
+    if hint.config_key.len() > 0 {
+        comma_key(mut out, "configKey")
+        text(mut out, hint.config_key)
+    }
+    if hint.file_path.len() > 0 {
+        comma_key(mut out, "filePath")
+        text(mut out, hint.file_path)
+    }
+    if hint.reason != .None {
+        comma_key(mut out, "reason")
+        text(mut out, reason_text(hint.reason))
+    }
+    if hint.size > 0 {
+        out.push_str(",\"size\":${hint.size}")
+    }
+    out.push_byte('}')
+}
+
+/// knip's `collector.getIssues()`.
+priv fn collected(mut out: std.bytes.Bytes, c: fknip.report.Collector) {
+    out.push_str("{\"issues\":{")
+    for k in 0..fknip.report.REPORT_ORDER.len() {
+        if k > 0 {
+            out.push_byte(',')
+        }
+        let kind = fknip.report.REPORT_ORDER[k]
+        key(mut out, kind.key())
+        out.push_byte('{')
+        let of_kind: view fknip.report.KindIssues = c.issues.of(kind)
+        for f in 0..of_kind.files.len() {
+            if f > 0 {
+                out.push_byte(',')
+            }
+            text(mut out, of_kind.files[f].file)
+            out.push_str(":{")
+            for i in 0..of_kind.files[f].names.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                text(mut out, of_kind.files[f].names[i])
+                out.push_byte(':')
+                issue_record(mut out, of_kind.files[f].issues[i])
+            }
+            out.push_byte('}')
+        }
+        out.push_byte('}')
+    }
+    out.push_str("},\"counters\":{")
+    for k in 0..fknip.report.REPORT_ORDER.len() {
+        let kind = fknip.report.REPORT_ORDER[k]
+        key(mut out, kind.key())
+        out.push_str("${c.counters.of(kind)},")
+    }
+    out.push_str("\"processed\":${c.counters.processed},\"total\":${c.counters.total}},\"tagHints\":{\"$$set\":[")
+    for i in 0..c.tag_hints.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"type\":\"tag\",\"filePath\":")
+        text(mut out, c.tag_hints[i].file_path)
+        comma_key(mut out, "identifier")
+        text(mut out, c.tag_hints[i].identifier)
+        comma_key(mut out, "tagName")
+        text(mut out, c.tag_hints[i].tag_name)
+        out.push_byte('}')
+    }
+    out.push_str("]},\"configurationHints\":[")
+    for i in 0..c.configuration_hints.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        hint_record(mut out, c.configuration_hints[i])
+    }
+    out.push_str("],\"hasConfigLoadErrors\":")
+    boolean(mut out, c.has_config_load_errors)
+    out.push_byte('}')
+}
+
+/// The `state` event: what the analysis starts from besides the graph. The unused
+/// `ignore` patterns are written as the plain list of their hints.
+pub fn state_event(a: fknip.graph.Analysis, mut out: std.bytes.Bytes) {
+    out.push_str("{\"t\":\"state\",\"deputy\":")
+    a.deputy.state_json(mut out)
+    out.push_str(",\"counselor\":")
+    a.counselor.state_json(mut out)
+    out.push_str(",\"collected\":")
+    collected(mut out, a.collector)
+    out.push_str(",\"unusedIgnorePatterns\":[")
+    let unused = a.collector.unused_ignore_pattern_hints({ _ => false })
+    for i in 0..unused.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let hint = unused[i].clone()
+        hint.reason = .None
+        hint_record(mut out, hint)
+    }
+    out.push_str("]}\n")
+}
+
+/// The `issues` event: the collector at the end of a run.
+pub fn issues_event(a: fknip.graph.Analysis, mut out: std.bytes.Bytes) {
+    out.push_str("{\"t\":\"issues\",\"collected\":")
+    collected(mut out, a.collector)
+    out.push_str("}\n")
+}

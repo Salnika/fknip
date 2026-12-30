@@ -1,0 +1,595 @@
+namespace fknip.plugins
+
+// Questions about the syntax tree of a configuration file, for `resolve_from_ast` (knip:
+// `typescript/ast-helpers.ts` and the string helpers of `typescript/ast-nodes.ts`).
+// A node is a `u32` id of `file.ast`; 0 is "no node" (JavaScript's `undefined`), and
+// every function accepts it.
+
+/// knip's `isStringLiteral`: a string literal, or a template literal without `${}`.
+pub fn is_string_literal(file: ConfigSource, n: u32) -> bool {
+    let a = file.ast
+    if a.is_string(n) {
+        return true
+    }
+    a.kind(n) == .TemplateLiteral && a.list_len(n, .Quasis) == 1 && a.list_len(n, .Expressions) == 0
+}
+
+/// knip's `getStringValue`: the text of a node `is_string_literal` accepts.
+pub fn string_value(file: ConfigSource, n: u32) -> Option<str> {
+    let a = file.ast
+    if a.is_string(n) {
+        return .Some(a.string_value(file.src, n).to_owned())
+    }
+    if a.kind(n) == .TemplateLiteral && a.list_len(n, .Quasis) == 1 && a.list_len(n, .Expressions) == 0 {
+        let q = a.list(n, .Quasis)[0]
+        if a.has_flag(q, fknip.syntax.FLAG_NO_COOKED) {
+            return .Some(a.template_raw(file.src, q).to_owned())
+        }
+        return .Some(a.template_cooked(file.src, q).to_owned())
+    }
+    .None
+}
+
+/// `string_value`, with the empty text for a node that is not a string (for knip code
+/// that tests the value for truthiness).
+pub fn string_or_empty(file: ConfigSource, n: u32) -> str {
+    string_value(file, n) ?? ""
+}
+
+/// Every node under `root`, `root` included, in the order knip's `Visitor` enters them.
+pub fn nodes_in_visit_order(file: ConfigSource, root: u32) -> Vec<u32> {
+    let a = file.ast
+    let out: Vec<u32> = []
+    if root == 0 {
+        return out
+    }
+    let stack: Vec<u32> = [root]
+    let children: Vec<u32> = []
+    while stack.len() > 0 {
+        let n = stack.pop() ?? 0
+        out.push(n)
+        children.clear()
+        a.each_child(n, { c => children.push(c) })
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            stack.push(children[i])
+        }
+    }
+    out
+}
+
+/// The nodes of kind `kind` in the whole file, in visit order (knip: a `Visitor` with
+/// one handler).
+pub fn nodes_of_kind(file: ConfigSource, kind: fknip.syntax.Kind) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in nodes_in_visit_order(file, file.ast.root) {
+        if file.ast.kind(n) == kind {
+            out.push(n)
+        }
+    }
+    out
+}
+
+/// The statements of the file (knip: `program.body`).
+pub fn program_body(file: ConfigSource) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in file.ast.list(file.ast.root, .Body) {
+        out.push(n)
+    }
+    out
+}
+
+/// knip's `getPropertyKey`: the name of a property of an object literal, written as an
+/// identifier or as a string.
+pub fn property_key(file: ConfigSource, prop: u32) -> Option<str> {
+    let key = file.ast.child(prop, .Key)
+    if file.ast.kind(key) == .Identifier {
+        return .Some(file.ast.name(file.src, key).to_owned())
+    }
+    string_value(file, key)
+}
+
+/// Whether property `prop` is named `name`.
+pub fn property_is(file: ConfigSource, prop: u32, name: str) -> bool {
+    match property_key(file, prop) {
+        .Some(key) => key == name,
+        .None => false,
+    }
+}
+
+/// The properties of an object literal (spread elements included); none for another node.
+pub fn properties(file: ConfigSource, obj: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if file.ast.kind(obj) == .ObjectExpression {
+        for p in file.ast.list(obj, .Properties) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// The elements of an array literal, holes as 0; none for another node.
+pub fn elements(file: ConfigSource, array: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if file.ast.kind(array) == .ArrayExpression {
+        for e in file.ast.list(array, .Elements) {
+            out.push(e)
+        }
+    }
+    out
+}
+
+/// The arguments of a call or `new` expression.
+pub fn arguments(file: ConfigSource, call: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for e in file.ast.list(call, .Arguments) {
+        out.push(e)
+    }
+    out
+}
+
+/// Argument `i` of a call, 0 when there is none.
+pub fn argument(file: ConfigSource, call: u32, i: u64) -> u32 {
+    let list = file.ast.list(call, .Arguments)
+    if i < list.len() { list[i] } else { 0 }
+}
+
+/// knip's `findProperty`: the value node of the property `name` of an object literal.
+pub fn find_property(file: ConfigSource, obj: u32, name: str) -> u32 {
+    if file.ast.kind(obj) != .ObjectExpression {
+        return 0
+    }
+    for prop in file.ast.list(obj, .Properties) {
+        if file.ast.kind(prop) == .Property && property_is(file, prop, name) {
+            return file.ast.child(prop, .Value)
+        }
+    }
+    0
+}
+
+priv fn add_unique(mut values: Vec<str>, value: Option<str>) {
+    if value is .Some(text) {
+        if !values.contains(text) {
+            values.push(text.clone())
+        }
+    }
+}
+
+/// knip's `getPropertyValues`: the strings the property `name` of an object literal
+/// holds: the string itself, the strings of an array, or the string values of an
+/// object. Without duplicates, in order.
+pub fn property_values(file: ConfigSource, obj: u32, name: str) -> Vec<str> {
+    let values: Vec<str> = []
+    add_property_values(file, obj, name, mut values)
+    values
+}
+
+priv fn add_property_values(file: ConfigSource, obj: u32, name: str, mut values: Vec<str>) {
+    let a = file.ast
+    if a.kind(obj) != .ObjectExpression {
+        return
+    }
+    for prop in a.list(obj, .Properties) {
+        if a.kind(prop) != .Property || !property_is(file, prop, name) {
+            continue
+        }
+        let init = a.child(prop, .Value)
+        if a.kind(init) == .ArrayExpression {
+            for el in a.list(init, .Elements) {
+                add_unique(mut values, string_value(file, el))
+            }
+        } else if a.kind(init) == .ObjectExpression {
+            for p in a.list(init, .Properties) {
+                if a.kind(p) == .Property {
+                    add_unique(mut values, string_value(file, a.child(p, .Value)))
+                }
+            }
+        } else {
+            add_unique(mut values, string_value(file, init))
+        }
+    }
+}
+
+/// knip's `collectPropertyValues`: `property_values` of every object literal of the file.
+pub fn collect_property_values(file: ConfigSource, name: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for obj in nodes_of_kind(file, .ObjectExpression) {
+        add_property_values(file, obj, name, mut values)
+    }
+    values
+}
+
+/// knip's `getFirstPropertyValue`.
+pub fn first_property_value(file: ConfigSource, obj: u32, name: str) -> Option<str> {
+    let values = property_values(file, obj, name)
+    if values.len() > 0 { .Some(values[0].clone()) } else { .None }
+}
+
+/// knip's `collectFirstPropertyValue`.
+pub fn collect_first_property_value(file: ConfigSource, name: str) -> Option<str> {
+    let values = collect_property_values(file, name)
+    if values.len() > 0 { .Some(values[0].clone()) } else { .None }
+}
+
+/// knip's `unwrapExpression`: the expression inside parentheses and TypeScript
+/// assertions (`(x)`, `x as T`, `x satisfies T`, `x!`, `<T>x`).
+pub fn unwrap_expression(file: ConfigSource, n: u32) -> u32 {
+    let a = file.ast
+    let node = n
+    loop {
+        let kind = a.kind(node)
+        if kind == .ParenthesizedExpression || kind == .TSAsExpression || kind == .TSSatisfiesExpression || kind == .TSNonNullExpression || kind == .TSTypeAssertion {
+            node = a.child(node, .Expression)
+        } else {
+            break
+        }
+    }
+    node
+}
+
+/// knip's `resolveObjectArg`: the object literal a `defineConfig`-style argument stands
+/// for: the object itself, or the one a function returns (`() => ({...})`,
+/// `() => { return {...} }`). 0 when there is none.
+pub fn resolve_object_arg(file: ConfigSource, arg: u32) -> u32 {
+    let a = file.ast
+    let node = unwrap_expression(file, arg)
+    if a.kind(node) == .ObjectExpression {
+        return node
+    }
+    if a.kind(node) != .ArrowFunctionExpression && a.kind(node) != .FunctionExpression {
+        return 0
+    }
+    let body = unwrap_expression(file, a.child(node, .Body))
+    if a.kind(body) == .ObjectExpression {
+        return body
+    }
+    if a.kind(body) != .BlockStatement {
+        return 0
+    }
+    for stmt in a.list(body, .Body) {
+        if a.kind(stmt) == .ReturnStatement {
+            let ret = unwrap_expression(file, a.child(stmt, .Argument))
+            if a.kind(ret) == .ObjectExpression {
+                return ret
+            }
+        }
+    }
+    0
+}
+
+/// knip's `isRequireCall` without the module test: the module a `require("x")` call
+/// names.
+priv fn required_module(file: ConfigSource, n: u32) -> Option<str> {
+    let a = file.ast
+    if a.kind(n) != .CallExpression || !a.is_ident(file.src, a.child(n, .Callee), "require") {
+        return .None
+    }
+    string_value(file, argument(file, n, 0))
+}
+
+/// One binding of `import_map`.
+pub struct ImportedName {
+    /// The local name.
+    pub name: str
+    /// The module it comes from.
+    pub source: str
+}
+
+/// knip's `getImportMap`: the top-level names that stand for a module or one of its
+/// exports: `import x from "m"`, `import { x } from "m"`, `const x = require("m")`. A
+/// name bound twice keeps its first place and its last module, as a JavaScript `Map`.
+pub fn import_map(file: ConfigSource) -> Vec<ImportedName> {
+    let a = file.ast
+    let out: Vec<ImportedName> = []
+    for node in a.list(a.root, .Body) {
+        if a.kind(node) == .ImportDeclaration {
+            let source = string_or_empty(file, a.child(node, .Source))
+            if source.len() == 0 {
+                continue
+            }
+            for spec in a.list(node, .Specifiers) {
+                if a.kind(spec) == .ImportDefaultSpecifier || a.kind(spec) == .ImportSpecifier {
+                    let local = a.name(file.src, a.child(spec, .Local)).to_owned()
+                    if local.len() > 0 {
+                        set_import(mut out, local, source)
+                    }
+                }
+            }
+        }
+        if a.kind(node) == .VariableDeclaration {
+            for decl in a.list(node, .Declarations) {
+                let id = a.child(decl, .Id)
+                if a.kind(id) != .Identifier {
+                    continue
+                }
+                if required_module(file, a.child(decl, .Init)) is .Some(source) {
+                    set_import(mut out, a.name(file.src, id).to_owned(), source)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn set_import(mut list: Vec<ImportedName>, name: str, source: str) {
+    for item in mut list {
+        if item.name == name {
+            item.source = source.clone()
+            return
+        }
+    }
+    list.push(ImportedName { name: name.clone(), source: source.clone() })
+}
+
+/// knip's `findImportedCalls(program, modules)`: the calls of a function imported from
+/// one of `modules`, in visit order.
+pub fn find_imported_calls(file: ConfigSource, modules: [str]) -> Vec<u32> {
+    let names: Vec<str> = []
+    for binding in import_map(file) {
+        if is_one_of(binding.source, modules) {
+            names.push(binding.name.clone())
+        }
+    }
+    calls_of(file, names)
+}
+
+/// The calls whose callee is one of the identifiers `names`, in visit order: the second
+/// half of knip's `findImportedCalls`, for a caller that picks the names from
+/// `import_map` by a rule of its own.
+pub fn calls_of(file: ConfigSource, names: [str]) -> Vec<u32> {
+    let a = file.ast
+    let calls: Vec<u32> = []
+    if names.len() == 0 {
+        return calls
+    }
+    for n in nodes_of_kind(file, .CallExpression) {
+        let callee = a.child(n, .Callee)
+        if a.kind(callee) == .Identifier && is_one_of(a.name(file.src, callee), names) {
+            calls.push(n)
+        }
+    }
+    calls
+}
+
+/// knip's `findImportedCallArg`: the object literal the first such call is given.
+pub fn find_imported_call_arg(file: ConfigSource, modules: [str]) -> u32 {
+    for call in find_imported_calls(file, modules) {
+        let arg = resolve_object_arg(file, argument(file, call, 0))
+        if arg != 0 {
+            return arg
+        }
+    }
+    0
+}
+
+/// knip's `findCallArg`: the object literal given to the first call of the function
+/// named `fn_name` that has one.
+pub fn find_call_arg(file: ConfigSource, fn_name: str) -> u32 {
+    let a = file.ast
+    for n in nodes_of_kind(file, .CallExpression) {
+        if a.is_ident(file.src, a.child(n, .Callee), fn_name) {
+            let obj = resolve_object_arg(file, argument(file, n, 0))
+            if obj != 0 {
+                return obj
+            }
+        }
+    }
+    0
+}
+
+/// knip's `getStringValues`: the strings of an array literal; of an element that is
+/// itself an array (`["name", options]`) the first element. Without duplicates.
+pub fn string_values(file: ConfigSource, array: u32) -> Vec<str> {
+    let a = file.ast
+    let values: Vec<str> = []
+    if a.kind(array) != .ArrayExpression {
+        return values
+    }
+    for el in a.list(array, .Elements) {
+        if a.kind(el) == .ArrayExpression {
+            let inner = a.list(el, .Elements)
+            add_unique(mut values, string_value(file, if inner.len() > 0 { inner[0] } else { 0 }))
+        } else {
+            add_unique(mut values, string_value(file, el))
+        }
+    }
+    values
+}
+
+/// knip's `isImportedAs`: whether the local name `local_name` is the export `name` of
+/// `module`, by `import { name as local_name } from "module"` or
+/// `const { name: local_name } = require("module")`.
+pub fn is_imported_as(file: ConfigSource, module: str, name: str, local_name: str) -> bool {
+    let a = file.ast
+    for node in a.list(a.root, .Body) {
+        if a.kind(node) == .ImportDeclaration {
+            if a.string_value(file.src, a.child(node, .Source)) != module || a.has_flag(node, fknip.syntax.FLAG_TYPE_ONLY) {
+                continue
+            }
+            for spec in a.list(node, .Specifiers) {
+                if a.kind(spec) != .ImportSpecifier || a.has_flag(spec, fknip.syntax.FLAG_TYPE_ONLY) || a.name(file.src, a.child(spec, .Local)) != local_name {
+                    continue
+                }
+                let imported = a.child(spec, .Imported)
+                let imported_name = if a.kind(imported) == .Identifier { a.name(file.src, imported).to_owned() } else { a.string_value(file.src, imported).to_owned() }
+                return imported_name == name
+            }
+        } else if a.kind(node) == .VariableDeclaration && a.op(node) == fknip.syntax.VAR_CONST {
+            for decl in a.list(node, .Declarations) {
+                let id = a.child(decl, .Id)
+                if a.kind(id) != .ObjectPattern {
+                    continue
+                }
+                if (required_module(file, a.child(decl, .Init)) ?? "\n") != module {
+                    continue
+                }
+                for prop in a.list(id, .Properties) {
+                    let value = a.child(prop, .Value)
+                    if a.kind(prop) != .Property || a.kind(value) != .Identifier || a.name(file.src, value) != local_name {
+                        continue
+                    }
+                    return !a.has_flag(prop, fknip.syntax.FLAG_COMPUTED) && property_is(file, prop, name)
+                }
+            }
+        }
+    }
+    false
+}
+
+/// knip's `hasImportSpecifier`: the file has `import { name } from "module"`.
+pub fn has_import_specifier(file: ConfigSource, module: str, name: str) -> bool {
+    let a = file.ast
+    for node in a.list(a.root, .Body) {
+        if a.kind(node) != .ImportDeclaration || string_or_empty(file, a.child(node, .Source)) != module {
+            continue
+        }
+        for spec in a.list(node, .Specifiers) {
+            if a.kind(spec) == .ImportSpecifier {
+                let imported = a.child(spec, .Imported)
+                let imported_name = if a.kind(imported) == .Identifier { a.name(file.src, imported) } else { a.name(file.src, a.child(spec, .Local)) }
+                if imported_name == name {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// knip's `addNamedImportLocals`: the local names of `import { a as b } from "module"`
+/// for the exports listed in `imported_names`.
+pub fn named_import_locals(ast: fknip.syntax.Ast, src: str, module: str, imported_names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for node in ast.list(ast.root, .Body) {
+        if ast.kind(node) != .ImportDeclaration || ast.string_value(src, ast.child(node, .Source)) != module {
+            continue
+        }
+        for spec in ast.list(node, .Specifiers) {
+            let imported = ast.child(spec, .Imported)
+            if ast.kind(spec) == .ImportSpecifier && ast.kind(imported) == .Identifier && is_one_of(ast.name(src, imported), imported_names) {
+                out.push(ast.name(src, ast.child(spec, .Local)).to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// knip's `getStaticProperty`: the value node of property `name` of an object literal
+/// whose properties can all be read without running code. `.None` when they cannot (a
+/// spread, a computed key, `__proto__`); `.Some(0)` when the property is not there.
+priv fn static_property(file: ConfigSource, obj: u32, name: str) -> Option<u32> {
+    let a = file.ast
+    let props = a.list(obj, .Properties)
+    let has_prototype = false
+    let i = props.len()
+    while i > 0 {
+        i -= 1
+        let prop = props[i]
+        if a.kind(prop) == .SpreadElement || a.has_flag(prop, fknip.syntax.FLAG_COMPUTED) {
+            return .None
+        }
+        let key = property_key(file, prop) ?? "\n"
+        if key == name {
+            return .Some(a.child(prop, .Value))
+        }
+        if key == "__proto__" {
+            has_prototype = true
+        }
+    }
+    if has_prototype {
+        return .None
+    }
+    .Some(0)
+}
+
+/// knip's `getStaticShapeValue`: the value of a literal expression as a value of
+/// `ctx`, holding only the properties named in `shape`; `.None` when any part is not a
+/// literal. `shape` is a value of `ctx` too: `true` for "a string, a boolean, or an
+/// array of those", an object of shapes for an object (see `Ctx.json`).
+pub fn static_shape_value(mut ctx: Ctx, file: ConfigSource, expression: u32, shape: u32) -> Option<u32> {
+    let a = file.ast
+    let node = unwrap_expression(file, expression)
+    if a.kind(node) == .ArrayExpression {
+        let items: Vec<u32> = []
+        for element in elements(file, node) {
+            let .Some(value) = static_shape_value(mut ctx, file, element, shape) else {
+                return .None
+            }
+            items.push(value)
+        }
+        return .Some(ctx.add_array(items))
+    }
+    if a.kind(node) == .ObjectExpression && ctx.is_object(shape) {
+        let keys: Vec<str> = []
+        let values: Vec<u32> = []
+        for name in ctx.keys(shape) {
+            let .Some(prop) = static_property(file, node, name) else {
+                return .None
+            }
+            if prop == 0 {
+                continue
+            }
+            let .Some(value) = static_shape_value(mut ctx, file, prop, ctx.get(shape, name)) else {
+                return .None
+            }
+            keys.push(name.clone())
+            values.push(value)
+        }
+        return .Some(ctx.add_object(keys, values))
+    }
+    if a.is_literal(node, fknip.syntax.LIT_TRUE) {
+        return .Some(fknip.data.TRUE)
+    }
+    if a.is_literal(node, fknip.syntax.LIT_FALSE) {
+        return .Some(fknip.data.FALSE)
+    }
+    match string_value(file, node) {
+        .Some(text) => .Some(ctx.add_str(text)),
+        .None => .None,
+    }
+}
+
+/// knip's `getStaticConfig`: the configuration a file exports when it is written as a
+/// literal: `export default {...}`, `module.exports = [...]` as the last statement, or
+/// either passed to the tool's helper (`helper_name` imported from `helper_module`).
+/// `.None` for any other file: the caller loads it instead.
+pub fn static_config(mut ctx: Ctx, file: ConfigSource, shape: u32, helper_module: str, helper_name: str) -> Option<u32> {
+    let a = file.ast
+    let node: u32 = 0
+    let body = a.list(a.root, .Body)
+    for statement in body {
+        if a.kind(statement) == .ExportDefaultDeclaration {
+            node = a.child(statement, .Declaration)
+        }
+    }
+    // Code after `module.exports = ...` could still change the export: only the last
+    // statement counts.
+    if body.len() > 0 && a.kind(body[body.len() - 1]) == .ExpressionStatement {
+        let expression = a.child(body[body.len() - 1], .Expression)
+        if a.kind(expression) == .AssignmentExpression && a.op(expression) == fknip.syntax.OP_ASSIGN && is_module_exports(file, a.child(expression, .Left)) {
+            if node != 0 {
+                return .None
+            }
+            node = a.child(expression, .Right)
+        }
+    }
+    node = unwrap_expression(file, node)
+    if a.kind(node) == .CallExpression {
+        let callee = a.child(node, .Callee)
+        if a.kind(callee) != .Identifier || !is_imported_as(file, helper_module, helper_name, a.name(file.src, callee)) {
+            return .None
+        }
+        node = unwrap_expression(file, argument(file, node, 0))
+    }
+    if a.kind(node) != .ObjectExpression && a.kind(node) != .ArrayExpression {
+        return .None
+    }
+    static_shape_value(mut ctx, file, node, shape)
+}
+
+/// `module.exports`.
+priv fn is_module_exports(file: ConfigSource, n: u32) -> bool {
+    let a = file.ast
+    a.kind(n) == .MemberExpression && !a.has_flag(n, fknip.syntax.FLAG_COMPUTED) && a.is_ident(file.src, a.child(n, .Object), "module") && a.name(file.src, a.child(n, .Property)) == "exports"
+}

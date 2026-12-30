@@ -1,0 +1,64 @@
+namespace fknip.plugins.stryker
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("stryker ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: every setting" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@stryker-mutator/core":"1","vitest":"1","jest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/stryker.conf.json", r#"{"testRunner":"vitest","checkers":["typescript"],"plugins":["@stryker-mutator/*","./my-plugin.js","stryker-x"],"vitest":{"configFile":"vitest.mut.config.ts"},"jest":{"configFile":"./jest.mut.json"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.mut.config.ts", "export default { test: { include: ['a.ts'] } }")?
+        fknip.plugins.fixture_put("/p/jest.mut.json", r#"{"testMatch":["b.js"]}"#)?
+        assert found()? == [
+            "stryker dependency:@stryker-mutator/vitest-runner",
+            "stryker dependency:@stryker-mutator/typescript-checker",
+            "stryker deferResolve:./my-plugin.js",
+            "stryker deferResolve:stryker-x",
+            "stryker entry:/p/stryker.conf.json",
+        ]
+    }
+}
+
+test "resolve_config: the command runner" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@stryker-mutator/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.stryker.config.mjs", "export default { testRunner: 'command', checkers: [], plugins: [] }")?
+        assert found()? == [
+            "stryker entry:/p/.stryker.config.mjs",
+        ]
+    }
+}
+
+test "args: what the command line names" {
+    provide { std.sys.MemFs } {
+        assert used_by("stryker run stryker.ci.json") == [
+            "binary:stryker",
+            "config:stryker.ci.json plugin=stryker",
+        ]
+        assert used_by("stryker run --force") == [
+            "binary:stryker",
+        ]
+        assert used_by("stryker init x") == [
+            "binary:stryker",
+        ]
+    }
+}

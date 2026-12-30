@@ -1,0 +1,80 @@
+namespace fknip.plugins.knex
+
+// knip's `createKnexClientVisitor`: `knex({ client: "pg" })` in a source file uses the
+// driver package of the client.
+
+/// The node kinds the visitor looks at.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    [.ImportDeclaration, .VariableDeclarator, .CallExpression]
+}
+
+/// knip: the visitor's handlers. The names of the knex function in a file are kept in
+/// its notes: `knex.default` for the module itself (`import knex from "knex"`,
+/// `require("knex")`), `knex.named` for its `knex` export.
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    let kind = ast.kind(n)
+    let file = fknip.plugins.ConfigSource { ast, src, path }
+    if kind == .ImportDeclaration {
+        if fknip.plugins.string_or_empty(file, ast.child(n, .Source)) != "knex" {
+            return
+        }
+        for specifier in ast.list(n, .Specifiers) {
+            let local = ast.name(src, ast.child(specifier, .Local))
+            if ast.kind(specifier) == .ImportDefaultSpecifier {
+                fknip.plugins.note(mut vc, "knex.default", local)
+            } else if ast.kind(specifier) == .ImportSpecifier && ast.is_ident(src, ast.child(specifier, .Imported), "knex") {
+                fknip.plugins.note(mut vc, "knex.named", local)
+            }
+        }
+    } else if kind == .VariableDeclarator {
+        let init = ast.child(n, .Init)
+        if ast.kind(init) != .CallExpression || !ast.is_ident(src, ast.child(init, .Callee), "require") || fknip.plugins.string_or_empty(file, fknip.plugins.argument(file, init, 0)) != "knex" {
+            return
+        }
+        let id = ast.child(n, .Id)
+        if ast.kind(id) == .Identifier {
+            fknip.plugins.note(mut vc, "knex.default", ast.name(src, id))
+        } else if ast.kind(id) == .ObjectPattern {
+            for property in ast.list(id, .Properties) {
+                let value = ast.child(property, .Value)
+                if ast.kind(property) == .Property && ast.is_ident(src, ast.child(property, .Key), "knex") && ast.kind(value) == .Identifier {
+                    fknip.plugins.note(mut vc, "knex.named", ast.name(src, value))
+                }
+            }
+        }
+    } else if kind == .CallExpression {
+        let options = fknip.plugins.argument(file, n, 0)
+        if ast.kind(options) == .ObjectExpression && is_knex_call(ast, src, n, vc) {
+            add_client_packages(file, options, mut vc)
+        }
+    }
+}
+
+/// Whether the call is `knex(...)`, by any of its names, or `Knex.knex(...)` on the
+/// module.
+priv fn is_knex_call(ast: fknip.syntax.Ast, src: str, call: u32, vc: fknip.extract.VisitContext) -> bool {
+    let callee = ast.child(call, .Callee)
+    if ast.kind(callee) == .Identifier {
+        let name = ast.name(src, callee)
+        return fknip.plugins.noted(vc, "knex.default", name) || fknip.plugins.noted(vc, "knex.named", name)
+    }
+    if ast.kind(callee) != .MemberExpression || ast.has_flag(callee, fknip.syntax.FLAG_COMPUTED) {
+        return false
+    }
+    let object = ast.child(callee, .Object)
+    ast.kind(object) == .Identifier && fknip.plugins.noted(vc, "knex.default", ast.name(src, object)) && ast.is_ident(src, ast.child(callee, .Property), "knex")
+}
+
+/// knip's `addClientPackages`: an import of each driver of the object's `client`.
+priv fn add_client_packages(file: fknip.plugins.ConfigSource, options: u32, mut vc: fknip.extract.VisitContext) {
+    let ast = file.ast
+    for property in ast.list(options, .Properties) {
+        if ast.kind(property) != .Property || ast.has_flag(property, fknip.syntax.FLAG_COMPUTED) || !ast.is_ident(file.src, ast.child(property, .Key), "client") {
+            continue
+        }
+        for name in driver_packages(fknip.plugins.string_or_empty(file, ast.child(property, .Value))) {
+            vc.add_import(name, ast.start(options), 0)
+        }
+        return
+    }
+}

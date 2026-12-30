@@ -1,0 +1,43 @@
+namespace fknip.plugins.qwik
+
+/// knip: `registerCompilers`: Qwik City pages may be MDX.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    if setup.has_dependency("@builder.io/qwik-city") {
+        setup.register(".mdx", 0)
+    }
+}
+
+/// The MDX compiler.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_mdx(source)
+}
+
+/// knip's `getRoutesDirs`: the `routesDir` of `qwikCity()`, or `routes` in the source
+/// directory.
+priv fn routes_dirs(file: fknip.plugins.ConfigSource, src_dir: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for dir in fknip.plugins.property_values(file, fknip.plugins.find_call_arg(file, "qwikCity"), "routesDir") {
+        if dir.len() > 0 {
+            dirs.push(dir.clone())
+        }
+    }
+    if dirs.len() == 0 {
+        dirs.push("$src_dir/routes")
+    }
+    dirs
+}
+
+/// knip: `resolveFromAST`: Qwik's entry files and routes in the directories the options
+/// of `qwikVite()` and `qwikCity()` name, and the modules the plugins provide.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let src_dir = fknip.plugins.first_property_value(file, fknip.plugins.find_call_arg(file, "qwikVite"), "srcDir") ?? "src"
+    out.entry("$src_dir/entry.dev.tsx")
+    out.production_entry("$src_dir/root.tsx")
+    out.production_entry("$src_dir/entry.*.tsx")
+    for dir in routes_dirs(file, src_dir) {
+        out.production_entry("$dir/**/*.{tsx,ts,md,mdx}")
+    }
+    for name in ["@qwik-city-plan", "@qwik-city-sw-register", "@qwik-client-manifest"] {
+        out.ignore(name, .Unlisted)
+    }
+}

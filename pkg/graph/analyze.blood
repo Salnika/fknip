@@ -1,0 +1,167 @@
+namespace fknip.graph
+
+/// The duplicate exports, unlisted dependencies and unresolved imports of every file of
+/// the graph (knip: the second loop of `analyzeGraph`). An import of a package also
+/// tells the deputy that the package is used.
+priv fn import_issues(g: ModuleGraph, files: FileTable, options: fknip.model.Options, chief: fknip.config.Chief, mut deputy: Deputy, mut collector: fknip.report.Collector) {
+    let report_duplicates = options.includes(fknip.model.IssueType.Duplicates)
+    for n in 0..g.nodes.len() {
+        let node: view Node = g.nodes[n]
+        let has_duplicates = report_duplicates && node.facts.duplicates.len() > 0
+        if !has_duplicates && node.facts.external.len() == 0 && node.facts.unresolved.len() == 0 {
+            continue
+        }
+        let path: str = files.path(node.file).to_owned()
+        let .Some(wi) = chief.find_workspace_by_file_path(path) else {
+            continue
+        }
+        let workspace: view fknip.config.Workspace = chief.workspaces[wi]
+
+        if has_duplicates {
+            for symbols in node.facts.duplicates {
+                if symbols.len() < 2 {
+                    continue
+                }
+                let symbol = ""
+                for i in 0..symbols.len() {
+                    if i > 0 {
+                        symbol.push_byte('|')
+                    }
+                    symbol.push(symbols[i].symbol)
+                }
+                let _ = collector.add_issue(fknip.model.Issue {
+                    kind: fknip.model.IssueType.Duplicates,
+                    file_path: path.clone(),
+                    workspace: workspace.name.clone(),
+                    symbol,
+                    symbols: symbols.clone(),
+                })
+            }
+        }
+
+        for item in node.facts.external {
+            let package_name: str = "${fknip.resolve.package_name_from_specifier(item.specifier)}"
+            let handled = false
+            if package_name.len() > 0 {
+                let resolved = item.file_path.len() > 0
+                handled = deputy.maybe_add_referenced_external_dependency(workspace, package_name, DependencyReference {
+                    specifier: item.specifier.clone(),
+                    is_type_only: item.is_type_only,
+                    is_development: options.is_strict && item.is_type_only && (!resolved || fknip.vfs.is_in_node_modules(item.file_path)),
+                    is_resolved: if resolved { fknip.model.Tri.Yes } else { fknip.model.Tri.No },
+                    is_caught: (item.modifiers & fknip.model.IMPORT_CAUGHT) != 0,
+                })
+            }
+            if handled || (item.tags.len() > 0 && is_ignored_by_tags(options, item.tags)) {
+                continue
+            }
+            let _ = collector.add_issue(fknip.model.Issue {
+                kind: fknip.model.IssueType.Unlisted,
+                file_path: path.clone(),
+                workspace: workspace.name.clone(),
+                symbol: if package_name.len() > 0 { package_name.clone() } else { item.specifier.clone() },
+                specifier: item.specifier.clone(),
+                at: item.at,
+            })
+        }
+
+        for item in node.facts.unresolved {
+            let _ = collector.add_issue(fknip.model.Issue {
+                kind: fknip.model.IssueType.Unresolved,
+                file_path: path.clone(),
+                workspace: workspace.name.clone(),
+                symbol: item.specifier.clone(),
+                at: item.at,
+            })
+        }
+    }
+}
+
+/// The last step (knip: `analyze`): turns the graph and the bookkeeping of the build
+/// into issues and configuration hints, all in the collector. Call it once, after
+/// `walk`.
+pub fn Analysis.analyze(mut a: Analysis, chief: fknip.config.Chief) needs { std.sys.Fs } {
+    if a.options.is_report_values || a.options.is_report_types {
+        export_issues(a.graph, a.files, a.principal.entry_paths, a.subpaths, a.options, chief, mut a.collector)
+    }
+    import_issues(a.graph, a.files, a.options, chief, mut a.deputy, mut a.collector)
+
+    if a.options.is_report_cycles {
+        cycle_issues(a.graph, a.files, a.options, chief, mut a.collector)
+    }
+
+    let unused_files: Vec<str> = []
+    if a.options.is_report_files {
+        for f in a.unreferenced_files {
+            if !a.analyzed_files.has(f) {
+                unused_files.push(a.files.path(f).to_owned())
+            }
+        }
+        a.collector.add_files_issues(unused_files)
+    }
+    a.collector.add_file_counts(a.analyzed_files.len(), unused_files.len())
+
+    for issue in subpath_issues(a, chief) {
+        let _ = a.collector.add_issue(issue.clone())
+    }
+
+    if a.options.is_report_dependencies {
+        let found = a.deputy.settle_dependency_issues()
+        for issue in found.dependencies {
+            let _ = a.collector.add_issue(issue.clone())
+        }
+        if !a.options.is_production {
+            for issue in found.dev_dependencies {
+                let _ = a.collector.add_issue(issue.clone())
+            }
+        }
+        for issue in found.optional_peer_dependencies {
+            let _ = a.collector.add_issue(issue.clone())
+        }
+        a.deputy.remove_ignored_issues(mut a.collector)
+        for hint in a.deputy.configuration_hints() {
+            a.collector.add_configuration_hint(hint.clone())
+        }
+    }
+
+    for issue in a.counselor.settle_catalog_issues(a.options) {
+        let _ = a.collector.add_issue(issue.clone())
+    }
+
+    for identifier in chief.unused_configured_workspaces() {
+        a.collector.add_configuration_hint(fknip.model.ConfigurationHint { kind: fknip.model.HintType.Workspaces, identifier: identifier.clone() })
+    }
+    for identifier in chief.unused_ignored_workspaces {
+        a.collector.add_configuration_hint(fknip.model.ConfigurationHint { kind: fknip.model.HintType.IgnoreWorkspaces, identifier: identifier.clone() })
+    }
+
+    if a.options.is_report_files && a.collector.has_unused_ignore_patterns() {
+        let paths: Vec<str> = []
+        for node in a.graph.nodes {
+            paths.push(a.files.path(node.file).to_owned())
+        }
+        a.collector.note_project_files(paths)
+        let rest: Vec<str> = []
+        for f in a.unreferenced_files {
+            rest.push(a.files.path(f).to_owned())
+        }
+        a.collector.note_project_files(rest)
+        // The collector cannot read the disk: it answers "no matches" for every glob
+        // that matches no file, and the git-ignored ones are told apart here.
+        for hint in a.collector.unused_ignore_pattern_hints({ _ => false }) {
+            let settled = hint.clone()
+            if settled.reason == fknip.model.IgnoreReason.NoMatches {
+                let base = fknip.glob.scan(settled.identifier).base
+                if base != "" && a.glob.is_git_ignored(fknip.vfs.join3(a.options.cwd, settled.workspace_name, base)) {
+                    settled.reason = fknip.model.IgnoreReason.Gitignored
+                }
+            }
+            a.collector.add_configuration_hint(move settled)
+        }
+    }
+
+    for hint in chief.top_level_hints() {
+        a.collector.add_configuration_hint(hint.clone())
+    }
+    a.collector.settle_hints({ key => chief.count_workspaces_for_config_key(key) })
+}

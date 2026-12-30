@@ -1,0 +1,64 @@
+namespace fknip.plugins.execa
+
+// The command lines that calls of a process library spell out, as knip's `ast-nodes.ts`
+// reads them. The visitors of other such libraries (zx, nano-spawn) read them the same way.
+
+/// knip's `getScriptFromTemplate`: the raw text of a template literal, each `${...}`
+/// replaced by `fknip.extract.SCRIPT_INTERPOLATION`.
+pub fn script_from_template(ast: fknip.syntax.Ast, src: str, template: u32) -> str {
+    let out = ""
+    let quasis = ast.list(template, .Quasis)
+    for i in 0..quasis.len() {
+        if i > 0 {
+            out.push(fknip.extract.SCRIPT_INTERPOLATION)
+        }
+        out.push(ast.template_raw(src, quasis[i]))
+    }
+    out
+}
+
+/// knip's `getScriptFromArg`: the text of an argument that is a string or a template
+/// literal; empty for anything else.
+pub fn script_from_arg(ast: fknip.syntax.Ast, src: str, arg: u32) -> str {
+    if fknip.plugins.string_value(fknip.plugins.ConfigSource { ast, src, path: "" }, arg) is .Some(text) {
+        return text
+    }
+    if ast.kind(arg) == .TemplateLiteral { script_from_template(ast, src, arg) } else { "" }
+}
+
+/// knip's `SAFE_SCRIPT_ARG`, `/^[\w@.,:/=+~-]+$/`: the text needs no quotes in a shell.
+priv fn is_safe_word(text: str) -> bool {
+    let b: [u8] = text
+    for c in b {
+        let is_word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !is_word && c != '@' && c != '.' && c != ',' && c != ':' && c != '/' && c != '=' && c != '+' && c != '~' && c != '-' {
+            return false
+        }
+    }
+    b.len() > 0
+}
+
+/// `process.execPath`: the Node.js that runs the program.
+priv fn is_exec_path(ast: fknip.syntax.Ast, src: str, n: u32) -> bool {
+    ast.kind(n) == .MemberExpression && !ast.has_flag(n, fknip.syntax.FLAG_COMPUTED) && ast.is_ident(src, ast.child(n, .Object), "process") && ast.name(src, ast.child(n, .Property)) == "execPath"
+}
+
+/// knip's `getSafeScriptFromArgs`: the command line of `run(executable, [args])`: words
+/// that cannot be read stand as `fknip.extract.SCRIPT_INTERPOLATION`. Empty when the
+/// program itself cannot be read. `args` is the second argument of the call, 0 for none.
+pub fn safe_script_from_args(ast: fknip.syntax.Ast, src: str, executable: u32, args: u32) -> str {
+    let file = fknip.plugins.ConfigSource { ast, src, path: "" }
+    let out = if is_exec_path(ast, src, executable) { "node" } else { fknip.plugins.string_or_empty(file, executable) }
+    if !is_safe_word(out) {
+        return ""
+    }
+    for element in fknip.plugins.elements(file, args) {
+        if ast.kind(element) == .SpreadElement {
+            continue
+        }
+        let word = fknip.plugins.string_or_empty(file, element)
+        out.push(" ")
+        out.push(if is_safe_word(word) { word } else { fknip.extract.SCRIPT_INTERPOLATION })
+    }
+    out
+}

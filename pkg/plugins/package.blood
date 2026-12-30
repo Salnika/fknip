@@ -1,0 +1,20 @@
+/// The plugins: what each tool knip knows contributes to the analysis (entry files,
+/// dependencies, configuration files), and the framework that runs them per workspace.
+Package {
+    name: "fknip.plugins"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "fknip.text" },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.glob", caps: [.Fs] },
+        Dep { name: "fknip.syntax" },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.resolve", caps: [.Fs] },
+        Dep { name: "fknip.eval", caps: [.Fs] },
+        Dep { name: "fknip.extract", caps: [.Fs] },
+        Dep { name: "fknip.shell", caps: [.Fs] },
+        Dep { name: "fknip.config", caps: [.Fs] },
+    ]
+}

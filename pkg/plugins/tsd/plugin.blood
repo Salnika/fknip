@@ -1,0 +1,32 @@
+namespace fknip.plugins.tsd
+
+/// The type tests in the root of the package, which tsd always runs.
+priv const ROOT_TESTS: str = "*.test-d.{ts,tsx}"
+
+/// knip: `resolveConfig`: the `tsd` section of `package.json`. The default test files
+/// count when it names none.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let before = out.len()
+    out.entries(ctx.strs(ctx.get(config, "testFiles")))
+    let directory = ctx.get(config, "directory")
+    if ctx.truthy(directory) {
+        out.entry(ROOT_TESTS)
+        out.entry("${ctx.string_of(directory)}/**/*.test-d.{ts,tsx}")
+    }
+    if out.len() == before {
+        out.entries(meta().entry)
+    }
+}
+
+/// knip: `args.resolveInputs`: the test files of `--files`, and those of the directory
+/// tsd is run on.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for v in parsed.get("files") {
+        out.push(fknip.model.to_entry(v.text))
+    }
+    if parsed.positionals.len() > 0 && parsed.positionals[0].kind == fknip.shell.ArgKind.Text {
+        out.push(fknip.model.to_entry("${parsed.positionals[0].text}/**/*.test-d.{ts,tsx}"))
+    }
+    out
+}

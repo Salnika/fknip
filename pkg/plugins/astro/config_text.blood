@@ -1,0 +1,102 @@
+namespace fknip.plugins.astro
+
+// knip's `astro/resolveFromAST.ts`: an Astro configuration is read as text.
+
+/// knip's `entry` and `production` with `src/` in front replaced by the source
+/// directory. The negated patterns do not start with `src/`: they keep it, as in knip.
+priv fn in_src_dir(pattern: str, src_dir: str) -> str {
+    if pattern.starts_with("src/") { "$src_dir/${pattern[4..]}" } else { pattern.clone() }
+}
+
+/// knip's `findFirstStringArg`: the first text in a value such as `'./src'`,
+/// `path.resolve('./src')` or `fileURLToPath(new URL('./src', import.meta.url))`; empty
+/// when there is none.
+priv fn first_text(file: fknip.plugins.ConfigSource, n: u32, depth: u32) -> str {
+    let text = fknip.plugins.string_or_empty(file, n)
+    let kind = file.ast.kind(n)
+    if text.len() > 0 || depth > 100 || (kind != .CallExpression && kind != .NewExpression) {
+        return text
+    }
+    for arg in fknip.plugins.arguments(file, n) {
+        let found = first_text(file, arg, depth + 1)
+        if found.len() > 0 {
+            return found
+        }
+    }
+    ""
+}
+
+/// knip's `getViteAliases`: `vite.resolve.alias` of the exported configuration, as an
+/// object of `ctx`.
+priv fn vite_aliases(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource) -> u32 {
+    let names: Vec<str> = []
+    let targets: Vec<str> = []
+    for node in fknip.plugins.program_body(file) {
+        if file.ast.kind(node) != .ExportDefaultDeclaration {
+            continue
+        }
+        let exported = file.ast.child(node, .Declaration)
+        if file.ast.kind(exported) == .CallExpression {
+            exported = fknip.plugins.argument(file, exported, 0)
+        }
+        let config = fknip.plugins.resolve_object_arg(file, exported)
+        let resolve_options = fknip.plugins.find_property(file, fknip.plugins.find_property(file, config, "vite"), "resolve")
+        for prop in fknip.plugins.properties(file, fknip.plugins.find_property(file, resolve_options, "alias")) {
+            if file.ast.kind(prop) != .Property {
+                continue
+            }
+            let name = fknip.plugins.property_key(file, prop) ?? ""
+            let target = first_text(file, file.ast.child(prop, .Value), 0)
+            if name.len() == 0 || target.len() == 0 {
+                continue
+            }
+            let known = false
+            for i in 0..names.len() {
+                if names[i] == name {
+                    targets[i] = target.clone()
+                    known = true
+                }
+            }
+            if !known {
+                names.push(name)
+                targets.push(target)
+            }
+        }
+    }
+    let values: Vec<u32> = []
+    for target in targets {
+        values.push(ctx.add_str(target))
+    }
+    ctx.add_object(names, values)
+}
+
+/// knip: `resolveFromAST`: Astro's pages, content and middleware in the source
+/// directory, Vite's aliases, the image service and Lunaria's configuration.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let src_dir = fknip.plugins.collect_first_property_value(file, "srcDir") ?? "src"
+    let declared = meta()
+    for pattern in declared.entry {
+        out.entry(in_src_dir(pattern, src_dir))
+    }
+    for pattern in declared.production {
+        out.production_entry(in_src_dir(pattern, src_dir))
+    }
+    let aliases = vite_aliases(mut ctx, file)
+    fknip.plugins.vitest.alias_inputs(ctx, aliases, ctx.cwd, mut out)
+
+    let shape = ctx.json("{\"image\":{\"service\":{\"entrypoint\":true,\"build\":{\"entrypoint\":true},\"runtime\":{\"entrypoint\":true}}}}")
+    let config = fknip.plugins.static_config(mut ctx, file, shape, "astro/config", "defineConfig") ?? fknip.data.UNDEFINED
+    let service = ctx.get_path(config, ["image", "service"])
+    for id in [ctx.get(service, "entrypoint"), ctx.get_path(service, ["build", "entrypoint"]), ctx.get_path(service, ["runtime", "entrypoint"])] {
+        if ctx.is_str(id) && fknip.vfs.is_internal(ctx.str(id)) {
+            out.push(fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_entry_path(ctx.str(id)), ctx.cwd)))
+        }
+    }
+    if !fknip.plugins.has_import_specifier(file, "astro/config", "passthroughImageService") {
+        out.optional_dependency("sharp")
+    }
+    let lunaria = fknip.plugins.find_imported_call_arg(file, ["@lunariajs/starlight"])
+    for id in fknip.plugins.property_values(file, lunaria, "configPath") {
+        out.config("lunaria", id)
+    }
+}

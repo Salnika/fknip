@@ -1,0 +1,98 @@
+namespace fknip.plugins.textlint
+
+// knip's `textlint/helpers.ts`: the package a rule, filter rule, preset or plugin of a
+// textlint configuration stands for.
+
+/// What a name of the configuration names.
+@derive(Copy, Eq)
+priv enum ModuleKind {
+    /// A rule, or a preset when the name says so (`preset-ja-technical-writing`).
+    Rule
+    FilterRule
+    Plugin
+}
+
+priv const PRESET_PREFIX: str = "textlint-rule-preset-"
+
+priv fn prefix_of(kind: ModuleKind) -> str {
+    match kind {
+        .Rule => "textlint-rule-",
+        .FilterRule => "textlint-filter-rule-",
+        .Plugin => "textlint-plugin-",
+    }
+}
+
+/// The name without its scope: what follows the first slash of `@scope/name`.
+priv fn unscoped(name: str) -> str {
+    if !name.starts_with("@") {
+        return name.clone()
+    }
+    match try name.find("/") {
+        .Ok(at) => "${name[at + 1..]}",
+        .Err(_) => name.clone(),
+    }
+}
+
+/// `@scope/name` with `prefix` before its name; the name itself when it is only a scope
+/// (knip: `name.replace(/^@([^/]+)\/(.*)$/, ...)`).
+priv fn with_scoped_prefix(prefix: str, name: str) -> str {
+    match try name.find("/") {
+        .Ok(at) if at > 1 => "${name[0..at + 1]}$prefix${name[at + 1..]}",
+        _ => name.clone(),
+    }
+}
+
+/// knip's `createFullPackageName`.
+priv fn full_package_name(prefix: str, name: str) -> str {
+    if name.starts_with("@") {
+        let base = unscoped(name)
+        if base != prefix && !base.starts_with("$prefix-") {
+            return with_scoped_prefix(prefix, name)
+        }
+    }
+    "$prefix$name"
+}
+
+/// knip's `toPackageDependency`: the first of `candidates` the workspace lists, else the
+/// name textlint tries first.
+priv fn package_input(prefix: str, name: str, candidates: [str], is_listed: (view str) -> bool) -> fknip.model.Input {
+    for candidate in candidates {
+        if is_listed(candidate) {
+            return fknip.model.to_dependency(candidate)
+        }
+    }
+    fknip.model.to_dependency(if unscoped(name).starts_with(prefix) { name.clone() } else { full_package_name(prefix, name) })
+}
+
+/// knip's `isPresetRuleKey`.
+priv fn is_preset(key: str) -> bool {
+    key.starts_with("preset-") || key.starts_with(PRESET_PREFIX) || (key.starts_with("@") && (key.contains("/preset-") || key.contains("/$PRESET_PREFIX")))
+}
+
+/// The name of a preset without its `preset-` mark: `preset-x` is `x`, `@scope/preset-x`
+/// is `@scope/x`.
+priv fn preset_name(key: str) -> str {
+    let name = if key.starts_with("preset-") { "${key[7..]}" } else { key.clone() }
+    if name.starts_with("@") {
+        let base = unscoped(name)
+        if base.starts_with("preset-") && base.len() + 2 < name.len() {
+            return "${name[0..name.len() - base.len()]}${base[7..]}"
+        }
+    }
+    name
+}
+
+/// The input for the module `key` of a configuration (knip: `toRuleDependency`,
+/// `toFilterRuleDependency`, `toPluginDependency`): a file of the project, or a
+/// package. `is_listed` tells whether the workspace depends on a package.
+priv fn module_input(kind: ModuleKind, key: str, cwd: str, is_listed: (view str) -> bool) -> fknip.model.Input {
+    if fknip.vfs.is_internal(key) {
+        return fknip.plugins.in_dir(fknip.model.to_entry_path(key), cwd)
+    }
+    if kind == .Rule && is_preset(key) {
+        let name = preset_name(key)
+        return package_input(PRESET_PREFIX, name, ["$PRESET_PREFIX$name", name.clone(), full_package_name(PRESET_PREFIX, name), key.clone()], is_listed)
+    }
+    let prefix = prefix_of(kind)
+    package_input(prefix, key, [full_package_name(prefix, key), key.clone()], is_listed)
+}

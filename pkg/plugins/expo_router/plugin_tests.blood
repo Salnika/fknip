@@ -1,0 +1,36 @@
+namespace fknip.plugins.expo_router
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: the `root` option replaces the folders of routes" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo-router":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app.json", r#"{"expo":{"plugins":["expo-router",["other",{"root":"no"}],["expo-router",{"root":"./source/routes/"}]]}}"#)?
+        assert found("expo-router", [])? == [
+            "expo-router entry:source/routes/**/*.{js,jsx,ts,tsx} production",
+            "expo-router entry:/p/app.json",
+        ]
+    }
+}
+
+test "resolve_config: a `root` that is not a text is ignored" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo-router":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app.json", r#"{"expo":{"plugins":[["expo-router",{"root":3}],["expo-router"]]}}"#)?
+        assert found("expo-router", [])? == [
+            "expo-router entry:app/**/*.{js,jsx,ts,tsx} production",
+            "expo-router entry:src/app/**/*.{js,jsx,ts,tsx} production",
+            "expo-router entry:/p/app.json",
+        ]
+    }
+}

@@ -1,0 +1,20 @@
+namespace fknip.plugins.trigger_dev
+
+/// knip: `resolveFromAST`: the task files: those below `dirs`, or below every directory
+/// called `trigger`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let defaults = meta().production
+    let patterns: Vec<str> = []
+    for dir in fknip.plugins.collect_property_values(file, "dirs") {
+        patterns.push("$dir/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}")
+    }
+    if patterns.len() > 0 {
+        // The last default pattern leaves the tests out.
+        patterns.push(defaults[defaults.len() - 1].clone())
+    } else {
+        patterns = defaults
+    }
+    for pattern in patterns {
+        out.push(fknip.model.Input { production: true, dir: ctx.config_file_dir.clone(), ..fknip.model.to_entry(pattern) })
+    }
+}

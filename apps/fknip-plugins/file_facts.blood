@@ -1,0 +1,358 @@
+namespace fknip_plugins
+
+// Reading the jobs of `tools/layers/extract/diff.cjs` and writing file facts as JSON: the same
+// text as `apps/fknip-extract/main.blood` (that program analyses files without plugins;
+// this one with them). Keep the two in step.
+
+priv fn bool_at(q: fknip.data.Doc, v: u32, key: str, default: bool) -> bool {
+    let x = q.get(v, key)
+    if q.is_bool(x) { q.as_bool(x) } else { default }
+}
+
+/// Reads the `Params` of a job.
+priv fn params_of(q: fknip.data.Doc) -> fknip.extract.Params {
+    let root = q.root
+    let options = q.get(root, "options")
+    let p = fknip.extract.Params {
+        is_fix_exports: bool_at(q, options, "isFixExports", false),
+        is_fix_types: bool_at(q, options, "isFixTypes", false),
+        is_report_exports: bool_at(q, options, "isReportExports", true),
+        skip_exports_for_file: bool_at(q, root, "skipExportsForFile", false),
+        plugins: bool_at(q, root, "plugins", true),
+    }
+    let tags = q.get(options, "tags")
+    if q.is_array(tags) && q.len(tags) == 2 {
+        p.tags_include = q.str_items(q.item(tags, 0))
+        p.tags_exclude = q.str_items(q.item(tags, 1))
+    }
+    let used = q.get(root, "ignoreExportsUsedInFile")
+    if q.is_bool(used) {
+        p.used_in_file.on = q.as_bool(used)
+        p.used_in_file.all = q.as_bool(used)
+    } else if q.is_object(used) {
+        p.used_in_file.on = true
+        let one: u32 = 1
+        for i in 0..fknip.model.SYMBOL_TYPE_NAMES.len() {
+            if q.truthy(q.get(used, fknip.model.SYMBOL_TYPE_NAMES[i])) {
+                p.used_in_file.kinds = p.used_in_file.kinds | (one << i.to_u32())
+            }
+        }
+    }
+    p
+}
+
+priv fn table_of(q: fknip.data.Doc) -> fknip.extract.ResolutionTable {
+    let table = fknip.extract.ResolutionTable.new()
+    let list = q.get(q.root, "resolve")
+    if !q.is_array(list) {
+        return table
+    }
+    for i in 0..q.len(list) {
+        let pair = q.item(list, i)
+        let specifier: str = q.as_str(q.item(pair, 0)).to_owned()
+        let r = q.item(pair, 1)
+        if !q.is_object(r) {
+            table.set(specifier, fknip.model.Resolved {})
+            continue
+        }
+        table.set(specifier, fknip.model.Resolved {
+            found: true,
+            path: q.as_str(q.get(r, "resolvedFileName")).to_owned(),
+            is_external: bool_at(q, r, "isExternalLibraryImport", false),
+            is_declaration_only: bool_at(q, r, "isDeclarationOnly", false),
+            package_name: q.as_str(q.get(r, "packageName")).to_owned(),
+        })
+    }
+    table
+}
+
+priv fn ff_key(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+priv fn ff_text(mut out: std.bytes.Bytes, s: str) {
+    fknip.data.write_json_string(mut out, s)
+}
+
+priv fn ff_number(mut out: std.bytes.Bytes, n: u32) {
+    out.push_str("${n}")
+}
+
+priv fn ff_boolean(mut out: std.bytes.Bytes, b: bool) {
+    out.push_str(if b { "true" } else { "false" })
+}
+
+priv fn ff_texts(mut out: std.bytes.Bytes, list: [str]) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        ff_text(mut out, list[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn ff_pairs(mut out: std.bytes.Bytes, list: [fknip.model.Renamed]) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        ff_text(mut out, list[i].id)
+        out.push_byte(',')
+        ff_text(mut out, list[i].alias)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+priv fn ff_position(mut out: std.bytes.Bytes, at: fknip.model.Pos) {
+    ff_key(mut out, "pos")
+    ff_number(mut out, at.pos)
+    out.push_byte(',')
+    ff_key(mut out, "line")
+    ff_number(mut out, at.line)
+    out.push_byte(',')
+    ff_key(mut out, "col")
+    ff_number(mut out, at.col)
+}
+
+priv fn ff_imports(mut out: std.bytes.Bytes, list: [fknip.model.Import]) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        ff_key(mut out, "specifier")
+        ff_text(mut out, list[i].specifier)
+        out.push_byte(',')
+        ff_key(mut out, "filePath")
+        ff_text(mut out, list[i].file_path)
+        out.push_byte(',')
+        ff_key(mut out, "identifier")
+        ff_text(mut out, list[i].identifier)
+        out.push_byte(',')
+        ff_key(mut out, "alias")
+        ff_text(mut out, list[i].alias)
+        out.push_byte(',')
+        ff_position(mut out, list[i].at)
+        out.push_byte(',')
+        ff_key(mut out, "isTypeOnly")
+        ff_boolean(mut out, list[i].is_type_only)
+        out.push_byte(',')
+        ff_key(mut out, "modifiers")
+        ff_number(mut out, list[i].modifiers)
+        out.push_byte(',')
+        ff_key(mut out, "jsDocTags")
+        ff_texts(mut out, list[i].tags)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn ff_fix(mut out: std.bytes.Bytes, f: fknip.model.Fix) {
+    out.push_str("[${f.start},${f.end},${f.flags}]")
+}
+
+/// Appends the facts of one file as one JSON object (without the closing brace, so the
+/// caller can add fields).
+priv fn facts_json(mut out: std.bytes.Bytes, f: fknip.model.FileFacts) {
+    out.push_byte('{')
+    ff_key(mut out, "skipExports")
+    ff_boolean(mut out, f.skip_exports)
+    out.push_byte(',')
+    ff_key(mut out, "internal")
+    out.push_byte('[')
+    for i in 0..f.internal.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        ff_key(mut out, "path")
+        ff_text(mut out, f.internal[i].path)
+        out.push_byte(',')
+        ff_key(mut out, "refs")
+        out.push_byte('[')
+        let first = true
+        for r in f.internal[i].refs.items_view() {
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            ff_text(mut out, r)
+        }
+        out.push_str("],")
+        ff_key(mut out, "enumerated")
+        ff_texts(mut out, f.internal[i].enumerated)
+        out.push_byte(',')
+        ff_key(mut out, "import")
+        ff_texts(mut out, f.internal[i].import)
+        out.push_byte(',')
+        ff_key(mut out, "importAs")
+        ff_pairs(mut out, f.internal[i].import_as)
+        out.push_byte(',')
+        ff_key(mut out, "importNs")
+        ff_texts(mut out, f.internal[i].import_ns)
+        out.push_byte(',')
+        ff_key(mut out, "reExport")
+        ff_texts(mut out, f.internal[i].re_export)
+        out.push_byte(',')
+        ff_key(mut out, "reExportAs")
+        ff_pairs(mut out, f.internal[i].re_export_as)
+        out.push_byte(',')
+        ff_key(mut out, "reExportNs")
+        ff_texts(mut out, f.internal[i].re_export_ns)
+        out.push_byte('}')
+    }
+    out.push_str("],")
+    ff_key(mut out, "external")
+    ff_imports(mut out, f.external)
+    out.push_byte(',')
+    ff_key(mut out, "unresolved")
+    ff_imports(mut out, f.unresolved)
+    out.push_byte(',')
+    ff_key(mut out, "imports")
+    ff_imports(mut out, f.imports)
+    out.push_byte(',')
+    ff_key(mut out, "programFiles")
+    ff_texts(mut out, f.program_files)
+    out.push_byte(',')
+    ff_key(mut out, "entryFiles")
+    ff_texts(mut out, f.entry_files)
+    out.push_byte(',')
+    if f.has_subpath_imports {
+        ff_key(mut out, "subpathImports")
+        ff_pairs(mut out, f.subpath_imports)
+        out.push_byte(',')
+    }
+    ff_key(mut out, "exports")
+    out.push_byte('[')
+    for i in 0..f.exports.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        ff_key(mut out, "identifier")
+        ff_text(mut out, f.exports[i].identifier)
+        out.push_byte(',')
+        ff_key(mut out, "binding")
+        ff_text(mut out, f.exports[i].binding)
+        out.push_byte(',')
+        ff_key(mut out, "type")
+        ff_text(mut out, f.exports[i].kind.name())
+        out.push_byte(',')
+        ff_key(mut out, "members")
+        out.push_byte('[')
+        for m in 0..f.exports[i].members.len() {
+            if m > 0 {
+                out.push_byte(',')
+            }
+            out.push_byte('{')
+            ff_key(mut out, "identifier")
+            ff_text(mut out, f.exports[i].members[m].identifier)
+            out.push_byte(',')
+            ff_key(mut out, "type")
+            ff_text(mut out, f.exports[i].members[m].kind.name())
+            out.push_byte(',')
+            ff_position(mut out, f.exports[i].members[m].at)
+            out.push_byte(',')
+            ff_key(mut out, "fix")
+            if f.exports[i].members[m].fix is .Some(x) {
+                ff_fix(mut out, x)
+            } else {
+                out.push_str("null")
+            }
+            out.push_byte(',')
+            ff_key(mut out, "jsDocTags")
+            ff_texts(mut out, f.exports[i].members[m].tags)
+            out.push_byte(',')
+            ff_key(mut out, "flags")
+            ff_number(mut out, f.exports[i].members[m].flags)
+            out.push_byte(',')
+            ff_key(mut out, "hasRefsInFile")
+            ff_boolean(mut out, f.exports[i].members[m].has_refs_in_file)
+            out.push_byte('}')
+        }
+        out.push_str("],")
+        ff_key(mut out, "jsDocTags")
+        ff_texts(mut out, f.exports[i].tags)
+        out.push_byte(',')
+        ff_position(mut out, f.exports[i].at)
+        out.push_byte(',')
+        ff_key(mut out, "hasRefsInFile")
+        ff_boolean(mut out, f.exports[i].has_refs_in_file)
+        out.push_byte(',')
+        ff_key(mut out, "isRegistered")
+        ff_boolean(mut out, f.exports[i].is_registered)
+        out.push_byte(',')
+        ff_key(mut out, "referencedIn")
+        ff_texts(mut out, f.exports[i].referenced_in)
+        out.push_byte(',')
+        ff_key(mut out, "fixes")
+        out.push_byte('[')
+        for x in 0..f.exports[i].fixes.len() {
+            if x > 0 {
+                out.push_byte(',')
+            }
+            ff_fix(mut out, f.exports[i].fixes[x])
+        }
+        out.push_str("],")
+        ff_key(mut out, "isReExport")
+        ff_boolean(mut out, f.exports[i].is_re_export)
+        out.push_byte(',')
+        ff_key(mut out, "isBindingReExport")
+        ff_boolean(mut out, f.exports[i].is_binding_re_export)
+        out.push_byte('}')
+    }
+    out.push_str("],")
+    ff_key(mut out, "duplicates")
+    out.push_byte('[')
+    for g in 0..f.duplicates.len() {
+        if g > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        for i in 0..f.duplicates[g].len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            out.push_byte('{')
+            ff_key(mut out, "symbol")
+            ff_text(mut out, f.duplicates[g][i].symbol)
+            out.push_byte(',')
+            ff_position(mut out, f.duplicates[g][i].at)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    out.push_str("],")
+    ff_key(mut out, "scripts")
+    ff_texts(mut out, f.scripts)
+    out.push_byte(',')
+    ff_key(mut out, "importGlobs")
+    out.push_byte('[')
+    for i in 0..f.import_globs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        ff_key(mut out, "patterns")
+        ff_texts(mut out, f.import_globs[i].patterns)
+        out.push_byte(',')
+        ff_key(mut out, "base")
+        ff_text(mut out, f.import_globs[i].base)
+        out.push_byte(',')
+        ff_key(mut out, "cwd")
+        ff_text(mut out, f.import_globs[i].cwd)
+        out.push_byte(',')
+        ff_key(mut out, "filter")
+        ff_text(mut out, f.import_globs[i].filter)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}

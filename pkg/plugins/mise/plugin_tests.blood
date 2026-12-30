@@ -1,0 +1,97 @@
+namespace fknip.plugins.mise
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("mise ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: only commands that say something about the project count" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"},"scripts":{"b":"b-tool"}}"#)?
+        fknip.plugins.fixture_put("/p/mise.toml", "[tasks]\na = \"eslint . && pnpm exec p-tool\"\nb = [\"./run.sh x\", \"npm run b\", \"node srv.js\"]\n[tasks.c]\nrun = \"cross-env A=1 NODE_OPTIONS=x npx c-tool\"\n[tasks.d]\nrun = \"find . -exec npx d-tool {} \\\\;\"\n[tasks.e]\nrun = \"x=$$(npx sub-tool) other $$(tool)\"\n[tasks.f]\nrun = \"echo {{ x }} && npx no\"\n[tasks.g]\nrun = [{task = \"a\"}, \"npx g-tool\"]\nrun_windows = \"npx win-tool\"\n[tasks.h]\nrun = \"f() { npx in-f; }; f; npx h-tool\"\n")?
+        assert found([])? == [
+            "mise binary:p-tool dir=/p",
+            "mise entry:./run.sh dir=/p",
+            "mise deferResolveEntry:srv.js optional dir=/p",
+            "mise binary:c-tool optional dir=/p",
+            "mise binary:d-tool optional dir=/p",
+            "mise binary:sub-tool optional dir=/p",
+            "mise binary:g-tool optional dir=/p",
+            "mise binary:win-tool optional dir=/p",
+            "mise binary:in-f optional dir=/p",
+            "mise binary:h-tool optional dir=/p",
+            "mise entry:/p/mise.toml",
+        ]
+    }
+}
+
+test "resolve_config: `node_modules/.bin` in the PATH" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/mise.toml", "[env]\n_.path = [\"{{config_root}}/node_modules/.bin\", \"x\"]\n[tasks.a]\nrun = \"loc-tool x\"\n[tasks.b]\nrun = \"PATH=/x loc-b\"\n[tasks.c]\nenv = {PATH = \"/y\"}\nrun = \"loc-c\"\n[tasks.d]\ndir = \"sub\"\nrun = \"loc-d\"\n[tasks.e]\nrun = \"cross-env X=1 NODE_OPTIONS=y loc-e\"\n[tasks.f]\nrun = \"NODE_OPTIONS='-r ./pre.js' cross-env X=1 loc-f\"\n")?
+        assert found([])? == [
+            "mise binary:loc-tool optional dir=/p",
+            "mise binary:loc-e optional dir=/p",
+            "mise binary:cross-env optional dir=/p",
+            "mise binary:loc-f optional dir=/p",
+            "mise binary:cross-env optional dir=/p",
+            "mise deferResolve:./pre.js dir=/p",
+            "mise deferResolve:./pre.js dir=/p",
+            "mise entry:/p/mise.toml",
+        ]
+    }
+}
+
+test "resolve_config: task templates and directories" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"},"workspaces":["pk/*"]}"#)?
+        fknip.plugins.fixture_put("/p/pk/a/package.json", r#"{"name":"a","scripts":{"s":"a-script-tool"}}"#)?
+        fknip.plugins.fixture_put("/p/mise.toml", "[task_config]\ndir = \"pk/a\"\n[task_templates.t]\nrun = \"npx t-tool\"\ndir = \"tdir\"\nenv = {_ = {path = \"tdir/node_modules/.bin\"}}\n[tasks.a]\nextends = \"t\"\n[tasks.b]\nextends = \"t\"\nrun = \"npm run s; bare-tool\"\ndir = \"pk/a\"\n[tasks.c]\nrun = \"npm run s\"\n[tasks.d]\nextends = \"nope\"\ndir = \"~/x\"\nrun = \"npx no\"\n[tasks.e]\ndir = \"$$HOME\"\nrun = \"npx no2\"\n[tasks.f]\nextends = \"t\"\nrun = []\ndir = \"{{ config_root }}/q/../w\"\n[tasks.g]\nextends = \"t\"\nrun = \"bare-g\"\n")?
+        assert found([])? == [
+            "mise binary:t-tool optional dir=/p/tdir",
+            "mise binary:t-tool optional dir=/p/w",
+            "mise binary:bare-g optional dir=/p/tdir",
+            "mise entry:/p/mise.toml",
+        ]
+    }
+}
+
+test "resolve_config: configurations in `.config/mise`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/mise.toml", "")?
+        fknip.plugins.fixture_put("/p/.config/mise/conf.d/a.toml", "[tasks.a]\nrun = \"npx one\"\ndir = \"s\"\n")?
+        fknip.plugins.fixture_put("/p/.config/mise/config.toml", "[tasks.a]\nrun = \"npx two\"\n")?
+        fknip.plugins.fixture_put("/p/.mise/config.local.toml", "[tasks.a]\nrun = \"npx three\"\n")?
+        fknip.plugins.fixture_put("/p/.config/mise.toml", "[tasks.a]\nrun = \"npx four\"\n")?
+        assert found([])? == [
+            "mise binary:three optional dir=/p",
+            "mise entry:/p/.mise/config.local.toml",
+            "mise entry:/p/mise.toml",
+            "mise binary:four optional dir=/p",
+            "mise entry:/p/.config/mise.toml",
+            "mise binary:two optional dir=/p",
+            "mise entry:/p/.config/mise/config.toml",
+            "mise binary:one optional dir=/p/s",
+            "mise entry:/p/.config/mise/conf.d/a.toml",
+        ]
+    }
+}
+
+test "resolve_config: in production every input is optional" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/mise.toml", "[tasks.a]\nrun = \"npx one\"\n")?
+        assert found(["--production"])? == [
+            "mise binary:one optional dir=/p",
+            "mise entry:/p/mise.toml",
+        ]
+    }
+}

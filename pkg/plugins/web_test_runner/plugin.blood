@@ -1,0 +1,101 @@
+namespace fknip.plugins.web_test_runner
+
+/// knip's `toFileEntries`: entries for patterns relative to `base`; a `!` in front stays
+/// in front.
+priv fn file_entries(patterns: [str], base: str) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for pattern in patterns {
+        out.push(fknip.model.to_entry(if pattern.starts_with("!") { "!${fknip.vfs.to_absolute("${pattern[1..]}", base)}" } else { fknip.vfs.to_absolute(pattern, base) }))
+    }
+    out
+}
+
+/// The value the top-level variable called `name` is declared with (the last declaration
+/// counts); 0 when there is none.
+priv fn variable_value(file: fknip.plugins.ConfigSource, name: str) -> u32 {
+    let a = file.ast
+    let found: u32 = 0
+    for node in a.list(a.root, .Body) {
+        if a.kind(node) != .VariableDeclaration {
+            continue
+        }
+        for declaration in a.list(node, .Declarations) {
+            let init = a.child(declaration, .Init)
+            if init != 0 && a.is_ident(file.src, a.child(declaration, .Id), name) {
+                found = init
+            }
+        }
+    }
+    found
+}
+
+/// The value `node` stands for when it is the name of a top-level variable, through any
+/// number of variables.
+priv fn dereference(file: fknip.plugins.ConfigSource, node: u32) -> u32 {
+    let at = node
+    let seen: Vec<str> = []
+    while file.ast.kind(at) == .Identifier {
+        let name = "${file.ast.name(file.src, at)}"
+        let value = variable_value(file, name)
+        if value == 0 || seen.contains(name) {
+            break
+        }
+        seen.push(name)
+        at = value
+    }
+    at
+}
+
+/// knip's `getConfigObject`: the object the file exports, by `export default` or
+/// `module.exports`, whichever comes first; 0 when it is not a literal.
+priv fn config_object(file: fknip.plugins.ConfigSource) -> u32 {
+    let a = file.ast
+    for node in a.list(a.root, .Body) {
+        if a.kind(node) == .ExportDefaultDeclaration {
+            return fknip.plugins.resolve_object_arg(file, dereference(file, a.child(node, .Declaration)))
+        }
+        let expression = if a.kind(node) == .ExpressionStatement { a.child(node, .Expression) } else { 0 }
+        let left = a.child(expression, .Left)
+        if a.kind(expression) == .AssignmentExpression && a.kind(left) == .MemberExpression && a.is_ident(file.src, a.child(left, .Object), "module") && a.is_ident(file.src, a.child(left, .Property), "exports") {
+            return fknip.plugins.resolve_object_arg(file, dereference(file, a.child(expression, .Right)))
+        }
+    }
+    0
+}
+
+/// knip: `resolveFromAST`: the `files` of the configuration and of its `groups`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let config = config_object(file)
+    let patterns = fknip.plugins.property_values(file, config, "files")
+    for group in fknip.plugins.elements(file, fknip.plugins.find_property(file, config, "groups")) {
+        for pattern in fknip.plugins.property_values(file, group, "files") {
+            if !patterns.contains(pattern) {
+                patterns.push(pattern.clone())
+            }
+        }
+    }
+    out.append(file_entries(patterns, ctx.cwd))
+}
+
+/// knip: `args.resolveInputs`: the test files named on the command line, and the package
+/// of the browser launcher.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let patterns: Vec<str> = []
+    for v in parsed.positionals {
+        patterns.push(v.text.clone())
+    }
+    for text in parsed.rest {
+        patterns.push(text.clone())
+    }
+    for text in parsed.texts("files") {
+        patterns.push(text.clone())
+    }
+    let out = file_entries(patterns, cwd)
+    for launcher in ["puppeteer", "playwright"] {
+        if parsed.truthy(launcher) {
+            out.push(fknip.model.to_dependency("@web/test-runner-$launcher"))
+            break
+        }
+    }
+    out
+}

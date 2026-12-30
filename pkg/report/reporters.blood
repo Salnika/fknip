@@ -1,0 +1,171 @@
+namespace fknip.report
+
+/// The built-in reporters, in knip's order.
+pub const REPORTER_NAMES: [str; 10] = ["symbols", "compact", "codeowners", "cycles", "disclosure", "codeclimate", "json", "markdown", "sarif", "github-actions"]
+
+/// True when `name` is one of the built-in reporters.
+pub fn is_reporter(name: str) -> bool {
+    for known in REPORTER_NAMES {
+        if known == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The message for a reporter that is not built in, where only those can run.
+pub fn unsupported_reporter_message(name: str) -> str {
+    "Option --reporter \"${name}\" is not a built-in reporter; use one of: ${join_list(REPORTER_NAMES, ", ")}"
+}
+
+/// The reporters to run: those of `--reporter`, or the default one.
+pub fn selected_reporters(options: fknip.model.Options) -> Vec<str> {
+    if options.reporter.len() == 0 {
+        return ["symbols"]
+    }
+    options.reporter.clone()
+}
+
+/// Runs the built-in reporter called `name`: what it prints is added to `sink`. Some
+/// reporters change `results` the way knip's do (the default one adds hints about missing
+/// configuration and rewrites the paths of the hints it lists). Fails for a name that is
+/// not built in, and when the codeowners reporter cannot read its file.
+pub fn run_reporter(name: str, mut results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) needs { std.sys.Fs } fails { Error } {
+    if name == "symbols" {
+        report_symbols(mut results, options, env, mut sink)
+    } else if name == "compact" {
+        report_compact(results, options, env, mut sink)
+    } else if name == "codeowners" {
+        report_codeowners(results, options, env, mut sink)?
+    } else if name == "cycles" {
+        report_cycles(results, options, env, mut sink)
+    } else if name == "disclosure" {
+        report_disclosure(results, options, env, mut sink)
+    } else if name == "codeclimate" {
+        report_codeclimate(results, options, env, mut sink)
+    } else if name == "json" {
+        report_json(results, options, env, mut sink)
+    } else if name == "markdown" {
+        report_markdown(results, options, env, mut sink)
+    } else if name == "sarif" {
+        report_sarif(results, options, env, mut sink)
+    } else if name == "github-actions" {
+        report_github_actions(results, options, env, mut sink)
+    } else {
+        fail Error { message: unsupported_reporter_message(name), is_configuration: true }
+    }
+}
+
+/// A reporter whose output goes to a file instead of standard output.
+pub struct OutputTarget {
+    pub reporter: str
+    /// Absolute path of the file.
+    pub path: str
+}
+
+/// knip's `getOutputFiles`: reads the `--output-file` values (`path`, or `reporter=path`)
+/// against the selected reporters. A later value for the same reporter replaces the
+/// earlier one. Fails, as knip does, for a value without a reporter prefix when several
+/// reporters are selected, and for a prefix that names a reporter that is not selected.
+pub fn output_targets(reporters: [str], output_files: [str], cwd: str) -> Vec<OutputTarget> fails { Error } {
+    let targets: Vec<OutputTarget> = []
+    for output_file in output_files {
+        let name = reporters[0].clone()
+        let file_path = output_file.clone()
+        if (try output_file.find("=")) is .Ok(at) {
+            name = owned(output_file[0..at])
+            file_path = owned(output_file[at + 1..])
+        } else if reporters.len() > 1 {
+            fail Error {
+                message: "Option --output-file needs a reporter prefix when using multiple reporters (${join_list(reporters, ", ")}), e.g. --output-file ${reporters[0]}=${output_file}",
+                is_configuration: true,
+            }
+        }
+        let selected = false
+        for r in reporters {
+            if r == name {
+                selected = true
+                break
+            }
+        }
+        if !selected {
+            fail Error {
+                message: "Option --output-file refers to reporter \"${name}\", but it is not selected with --reporter",
+                is_configuration: true,
+            }
+        }
+        let path = fknip.vfs.to_absolute(file_path, cwd)
+        let known = false
+        for t in mut targets {
+            if t.reporter == name {
+                t.path = path.clone()
+                known = true
+            }
+        }
+        if !known {
+            targets.push(OutputTarget { reporter: name, path })
+        }
+    }
+    targets
+}
+
+/// What Node says when a file cannot be written, for the kinds of failure that have a name.
+priv fn io_message(e: std.sys.IoError, path: str) -> str {
+    let reason = match e.kind {
+        .NotFound => "ENOENT: no such file or directory",
+        .Denied => "EACCES: permission denied",
+        .Exists => "EEXIST: file already exists",
+        .NotDir => "ENOTDIR: not a directory",
+        .IsDir => "EISDIR: illegal operation on a directory",
+        .NotPermitted => "EPERM: operation not permitted",
+        _ => "EIO: i/o error",
+    }
+    "${reason}, open '${path}'"
+}
+
+/// The file that `--output-file` names for reporter `name`; `.None` for standard output.
+pub fn target_of(targets: [OutputTarget], name: str) -> Option<str> {
+    for t in targets {
+        if t.reporter == name {
+            return .Some(t.path.clone())
+        }
+    }
+    .None
+}
+
+/// Writes what a reporter printed to the file at `path`: colours are removed, directories
+/// created.
+pub fn write_report(path: str, printed: str) needs { std.sys.Fs } fails { Error } {
+    let text = strip_ansi(printed)
+    let dir = ""
+    dir.push(fknip.vfs.dirname(path))
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+        fail Error { message: "Option --output-file failed to write: ${io_message(e, path)}", is_configuration: true }
+    }
+    if (try std.sys.write_text(path, text)) is .Err(e) {
+        fail Error { message: "Option --output-file failed to write: ${io_message(e, path)}", is_configuration: true }
+    }
+}
+
+/// knip's `runReporters` for built-in reporters: runs those selected with `--reporter`,
+/// each into `sink` or, when `--output-file` names it, into that file. What reporters print
+/// on standard error always goes to `sink.err`.
+pub fn run_reporters(mut results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) needs { std.sys.Fs } fails { Error } {
+    let reporters = selected_reporters(options)
+    let targets = output_targets(reporters, options.output_file, options.cwd)?
+    for name in reporters {
+        if !is_reporter(name) {
+            fail Error { message: unsupported_reporter_message(name), is_configuration: true }
+        }
+    }
+    for name in reporters {
+        let .Some(path) = target_of(targets, name) else {
+            run_reporter(name, mut results, options, env, mut sink)?
+            continue
+        }
+        let file_sink = Sink {}
+        run_reporter(name, mut results, options, env, mut file_sink)?
+        sink.err.push(file_sink.err)
+        write_report(path, file_sink.out)?
+    }
+}

@@ -1,0 +1,44 @@
+namespace fknip.plugins.stylelint
+
+/// knip: `resolveConfig`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    add_config(ctx, config, 0, mut out)
+}
+
+/// The modules of a configuration, of the ones written inside its `extends`, and of its
+/// `overrides`.
+priv fn add_config(ctx: fknip.plugins.Ctx, config: u32, depth: u32, mut out: fknip.plugins.Inputs) {
+    if depth > 64 {
+        return
+    }
+    for item in ctx.one_or_many(ctx.get(config, "extends")) {
+        if ctx.is_str(item) {
+            let id = ctx.str(item)
+            // knip leaves out `extends: ""` but not an empty text in a list.
+            if id.len() > 0 || ctx.is_array(ctx.get(config, "extends")) {
+                out.module(id)
+                out.config("stylelint", id)
+            }
+        } else {
+            add_config(ctx, item, depth + 1, mut out)
+        }
+    }
+    for plugin in ctx.one_or_many(ctx.get(config, "plugins")) {
+        if ctx.is_str(plugin) {
+            out.module(ctx.str(plugin))
+        }
+    }
+    for processor in ctx.one_or_many(ctx.get(config, "processors")) {
+        let name = if ctx.is_array(processor) { ctx.item(processor, 0) } else { processor }
+        if ctx.is_str(name) {
+            out.module(ctx.str(name))
+        }
+    }
+    let syntax = ctx.get(config, "customSyntax")
+    if ctx.is_str(syntax) {
+        out.module(ctx.str(syntax))
+    }
+    for override_config in ctx.items(ctx.get(config, "overrides")) {
+        add_config(ctx, override_config, depth + 1, mut out)
+    }
+}

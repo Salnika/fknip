@@ -1,0 +1,75 @@
+namespace fknip.extract
+
+// What a plugin visitor can ask of the walk besides imports: conditions that depend on the
+// scopes of the file, and imports decided at its end.
+
+/// A host in the manner of knip's jest visitor: `jest.mock('x')` imports `x` at the end of
+/// the file, `jest.virtual('x')` cancels it, `jest.now('x')` imports at once.
+priv struct MockHost {}
+
+impl Host for MockHost {
+    fn wants(_h: Self, kind: fknip.syntax.Kind) -> bool {
+        kind == .CallExpression
+    }
+    fn visit(_h: Self, ast: fknip.syntax.Ast, src: str, _path: str, n: u32, mut ctx: VisitContext) {
+        let callee = ast.child(n, .Callee)
+        if ast.kind(callee) != .MemberExpression {
+            return
+        }
+        let object = ast.child(callee, .Object)
+        if !ast.is_ident(src, object, "jest") {
+            return
+        }
+        let argument = ast.list(n, .Arguments)[0]
+        let name = ast.string_value(src, argument)
+        let method = ast.name(src, ast.child(callee, .Property))
+        ctx.unless_shadowed("jest", ast.start(object))
+        if method == "now" {
+            ctx.add_import(name, ast.start(argument), fknip.model.IMPORT_SIDE_EFFECTS)
+        } else if method == "virtual" {
+            ctx.add_note("virtual $name")
+        } else {
+            ctx.add_import_at_end(name, ast.start(argument), fknip.model.IMPORT_SIDE_EFFECTS, "virtual $name")
+        }
+    }
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// The specifiers imported by `source` according to `MockHost`, in recorded order.
+priv fn mocked(source: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let scratch = Scratch.new()
+        let facts = analyze(mut scratch, MockHost {}, "/p/a.ts", source, Params {}) { _specifier, _from =>
+            fknip.model.Resolved { found: true, path: "/p/x.ts" }
+        }
+        let names: Vec<str> = []
+        for i in facts.imports {
+            names.push("${i.specifier}")
+        }
+        names
+    }
+}
+
+test "visit context: an import at the end comes after the imports of the walk" {
+    // Static imports are recorded before the walk.
+    assert mocked("jest.mock('./a'); jest.now('./b'); import './c';") == ["./c", "./b", "./a"]
+}
+
+test "visit context: a note cancels the imports that name it, wherever it is" {
+    assert mocked("jest.mock('./a'); jest.mock('./b'); jest.virtual('./a');") == ["./b"]
+}
+
+test "visit context: nothing is done for a name hidden by a local binding" {
+    assert mocked("jest.now('./a'); function f(jest) { jest.now('./b'); jest.mock('./c'); }") == ["./a"]
+    assert mocked("jest.mock('./a'); { const jest = make(); jest.virtual('./a'); }") == ["./a"]
+}
+
+test "visit context: nothing is left over for the next file" {
+    assert mocked("jest.mock('./a');") == ["./a"]
+    assert mocked("import './b';") == ["./b"]
+}

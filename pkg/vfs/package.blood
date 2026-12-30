@@ -1,0 +1,10 @@
+/// Paths, file reading and the shared cache of directory listings.
+Package {
+    name: "fknip.vfs"
+    version: "0.1.0"
+    caps: [.Fs]
+    // The tests make a temporary directory on the real disk (symbolic links, a large
+    // directory), which reads the environment to find the temp folder, and share a tree
+    // with worker threads.
+    test_caps: [.Env, .Scheduler]
+}

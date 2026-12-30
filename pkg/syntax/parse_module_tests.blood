@@ -1,0 +1,60 @@
+namespace fknip.syntax
+
+// Whole trees for small sources, in the dump format of dump.blood. The expected values
+// are what oxc-parser gives: `node tools/layers/syntax/diff.cjs --blood-tests FILE` prints such a
+// test for a source file.
+
+test "module: imports" {
+    assert dump_of("import \"a\"; import b from \"b\"; import * as c from \"c\"; import { d, e as f, default as g, \"h\" as i } from \"d\"; import j, { k } from \"e\"; import l, * as m from \"f\"; import {} from \"g\"; import n from \"h\" with { type: \"json\" }", .Js)
+        == "0 Program 0 222\n1 ImportDeclaration 0 11\n2 Literal 7 10 str=\"a\"\n1 ImportDeclaration 12 30\n2 ImportDefaultSpecifier 19 20\n3 Identifier 19 20 name=\"b\"\n2 Literal 26 29 str=\"b\"\n1 ImportDeclaration 31 54\n2 ImportNamespaceSpecifier 38 44\n3 Identifier 43 44 name=\"c\"\n2 Literal 50 53 str=\"c\"\n1 ImportDeclaration 55 109\n2 ImportSpecifier 64 65\n3 Identifier 64 65 name=\"d\"\n3 Identifier 64 65 name=\"d\"\n2 ImportSpecifier 67 73\n3 Identifier 67 68 name=\"e\"\n3 Identifier 72 73 name=\"f\"\n2 ImportSpecifier 75 87\n3 Identifier 75 82 name=\"default\"\n3 Identifier 86 87 name=\"g\"\n2 ImportSpecifier 89 97\n3 Literal 89 92 str=\"h\"\n3 Identifier 96 97 name=\"i\"\n2 Literal 105 108 str=\"d\"\n1 ImportDeclaration 110 135\n2 ImportDefaultSpecifier 117 118\n3 Identifier 117 118 name=\"j\"\n2 ImportSpecifier 122 123\n3 Identifier 122 123 name=\"k\"\n3 Identifier 122 123 name=\"k\"\n2 Literal 131 134 str=\"e\"\n1 ImportDeclaration 136 162\n2 ImportDefaultSpecifier 143 144\n3 Identifier 143 144 name=\"l\"\n2 ImportNamespaceSpecifier 146 152\n3 Identifier 151 152 name=\"m\"\n2 Literal 158 161 str=\"f\"\n1 ImportDeclaration 163 182\n2 Literal 178 181 str=\"g\"\n1 ImportDeclaration 183 222\n2 ImportDefaultSpecifier 190 191\n3 Identifier 190 191 name=\"n\"\n2 Literal 197 200 str=\"h\"\n2 ImportAttribute 208 220\n3 Identifier 208 212 name=\"type\"\n3 Literal 214 220 str=\"json\"\ncomments\nmodule true\nerrors 0\n"
+}
+
+test "module: exports" {
+    assert dump_of("export {}; export { a, b as c, d as default, e as \"f\" }; export * from \"g\"; export * as h from \"i\"; export { j, default as k } from \"l\"; export default 1; export var m; export let n, o; export const p = 1; export function q() {} export class R {} export async function s() {} export function* t() {}", .Js)
+        == "0 Program 0 299\n1 ExportNamedDeclaration 0 10\n1 ExportNamedDeclaration 11 56\n2 ExportSpecifier 20 21\n3 Identifier 20 21 name=\"a\"\n3 Identifier 20 21 name=\"a\"\n2 ExportSpecifier 23 29\n3 Identifier 23 24 name=\"b\"\n3 Identifier 28 29 name=\"c\"\n2 ExportSpecifier 31 43\n3 Identifier 31 32 name=\"d\"\n3 Identifier 36 43 name=\"default\"\n2 ExportSpecifier 45 53\n3 Identifier 45 46 name=\"e\"\n3 Literal 50 53 str=\"f\"\n1 ExportAllDeclaration 57 75\n2 Literal 71 74 str=\"g\"\n1 ExportAllDeclaration 76 99\n2 Identifier 88 89 name=\"h\"\n2 Literal 95 98 str=\"i\"\n1 ExportNamedDeclaration 100 136\n2 ExportSpecifier 109 110\n3 Identifier 109 110 name=\"j\"\n3 Identifier 109 110 name=\"j\"\n2 ExportSpecifier 112 124\n3 Identifier 112 119 name=\"default\"\n3 Identifier 123 124 name=\"k\"\n2 Literal 132 135 str=\"l\"\n1 ExportDefaultDeclaration 137 154\n2 Literal 152 153 num=\"1\"\n1 ExportNamedDeclaration 155 168\n2 VariableDeclaration 162 168 kind=var\n3 VariableDeclarator 166 167\n4 Identifier 166 167 name=\"m\"\n1 ExportNamedDeclaration 169 185\n2 VariableDeclaration 176 185 kind=let\n3 VariableDeclarator 180 181\n4 Identifier 180 181 name=\"n\"\n3 VariableDeclarator 183 184\n4 Identifier 183 184 name=\"o\"\n1 ExportNamedDeclaration 186 205\n2 VariableDeclaration 193 205 kind=const\n3 VariableDeclarator 199 204\n4 Identifier 199 200 name=\"p\"\n4 Literal 203 204 num=\"1\"\n1 ExportNamedDeclaration 206 228\n2 FunctionDeclaration 213 228\n3 Identifier 222 223 name=\"q\"\n3 BlockStatement 226 228\n1 ExportNamedDeclaration 229 246\n2 ClassDeclaration 236 246\n3 Identifier 242 243 name=\"R\"\n3 ClassBody 244 246\n1 ExportNamedDeclaration 247 275\n2 FunctionDeclaration 254 275 async\n3 Identifier 269 270 name=\"s\"\n3 BlockStatement 273 275\n1 ExportNamedDeclaration 276 299\n2 FunctionDeclaration 283 299 generator\n3 Identifier 293 294 name=\"t\"\n3 BlockStatement 297 299\ncomments\nmodule true\nerrors 1\n"
+}
+
+test "module: default exports" {
+    assert dump_of("export default function () {}", .Js)
+        == "0 Program 0 29\n1 ExportDefaultDeclaration 0 29\n2 FunctionDeclaration 15 29\n3 BlockStatement 27 29\ncomments\nmodule true\nerrors 0\n"
+}
+
+test "module: default class" {
+    assert dump_of("export default class extends A {}", .Js)
+        == "0 Program 0 33\n1 ExportDefaultDeclaration 0 33\n2 ClassDeclaration 15 33\n3 Identifier 29 30 name=\"A\"\n3 ClassBody 31 33\ncomments\nmodule true\nerrors 0\n"
+}
+
+test "module: default async" {
+    assert dump_of("export default async function f() {}", .Js)
+        == "0 Program 0 36\n1 ExportDefaultDeclaration 0 36\n2 FunctionDeclaration 15 36 async\n3 Identifier 30 31 name=\"f\"\n3 BlockStatement 34 36\ncomments\nmodule true\nerrors 0\n"
+}
+
+test "module: default expression" {
+    assert dump_of("export default (a, b)", .Js)
+        == "0 Program 0 21\n1 ExportDefaultDeclaration 0 21\n2 ParenthesizedExpression 15 21\n3 SequenceExpression 16 20\n4 Identifier 16 17 name=\"a\"\n4 Identifier 19 20 name=\"b\"\ncomments\nmodule true\nerrors 0\n"
+}
+
+test "module: script without module syntax" {
+    assert dump_of("import(\"a\"); require(\"b\"); module.exports = c", .Js)
+        == "0 Program 0 45\n1 ExpressionStatement 0 12\n2 ImportExpression 0 11\n3 Literal 7 10 str=\"a\"\n1 ExpressionStatement 13 26\n2 CallExpression 13 25\n3 Identifier 13 20 name=\"require\"\n3 Literal 21 24 str=\"b\"\n1 ExpressionStatement 27 45\n2 AssignmentExpression 27 45 op==\n3 MemberExpression 27 41\n4 Identifier 27 33 name=\"module\"\n4 Identifier 34 41 name=\"exports\"\n3 Identifier 44 45 name=\"c\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "module: import meta makes a module" {
+    assert dump_of("import.meta.url", .Js)
+        == "0 Program 0 15\n1 ExpressionStatement 0 15\n2 MemberExpression 0 15\n3 MetaProperty 0 11\n4 Identifier 0 6 name=\"import\"\n4 Identifier 7 11 name=\"meta\"\n3 Identifier 12 15 name=\"url\"\ncomments\nmodule true\nerrors 0\n"
+}
+
+test "module: typescript imports and exports" {
+    assert dump_of("import type A from \"a\"; import type { B } from \"b\"; import { type C, type D as E, type } from \"c\"; import type * as F from \"d\"; import G = require(\"e\"); import H = I.J; export import K = L.M; import type N = require(\"f\"); export type { O }; export type { P } from \"g\"; export type * from \"h\"; export type * as Q from \"i\"; export = R; export as namespace S", .Ts)
+        == "0 Program 0 355\n1 ImportDeclaration 0 23 type\n2 ImportDefaultSpecifier 12 13\n3 Identifier 12 13 name=\"A\"\n2 Literal 19 22 str=\"a\"\n1 ImportDeclaration 24 51 type\n2 ImportSpecifier 38 39\n3 Identifier 38 39 name=\"B\"\n3 Identifier 38 39 name=\"B\"\n2 Literal 47 50 str=\"b\"\n1 ImportDeclaration 52 98\n2 ImportSpecifier 61 67 type\n3 Identifier 66 67 name=\"C\"\n3 Identifier 66 67 name=\"C\"\n2 ImportSpecifier 69 80 type\n3 Identifier 74 75 name=\"D\"\n3 Identifier 79 80 name=\"E\"\n2 ImportSpecifier 82 86\n3 Identifier 82 86 name=\"type\"\n3 Identifier 82 86 name=\"type\"\n2 Literal 94 97 str=\"c\"\n1 ImportDeclaration 99 127 type\n2 ImportNamespaceSpecifier 111 117\n3 Identifier 116 117 name=\"F\"\n2 Literal 123 126 str=\"d\"\n1 TSImportEqualsDeclaration 128 152\n2 Identifier 135 136 name=\"G\"\n2 TSExternalModuleReference 139 151\n3 Literal 147 150 str=\"e\"\n1 TSImportEqualsDeclaration 153 168\n2 Identifier 160 161 name=\"H\"\n2 TSQualifiedName 164 167\n3 Identifier 164 165 name=\"I\"\n3 Identifier 166 167 name=\"J\"\n1 ExportNamedDeclaration 169 191\n2 TSImportEqualsDeclaration 176 191\n3 Identifier 183 184 name=\"K\"\n3 TSQualifiedName 187 190\n4 Identifier 187 188 name=\"L\"\n4 Identifier 189 190 name=\"M\"\n1 TSImportEqualsDeclaration 192 221 type\n2 Identifier 204 205 name=\"N\"\n2 TSExternalModuleReference 208 220\n3 Literal 216 219 str=\"f\"\n1 ExportNamedDeclaration 222 240 type\n2 ExportSpecifier 236 237\n3 Identifier 236 237 name=\"O\"\n3 Identifier 236 237 name=\"O\"\n1 ExportNamedDeclaration 241 268 type\n2 ExportSpecifier 255 256\n3 Identifier 255 256 name=\"P\"\n3 Identifier 255 256 name=\"P\"\n2 Literal 264 267 str=\"g\"\n1 ExportAllDeclaration 269 292 type\n2 Literal 288 291 str=\"h\"\n1 ExportAllDeclaration 293 321 type\n2 Identifier 310 311 name=\"Q\"\n2 Literal 317 320 str=\"i\"\n1 TSExportAssignment 322 333\n2 Identifier 331 332 name=\"R\"\n1 TSNamespaceExportDeclaration 334 355\n2 Identifier 354 355 name=\"S\"\ncomments\nmodule true\nerrors 0\n"
+}
+
+test "module: import phases" {
+    assert dump_of("import source a from \"a\"; import defer * as b from \"b\"; import source from \"c\"; import defer from \"d\"; import.source(\"e\"); import.defer(\"f\")", .Js)
+        == "0 Program 0 140\n1 ImportDeclaration 0 25 phase=source\n2 ImportDefaultSpecifier 14 15\n3 Identifier 14 15 name=\"a\"\n2 Literal 21 24 str=\"a\"\n1 ImportDeclaration 26 55 phase=defer\n2 ImportNamespaceSpecifier 39 45\n3 Identifier 44 45 name=\"b\"\n2 Literal 51 54 str=\"b\"\n1 ImportDeclaration 56 79\n2 ImportDefaultSpecifier 63 69\n3 Identifier 63 69 name=\"source\"\n2 Literal 75 78 str=\"c\"\n1 ImportDeclaration 80 102\n2 ImportDefaultSpecifier 87 92\n3 Identifier 87 92 name=\"defer\"\n2 Literal 98 101 str=\"d\"\n1 ExpressionStatement 103 122\n2 ImportExpression 103 121 phase=source\n3 Literal 117 120 str=\"e\"\n1 ExpressionStatement 123 140\n2 ImportExpression 123 140 phase=defer\n3 Literal 136 139 str=\"f\"\ncomments\nmodule true\nerrors 0\n"
+}
+
+test "module: type only export declarations" {
+    assert dump_of("export type A = 1; export interface B {} export declare const c: number; export declare function d(): void; export enum E {} export namespace F {} export abstract class G {} export declare class H {} export default interface I {}", .Ts)
+        == "0 Program 0 229\n1 ExportNamedDeclaration 0 18 type\n2 TSTypeAliasDeclaration 7 18\n3 Identifier 12 13 name=\"A\"\n3 TSLiteralType 16 17\n4 Literal 16 17 num=\"1\"\n1 ExportNamedDeclaration 19 40 type\n2 TSInterfaceDeclaration 26 40\n3 Identifier 36 37 name=\"B\"\n3 TSInterfaceBody 38 40\n1 ExportNamedDeclaration 41 72 type\n2 VariableDeclaration 48 72 kind=const declare\n3 VariableDeclarator 62 71\n4 Identifier 62 71 name=\"c\"\n5 TSTypeAnnotation 63 71\n6 TSNumberKeyword 65 71\n1 ExportNamedDeclaration 73 107 type\n2 TSDeclareFunction 80 107 declare\n3 Identifier 97 98 name=\"d\"\n3 TSTypeAnnotation 100 106\n4 TSVoidKeyword 102 106\n1 ExportNamedDeclaration 108 124\n2 TSEnumDeclaration 115 124\n3 Identifier 120 121 name=\"E\"\n3 TSEnumBody 122 124\n1 ExportNamedDeclaration 125 146\n2 TSModuleDeclaration 132 146 kind=namespace\n3 Identifier 142 143 name=\"F\"\n3 TSModuleBlock 144 146\n1 ExportNamedDeclaration 147 173\n2 ClassDeclaration 154 173 abstract\n3 Identifier 169 170 name=\"G\"\n3 ClassBody 171 173\n1 ExportNamedDeclaration 174 199 type\n2 ClassDeclaration 181 199 declare\n3 Identifier 195 196 name=\"H\"\n3 ClassBody 197 199\n1 ExportDefaultDeclaration 200 229\n2 TSInterfaceDeclaration 215 229\n3 Identifier 225 226 name=\"I\"\n3 TSInterfaceBody 227 229\ncomments\nmodule true\nerrors 0\n"
+}

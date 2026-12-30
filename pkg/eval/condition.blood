@@ -1,0 +1,40 @@
+namespace fknip.eval
+
+/// The value of expression `n` where only its truth matters (the test of an `if`, of a loop,
+/// of `? :`, the operand of `!`). As a value, `unknown && x` is taken to be `x`; as a test
+/// it is unknown unless `x` is falsy, and `unknown || x` is unknown unless `x` is truthy.
+priv fn eval_test(mut ev: Evaluator, n: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let at = unwrap(ev, n)
+    if kind_at(ev, at) != .LogicalExpression {
+        return eval(mut ev, at)?
+    }
+    let op = nd(ev, at).op
+    if op == fknip.syntax.OP_NULLISH {
+        return eval(mut ev, at)?
+    }
+    enter(mut ev)?
+    let a = eval_test(mut ev, kid(ev, at, .Left))?
+    let both = op == fknip.syntax.OP_AND
+    let answer = a
+    if !is_unknown(ev, a) {
+        if is_truthy(ev, a) == both {
+            answer = eval_test(mut ev, kid(ev, at, .Right))?
+        }
+    } else {
+        doubt_value(mut ev, a)
+        let goes_on = is_unlikely(ev, a) != both
+        if goes_on {
+            ev.uncertain += 1
+            let b = eval_test(mut ev, kid(ev, at, .Right))?
+            ev.uncertain -= 1
+            if is_unknown(ev, b) {
+                // Both have to hold for `&&`, one for `||`.
+                answer = if is_unlikely(ev, b) == both { b } else { a }
+            } else if is_truthy(ev, b) != both {
+                answer = b
+            }
+        }
+    }
+    ev.depth -= 1
+    answer
+}

@@ -1,0 +1,387 @@
+namespace fknip.graph
+
+/// Where an exported name is defined: a file of the project and the local name there,
+/// or for a re-export from a package its specifier and the name taken from it (knip:
+/// `ExportOrigin`). `identifier` is `*` for a whole module.
+pub struct ExportOrigin {
+    /// Absolute path of the file, or the specifier of the package.
+    pub file_path: str
+    pub identifier: str
+}
+
+/// What an exported name of a file resolves to (knip: `ExportOriginResolution`).
+pub struct ExportOrigins {
+    pub origins: Vec<ExportOrigin> = []
+    /// The file names the export itself; it does not only come through `export *`.
+    pub has_explicit_export: bool = false
+}
+
+/// What one file says about its exports that come from elsewhere (knip: `ExportInfo`).
+priv struct OriginInfo {
+    has_node: bool = false
+    node: u64 = 0
+    /// Name to the exports of other files it passes on.
+    reference_names: Vec<str> = []
+    references: Vec<Vec<ExportOrigin>> = []
+    /// Name to the modules it stands for as a whole, or to what a package exports.
+    terminal_names: Vec<str> = []
+    terminals: Vec<Vec<ExportOrigin>> = []
+    /// The files it re-exports everything of.
+    stars: Vec<u32> = []
+}
+
+priv fn origin_slot(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn origin_add(mut names: Vec<str>, mut lists: Vec<Vec<ExportOrigin>>, name: str, move origin: ExportOrigin) {
+    match origin_slot(names, name) {
+        .Some(i) => {
+            lists[i].push(origin)
+        },
+        .None => {
+            names.push(name.clone())
+            lists.push([origin])
+        },
+    }
+}
+
+/// True when the export called `name` of the node re-exports a binding.
+priv fn origin_is_binding_re_export(node: Node, name: str) -> bool {
+    match node.export_at(name) {
+        .Some(i) => node.facts.exports[i].is_binding_re_export,
+        .None => false,
+    }
+}
+
+/// knip's `addExternal`: a re-export from a package or a Node.js builtin.
+priv fn origin_add_external(mut info: OriginInfo, node: Node, record: fknip.model.Import) {
+    if (record.modifiers & fknip.model.IMPORT_RE_EXPORT) == 0 || record.identifier.len() == 0 {
+        return
+    }
+    let name: str = if record.alias.len() > 0 { record.alias.clone() } else { record.identifier.clone() }
+    let exp = node.export_at(name)
+    let is_named_star = record.identifier == fknip.model.IMPORT_STAR && record.alias.len() > 0
+    if exp is .None && !is_named_star {
+        return
+    }
+    if exp is .Some(i) {
+        if record.is_type_only && !node.facts.exports[i].is_binding_re_export {
+            return
+        }
+    }
+    if origin_slot(info.reference_names, name) is .Some(_) {
+        return
+    }
+    origin_add(mut info.terminal_names, mut info.terminals, name, ExportOrigin { file_path: record.specifier.clone(), identifier: record.identifier.clone() })
+}
+
+/// knip's `getInfo`.
+priv fn origin_info(g: ModuleGraph, files: FileTable, file: u32) -> OriginInfo {
+    let info = OriginInfo {}
+    let .Some(at) = g.at(file) else {
+        return info
+    }
+    info.has_node = true
+    info.node = at
+    let node: view Node = g.nodes[at]
+    for s in 0..node.facts.internal.len() {
+        let uses: view fknip.model.Uses = node.facts.internal[s]
+        let source = node.internal_files[s]
+        let source_path: str = files.path(source).to_owned()
+        for id in uses.re_export {
+            if id == fknip.model.IMPORT_STAR {
+                info.stars.push(source)
+            }
+        }
+        for name in uses.re_export_ns {
+            let exp = node.export_at(name)
+            if exp is .None || origin_is_binding_re_export(node, name) {
+                origin_add(mut info.terminal_names, mut info.terminals, "$name", ExportOrigin { file_path: source_path.clone(), identifier: fknip.model.IMPORT_STAR })
+            }
+        }
+        for name in uses.re_export {
+            if name != fknip.model.IMPORT_STAR && origin_is_binding_re_export(node, name) {
+                origin_add(mut info.reference_names, mut info.references, "$name", ExportOrigin { file_path: source_path.clone(), identifier: "$name" })
+            }
+        }
+        // knip walks a map of maps: the names in first-seen order, each with its aliases.
+        let ids: Vec<str> = []
+        for p in uses.re_export_as {
+            if origin_slot(ids, p.id) is .None {
+                ids.push(p.id.clone())
+            }
+        }
+        for id in ids {
+            for p in uses.re_export_as {
+                if p.id == id && origin_is_binding_re_export(node, p.alias) {
+                    origin_add(mut info.reference_names, mut info.references, "${p.alias}", ExportOrigin { file_path: source_path.clone(), identifier: "$id" })
+                }
+            }
+        }
+    }
+    for record in node.facts.external {
+        origin_add_external(mut info, node, record)
+    }
+    for record in node.facts.imports {
+        if fknip.resolve.is_builtin(record.specifier) {
+            origin_add_external(mut info, node, record)
+        }
+    }
+    info
+}
+
+/// The names of one file that are being resolved (knip: `Query`).
+priv struct OriginQuery {
+    file: u32
+    info: OriginInfo
+    names: Vec<str> = []
+    entry_names: Vec<str> = []
+    entry_origins: Vec<Vec<ExportOrigin>> = []
+    entry_explicit: Vec<bool> = []
+    /// The queries that take names from this one, in the order they were connected.
+    dependents: Vec<u32> = []
+    edges: Vec<OriginEdge> = []
+    pending: Vec<str> = []
+}
+
+/// What a dependent query takes (knip: the value of `dependents`).
+priv struct OriginEdge {
+    star: bool = false
+    /// The name here, and the name it has in the dependent.
+    alias_from: Vec<str> = []
+    alias_to: Vec<str> = []
+}
+
+priv struct OriginSearch {
+    queries: Vec<OriginQuery> = []
+    by_file: Map<u32, u32> = Map.new()
+    /// The (query, name) pairs to look at, in the order they were asked for.
+    discovery_query: Vec<u32> = []
+    discovery_name: Vec<str> = []
+    updates: Vec<u32> = []
+}
+
+priv fn origin_is_explicit(g: ModuleGraph, info: OriginInfo, name: str) -> bool {
+    if info.has_node && g.nodes[info.node].export_at(name) is .Some(_) {
+        return true
+    }
+    origin_slot(info.terminal_names, name) is .Some(_)
+}
+
+/// knip's `request`: the query of `file`, asked for `name`.
+priv fn origin_request(g: ModuleGraph, files: FileTable, mut s: OriginSearch, file: u32, name: str) -> u32 {
+    let q: u32 = match s.by_file.lookup(file) {
+        .Some(known) => known,
+        .None => {
+            let fresh = s.queries.len().to_u32()
+            s.queries.push(OriginQuery { file, info: origin_info(g, files, file) })
+            s.by_file.insert(file, fresh)
+            fresh
+        },
+    }
+    if origin_slot(s.queries[q.to_u64()].names, name) is .Some(_) {
+        return q
+    }
+    s.queries[q.to_u64()].names.push(name.clone())
+    s.discovery_query.push(q)
+    s.discovery_name.push(name.clone())
+    q
+}
+
+priv fn origin_has(list: [ExportOrigin], origin: ExportOrigin) -> bool {
+    for o in list {
+        if o.file_path == origin.file_path && o.identifier == origin.identifier {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `merge`: adds origins to the entry of `name` in the query `q`; a change is
+/// passed on to its dependents later.
+priv fn origin_merge(g: ModuleGraph, mut s: OriginSearch, q: u32, name: str, origins: [ExportOrigin]) {
+    let changed = false
+    let slot: u64 = 0
+    {
+        let query: view OriginQuery = s.queries[q.to_u64()]
+        match origin_slot(query.entry_names, name) {
+            .Some(i) => {
+                slot = i
+            },
+            .None => {
+                slot = query.entry_names.len()
+            },
+        }
+    }
+    if slot == s.queries[q.to_u64()].entry_names.len() {
+        let explicit = origin_is_explicit(g, s.queries[q.to_u64()].info, name)
+        let unique: Vec<ExportOrigin> = []
+        for o in origins {
+            if !origin_has(unique, o) {
+                unique.push(ExportOrigin { file_path: o.file_path.clone(), identifier: o.identifier.clone() })
+            }
+        }
+        changed = unique.len() > 0
+        s.queries[q.to_u64()].entry_names.push(name.clone())
+        s.queries[q.to_u64()].entry_origins.push(unique)
+        s.queries[q.to_u64()].entry_explicit.push(explicit)
+    } else {
+        for o in origins {
+            if !origin_has(s.queries[q.to_u64()].entry_origins[slot], o) {
+                s.queries[q.to_u64()].entry_origins[slot].push(ExportOrigin { file_path: o.file_path.clone(), identifier: o.identifier.clone() })
+                changed = true
+            }
+        }
+    }
+    if changed {
+        if s.queries[q.to_u64()].pending.len() == 0 {
+            s.updates.push(q)
+        }
+        if origin_slot(s.queries[q.to_u64()].pending, name) is .None {
+            s.queries[q.to_u64()].pending.push(name.clone())
+        }
+    }
+}
+
+/// knip's `connect`: `target` takes `source_name` of `source` as `target_name`, or with
+/// empty names everything `source` exports.
+priv fn origin_connect(mut s: OriginSearch, source: u32, target: u32, source_name: str, target_name: str) {
+    let query = source.to_u64()
+    let edge: u64 = s.queries[query].dependents.len()
+    for i in 0..s.queries[query].dependents.len() {
+        if s.queries[query].dependents[i] == target {
+            edge = i
+            break
+        }
+    }
+    if edge == s.queries[query].dependents.len() {
+        s.queries[query].dependents.push(target)
+        s.queries[query].edges.push(OriginEdge {})
+    }
+    if source_name.len() == 0 || target_name.len() == 0 {
+        s.queries[query].edges[edge].star = true
+        return
+    }
+    for i in 0..s.queries[query].edges[edge].alias_from.len() {
+        if s.queries[query].edges[edge].alias_from[i] == source_name && s.queries[query].edges[edge].alias_to[i] == target_name {
+            return
+        }
+    }
+    s.queries[query].edges[edge].alias_from.push(source_name.clone())
+    s.queries[query].edges[edge].alias_to.push(target_name.clone())
+}
+
+/// What the export `identifier` of the file `file` resolves to (knip:
+/// `resolveExportOrigins`): the bindings behind it, followed through re-exports and
+/// `export *`. Several origins for a name that is not exported explicitly mean the
+/// name is ambiguous. Needs the forward imports in the graph.
+pub fn resolve_export_origins(g: ModuleGraph, files: FileTable, file: u32, identifier: str) -> ExportOrigins {
+    let s = OriginSearch {}
+    let first = origin_request(g, files, mut s, file, identifier)
+    let index: u64 = 0
+    while index < s.discovery_query.len() {
+        let q = s.discovery_query[index]
+        let name = s.discovery_name[index].clone()
+        index += 1
+        // knip: `seed`.
+        let origins: Vec<ExportOrigin> = []
+        let has_entry = false
+        let references: Vec<ExportOrigin> = []
+        let stars: Vec<u32> = []
+        let explicit = false
+        {
+            let query: view OriginQuery = s.queries[q.to_u64()]
+            let terminal = origin_slot(query.info.terminal_names, name)
+            let exp: Option<u64> = if query.info.has_node { g.nodes[query.info.node].export_at(name) } else { .None }
+            if terminal is .Some(t) {
+                has_entry = true
+                for o in query.info.terminals[t] {
+                    origins.push(ExportOrigin { file_path: o.file_path.clone(), identifier: o.identifier.clone() })
+                }
+            } else if exp is .Some(x) {
+                has_entry = true
+                let e: view fknip.model.Export = g.nodes[query.info.node].facts.exports[x]
+                if !e.is_binding_re_export {
+                    origins.push(ExportOrigin { file_path: files.path(query.file).to_owned(), identifier: e.binding.clone() })
+                }
+            }
+            if origin_slot(query.info.reference_names, name) is .Some(r) {
+                for o in query.info.references[r] {
+                    references.push(ExportOrigin { file_path: o.file_path.clone(), identifier: o.identifier.clone() })
+                }
+            }
+            explicit = origin_is_explicit(g, query.info, name)
+            for star in query.info.stars {
+                stars.push(star)
+            }
+        }
+        if has_entry {
+            origin_merge(g, mut s, q, name, origins)
+        }
+        for source in references {
+            let .Some(source_file) = files.find(source.file_path) else {
+                continue
+            }
+            let from = origin_request(g, files, mut s, source_file, source.identifier)
+            origin_connect(mut s, from, q, source.identifier, name)
+        }
+        if explicit || name == "default" {
+            continue
+        }
+        for star in stars {
+            let from = origin_request(g, files, mut s, star, name)
+            origin_connect(mut s, from, q, "", "")
+        }
+    }
+
+    let at: u64 = 0
+    while at < s.updates.len() {
+        let q = s.updates[at].to_u64()
+        at += 1
+        let names = std.mem.replace(mut s.queries[q].pending, [])
+        for d in 0..s.queries[q].dependents.len() {
+            let target = s.queries[q].dependents[d]
+            for name in names {
+                let .Some(slot) = origin_slot(s.queries[q].entry_names, name) else {
+                    continue
+                }
+                let origins: Vec<ExportOrigin> = []
+                for o in s.queries[q].entry_origins[slot] {
+                    origins.push(ExportOrigin { file_path: o.file_path.clone(), identifier: o.identifier.clone() })
+                }
+                let star = s.queries[q].edges[d].star
+                if star && name != "default" {
+                    let wanted = origin_slot(s.queries[target.to_u64()].names, name) is .Some(_)
+                    if wanted && !origin_is_explicit(g, s.queries[target.to_u64()].info, name) {
+                        origin_merge(g, mut s, target, name, origins)
+                    }
+                }
+                let aliases: Vec<str> = []
+                for i in 0..s.queries[q].edges[d].alias_from.len() {
+                    if s.queries[q].edges[d].alias_from[i] == name {
+                        aliases.push(s.queries[q].edges[d].alias_to[i].clone())
+                    }
+                }
+                for alias in aliases {
+                    origin_merge(g, mut s, target, alias, origins)
+                }
+            }
+        }
+    }
+
+    let found = ExportOrigins {}
+    let query: view OriginQuery = s.queries[first.to_u64()]
+    if origin_slot(query.entry_names, identifier) is .Some(slot) {
+        for o in query.entry_origins[slot] {
+            found.origins.push(ExportOrigin { file_path: o.file_path.clone(), identifier: o.identifier.clone() })
+        }
+        found.has_explicit_export = query.entry_explicit[slot]
+    }
+    found
+}

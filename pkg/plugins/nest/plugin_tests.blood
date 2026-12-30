@@ -1,0 +1,82 @@
+namespace fknip.plugins.nest
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("nest ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let manifests = fknip.shell.ManifestTable.new()
+    let text = fknip.vfs.read_text("/p/package.json") ?? ""
+    manifests.add("/p", fknip.model.Manifest.of(fknip.data.parse_json_or_jsonc(text) ?? fknip.data.Doc.new(), "/p/package.json"))
+    let ctx = fknip.plugins.Ctx.new(move manifests)
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: the applications of a monorepo" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","scripts":{"start":"nest start --entryFile cli --config ./nest-cli.json","build":"nest build -c x.json --entryFile a --entryFile b","gen":"nest generate --entryFile no"},"devDependencies":{"@nestjs/cli":"1","@nestjs/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/nest-cli.json", r#"{"collection":"@nestjs/schematics","sourceRoot":"apps/api/src","entryFile":"index","projects":{"api":{"type":"application","sourceRoot":"apps/api/src"},"w":{"type":"application","sourceRoot":"apps/w/src","entryFile":"worker"},"lib":{"type":"library","sourceRoot":"libs/l/src"},"none":{}}}"#)?
+        assert found()? == [
+            "nest dependency:@nestjs/schematics",
+            "nest entry:/p/apps/api/src/index.{js,ts} production",
+            "nest entry:/p/index.{js,ts} production",
+            "nest entry:/p/apps/api/src/index.{js,ts} production",
+            "nest entry:/p/index.{js,ts} production",
+            "nest entry:/p/apps/w/src/worker.{js,ts} production",
+            "nest entry:/p/worker.{js,ts} production",
+            "nest deferResolveEntry:/p/apps/api/src/b",
+            "nest deferResolveEntry:/p/apps/api/src/no",
+            "nest deferResolveEntry:/p/apps/api/src/cli",
+            "nest entry:/p/nest-cli.json",
+        ]
+    }
+}
+
+test "resolve_config: the usual main file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@nestjs/cli":"1","@nestjs/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/nest-cli.json", "{}")?
+        assert found()? == [
+            "nest entry:/p/src/main.{js,ts} production",
+            "nest entry:/p/main.{js,ts} production",
+            "nest entry:/p/nest-cli.json",
+        ]
+    }
+}
+
+test "resolve_inputs: the configuration and the main file of start and build" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@nestjs/cli":"1"}}"#)?
+        assert used_by("nest start --entryFile cli --config ./nest-cli.json") == [
+            "binary:nest",
+            "config:./nest-cli.json plugin=nest",
+            "deferResolveEntry:/p/src/cli",
+            "deferResolveEntry:/p/cli",
+        ]
+        assert used_by("nest build -c x.json --entryFile a --entryFile b") == [
+            "binary:nest",
+            "config:x.json plugin=nest",
+            "deferResolveEntry:/p/src/b",
+            "deferResolveEntry:/p/b",
+        ]
+        assert used_by("nest generate --entryFile no --config no.json") == [
+            "binary:nest",
+        ]
+        assert used_by("nest build") == [
+            "binary:nest",
+        ]
+    }
+}

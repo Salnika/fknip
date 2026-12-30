@@ -1,0 +1,70 @@
+namespace fknip.plugins.typedoc
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("typedoc ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: options in package.json" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"typedoc":"1"},"typedocOptions":{"plugin":"typedoc-plugin-a","theme":["default","x"],"customCss":"./a.css","customJs":"../b.js","extends":["./base.json","typedoc-config-x"]}}"#)?
+        fknip.plugins.fixture_put("/p/base.json", r#"{"plugin":["typedoc-plugin-base",1]}"#)?
+        assert found()? == [
+            "typedoc deferResolve:typedoc-plugin-a",
+            "typedoc deferResolve:x",
+            "typedoc deferResolveEntry:/p/a.css",
+            "typedoc deferResolveEntry:/b.js",
+            "typedoc dependency:typedoc-config-x",
+            "typedoc deferResolve:typedoc-plugin-base",
+            "typedoc entry:/p/base.json",
+        ]
+    }
+}
+
+test "resolve_config: tsconfig and config folder" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"typedoc":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/tsconfig.json", "{ // c\n\"typedocOptions\": { \"theme\": \"y\" }, \"plugin\": [\"no\"] }")?
+        fknip.plugins.fixture_put("/p/.config/typedoc.json", r#"{"customCss":"s.css","extends":"../base.json"}"#)?
+        fknip.plugins.fixture_put("/p/base.json", "{}")?
+        assert found()? == [
+            "typedoc deferResolve:y",
+            "typedoc entry:/p/tsconfig.json",
+            "typedoc deferResolveEntry:/p/.config/s.css",
+            "typedoc entry:/p/.config/typedoc.json",
+            "typedoc entry:/p/base.json",
+        ]
+    }
+}
+
+test "args: what the command line names" {
+    provide { std.sys.MemFs } {
+        assert used_by("typedoc --theme custom --plugin a --plugin ./b.js src/index.ts") == [
+            "binary:typedoc",
+            "deferResolve:a",
+            "deferResolve:./b.js",
+            "deferResolve:custom",
+        ]
+        assert used_by("typedoc --theme default --options config/a.js") == [
+            "binary:typedoc",
+            "config:config/a.js plugin=typedoc",
+        ]
+    }
+}

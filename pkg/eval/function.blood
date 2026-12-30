@@ -1,0 +1,995 @@
+namespace fknip.eval
+
+// Functions and classes of the program: making them, calling them, `new`.
+
+/// Memo bits kept per syntax node in `Module.memo`.
+priv const MEMO_ARGUMENTS_KNOWN: u8 = 1
+priv const MEMO_USES_ARGUMENTS: u8 = 2
+
+/// The function value of function node `n`, closed over the current scope.
+priv fn make_function(mut ev: Evaluator, n: u32, arrow: bool) -> u32 {
+    let id = if arrow { 0 } else { kid(ev, n, .Id) }
+    let name = if id == 0 { 0 } else { node_sym(mut ev, id) }
+    new_func(mut ev, FuncRec { kind: F_JS, arrow, module: ev.cur, node: n, scope: ev.scope, this_val: 0, name, props: 0, extra: 0, home: 0 })
+}
+
+/// Names anonymous function `v` after the variable or property it is stored in.
+priv fn name_function(mut ev: Evaluator, v: u32, name: u32) {
+    if ev.doc.kind(v) != .Func {
+        return
+    }
+    let i = ev.doc.func_payload(v)
+    if ev.funcs[i].name == 0 && (ev.funcs[i].kind == F_JS || ev.funcs[i].kind == F_CLASS) {
+        ev.funcs[i].name = name
+    }
+}
+
+/// Calls `f` with `this_val` and `args`.
+priv fn call_value(mut ev: Evaluator, f: u32, this_val: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let k = ev.doc.kind(f)
+    if k == .Func {
+        let rec = func_rec(ev, f)
+        if rec.kind == F_JS {
+            return call_js(mut ev, f, rec, this_val, args)?
+        }
+        if rec.kind == F_NS {
+            return ns_call(mut ev, rec.module, rec.node, if rec.this_val != 0 { rec.this_val } else { this_val }, args)?
+        }
+        if rec.kind == F_METHOD && rec.module != 0 {
+            return call_prototype_method(mut ev, rec.module, rec.node, if this_val != 0 { this_val } else { rec.this_val }, args)?
+        }
+        if rec.kind == F_METHOD {
+            return call_member(mut ev, rec.this_val, rec.node, args)?
+        }
+        if rec.kind == F_BOUND {
+            let all: Vec<u32> = []
+            for i in 0..ev.doc.len(rec.extra) {
+                all.push(ev.doc.item(rec.extra, i))
+            }
+            for a in args {
+                all.push(a)
+            }
+            return call_value(mut ev, rec.node, rec.this_val, all)?
+        }
+        if rec.kind == F_HOST {
+            return host_call(mut ev, f, rec, this_val, args)?
+        }
+        throw_error(mut ev, S_TYPE_ERROR, "Class constructor cannot be invoked without 'new'")?
+    }
+    if k == .Opaque {
+        let tag = ev.doc.tag(f)
+        if tag == TAG_NAMESPACE {
+            return ns_invoke(mut ev, ev.doc.tag_b(f), args, false)?
+        }
+        if tag == TAG_NONE || tag == TAG_PROMISE {
+            return unknown_call(mut ev, f, args)
+        }
+    }
+    let what: str = "value"
+    if ev.is_script {
+        what = match k {
+            .Object => "#<Object>",
+            .Array => "[object Array]",
+            .Str => "\"${ev.doc.as_str(f)}\"",
+            .Opaque => "#<Object>",
+            _ => owned(ev, to_str(mut ev, f)),
+        }
+    }
+    throw_error(mut ev, S_TYPE_ERROR, "$what is not a function")?
+    0
+}
+
+/// Calls `f` and gives an unknown value when it throws or the evaluator gives up: for
+/// calls the program did not ask for at that moment (getters).
+priv fn call_guarded(mut ev: Evaluator, f: u32, this_val: u32, args: [u32]) -> u32 needs { std.sys.Fs } {
+    let m = mark(ev)
+    let r = try call_value(mut ev, f, this_val, args)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            rewind(mut ev, m)
+            doubt_why(mut ev, "a getter that failed")
+            opaque_why(mut ev, "getter failed")
+        },
+    }
+}
+
+/// Runs the body of a function of the program.
+priv fn call_js(mut ev: Evaluator, f: u32, rec: FuncRec, this_val: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if native_result(mut ev, rec, args) is .Some(v) {
+        check_memory(mut ev)?
+        return v
+    }
+    enter(mut ev)?
+    check_memory(mut ev)?
+    let saved_cur = ev.cur
+    let saved_scope = ev.scope
+    ev.cur = rec.module
+    let n = rec.node
+    let node = nd(ev, n)
+    let generator = (node.flags & fknip.syntax.FLAG_GENERATOR) != 0
+    if generator || (node.flags & fknip.syntax.FLAG_ASYNC) != 0 {
+        // A generator runs to its end at once and answers the array of what it yielded;
+        // an async function that throws answers a rejected promise.
+        let start = mark(ev)
+        let depth = ev.yields.len()
+        let floor = ev.pause_floor
+        ev.pause_floor = ev.rejection_count
+        if generator {
+            ev.yields.push(new_array(mut ev, []))
+        }
+        let plain = FuncRec { kind: rec.kind, arrow: rec.arrow, module: rec.module, node: rec.node, scope: rec.scope, this_val: rec.this_val, name: rec.name, props: rec.props, extra: rec.extra, home: rec.home }
+        let order = enter_async(mut ev)
+        let r = try run_js(mut ev, f, plain, this_val, args)
+        if generator && ev.printed > order.printed {
+            // Node runs it piece by piece, as its values are asked for.
+            ev.printed_early = true
+        }
+        leave_async(mut ev, order)
+        let collected = if generator { ev.yields[depth] } else { 0 }
+        ev.yields.truncate(depth)
+        ev.pause_floor = floor
+        ev.cur = saved_cur
+        ev.scope = saved_scope
+        ev.depth -= 1
+        match r {
+            .Ok(v) => {
+                if generator && v != 0 {
+                    ev.returns.insert(collected, v)
+                }
+                return if generator { collected } else { v }
+            },
+            .Err(signal) => {
+                if signal == Signal.Throw && !generator {
+                    rewind(mut ev, start)
+                    ev.depth -= 1
+                    return rejected(mut ev, ev.thrown, ev.thrown_certain)
+                }
+                fail signal
+            },
+        }
+    }
+    let result = run_js(mut ev, f, rec, this_val, args)?
+    ev.cur = saved_cur
+    ev.scope = saved_scope
+    ev.depth -= 1
+    result
+}
+
+// --- What the second payload of a promise says. A promise that is fulfilled is its value.
+/// Nothing is known of it.
+priv const PROMISE_PENDING: u32 = 0
+/// Rejected with the first payload.
+priv const PROMISE_REJECTED: u32 = 1
+/// Rejected, but the throw may be the evaluator's doing.
+priv const PROMISE_MAYBE_REJECTED: u32 = 2
+/// A callback that has not run yet settles it: the first payload is the object the
+/// functions `resolve` and `reject` write to.
+priv const PROMISE_WAITS: u32 = 3
+
+/// A promise rejected with `error`. `certain` is false when the throw may be the
+/// evaluator's doing.
+priv fn rejected(mut ev: Evaluator, error: u32, certain: bool) -> u32 {
+    let promise = ev.doc.add_tagged(TAG_PROMISE, error, if certain { PROMISE_REJECTED } else { PROMISE_MAYBE_REJECTED })
+    if certain {
+        note_rejection(mut ev, promise, error)
+    }
+    promise
+}
+
+/// The promise `v` once the callbacks that may settle it have run: its value when it is
+/// fulfilled, a rejected promise when it is not; any other value as it is.
+priv fn settled(mut ev: Evaluator, v: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if ev.doc.kind(v) != .Opaque || ev.doc.tag(v) != TAG_PROMISE || ev.doc.tag_b(v) != PROMISE_WAITS {
+        return v
+    }
+    handle_promise(mut ev, v)
+    if !is_settled(ev, v) {
+        // The code that asks goes on without a pause.
+        let floor = ev.pause_floor
+        ev.pause_floor = ev.rejection_count
+        let r = try run_tasks(mut ev, v)
+        ev.pause_floor = floor
+        if r is .Err(signal) {
+            fail signal
+        }
+    }
+    if !is_settled(ev, v) {
+        return v
+    }
+    let holder = ev.doc.tag_a(v)
+    let value = ev.doc.get(holder, "value")
+    if ev.doc.has(holder, "rejected") {
+        return rejected(mut ev, value, ev.uncertain == 0)
+    }
+    if value == v { v } else { settled(mut ev, value)? }
+}
+
+/// True for a promise that was rejected.
+priv fn is_rejected(ev: Evaluator, v: u32) -> bool {
+    ev.doc.kind(v) == .Opaque && ev.doc.tag(v) == TAG_PROMISE && (ev.doc.tag_b(v) == PROMISE_REJECTED || ev.doc.tag_b(v) == PROMISE_MAYBE_REJECTED)
+}
+
+/// `await v`: a promise is its value; a rejected one throws; an object with a `then`
+/// method is asked for its value.
+priv fn await_value(mut ev: Evaluator, given: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    handle_promise(mut ev, given)
+    if ev.doc.kind(given) == .Opaque && ev.doc.tag(given) == TAG_PROMISE && ev.doc.tag_b(given) == PROMISE_WAITS && !is_settled(ev, given) {
+        run_tasks(mut ev, given)?
+    }
+    let v = settled(mut ev, given)?
+    if ev.doc.kind(v) == .Opaque && ev.doc.tag(v) == TAG_PROMISE {
+        handle_promise(mut ev, v)
+        if !is_rejected(ev, v) {
+            return opaque_why(mut ev, "promise that is not settled")
+        }
+        ev.thrown = ev.doc.tag_a(v)
+        ev.thrown_certain = ev.doc.tag_b(v) == PROMISE_REJECTED && ev.uncertain == 0
+        fail Signal.Throw
+    }
+    if ev.doc.kind(v) == .Object && ev.doc.kind(ev.doc.get(v, "then")) == .Func {
+        let answer = run_executor(mut ev, ev.doc.get(v, "then"), v)?
+        if answer != v {
+            return await_value(mut ev, answer)?
+        }
+    }
+    v
+}
+
+/// Calls `executor(resolve, reject)` with `this_val` and answers what it resolved with: a
+/// rejected promise when it rejected or threw, a pending one when it did neither.
+priv fn run_executor(mut ev: Evaluator, executor: u32, this_val: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let holder = new_object(mut ev)
+    let resolve = new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: NS_RESOLVER, node: S_RESOLVE, scope: 0, this_val: holder, name: S_RESOLVE, props: 0, extra: 0, home: 0 })
+    let reject = new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: NS_RESOLVER, node: S_REJECT, scope: 0, this_val: holder, name: S_REJECT, props: 0, extra: 0, home: 0 })
+    let start = mark(ev)
+    let r = try call_value(mut ev, executor, this_val, [resolve, reject])
+    if r is .Err(signal) {
+        if signal != Signal.Throw || ev.doc.has(holder, "settled") {
+            if signal != Signal.Throw {
+                fail signal
+            }
+            rewind(mut ev, start)
+        } else {
+            rewind(mut ev, start)
+            return rejected(mut ev, ev.thrown, ev.thrown_certain)
+        }
+    }
+    if ev.doc.has(holder, "settled") {
+        if ev.doc.has(holder, "rejected") {
+            return rejected(mut ev, ev.doc.get(holder, "value"), ev.uncertain == 0)
+        }
+        return ev.doc.get(holder, "value")
+    }
+    ev.doc.set(holder, "waits", fknip.data.TRUE)
+    ev.doc.add_tagged(TAG_PROMISE, holder, PROMISE_WAITS)
+}
+
+/// Runs the body of function `f` in a new scope; the caller restores the scope.
+priv fn run_js(mut ev: Evaluator, f: u32, rec: FuncRec, this_val: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let n = rec.node
+    let node = nd(ev, n)
+    ev.scope = push_scope(mut ev, rec.scope, true)
+    if !rec.arrow {
+        declare(mut ev, S_THIS, this_val)
+        if rec.home != 0 {
+            declare(mut ev, S_HOME, rec.home)
+        }
+        if uses_arguments(mut ev, n) {
+            let list = new_array(mut ev, args)
+            declare(mut ev, S_ARGUMENTS, list)
+        }
+        if node.kind == .FunctionExpression && rec.name != 0 && kid(ev, n, .Id) != 0 {
+            declare(mut ev, rec.name, f)
+        }
+    }
+    bind_params(mut ev, n, args, this_val)?
+    let body = kid(ev, n, .Body)
+    let result: u32 = 0
+    if body != 0 {
+        if node.kind == .ArrowFunctionExpression && (node.flags & fknip.syntax.FLAG_EXPRESSION) != 0 {
+            result = eval(mut ev, body)?
+            ev.short = false
+        } else {
+            let statements = run(ev, body, .Body)
+            hoist_vars(mut ev, n, statements)
+            hoist(mut ev, statements)
+            let flow = exec_all(mut ev, statements)?
+            if flow == Flow.Return {
+                result = ev.ret
+            }
+        }
+    }
+    result
+}
+
+/// True when the text of function node `n` mentions `arguments`.
+priv fn uses_arguments(mut ev: Evaluator, n: u32) -> bool {
+    let c = ev.cur
+    let memo = ev.modules[c].memo[n]
+    if (memo & MEMO_ARGUMENTS_KNOWN) != 0 {
+        return (memo & MEMO_USES_ARGUMENTS) != 0
+    }
+    let uses = std.text.contains(ev.modules[c].ast.text(ev.modules[c].src, n), "arguments")
+    ev.modules[c].memo[n] = memo | MEMO_ARGUMENTS_KNOWN | (if uses { MEMO_USES_ARGUMENTS } else { 0 })
+    uses
+}
+
+/// Declares the parameters of function node `n` with the arguments of a call.
+priv fn bind_params(mut ev: Evaluator, n: u32, args: [u32], this_val: u32) needs { std.sys.Fs } fails { Signal } {
+    let params = run(ev, n, .Params)
+    // Index of the next argument: TypeScript's `this: T` pseudo-parameter takes none.
+    let next: u64 = 0
+    for pi in 0..params.len {
+        let p = at(ev, params, pi)
+        let k = kind_at(ev, p)
+        if k == .Identifier && node_sym(mut ev, p) == S_THIS {
+            continue
+        }
+        let i = next
+        next += 1
+        if k == .RestElement {
+            let rest: Vec<u32> = []
+            let j = i
+            while j < args.len() {
+                rest.push(args[j])
+                j += 1
+            }
+            let arr = new_array(mut ev, rest)
+            bind(mut ev, kid(ev, p, .Argument), arr, BIND_LET)?
+            continue
+        }
+        let v = if i < args.len() { args[i] } else { 0 }
+        if k == .TSParameterProperty {
+            // `constructor(private x: T)`: also `this.x = x`.
+            let inner = kid(ev, p, .Parameter)
+            bind(mut ev, inner, v, BIND_LET)?
+            let names: Vec<u32> = []
+            pattern_names(mut ev, inner, mut names)
+            for name in names {
+                let var = find_var(ev, name)
+                if var != 0 && ev.doc.kind(this_val) == .Object {
+                    ev.doc.set(this_val, ev.sym_names[name], ev.vars[var - 1].value)
+                }
+            }
+            continue
+        }
+        bind(mut ev, p, v, BIND_LET)?
+    }
+}
+
+/// `new f(...args)`.
+priv fn construct(mut ev: Evaluator, f: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let k = ev.doc.kind(f)
+    if k == .Func {
+        let rec = func_rec(ev, f)
+        if rec.kind == F_CLASS {
+            if ev.is_script && extends_array(ev, f) {
+                let list = new_array(mut ev, [])
+                let fields = array_fields(mut ev, list)
+                ev.doc.mark(fields)
+                ev.doc.mark(list)
+                ev.extras.insert(fields, Extra { class: f })
+                init_instance(mut ev, f, list, args)?
+                return list
+            }
+            let obj = new_object(mut ev)
+            ev.doc.mark(obj)
+            ev.extras.insert(obj, Extra { class: f, getters: 0, fallback: false })
+            init_instance(mut ev, f, obj, args)?
+            return obj
+        }
+        if rec.kind == F_JS {
+            let obj = new_object(mut ev)
+            ev.doc.mark(obj)
+            ev.extras.insert(obj, Extra { class: f, getters: 0, fallback: false })
+            let r = call_js(mut ev, f, rec, obj, args)?
+            if is_object_like(ev, r) {
+                return r
+            }
+            return obj
+        }
+        if rec.kind == F_BOUND {
+            let all: Vec<u32> = []
+            for i in 0..ev.doc.len(rec.extra) {
+                all.push(ev.doc.item(rec.extra, i))
+            }
+            for a in args {
+                all.push(a)
+            }
+            return construct(mut ev, rec.node, all)?
+        }
+        if rec.kind == F_NS && rec.module == NS_INTL && rec.node == S_SEGMENTER {
+            if ev.doc.kind(arg(args, 1)) == .Object && ev.doc.has(args[1], "granularity") && ev.doc.as_str(ev.doc.get(args[1], "granularity")) != "grapheme" {
+                doubt_why(mut ev, "Intl.Segmenter for words or sentences")
+            }
+            return ns_value(mut ev, NS_SEGMENTER)
+        }
+        if rec.kind == F_NS && rec.module == NS_INTL {
+            let given = new_array(mut ev, args)
+            return ev.doc.add_tagged(TAG_NAMESPACE, given, if rec.node == S_COLLATOR { NS_COLLATOR } else { NS_NUMBER_FORMAT })
+        }
+        doubt_why(mut ev, "new of a built-in function")
+        return opaque_why(mut ev, "new of a built-in function")
+    }
+    if k == .Opaque {
+        let tag = ev.doc.tag(f)
+        if tag == TAG_NAMESPACE {
+            return ns_invoke(mut ev, ev.doc.tag_b(f), args, true)?
+        }
+        if tag == TAG_NONE || tag == TAG_PROMISE {
+            doubt_value(mut ev, f)
+            return opaque(mut ev, ev.doc.tag_a(f), ev.doc.tag_b(f))
+        }
+    }
+    throw_error(mut ev, S_TYPE_ERROR, "value is not a constructor")?
+    0
+}
+
+/// The class value of class node `n`.
+priv fn make_class(mut ev: Evaluator, n: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let super_node = kid(ev, n, .SuperClass)
+    let parent = if super_node == 0 { 0 } else { eval(mut ev, super_node)? }
+    let id = kid(ev, n, .Id)
+    let name = if id == 0 { 0 } else { node_sym(mut ev, id) }
+    let saved = ev.scope
+    ev.scope = push_scope(mut ev, saved, false)
+    let class_index = ev.classes.len().to_u32()
+    ev.classes.push(ClassRec { parent, has_parent: super_node != 0, methods: 0, getters: 0, setters: 0, ctor: 0, module: ev.cur, node: n, scope: ev.scope })
+    let f = new_func(mut ev, FuncRec { kind: F_CLASS, arrow: false, module: ev.cur, node: n, scope: ev.scope, this_val: 0, name, props: 0, extra: class_index, home: 0 })
+    if name != 0 {
+        declare(mut ev, name, f)
+    }
+    let members = run(ev, kid(ev, n, .Body), .Body)
+    // Triples: table (0 methods, 1 getters, 2 setters), key symbol, function.
+    let found: Vec<u32> = []
+    for i in 0..members.len {
+        let member = at(ev, members, i)
+        let mnode = nd(ev, member)
+        if mnode.kind != .MethodDefinition {
+            continue
+        }
+        let value = kid(ev, member, .Value)
+        if value == 0 || kid(ev, value, .Body) == 0 {
+            continue
+        }
+        if mnode.op == fknip.syntax.METHOD_CONSTRUCTOR {
+            ev.classes[class_index].ctor = value
+            continue
+        }
+        let key = member_key(mut ev, member, mnode)?
+        if key == NO_KEY {
+            continue
+        }
+        let method = make_function(mut ev, value, false)
+        let payload = ev.doc.func_payload(method)
+        ev.funcs[payload].home = f
+        ev.funcs[payload].name = key
+        if (mnode.flags & fknip.syntax.FLAG_STATIC) != 0 {
+            if mnode.op == fknip.syntax.METHOD_METHOD {
+                set_func_prop(mut ev, f, key, method)
+            } else if mnode.op == fknip.syntax.METHOD_GET {
+                if ev.classes[class_index].static_getters == 0 {
+                    ev.classes[class_index].static_getters = new_object(mut ev)
+                }
+                ev.doc.set(ev.classes[class_index].static_getters, ev.sym_names[key], method)
+            }
+            continue
+        }
+        found.push(if mnode.op == fknip.syntax.METHOD_GET { 1 } else if mnode.op == fknip.syntax.METHOD_SET { 2 } else { 0 })
+        found.push(key)
+        found.push(method)
+    }
+    for table in 0..3 {
+        ev.doc.begin_object()
+        let i: u64 = 0
+        while i < found.len() {
+            if found[i].to_u64() == table {
+                ev.doc.field(ev.sym_names[found[i + 1]])
+                ev.doc.push(found[i + 2])
+            }
+            i += 3
+        }
+        let obj = ev.doc.end_object()
+        if table == 0 {
+            ev.classes[class_index].methods = obj
+        } else if table == 1 {
+            ev.classes[class_index].getters = obj
+        } else {
+            ev.classes[class_index].setters = obj
+        }
+    }
+    // Static fields and blocks run now, with `this` being the class.
+    for i in 0..members.len {
+        let member = at(ev, members, i)
+        let mnode = nd(ev, member)
+        if mnode.kind == .StaticBlock {
+            let inner = ev.scope
+            ev.scope = push_scope(mut ev, inner, true)
+            declare(mut ev, S_THIS, f)
+            let body = run(ev, member, .Body)
+            hoist(mut ev, body)
+            exec_all(mut ev, body)?
+            ev.scope = inner
+            continue
+        }
+        if mnode.kind != .PropertyDefinition || (mnode.flags & fknip.syntax.FLAG_STATIC) == 0 || (mnode.flags & fknip.syntax.FLAG_DECLARE) != 0 {
+            continue
+        }
+        let key = member_key(mut ev, member, mnode)?
+        let value = kid(ev, member, .Value)
+        let inner = ev.scope
+        ev.scope = push_scope(mut ev, inner, true)
+        declare(mut ev, S_THIS, f)
+        let v = if value == 0 { 0 } else { eval(mut ev, value)? }
+        ev.scope = inner
+        if key != NO_KEY {
+            name_function(mut ev, v, key)
+            set_func_prop(mut ev, f, key, v)
+        }
+    }
+    ev.scope = saved
+    f
+}
+
+/// The key of a class member, as a symbol.
+priv fn member_key(mut ev: Evaluator, member: u32, mnode: fknip.syntax.Node) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let key_node = kid(ev, member, .Key)
+    if (mnode.flags & fknip.syntax.FLAG_COMPUTED) != 0 {
+        let kv = eval(mut ev, key_node)?
+        return to_key(mut ev, kv)
+    }
+    node_sym(mut ev, key_node)
+}
+
+/// `f[key] = value` for a function: its properties live in an object of their own.
+priv fn set_func_prop(mut ev: Evaluator, f: u32, key: u32, value: u32) {
+    let payload = ev.doc.func_payload(f)
+    if ev.funcs[payload].props == 0 {
+        ev.funcs[payload].props = new_object(mut ev)
+    }
+    let props = ev.funcs[payload].props
+    if ev.is_script && is_hidden_name(ev.sym_names[key]) {
+        hide_property(mut ev, props, key, value)
+        return
+    }
+    ev.doc.set(props, ev.sym_names[key], value)
+}
+
+/// Runs what `new C(...args)` runs for class `class` on the fresh object `obj`: the
+/// parent's part, the fields, the constructor.
+priv fn init_instance(mut ev: Evaluator, class: u32, obj: u32, args: [u32]) needs { std.sys.Fs } fails { Signal } {
+    enter(mut ev)?
+    let rec = func_rec(ev, class)
+    let c = ev.classes[rec.extra]
+    if c.ctor == 0 {
+        if c.has_parent {
+            init_parent(mut ev, c.parent, obj, args)?
+        }
+        init_fields(mut ev, class, obj)?
+        ev.depth -= 1
+        return
+    }
+    if !c.has_parent {
+        init_fields(mut ev, class, obj)?
+    }
+    let ctor = FuncRec { kind: F_JS, arrow: false, module: c.module, node: c.ctor, scope: c.scope, this_val: 0, name: 0, props: 0, extra: 0, home: class }
+    call_js(mut ev, class, ctor, obj, args)?
+    ev.depth -= 1
+}
+
+/// The parent's part of a construction: `super(...args)`.
+priv fn init_parent(mut ev: Evaluator, parent: u32, obj: u32, args: [u32]) needs { std.sys.Fs } fails { Signal } {
+    let k = ev.doc.kind(parent)
+    if k == .Func {
+        let rec = func_rec(ev, parent)
+        if rec.kind == F_CLASS {
+            init_instance(mut ev, parent, obj, args)?
+        } else if rec.kind == F_JS {
+            call_js(mut ev, parent, rec, obj, args)?
+        }
+        return
+    }
+    if k == .Opaque && ev.doc.tag(parent) == TAG_NAMESPACE && ns_is_error(ev.doc.tag_b(parent)) {
+        if args.len() > 0 {
+            ev.doc.set(obj, "message", args[0])
+        }
+        return
+    }
+    if ev.doc.kind(obj) == .Array && k == .Opaque && ev.doc.tag(parent) == TAG_NAMESPACE && ev.doc.tag_b(parent) == NS_ARRAY {
+        let made = ns_invoke(mut ev, NS_ARRAY, args, true)?
+        for i in 0..ev.doc.len(made) {
+            ev.doc.append(obj, ev.doc.item(made, i))
+        }
+        return
+    }
+    if k == .Opaque && (ev.doc.tag(parent) == TAG_NONE || ev.doc.tag(parent) == TAG_NAMESPACE) {
+        doubt_value(mut ev, parent)
+    }
+}
+
+/// True when class `class` or a class it extends is `Array`.
+priv fn extends_array(ev: Evaluator, class: u32) -> bool {
+    let at = class
+    for _ in 0..64 {
+        if ev.doc.kind(at) == .Opaque {
+            return ev.doc.tag(at) == TAG_NAMESPACE && ev.doc.tag_b(at) == NS_ARRAY
+        }
+        if ev.doc.kind(at) != .Func || func_rec(ev, at).kind != F_CLASS {
+            return false
+        }
+        at = ev.classes[func_rec(ev, at).extra].parent
+    }
+    false
+}
+
+/// Gives instance `made` the fields that class `class` declares.
+priv fn init_fields(mut ev: Evaluator, class: u32, made: u32) needs { std.sys.Fs } fails { Signal } {
+    let obj = if ev.doc.kind(made) == .Array { array_fields(mut ev, made) } else { made }
+    let rec = func_rec(ev, class)
+    let c = ev.classes[rec.extra]
+    let saved_cur = ev.cur
+    let saved_scope = ev.scope
+    ev.cur = c.module
+    let members = run(ev, kid(ev, c.node, .Body), .Body)
+    let scope: u32 = 0
+    for i in 0..members.len {
+        let member = at(ev, members, i)
+        let mnode = nd(ev, member)
+        if mnode.kind != .PropertyDefinition || (mnode.flags & (fknip.syntax.FLAG_STATIC | fknip.syntax.FLAG_DECLARE)) != 0 {
+            continue
+        }
+        let value = kid(ev, member, .Value)
+        if value == 0 {
+            // A field without a value exists, as `undefined`.
+            if (mnode.flags & fknip.syntax.FLAG_COMPUTED) == 0 {
+                let key = node_sym(mut ev, kid(ev, member, .Key))
+                if is_hidden_name(ev.sym_names[key]) {
+                    hide_property(mut ev, obj, key, 0)
+                } else if !ev.doc.has(obj, ev.sym_names[key]) {
+                    ev.doc.set(obj, ev.sym_names[key], 0)
+                }
+            }
+            continue
+        }
+        if scope == 0 {
+            scope = push_scope(mut ev, c.scope, true)
+            declare_in(mut ev, scope, S_THIS, made)
+            declare_in(mut ev, scope, S_HOME, class)
+        }
+        ev.scope = scope
+        let key = member_key(mut ev, member, mnode)?
+        let v = eval(mut ev, value)?
+        ev.short = false
+        if key != NO_KEY {
+            name_function(mut ev, v, key)
+            if is_hidden_name(ev.sym_names[key]) {
+                hide_property(mut ev, obj, key, v)
+            } else {
+                ev.doc.set(obj, ev.sym_names[key], v)
+            }
+        }
+    }
+    ev.cur = saved_cur
+    ev.scope = saved_scope
+}
+
+/// `super(...args)` inside a constructor.
+priv fn super_call(mut ev: Evaluator, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let home_var = find_var(ev, S_HOME)
+    let this_var = find_var(ev, S_THIS)
+    if home_var == 0 || this_var == 0 {
+        return 0
+    }
+    let home = ev.vars[home_var - 1].value
+    let obj = ev.vars[this_var - 1].value
+    let rec = func_rec(ev, home)
+    if rec.kind != F_CLASS {
+        return 0
+    }
+    let c = ev.classes[rec.extra]
+    init_parent(mut ev, c.parent, obj, args)?
+    init_fields(mut ev, home, obj)?
+    0
+}
+
+/// `super[key]` inside a method: the parent's method, or what its getter answers for `this`.
+priv fn super_member(mut ev: Evaluator, key: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let home_var = find_var(ev, S_HOME)
+    if home_var == 0 || key == NO_KEY {
+        return opaque_why(mut ev, "super outside a class")
+    }
+    let rec = func_rec(ev, ev.vars[home_var - 1].value)
+    if rec.kind != F_CLASS {
+        return 0
+    }
+    let parent = ev.classes[rec.extra].parent
+    if ev.doc.kind(parent) != .Func {
+        if is_unknown(ev, parent) {
+            return opaque(mut ev, key, ev.doc.tag_b(parent))
+        }
+        return 0
+    }
+    let this_var = find_var(ev, S_THIS)
+    let this_val = if this_var == 0 { 0 } else { ev.vars[this_var - 1].value }
+    if ev.doc.kind(this_val) == .Func {
+        // A static method: the members of the parent class itself.
+        return get_member(mut ev, parent, key)?
+    }
+    let getter = class_lookup(ev, parent, key, 1)
+    let method = class_lookup(ev, parent, key, 0)
+    if getter != 0 {
+        return call_value(mut ev, getter, this_val, [])?
+    }
+    if method == 0 && has_builtin_ancestor(ev, parent) {
+        return opaque_why(mut ev, "a member of a built-in class read through super")
+    }
+    method
+}
+
+/// True when class `class` or a class it extends is one of the built-in classes.
+priv fn has_builtin_ancestor(ev: Evaluator, class: u32) -> bool {
+    let at = class
+    for _ in 0..64 {
+        if ev.doc.kind(at) != .Func {
+            return false
+        }
+        let rec = func_rec(ev, at)
+        if rec.kind != F_CLASS {
+            return rec.kind != F_JS
+        }
+        at = ev.classes[rec.extra].parent
+    }
+    false
+}
+
+/// The class that marked object `obj` is an instance of (a function value), or 0.
+priv fn instance_class(ev: Evaluator, obj: u32) -> u32 {
+    if ev.extras.get_view(obj) is .Some(extra) {
+        return extra.class
+    }
+    0
+}
+
+/// The class that gives the instances of `class` a getter for `key` when they have no
+/// setter: the nearest one that says something about `key` only reads it. 0 when there is
+/// none.
+priv fn reading_class(ev: Evaluator, class: u32, key: u32) -> u32 {
+    let at = class
+    let name = ev.sym_names[key]
+    for _ in 0..64 {
+        if ev.doc.kind(at) != .Func || func_rec(ev, at).kind != F_CLASS {
+            return 0
+        }
+        let c = ev.classes[func_rec(ev, at).extra]
+        if ev.doc.has(c.setters, name) {
+            return 0
+        }
+        if ev.doc.has(c.getters, name) {
+            return at
+        }
+        at = c.parent
+    }
+    0
+}
+
+/// Looks `key` up in class `class` and its parents: `table` 0 for methods, 1 for getters,
+/// 2 for setters. 0 when nobody has it.
+priv fn class_lookup(ev: Evaluator, class: u32, key: u32, table: u32) -> u32 {
+    let at = class
+    let name = ev.sym_names[key]
+    for _ in 0..64 {
+        if ev.doc.kind(at) != .Func {
+            return 0
+        }
+        let rec = func_rec(ev, at)
+        if rec.kind == F_CLASS {
+            let c = ev.classes[rec.extra]
+            let members = if table == 0 { c.methods } else if table == 1 { c.getters } else { c.setters }
+            if ev.doc.has(members, name) {
+                return ev.doc.get(members, name)
+            }
+            at = c.parent
+            continue
+        }
+        if rec.kind == F_JS && rec.props != 0 {
+            let proto = ev.doc.get(rec.props, "prototype")
+            if !ev.doc.is_marked(proto) {
+                return if table == 0 { ev.doc.get(proto, name) } else { 0 }
+            }
+            let found = prototype_lookup(ev, proto, key, table)
+            if found != 0 {
+                return found
+            }
+            // `B.prototype = new A()`: what instances of `A` have.
+            at = instance_class(ev, last_prototype(ev, proto))
+            continue
+        }
+        return 0
+    }
+    0
+}
+
+/// `a instanceof b`.
+priv fn instance_of(ev: Evaluator, a: u32, b: u32) -> bool {
+    let kb = ev.doc.kind(b)
+    if kb == .Func {
+        // The object that has the class or the prototype of the value.
+        let holder = if ev.doc.kind(a) == .Func { func_rec(ev, a).props } else if ev.doc.kind(a) == .Array { ev.match_info.lookup(a) ?? 0 } else { a }
+        if ev.doc.kind(holder) != .Object || !ev.doc.is_marked(holder) {
+            return false
+        }
+        if in_prototypes(ev, holder, b) {
+            return true
+        }
+        let at = instance_class(ev, last_prototype(ev, holder))
+        for _ in 0..64 {
+            if ev.doc.kind(at) != .Func {
+                return false
+            }
+            if ev.doc.func_payload(at) == ev.doc.func_payload(b) {
+                return true
+            }
+            let rec = func_rec(ev, at)
+            if rec.kind == F_JS && rec.props != 0 {
+                // `B.prototype = new A()` or `Object.create(A.prototype)`.
+                let proto = ev.doc.get(rec.props, "prototype")
+                if !ev.doc.is_marked(proto) {
+                    return false
+                }
+                if in_prototypes(ev, proto, b) {
+                    return true
+                }
+                at = instance_class(ev, last_prototype(ev, proto))
+                continue
+            }
+            if rec.kind != F_CLASS {
+                return false
+            }
+            at = ev.classes[rec.extra].parent
+        }
+        return false
+    }
+    if kb == .Opaque && ev.doc.tag(b) == TAG_NAMESPACE {
+        return ns_instance(ev, ev.doc.tag_b(b), a)
+    }
+    false
+}
+
+/// True when the `prototype` of function `f` is one of the prototypes of object `obj`.
+priv fn in_prototypes(ev: Evaluator, obj: u32, f: u32) -> bool {
+    let rec = func_rec(ev, f)
+    let wanted = if rec.kind == F_CLASS { ev.classes[rec.extra].methods } else if rec.props != 0 { ev.doc.get(rec.props, "prototype") } else { 0 }
+    let at = obj
+    for _ in 0..64 {
+        if wanted == 0 || ev.doc.kind(at) != .Object || !ev.doc.is_marked(at) {
+            return false
+        }
+        at = (ev.extras.lookup(at) ?? Extra {}).proto
+        if at == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// What the program gets when it awaits `v`: promises are their values, except the ones
+/// nobody can settle.
+priv fn settle(mut ev: Evaluator, v: u32) -> u32 {
+    if ev.doc.kind(v) == .Opaque && ev.doc.tag(v) == TAG_PROMISE {
+        return opaque_why(mut ev, "promise that is not settled")
+    }
+    v
+}
+
+// --- Functions of the embedder.
+
+/// Makes a function the program can call and the embedder decides the result of: for the
+/// arguments a plugin passes to a configuration function (`api.cache(true)`,
+/// `eleventyConfig.addPlugin(...)`). Every call is recorded: see `host_calls`.
+pub fn Evaluator.host_function(mut ev: Evaluator, mode: HostMode, value: u32) -> u32 {
+    let m: u32 = if mode == HostMode.Value { 0 } else if mode == HostMode.FirstArg { 1 } else { 2 }
+    let f = new_func(mut ev, FuncRec { kind: F_HOST, arrow: false, module: m, node: value, scope: 0, this_val: 0, name: 0, props: 0, extra: 0, home: 0 })
+    let log = ev.doc.add_array([])
+    ev.host_logs.insert(f, log)
+    f
+}
+
+/// The calls the program made to host function `f`: an array with one array of arguments
+/// per call, in order.
+pub fn Evaluator.host_calls(ev: Evaluator, f: u32) -> u32 {
+    ev.host_logs.lookup(f) ?? 0
+}
+
+priv fn host_call(mut ev: Evaluator, f: u32, rec: FuncRec, this_val: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if rec.module == HOST_OUTPUT {
+        let text = arg(args, 0)
+        doubt_if_unknown(mut ev, text)
+        if is_truthy(ev, text) {
+            let s = to_text(mut ev, text)?
+            if ev.doc.kind(s) == .Str {
+                print_line(mut ev, ConsoleLine { err: false, text: owned(ev, s), report: true })?
+            }
+        }
+        return 0
+    }
+    if ev.host_logs.lookup(f) is .Some(log) {
+        let list = new_array(mut ev, args)
+        ev.doc.append(log, list)
+    }
+    if rec.module == 1 {
+        return if args.len() > 0 { args[0] } else { 0 }
+    }
+    if rec.module == 2 {
+        return this_val
+    }
+    rec.node
+}
+
+/// Looks `key` up in marked object `proto` and its prototypes, as `class_lookup` does.
+priv fn prototype_lookup(ev: Evaluator, proto: u32, key: u32, table: u32) -> u32 {
+    let at = proto
+    let name = ev.sym_names[key]
+    for _ in 0..64 {
+        if ev.doc.kind(at) != .Object {
+            return 0
+        }
+        let extra = ev.extras.lookup(at) ?? Extra {}
+        let accessors = if table == 1 { extra.getters } else { extra.setters }
+        if table == 0 {
+            if extra.getters != 0 && ev.doc.has(extra.getters, name) {
+                return 0
+            }
+            if ev.doc.has(at, name) {
+                return ev.doc.get(at, name)
+            }
+            if extra.hidden != 0 && ev.doc.has(extra.hidden, name) {
+                return ev.doc.get(extra.hidden, name)
+            }
+        } else if accessors != 0 && ev.doc.has(accessors, name) {
+            return ev.doc.get(accessors, name)
+        }
+        at = extra.proto
+    }
+    0
+}
+
+/// The last object in the chain of prototypes that starts with `proto`.
+priv fn last_prototype(ev: Evaluator, proto: u32) -> u32 {
+    let at = proto
+    for _ in 0..64 {
+        let next = (ev.extras.lookup(at) ?? Extra {}).proto
+        if next == 0 || ev.doc.kind(next) != .Object {
+            break
+        }
+        at = next
+    }
+    at
+}
+
+/// Names function `v` after the variable or property `name` it is the value of, when
+/// expression `n`, which gave it, is the function itself: in `const f = g.h = () => 1` the
+/// function has no name.
+priv fn name_by_place(mut ev: Evaluator, v: u32, name: u32, n: u32) {
+    let k = kind_at(ev, unwrap(ev, n))
+    if !ev.is_script || k == .FunctionExpression || k == .ArrowFunctionExpression || k == .ClassExpression {
+        name_function(mut ev, v, name)
+    }
+}
+
+/// The text of function `f`, as `String(f)` gives it: the source of a function of the
+/// program, a stand-in for a built-in one.
+priv fn function_text(mut ev: Evaluator, f: u32) -> str {
+    if ev.doc.kind(f) == .Opaque {
+        return "function ${ns_label(ev.doc.tag_b(f))}() { [native code] }"
+    }
+    let rec = func_rec(ev, f)
+    if rec.kind == F_JS || rec.kind == F_CLASS {
+        let saved = ev.cur
+        ev.cur = rec.module
+        let source = node_text(ev, rec.node)
+        ev.cur = saved
+        return source
+    }
+    "function ${ev.sym_names[rec.name]}() { [native code] }"
+}

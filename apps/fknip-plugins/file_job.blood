@@ -1,0 +1,148 @@
+namespace fknip_plugins
+
+// `--files`: the jobs of `tools/layers/extract/diff.cjs` (one file to analyse per line),
+// answered with the visitors and compilers of the plugins that are on in the project
+// the file belongs to. `tools/layers/plugins/files-diff.cjs` drives it.
+
+/// One project whose plugins are set up: what `fknip.plugins.Runner.host` needs.
+priv struct FileProject {
+    root: str
+    chief: fknip.config.Chief
+    runner: fknip.plugins.Runner
+}
+
+/// The project in `root` with the plugins of every workspace set up, the way a run of
+/// fknip does before it reads source files. `.None` when the project cannot be opened.
+priv fn open_project(root: str) -> Option<FileProject> needs { std.sys.Fs } {
+    let .Ok(parsed) = try fknip.config.parse_args([]) else {
+        return .None
+    }
+    let tree = fknip.vfs.Tree.new()
+    let walker = fknip.glob.Walker.new()
+    let .Ok(project) = try fknip.config.create_options(parsed, fknip.config.Host { cwd: root.clone() }, mut tree) else {
+        return .None
+    }
+    let .Ok(chief) = try fknip.config.Chief.build(project, mut tree, mut walker) else {
+        return .None
+    }
+    let manifests = fknip.plugins.workspace_manifests(chief)
+    let runner = fknip.plugins.Runner.new(chief.cwd, chief.is_production, move manifests)
+    for w in 0..chief.workspaces.len() {
+        if chief.workspaces[w].package is .None {
+            continue
+        }
+        let _ = runner.begin_workspace(chief, w, [])
+    }
+    .Some(FileProject { root: root.clone(), chief, runner })
+}
+
+/// The longest of `roots` that `file` is inside of; empty when there is none.
+priv fn root_of(roots: [str], file: str) -> str {
+    let best = ""
+    for root in roots {
+        if root.len() > best.len() && file.starts_with("$root/") {
+            best = root.clone()
+        }
+    }
+    best
+}
+
+/// Answers one job with the plugins of `project`.
+priv fn answer_file(mut scratch: fknip.extract.Scratch, project: FileProject, q: fknip.data.Doc, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let root = q.root
+    let file: str = q.as_str(q.get(root, "file")).to_owned()
+    let given = q.get(root, "text")
+    let source: str = if q.is_str(given) { q.as_str(given).to_owned() } else { fknip.vfs.read_text(file) ?? "" }
+    let host = project.runner.host(project.chief)
+    if q.is_str(q.get(root, "op")) {
+        // {"op":"plugin-compile","file":PATH}: what the plugin compiler of the file's
+        // extension makes of it; no `text` when no plugin compiles it.
+        out.push_byte('{')
+        let ext = fknip.vfs.extname(file).to_owned()
+        if fknip.extract.Host.compile(host, ext, source, file) is .Some(compiled) {
+            ff_key(mut out, "text")
+            ff_text(mut out, compiled)
+        }
+        out.push_byte('}')
+        return
+    }
+    let params = params_of(q)
+    let table = table_of(q)
+    let facts = fknip.extract.analyze(mut scratch, host, file, source, params) { specifier, _from =>
+        table.resolve("$specifier")
+    }
+    facts_json(mut out, facts)
+    out.push_byte(',')
+    ff_key(mut out, "missing")
+    ff_texts(mut out, table.missing)
+    out.push_byte('}')
+}
+
+/// Answers one job without plugins: a file outside every known project.
+priv fn answer_plain(mut scratch: fknip.extract.Scratch, q: fknip.data.Doc, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let root = q.root
+    let file: str = q.as_str(q.get(root, "file")).to_owned()
+    let given = q.get(root, "text")
+    let source: str = if q.is_str(given) { q.as_str(given).to_owned() } else { fknip.vfs.read_text(file) ?? "" }
+    if q.is_str(q.get(root, "op")) {
+        out.push_str("{}")
+        return
+    }
+    let params = params_of(q)
+    let table = table_of(q)
+    let host = fknip.extract.NoHost {}
+    let facts = fknip.extract.analyze(mut scratch, host, file, source, params) { specifier, _from =>
+        table.resolve("$specifier")
+    }
+    facts_json(mut out, facts)
+    out.push_byte(',')
+    ff_key(mut out, "missing")
+    ff_texts(mut out, table.missing)
+    out.push_byte('}')
+}
+
+/// Runs the jobs of the file `jobs_path`, one per line, and prints one line of facts
+/// for each. `roots_path` lists the directories of the projects the files belong to,
+/// one per line.
+pub fn run_file_jobs(jobs_path: str, roots_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(jobs) = fknip.vfs.read_text(jobs_path) else {
+        std.sys.Stdio.write_err_bytes("fknip-plugins: cannot read the jobs\n") ?? ()
+        return 1
+    }
+    let roots: Vec<str> = []
+    for line in (fknip.vfs.read_text(roots_path) ?? "").lines() {
+        if line.len() > 0 {
+            roots.push(line.clone())
+        }
+    }
+    let scratch = fknip.extract.Scratch.new()
+    let current: Option<FileProject> = .None
+    let current_root = "\n"
+    let out = std.bytes.Bytes.new()
+    for line in jobs.lines() {
+        if line.len() == 0 {
+            continue
+        }
+        let .Ok(q) = try fknip.data.parse_json(line) else {
+            out.push_str("{\"error\":\"bad job\"}\n")
+            continue
+        }
+        let file: str = q.as_str(q.get(q.root, "file")).to_owned()
+        let root = root_of(roots, file)
+        if root != current_root {
+            current = if root.len() > 0 { open_project(root) } else { .None }
+            current_root = root
+        }
+        match current {
+            .Some(project) => answer_file(mut scratch, project, q, mut out),
+            .None => answer_plain(mut scratch, q, mut out),
+        }
+        out.push_byte('\n')
+        if out.len() > 1048576 {
+            std.sys.Stdio.write_out(out) ?? ()
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}

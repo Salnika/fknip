@@ -1,0 +1,41 @@
+namespace fknip.plugins.evalite
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("evalite ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: evaluation files and set-up modules" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"evalite":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/evalite.config.ts", "import { defineConfig } from 'evalite/config'\nexport default defineConfig({ setupFiles: ['./setup.ts', 'dotenv/config'] })\n")?
+        assert found()? == [
+            "evalite entry:**/*.eval.?(m)ts",
+            "evalite deferResolve:./setup.ts",
+            "evalite deferResolve:dotenv/config",
+            "evalite entry:/p/evalite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: `entry` of the knip configuration replaces the evaluation files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"evalite":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/knip.json", r#"{"evalite":{"entry":["evals/*.ts"]}}"#)?
+        fknip.plugins.fixture_put("/p/evalite.config.ts", "import { defineConfig } from 'evalite/config'\nexport default defineConfig({ setupFiles: ['./setup.ts', 'dotenv/config'] })\n")?
+        assert found()? == [
+            "evalite entry:evals/*.ts",
+            "evalite deferResolve:./setup.ts",
+            "evalite deferResolve:dotenv/config",
+            "evalite entry:/p/evalite.config.ts",
+        ]
+    }
+}

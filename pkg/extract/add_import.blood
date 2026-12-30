@@ -1,0 +1,254 @@
+namespace fknip.extract
+
+/// What `specifier` resolves to from the file being analysed: an index in `w.targets`.
+/// `resolve` is asked once per specifier and file.
+priv fn target_index(mut w: Walk, specifier: view str, resolve: (view str, view str) -> fknip.model.Resolved) -> u32 {
+    match w.target_of.index_of_str_opt(specifier) {
+        .Some(i) => return w.target_of.values_view()[i],
+        .None => {},
+    }
+    let spec: view str = specifier[..]
+    let from: view str = w.path[..]
+    let answer = resolve(spec, from)
+    let at = w.targets.len().to_u32()
+    let path = if answer.found { path_id(mut w, answer.path) } else { NONE }
+    w.targets.push(Target {
+        found: answer.found && answer.path.len() > 0,
+        path,
+        is_external: answer.is_external,
+        is_declaration_only: answer.is_declaration_only,
+        package_name: answer.package_name.clone(),
+    })
+    w.target_of.insert(own(specifier), at)
+    at
+}
+
+/// The id in `w.paths` of the project file `specifier` resolves to, or `NONE` when it
+/// does not resolve, or resolves to a package or into `node_modules`.
+priv fn internal_path(mut w: Walk, specifier: view str, resolve: (view str, view str) -> fknip.model.Resolved) -> u32 {
+    let t = target_index(mut w, specifier, resolve)
+    if !w.targets[t].found || w.targets[t].is_external {
+        return NONE
+    }
+    let path = w.targets[t].path
+    if fknip.vfs.is_in_node_modules(w.paths.keys_view()[path]) {
+        return NONE
+    }
+    path
+}
+
+/// The index in `facts.internal` of the file `specifier` resolves to, when something was
+/// recorded for that file (knip: `internal.get(resolveModule(specifier)?.resolvedFileName)`).
+priv fn uses_of_specifier(mut w: Walk, specifier: view str, resolve: (view str, view str) -> fknip.model.Resolved) -> u32 {
+    let t = target_index(mut w, specifier, resolve)
+    if !w.targets[t].found {
+        return NONE
+    }
+    w.path_uses[w.targets[t].path]
+}
+
+priv fn push_unique(mut list: Vec<str>, value: str) {
+    for v in list {
+        if v == value {
+            return
+        }
+    }
+    list.push(own(value))
+}
+
+/// knip's `shouldIgnore(jsDocTags, options.tags)` for the tag set `tags` (which is not empty).
+priv fn tags_say_ignore(w: Walk, s: str, tags: u32) -> bool {
+    if w.tags_include.len() > 0 {
+        let any = false
+        for t in w.tags_include {
+            if tag_set_has(w, s, tags, t) {
+                any = true
+            }
+        }
+        if !any {
+            return true
+        }
+    }
+    for t in w.tags_exclude {
+        if tag_set_has(w, s, tags, t) {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `addInternalImport`.
+priv fn add_internal_import(mut w: Walk, path: u32, specifier: str, identifier: str, alias: str, ns: str, at: fknip.model.Pos, is_type_only: bool, modifiers: u32) {
+    let id: view str = if identifier.len() > 0 {
+        identifier[..]
+    } else if (modifiers & fknip.model.IMPORT_OPAQUE) != 0 {
+        fknip.model.OPAQUE[..]
+    } else if (modifiers & fknip.model.IMPORT_LOADER) != 0 {
+        fknip.model.LOADER_DEFAULT[..]
+    } else {
+        fknip.model.SIDE_EFFECTS[..]
+    }
+    let is_star = id == fknip.model.IMPORT_STAR
+    let file_path = own(w.paths.keys_view()[path])
+    w.facts.imports.push(fknip.model.Import {
+        specifier: own(specifier),
+        file_path,
+        identifier: if ns.len() > 0 { own(ns) } else { own(identifier) },
+        alias: own(alias),
+        at,
+        is_type_only,
+        modifiers,
+    })
+    let uses = uses_for(mut w, path)
+    if (modifiers & fknip.model.IMPORT_RE_EXPORT) != 0 {
+        if is_star && ns.len() > 0 {
+            use_name(mut w, uses, USE_RE_EXPORT_NS, ns)
+        } else if alias.len() > 0 {
+            use_re_export_as(mut w, uses, id, alias)
+        } else {
+            use_name(mut w, uses, USE_RE_EXPORT, id)
+        }
+    } else if alias.len() > 0 && alias != id {
+        if is_star {
+            use_name(mut w, uses, USE_IMPORT_NS, alias)
+        } else {
+            use_import_as(mut w, uses, id, alias)
+        }
+    } else if !is_star {
+        use_name(mut w, uses, USE_IMPORT, id)
+    }
+}
+
+/// knip's `addImport`, with the positions already converted. An empty `identifier`,
+/// `alias` or `namespace` is knip's `undefined`; `spec_at.line == 0` means there is no
+/// separate position for the specifier; `tags` is a tag set or `NONE`.
+/// Returns true when the specifier is a Node.js core module.
+priv fn add_import_at(mut w: Walk, s: str, specifier: view str, identifier: str, alias: str, ns: str, at: fknip.model.Pos, modifiers: u32, spec_at: fknip.model.Pos, tags: u32, resolve: (view str, view str) -> fknip.model.Resolved) -> bool needs { std.sys.Fs } {
+    if specifier.len() == 0 {
+        return false
+    }
+    let is_type_only = w.is_dts || (modifiers & fknip.model.IMPORT_TYPE_ONLY) != 0
+    if fknip.resolve.is_builtin(specifier) {
+        if (modifiers & fknip.model.IMPORT_RE_EXPORT) != 0 {
+            let name = if specifier.starts_with("node:") { own(specifier) } else { "node:$specifier" }
+            w.facts.imports.push(fknip.model.Import {
+                specifier: name,
+                identifier: if identifier.len() > 0 { own(identifier) } else { fknip.model.SIDE_EFFECTS },
+                alias: if ns.len() > 0 { own(ns) } else { own(alias) },
+                at,
+                is_type_only,
+                modifiers,
+                tags: tag_set_texts(w, s, tags),
+            })
+        }
+        return true
+    }
+
+    let t = target_index(mut w, specifier, resolve)
+    let found = w.targets[t].found && !(w.targets[t].is_declaration_only && !is_type_only)
+    let path = w.targets[t].path
+
+    let subpath: view str = if specifier.contains("#") { fknip.resolve.subpath_import(specifier) } else { specifier[..0] }
+    if subpath.len() > 0 {
+        w.facts.has_subpath_imports = true
+        let known = false
+        for i in 0..w.facts.subpath_imports.len() {
+            if w.facts.subpath_imports[i].id == subpath {
+                known = true
+                if w.facts.subpath_imports[i].alias.len() == 0 && found {
+                    w.facts.subpath_imports[i].alias = own(w.paths.keys_view()[path])
+                }
+            }
+        }
+        if !known {
+            let target = if found { own(w.paths.keys_view()[path]) } else { "" }
+            w.facts.subpath_imports.push(fknip.model.Renamed { id: own(subpath), alias: target })
+        }
+    }
+
+    let in_node_modules = found && fknip.vfs.is_in_node_modules(w.paths.keys_view()[path])
+    let is_external = found && w.targets[t].is_external
+    if (modifiers & fknip.model.IMPORT_AUGMENT) != 0 && (!found || is_external || in_node_modules) {
+        return false
+    }
+
+    if found {
+        if !in_node_modules {
+            if (modifiers & fknip.model.IMPORT_ENTRY) != 0 {
+                let p = own(w.paths.keys_view()[path])
+                push_unique(mut w.facts.entry_files, p)
+            }
+            if (modifiers & fknip.model.IMPORT_BRIDGE) != 0 {
+                let p = own(w.paths.keys_view()[path])
+                push_unique(mut w.facts.program_files, p)
+            }
+        }
+        if !is_external || !in_node_modules {
+            add_internal_import(mut w, path, specifier, identifier, alias, ns, at, is_type_only, modifiers)
+        }
+        if is_external {
+            let named: str = if fknip.vfs.is_in_node_modules(specifier) {
+                let from_path = fknip.resolve.package_name_from_file_path(own(specifier))
+                own(fknip.resolve.sanitize_specifier(from_path))
+            } else {
+                own(fknip.resolve.sanitize_specifier(specifier))
+            }
+            let package_name: str = w.targets[t].package_name.clone()
+            if package_name.len() > 0 && fknip.resolve.starts_like_package_name(package_name) && fknip.resolve.package_name_from_specifier(named) != package_name {
+                named = package_name
+            }
+            if !fknip.resolve.starts_like_package_name(named) {
+                return false
+            }
+            w.facts.external.push(fknip.model.Import {
+                specifier: named,
+                file_path: own(w.paths.keys_view()[path]),
+                identifier: if identifier.len() > 0 { own(identifier) } else { fknip.model.SIDE_EFFECTS },
+                alias: own(alias),
+                at: if spec_at.line != 0 { spec_at } else { at },
+                is_type_only,
+                modifiers,
+                tags: tag_set_texts(w, s, tags),
+            })
+        }
+        return false
+    }
+
+    if fknip.resolve.has_protocol(specifier) {
+        return false
+    }
+    if (modifiers & fknip.model.IMPORT_OPTIONAL) != 0 {
+        let dir = own(fknip.vfs.dirname(w.path))
+        let absolute = fknip.vfs.to_absolute(own(specifier), dir)
+        push_unique(mut w.facts.program_files, absolute)
+        return false
+    }
+    if tags != NONE && tags_say_ignore(w, s, tags) {
+        return false
+    }
+    w.facts.unresolved.push(fknip.model.Import {
+        specifier: own(specifier),
+        identifier: if identifier.len() > 0 { own(identifier) } else { fknip.model.SIDE_EFFECTS },
+        alias: own(alias),
+        at: if spec_at.line != 0 { spec_at } else { at },
+        is_type_only,
+        modifiers,
+    })
+    false
+}
+
+/// knip's `addImport`: `pos` and `spec_pos` are byte offsets in the source `s` (`spec_pos`
+/// may be `NONE`). See `add_import_at`.
+priv fn add_import(mut w: Walk, s: str, specifier: view str, identifier: str, alias: str, ns: str, pos: u32, modifiers: u32, spec_pos: u32, tags: u32, resolve: (view str, view str) -> fknip.model.Resolved) -> bool needs { std.sys.Fs } {
+    if specifier.len() == 0 {
+        return false
+    }
+    let at = pos_at(w, s, pos)
+    let spec_at = if spec_pos == NONE { fknip.model.Pos {} } else { pos_at(w, s, spec_pos) }
+    add_import_at(mut w, s, specifier, identifier, alias, ns, at, modifiers, spec_at, tags, resolve)
+}
+
+/// `add_import` for an import without names: `import "x"`, `require.resolve("x")`...
+priv fn add_bare_import(mut w: Walk, s: str, specifier: view str, pos: u32, modifiers: u32, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    let _ = add_import(mut w, s, specifier, "", "", "", pos, modifiers, NONE, NONE, resolve)
+}

@@ -1,0 +1,55 @@
+namespace fknip.plugins.jasmine
+
+/// knip's `toSpecDirPattern`: a pattern below the directory of the specs; a leading `!`
+/// stays in front.
+priv fn below_spec_dir(spec_dir: str, pattern: str) -> str {
+    if pattern.starts_with("!") {
+        let rest = "${pattern[1..]}"
+        return "!${fknip.vfs.to_absolute(rest, spec_dir)}"
+    }
+    fknip.vfs.to_absolute(pattern, spec_dir)
+}
+
+/// knip: `resolveConfig`: the specs and helpers, and the modules loaded before them,
+/// which Jasmine looks up from the working directory.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let spec_dir = ctx.str(ctx.get(config, "spec_dir"))
+    let specs = ctx.get(config, "spec_files")
+    if ctx.is_nullish(specs) {
+        out.entry(meta().entry[0])
+    }
+    for patterns in [specs, ctx.get(config, "helpers")] {
+        for pattern in ctx.strs(patterns) {
+            out.entry(below_spec_dir(spec_dir, pattern))
+        }
+    }
+    let modules = ctx.strs(ctx.get(config, "requires"))
+    let loader = ctx.str(ctx.get(config, "loader"))
+    if loader.len() > 0 {
+        modules.push(loader)
+    }
+    for id in modules {
+        out.push(fknip.plugins.in_dir(fknip.model.to_module(id), ctx.cwd))
+    }
+}
+
+/// `/^\w+=/`: the word sets an environment variable or an option (`random=true`).
+priv fn is_assignment(word: str) -> bool {
+    let b: [u8] = word
+    let at: u64 = 0
+    while at < b.len() && ((b[at] >= 'a' && b[at] <= 'z') || (b[at] >= 'A' && b[at] <= 'Z') || (b[at] >= '0' && b[at] <= '9') || b[at] == '_') {
+        at += 1
+    }
+    at > 0 && at < b.len() && b[at] == '='
+}
+
+/// knip: `args.resolveInputs`: the specs named on the command line.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for v in parsed.positionals {
+        if !fknip.plugins.is_one_of(v.text, ["init", "examples", "help", "version"]) && !is_assignment(v.text) {
+            out.push(fknip.model.to_entry(v.text))
+        }
+    }
+    out
+}

@@ -1,0 +1,23 @@
+namespace fknip.plugins.react_cosmos
+
+/// The kinds of file a fixture can be.
+priv const EXTENSIONS: str = "{js,jsx,ts,tsx,md,mdx}"
+
+/// The text of a setting, `fallback` when it is not given.
+priv fn setting(ctx: fknip.plugins.Ctx, value: u32, fallback: str) -> str {
+    if ctx.is_undefined(value) { fallback.clone() } else { ctx.string_of(value) }
+}
+
+/// knip: `resolveConfig`: the fixture files, by the configured directory and suffix, and
+/// the plugins of React Cosmos.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let dir = setting(ctx, ctx.get(config, "fixturesDir"), "__fixtures__")
+    let suffix = setting(ctx, ctx.get(config, "fixtureFileSuffix"), "fixture")
+    out.entry("**/$dir/**/*.$EXTENSIONS")
+    out.entry("**/*.$suffix.$EXTENSIONS")
+    out.entry("**/$suffix.$EXTENSIONS")
+    out.entry("**/cosmos.decorator.{js,jsx,ts,tsx}")
+    for id in ctx.strs(ctx.get(config, "plugins")) {
+        out.module(id)
+    }
+}

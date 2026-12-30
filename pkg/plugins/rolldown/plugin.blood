@@ -1,0 +1,20 @@
+namespace fknip.plugins.rolldown
+
+/// knip: `resolveFromAST`: the files of every `input` option.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    out.production_entries(fknip.plugins.collect_property_values(file, "input"))
+}
+
+/// knip: `args.resolveInputs`: the files to bundle.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let files: Vec<str> = []
+    for v in parsed.positionals {
+        files.push(v.text.clone())
+    }
+    files.append_cloned(fknip.plugins.arg_texts(parsed, "input"))
+    let out: Vec<fknip.model.Input> = []
+    for file in files {
+        out.push(fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_entry_path(file), cwd)))
+    }
+    out
+}

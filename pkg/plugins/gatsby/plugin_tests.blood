@@ -1,0 +1,87 @@
+namespace fknip.plugins.gatsby
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: plugins of plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"gatsby":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/gatsby-config.js", "module.exports = { plugins: ['a', { resolve: 'b', options: { plugins: ['c', { resolve: 'd', options: { gatsbyRemarkPlugins: ['e'] } }], gatsbyRemarkPlugins: [{ resolve: './f' }] } }, null, { resolve: 4 }, { options: {} }, undefined] }")?
+        assert found("gatsby", [])? == [
+            "gatsby entry:gatsby-{browser,ssr}.{js,jsx,ts,tsx} production",
+            "gatsby entry:src/api/**/*.{js,ts} production",
+            "gatsby entry:src/pages/**/*.{js,jsx,ts,tsx} production",
+            "gatsby entry:src/templates/**/*.{js,jsx,ts,tsx} production",
+            "gatsby entry:src/html.{js,jsx,ts,tsx} production",
+            "gatsby entry:plugins/**/gatsby-{browser,ssr}.{js,jsx,ts,tsx} production",
+            "gatsby deferResolve:a",
+            "gatsby deferResolve:b",
+            "gatsby deferResolve:c",
+            "gatsby deferResolve:d",
+            "gatsby deferResolve:e",
+            "gatsby deferResolve:./f",
+            "gatsby entry:/p/gatsby-config.js",
+        ]
+    }
+}
+
+test "resolve_config: Babel plugins set by `onCreateBabelConfig`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"gatsby":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/gatsby-node.js", "exports.onCreateBabelConfig = ({ actions }) => { actions.setBabelPlugin({ name: 'p1', options: {} }); actions.setBabelPlugin({ name: 'p2' }); actions.setBabelPlugin({ name: 'p1' }); }")?
+        fknip.plugins.fixture_put("/p/plugins/x/gatsby-node.js", "exports.onCreateBabelConfig = ({ actions: { setBabelPlugin } }) => setBabelPlugin({ name: require.resolve('./here.js') })")?
+        fknip.plugins.fixture_put("/p/plugins/x/here.js", "")?
+        assert found("gatsby", [])? == [
+            "gatsby entry:gatsby-{browser,ssr}.{js,jsx,ts,tsx} production",
+            "gatsby entry:src/api/**/*.{js,ts} production",
+            "gatsby entry:src/pages/**/*.{js,jsx,ts,tsx} production",
+            "gatsby entry:src/templates/**/*.{js,jsx,ts,tsx} production",
+            "gatsby entry:src/html.{js,jsx,ts,tsx} production",
+            "gatsby entry:plugins/**/gatsby-{browser,ssr}.{js,jsx,ts,tsx} production",
+            "gatsby dependency:p1",
+            "gatsby dependency:p2",
+            "gatsby entry:/p/gatsby-node.js",
+            "gatsby entry:gatsby-{browser,ssr}.{js,jsx,ts,tsx} production",
+            "gatsby entry:src/api/**/*.{js,ts} production",
+            "gatsby entry:src/pages/**/*.{js,jsx,ts,tsx} production",
+            "gatsby entry:src/templates/**/*.{js,jsx,ts,tsx} production",
+            "gatsby entry:src/html.{js,jsx,ts,tsx} production",
+            "gatsby entry:plugins/**/gatsby-{browser,ssr}.{js,jsx,ts,tsx} production",
+            "gatsby dependency:/p/plugins/x/here.js",
+            "gatsby entry:/p/plugins/x/gatsby-node.js",
+        ]
+    }
+}
+
+test "resolve_config: an action knip does not offer is a load error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"gatsby":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/gatsby-node.js", "exports.onCreateBabelConfig = ({ actions }) => { actions.setBabelPlugin({ name: 'p1' }); actions.setBabelPreset({ name: 'x' }); }")?
+        assert found("gatsby", [])? == [
+            "gatsby entry:/p/gatsby-node.js",
+            "error Error loading gatsby-node.js (actions.setBabelPreset is not a function)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: a hook that throws is a load error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"gatsby":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/gatsby-node.js", "exports.onCreateBabelConfig = () => { throw new Error('bad'); }")?
+        assert found("gatsby", [])? == [
+            "gatsby entry:/p/gatsby-node.js",
+            "error Error loading gatsby-node.js (bad)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}

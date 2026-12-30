@@ -1,0 +1,35 @@
+namespace fknip.plugins.nodemon
+
+/// Adds what `scripts` use, relative to `dir` unless an input already has a directory
+/// (knip: `for (const input of inputs) input.dir ??= options.cwd`). The moonrepo,
+/// graphql-codegen and semantic-release plugins call it too.
+pub fn add_script_inputs(mut ctx: fknip.plugins.Ctx, scripts: [str], run: fknip.plugins.ScriptRun, dir: str, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let found = ctx.inputs_from_scripts(scripts, run)
+    for input in move found {
+        if input.dir.len() == 0 {
+            out.push(fknip.plugins.in_dir(move input, dir))
+        } else {
+            out.push(input)
+        }
+    }
+}
+
+/// knip: `resolveConfig`: the commands nodemon runs: `exec`, the ones per file extension
+/// (`execMap`) and the ones per event.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let scripts: Vec<str> = []
+    let exec = ctx.get(config, "exec")
+    if ctx.is_str(exec) {
+        scripts.push(ctx.str(exec))
+    }
+    for section in ["execMap", "events"] {
+        for script in ctx.values(ctx.get(config, section)) {
+            if ctx.is_str(script) {
+                scripts.push(ctx.str(script))
+            }
+        }
+    }
+    if scripts.len() > 0 {
+        add_script_inputs(mut ctx, scripts, fknip.plugins.ScriptRun { optional_binaries: true }, ctx.cwd.clone(), mut out)
+    }
+}

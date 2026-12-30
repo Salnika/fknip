@@ -1,0 +1,49 @@
+namespace fknip.plugins.payload
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("payload ") {
+            out.push(line[8..].clone())
+        }
+    }
+    out
+}
+
+test "payload: the default places of the import map" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"payload":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/payload.config.js", "export default {}")?
+        assert inputs_found([])? == [
+            "deferResolve:app/(payload)/admin/importMap.js optional",
+            "deferResolve:src/app/(payload)/admin/importMap.js optional",
+            "entry:/p/payload.config.js",
+        ]
+    }
+}
+
+test "payload: another route" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"payload":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/payload.config.js", "export default Promise.resolve({ routes: { admin: '/cms' } })")?
+        assert inputs_found([])? == [
+            "deferResolve:app/(payload)/cms/importMap.js optional",
+            "deferResolve:src/app/(payload)/cms/importMap.js optional",
+            "entry:/p/payload.config.js",
+        ]
+    }
+}
+
+test "payload: a file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"payload":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/src/payload.config.js", "export default { admin: { importMap: { importMapFile: './m.js' } } }")?
+        assert inputs_found([])? == [
+            "deferResolve:./m.js optional",
+            "entry:/p/src/payload.config.js",
+        ]
+    }
+}

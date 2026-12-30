@@ -1,0 +1,14 @@
+/// Dev tool: evaluates JavaScript and TypeScript configuration modules with `fknip.eval`
+/// and prints their values in the probe's notation, to compare with what the real knip
+/// loads (`tools/layers/eval/diff.cjs`, `tools/layers/eval/call-oracle.cjs`). Not part of the fknip tool.
+Package {
+    name: "fknip-eval"
+    version: "0.1.0"
+    entry: "fknip_eval.main"
+    deps: [
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.resolve", caps: [.Fs] },
+        Dep { name: "fknip.eval", caps: [.Fs] },
+    ]
+}

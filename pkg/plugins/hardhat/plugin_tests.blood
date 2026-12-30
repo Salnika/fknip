@@ -1,0 +1,63 @@
+namespace fknip.plugins.hardhat
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("hardhat ") {
+            out.push(line[8..].clone())
+        }
+    }
+    out
+}
+
+test "hardhat: the default directory of tests" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"hardhat":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/hardhat.config.ts", "export default { solidity: '0.8' }")?
+        assert inputs_found([])? == [
+            "entry:/p/test/**/*.{js,cjs,mjs,ts,cts,mts}",
+            "entry:/p/hardhat.config.ts",
+            "dependency:hardhat",
+        ]
+    }
+}
+
+test "hardhat: a directory for all the tests" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"hardhat":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/hardhat.config.ts", "const c = { a: { b: 1 }, paths: { tests: './spec/' } }; export default c")?
+        assert inputs_found([])? == [
+            "entry:/p/spec/**/*.{js,cjs,mjs,ts,cts,mts}",
+            "entry:/p/hardhat.config.ts",
+            "dependency:hardhat",
+        ]
+    }
+}
+
+test "hardhat: a directory for one runner" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"hardhat":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/hardhat.config.ts", "export default { paths: { tests: { mocha: 'm' } } }")?
+        assert inputs_found([])? == [
+            "entry:/p/m/**/*.{js,cjs,mjs,ts,cts,mts}",
+            "entry:/p/test/**/*.{js,cjs,mjs,ts,cts,mts}",
+            "entry:/p/hardhat.config.ts",
+            "dependency:hardhat",
+        ]
+    }
+}
+
+test "hardhat: the same directory for both runners" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"hardhat":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/hardhat.config.ts", "export default { paths: { tests: { mocha: `t`, nodejs: 't' } } }")?
+        assert inputs_found([])? == [
+            "entry:/p/t/**/*.{js,cjs,mjs,ts,cts,mts}",
+            "entry:/p/hardhat.config.ts",
+            "dependency:hardhat",
+        ]
+    }
+}

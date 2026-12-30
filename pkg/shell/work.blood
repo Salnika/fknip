@@ -1,0 +1,319 @@
+namespace fknip.shell
+
+/// An error raised while a script is being parsed. `lexer` tells the two sources apart:
+/// unbash lists a script's parser errors before its lexer errors, then sorts by position.
+@derive(Copy)
+priv struct Fault {
+    pos: u32
+    lexer: bool
+    /// Index into `Work.messages`.
+    message: u32
+}
+
+/// A here-document whose body the lexer has still to pass: its delimiter (bytes in
+/// `Work.delims`), whether leading tabs are stripped, whether the delimiter was quoted,
+/// and the `HereDoc` node to complete (0 when the parser did not keep the redirect).
+@derive(Copy)
+priv struct PendingHereDoc {
+    delim_at: u32
+    delim_len: u32
+    strip: bool
+    quoted: bool
+    target: u32
+}
+
+/// What a scanner remembers about closing brackets in one window of the source: where the
+/// last `]` is, and (in `Work.failed`) the positions a search already failed from.
+@derive(Copy)
+priv struct BracketWindow {
+    limit: u64
+    depth: u32
+    last: i64
+}
+
+/// A substitution body whose end the grammar must find: `[start, end)` at nesting `depth`.
+@derive(Copy)
+priv struct Boundary {
+    start: u64
+    end: u64
+    depth: u32
+}
+
+/// An open quote or `${` while a substitution is being skipped, and the parenthesis depth
+/// it was opened at.
+@derive(Copy)
+priv struct QuoteFrame {
+    close: u8
+    depth: i64
+}
+
+/// The state a nested `$(` suspends while a substitution is being skipped.
+@derive(Copy)
+priv struct ScriptScope {
+    start: u64
+    dollar: i64
+    depth: i64
+    parens: u64
+    case_depth: i64
+    case_parens: i64
+    argument_cases: i64
+    arith_base: i64
+    arith_extent: bool
+    substitutions: i64
+    checked_grammar: bool
+    delims_from: u64
+}
+
+/// Scratch state of a parse, kept in the `Script` so its buffers are reused. Everything
+/// here is a stack: a scan notes the length it found and cuts back to it when done.
+@derive(Default)
+priv struct Work {
+    /// Node ids of the part lists under construction.
+    ids: Vec<u32>
+    /// Processed word text under construction (value scans).
+    txt: Vec<u8>
+    /// Values of the literal parts under construction (part scans).
+    lit: Vec<u8>
+    /// Errors of the scripts being parsed, innermost last.
+    faults: Vec<Fault>
+    /// Here-documents waiting for their bodies, per lexer.
+    pending: Vec<PendingHereDoc>
+    /// Delimiter bytes of the pending here-documents.
+    delims: Vec<u8>
+    /// `HereDoc` nodes of the scripts being parsed whose bodies still need their parts.
+    heredocs: Vec<u32>
+    /// Bracket windows of the live lexers; `failed` holds `(window << 32) | position`.
+    windows: Vec<BracketWindow>
+    failed: Set<u64>
+    /// Ends of substitution bodies the grammar found, and how far a failed search looked;
+    /// keyed by arena offset of the body start.
+    boundaries: Map<u64, u64>
+    failures: Map<u64, u64>
+    /// The worklist of one grammar search: body start to end, -1 for none, -2 while open.
+    wl_bounds: Map<u64, i64>
+    wl_pending: Vec<Boundary>
+    /// Texts of the errors in `faults`.
+    messages: Vec<str>
+    /// Brace expansion ends found by the word scans: `(scan << 32) | start` to end or -1.
+    brace: Map<u64, i64>
+    brace_seq: u64
+    brace_frames: Vec<u64>
+    /// Stacks of the substitution skipper.
+    quotes: Vec<QuoteFrame>
+    scopes: Vec<ScriptScope>
+    paren_words: Vec<u8>
+    arith_opens: Vec<i64>
+    skip_delims: Vec<PendingHereDoc>
+    /// Open delimiters and bracket bookkeeping of the closing-delimiter search.
+    closers: Vec<u8>
+    bracket_starts: Vec<u64>
+    bracket_marks: Vec<u64>
+    failed_starts: Vec<u64>
+    /// Words inside arithmetic that still need their parts.
+    embedded: Vec<u32>
+    /// Tables of the bracket glob analysis.
+    glob_pos: Vec<u64>
+    glob_kind: Vec<u8>
+    glob_members: Vec<u32>
+    glob_symbol: Vec<i64>
+    glob_end: Vec<i64>
+    glob_open: Vec<u64>
+    glob_close: Vec<u64>
+    /// Frames of a skipped compound command.
+    frames: Vec<u16>
+    /// How deep the parser's own recursion is; past `GUARD_LIMIT` the parse fails.
+    guard: u32
+    /// How many grammar searches are running: no tree is kept while it is not 0.
+    dry: u32
+}
+
+/// The budget of the parser's own recursion. Every recursive step adds its weight to
+/// `Work.guard` (one unit is about half a kilobyte of stack: 3 for a command list, 4 for
+/// a nested script, 2 for a word...); past the limit the parse fails (`Script.failed`)
+/// instead of overflowing the stack. The limit keeps the stack under 2 MiB. unbash has
+/// no such limit: there the JavaScript stack overflows, at a depth that varies.
+priv const GUARD_LIMIT: u32 = 2700
+
+priv fn new_work() -> Work {
+    Work {
+        ids: [],
+        txt: [],
+        lit: [],
+        faults: [],
+        pending: [],
+        delims: [],
+        heredocs: [],
+        windows: [],
+        failed: Set.new(),
+        boundaries: Map.new(),
+        failures: Map.new(),
+        wl_bounds: Map.new(),
+        wl_pending: [],
+        messages: [],
+        brace: Map.new(),
+        brace_seq: 0,
+        brace_frames: [],
+        quotes: [],
+        scopes: [],
+        paren_words: [],
+        arith_opens: [],
+        skip_delims: [],
+        closers: [],
+        bracket_starts: [],
+        bracket_marks: [],
+        failed_starts: [],
+        embedded: [],
+        glob_pos: [],
+        glob_kind: [],
+        glob_members: [],
+        glob_symbol: [],
+        glob_end: [],
+        glob_open: [],
+        glob_close: [],
+        frames: [],
+        guard: 0,
+        dry: 0,
+    }
+}
+
+/// Empties the scratch state before a parse.
+priv fn work_reset(mut t: Script) {
+    t.work.ids.clear()
+    t.work.txt.clear()
+    t.work.lit.clear()
+    t.work.faults.clear()
+    t.work.pending.clear()
+    t.work.delims.clear()
+    t.work.heredocs.clear()
+    t.work.windows.clear()
+    t.work.failed.clear()
+    t.work.boundaries.clear()
+    t.work.failures.clear()
+    t.work.wl_bounds.clear()
+    t.work.wl_pending.clear()
+    t.work.messages.clear()
+    t.work.brace.clear()
+    t.work.brace_seq = 0
+    t.work.brace_frames.clear()
+    t.work.quotes.clear()
+    t.work.scopes.clear()
+    t.work.paren_words.clear()
+    t.work.arith_opens.clear()
+    t.work.skip_delims.clear()
+    t.work.closers.clear()
+    t.work.bracket_starts.clear()
+    t.work.bracket_marks.clear()
+    t.work.failed_starts.clear()
+    t.work.embedded.clear()
+    t.work.frames.clear()
+    t.work.guard = 0
+    t.work.dry = 0
+}
+
+// ---- building nodes ----
+
+/// Adds a childless node and returns its id.
+priv fn add_node(mut t: Script, kind: Kind, start: u64, end: u64) -> u32 {
+    let id = t.nodes.len().to_u32()
+    t.nodes.push(Node {
+        kind,
+        op: .None,
+        flags: 0,
+        start: start.to_u32(),
+        end: end.to_u32(),
+        kids: 0,
+        count: 0,
+        a: 0,
+        b: 0,
+    })
+    id
+}
+
+/// Gives node `n` the ids above `mark` on the id stack as its children, and pops them.
+priv fn take_kids(mut t: Script, n: u32, mark: u64) {
+    let from = t.links.len()
+    let count = t.work.ids.len() - mark
+    for i in mark..t.work.ids.len() {
+        t.links.push(t.work.ids[i])
+    }
+    t.work.ids.truncate(mark)
+    t.nodes[n.to_u64()].kids = from.to_u32()
+    t.nodes[n.to_u64()].count = count.to_u32()
+}
+
+/// Gives node `n` one child.
+priv fn set_kid(mut t: Script, n: u32, kid: u32) {
+    let from = t.links.len()
+    t.links.push(kid)
+    t.nodes[n.to_u64()].kids = from.to_u32()
+    t.nodes[n.to_u64()].count = 1
+}
+
+/// Gives node `n` two children.
+priv fn set_kids2(mut t: Script, n: u32, first: u32, second: u32) {
+    let from = t.links.len()
+    t.links.push(first)
+    t.links.push(second)
+    t.nodes[n.to_u64()].kids = from.to_u32()
+    t.nodes[n.to_u64()].count = 2
+}
+
+@inline
+priv fn set_flag(mut t: Script, n: u32, flag: u16) {
+    t.nodes[n.to_u64()].flags = t.nodes[n.to_u64()].flags | flag
+}
+
+/// Stores `value` as the value of node `n`: nothing is copied when it equals the node's
+/// own text.
+priv fn set_value(mut t: Script, n: u32, value: [u8]) {
+    let node = t.nodes[n.to_u64()]
+    let same = bytes_equal_arena(t, node.start.to_u64(), node.end.to_u64(), value)
+    if same {
+        set_flag(mut t, n, F_SAME)
+        return
+    }
+    let from = t.arena.len()
+    push_arena(mut t, value)
+    t.nodes[n.to_u64()].a = from.to_u32()
+    t.nodes[n.to_u64()].b = t.arena.len().to_u32()
+}
+
+/// Whether the arena bytes `[from, to)` equal `value`.
+priv fn bytes_equal_arena(t: Script, from: u64, to_in: u64, value: [u8]) -> bool {
+    let to = source_limit(t, from.to_u32(), to_in.to_u32()).to_u64()
+    if to != to_in || to < from || to - from != value.len() {
+        return false
+    }
+    let bytes: [u8] = t.arena
+    if to > bytes.len() {
+        return false
+    }
+    for i in 0..value.len() {
+        if bytes[from + i] != value[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Appends bytes to the arena. They are UTF-8 unless a scan cut a character in two, which
+/// only an astral character after a backslash-like unit step can cause; such bytes are
+/// stored with replacement characters.
+priv fn push_arena(mut t: Script, bytes: [u8]) {
+    let ok: bool = try {
+        std.text.push_utf8(mut t.arena, bytes)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !ok {
+        t.arena.push(std.text.from_utf8_lossy(bytes))
+    }
+}
+
+/// Adds an error at source position `pos` of the script being parsed.
+priv fn fault(mut t: Script, base: u32, pos: u64, lexer: bool, move message: str) {
+    let id = t.work.messages.len().to_u32()
+    t.work.messages.push(message)
+    t.work.faults.push(Fault { pos: base + pos.to_u32(), lexer, message: id })
+}

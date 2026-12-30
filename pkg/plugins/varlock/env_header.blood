@@ -1,0 +1,353 @@
+namespace fknip.plugins.varlock
+
+// The part of the `.env` syntax of varlock that names other files and packages (knip's
+// `varlock/parse.ts`): the comments before the first variable, with directives such as
+// `# @plugin(@varlock/1password-plugin)` and `# @import(./.env.shared, enabled=false)`.
+
+/// The value of an option of a directive: not given, `true`, `false`, or something that
+/// is only known when varlock runs.
+@derive(Copy, Eq)
+priv enum Setting {
+    Unset
+    Yes
+    No
+    Unknown
+}
+
+/// A `@plugin(...)` or `@import(...)` directive.
+priv struct Directive {
+    is_plugin: bool
+    /// What is loaded: the first argument.
+    descriptor: str
+    enabled: Setting = Setting.Unset
+    allow_missing: Setting = Setting.Unset
+}
+
+/// What the header of a file says. `disabled` is `@disable`: the file does not count.
+priv struct EnvHeader {
+    directives: Vec<Directive> = []
+    disabled: bool = false
+}
+
+/// Whether a comment is a line drawn with `---`, `===`, `***` or `###`.
+priv fn is_divider(comment: str) -> bool {
+    let b: [u8] = comment
+    if b.len() < 3 {
+        return false
+    }
+    for i in 0..3 {
+        if b[i] != '-' && b[i] != '=' && b[i] != '*' && b[i] != '#' {
+            return false
+        }
+    }
+    true
+}
+
+/// knip's `getRootComments`: the text of the comments before the first variable, one per
+/// line. The block of comments right above that variable describes it and is left out.
+priv fn root_comments(source: str) -> str {
+    let out = ""
+    let block = ""
+    let has_variable = false
+    let text = fknip.vfs.strip_bom(source).to_owned()
+    for line in text.split("\n") {
+        let content: view str = fknip.text.trim(line)
+        if content.len() == 0 {
+            out.push(block)
+            block = ""
+            continue
+        }
+        if !content.starts_with("#") {
+            has_variable = true
+            break
+        }
+        // The space at the end of the line stays: only what is before the text goes.
+        let comment = fknip.text.trim_start(fknip.text.trim_start(line)[1..])
+        if comment.ends_with("\r") {
+            comment = comment[0..comment.len() - 1]
+        }
+        if is_divider(comment) {
+            out.push(block)
+            block = ""
+        } else {
+            block.push(comment)
+            block.push("\n")
+        }
+    }
+    if !has_variable {
+        out.push(block)
+    }
+    out
+}
+
+@inline
+priv fn is_quote(c: u8) -> bool {
+    c == '"' || c == '\'' || c == '`'
+}
+
+@inline
+priv fn is_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+@inline
+priv fn is_name_byte(c: u8) -> bool {
+    is_letter(c) || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// The bracket that closes `c`; 0 when `c` opens nothing.
+priv fn closing(c: u8) -> u8 {
+    if c == '(' { ')' } else if c == '[' { ']' } else if c == '{' { '}' } else { 0 }
+}
+
+/// A piece of the text that was read and where it stops.
+priv struct Quoted {
+    value: str
+    end: u64
+}
+
+/// knip's `readQuoted`: the string that opens at byte `start`; a backslash only protects
+/// the quote.
+priv fn read_quoted(text: str, start: u64) -> Option<Quoted> {
+    let b: [u8] = text
+    let value = ""
+    let run = start + 1
+    let i = run
+    while i < b.len() {
+        if b[i] == b[start] {
+            value.push(text[run..i])
+            return .Some(Quoted { value, end: i + 1 })
+        }
+        if b[i] == '\\' && i + 1 < b.len() && b[i + 1] == b[start] {
+            value.push(text[run..i])
+            run = i + 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Arguments between brackets and where the closing bracket stops.
+priv struct Arguments {
+    items: Vec<str>
+    end: u64
+}
+
+/// knip's `readArguments`: the arguments of the bracket that opens at byte `start`, over
+/// several lines too, `#` starting a comment. `None` when it is not closed.
+priv fn read_arguments(text: str, start: u64) -> Option<Arguments> {
+    let b: [u8] = text
+    let items: Vec<str> = []
+    let open: Vec<u8> = [closing(b[start])]
+    let argument = ""
+    // What is read since `run` belongs to `argument`.
+    let run = start + 1
+    let i = run
+    while i < b.len() {
+        let c = b[i]
+        if is_quote(c) {
+            let .Some(quoted) = read_quoted(text, i) else {
+                return .None
+            }
+            i = quoted.end
+            continue
+        }
+        if c == '#' {
+            argument.push(text[run..i])
+            argument.push(" ")
+            let .Ok(line_end) = try text.find_from("\n", i) else {
+                return .None
+            }
+            i = line_end
+            run = i + 1
+        } else if closing(c) != 0 {
+            open.push(closing(c))
+        } else if c == open[open.len() - 1] {
+            open.truncate(open.len() - 1)
+            if open.len() == 0 {
+                argument.push(text[run..i])
+                items.push(fknip.text.trim(argument).to_owned())
+                return .Some(Arguments { items, end: i + 1 })
+            }
+        } else if c == ',' && open.len() == 1 {
+            argument.push(text[run..i])
+            items.push(fknip.text.trim(argument).to_owned())
+            argument = ""
+            run = i + 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// knip's `readValueEnd`: where the value after `=` stops.
+priv fn value_end(text: str, start: u64) -> u64 {
+    let b: [u8] = text
+    let i = start
+    while i < b.len() && b[i] != '#' && fknip.text.space_len(b, i) == 0 {
+        if is_quote(b[i]) {
+            let .Some(quoted) = read_quoted(text, i) else {
+                return b.len()
+            }
+            i = quoted.end
+        } else if closing(b[i]) != 0 {
+            let .Some(nested) = read_arguments(text, i) else {
+                return b.len()
+            }
+            i = nested.end
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+/// Whether a text starts like a function call: `name(`.
+priv fn is_call(text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() && is_name_byte(b[i]) {
+        i += 1
+    }
+    i > 0 && i < b.len() && b[i] == '(' && is_letter(b[0])
+}
+
+/// Whether varlock reads the word as a number (JavaScript: `String(Number(text)) === text`).
+priv fn is_number(text: str) -> bool {
+    let .Ok(number) = try std.num.parse_f64(text) else {
+        return false
+    }
+    number - number == 0.0 && fknip.data.js_number_text(number) == text
+}
+
+/// knip's `getStaticString`: an argument that is a plain text, quoted or not. `None` for
+/// a function call, a reference, a number, `true`...
+priv fn static_text(argument: str) -> Option<str> {
+    let text = fknip.text.trim(argument).to_owned()
+    let b: [u8] = text
+    if b.len() == 0 {
+        return .None
+    }
+    if is_quote(b[0]) {
+        let .Some(quoted) = read_quoted(text, 0) else {
+            return .None
+        }
+        return if quoted.end == b.len() { .Some(quoted.value) } else { .None }
+    }
+    for i in 0..b.len() {
+        if b[i] == ',' || b[i] == ')' || b[i] == '$' || fknip.text.space_len(b, i) > 0 {
+            return .None
+        }
+    }
+    if is_call(text) || fknip.plugins.is_one_of(text.lower(), ["true", "false", "undefined"]) || is_number(text) {
+        return .None
+    }
+    .Some(text)
+}
+
+/// knip's `getBoolean`.
+priv fn read_setting(value: str) -> Setting {
+    let text = fknip.text.trim(value)
+    if text == "true" { .Yes } else if text == "false" { .No } else { .Unknown }
+}
+
+/// The directive `name(arguments)`; `None` when what it loads is not a plain text.
+priv fn directive_of(is_plugin: bool, arguments: [str]) -> Option<Directive> {
+    let .Some(descriptor) = static_text(arguments[0]) else {
+        return .None
+    }
+    let directive = Directive { is_plugin, descriptor }
+    for i in 1..arguments.len() {
+        let argument = arguments[i]
+        let .Ok(at) = try argument.find("=") else {
+            continue
+        }
+        let key = fknip.text.trim(argument[0..at])
+        if key == "enabled" {
+            directive.enabled = read_setting(argument[at + 1..])
+        } else if key == "allowMissing" {
+            directive.allow_missing = read_setting(argument[at + 1..])
+        }
+    }
+    .Some(directive)
+}
+
+/// Where the line after byte `at` starts.
+priv fn next_line(text: str, at: u64) -> u64 {
+    if at >= text.len() {
+        return text.len()
+    }
+    match try text.find_from("\n", at) {
+        .Ok(end) => end + 1,
+        .Err(_) => text.len(),
+    }
+}
+
+/// Skips spaces and tabs.
+priv fn skip_blanks(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t') {
+        i += 1
+    }
+    i
+}
+
+/// Reads the directives of a line that starts with `@`, from byte `at`; answers where it
+/// stopped (a directive in brackets may end on a later line).
+priv fn read_directives(text: str, at: u64, mut header: EnvHeader) -> u64 {
+    let b: [u8] = text
+    let i = at
+    while i < b.len() && b[i] != '\n' && b[i] != '#' {
+        if b[i] != '@' || i + 1 >= b.len() || !is_letter(b[i + 1]) {
+            i += 1
+            continue
+        }
+        let name_end = i + 2
+        while name_end < b.len() && is_name_byte(b[name_end]) {
+            name_end += 1
+        }
+        let name = text[i + 1..name_end]
+        let cursor = skip_blanks(b, name_end)
+        if cursor < b.len() && b[cursor] == '(' {
+            let .Some(arguments) = read_arguments(text, cursor) else {
+                return i
+            }
+            if name == "plugin" || name == "import" {
+                if directive_of(name == "plugin", arguments.items) is .Some(directive) {
+                    header.directives.push(directive)
+                }
+            }
+            i = arguments.end
+        } else if cursor < b.len() && b[cursor] == '=' {
+            let end = value_end(text, cursor + 1)
+            if name == "disable" && read_setting(text[cursor + 1..end]) == .Yes {
+                header.disabled = true
+            }
+            i = end
+        } else {
+            if name == "disable" {
+                header.disabled = true
+            }
+            i = name_end
+        }
+    }
+    i
+}
+
+/// knip's `parseVarlockFile`.
+priv fn parse_env_header(source: str) -> EnvHeader {
+    let header = EnvHeader {}
+    let text = root_comments(source)
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() {
+        at = skip_blanks(b, at)
+        if at < b.len() && b[at] == '@' {
+            at = read_directives(text, at, mut header)
+        }
+        at = next_line(text, at)
+    }
+    header
+}

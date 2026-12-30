@@ -1,0 +1,73 @@
+namespace fknip.plugins.aws_cdk
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("aws-cdk ") {
+            out.push(line[8..].clone())
+        }
+    }
+    out
+}
+
+test "aws-cdk: the commands and the plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"aws-cdk":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/cdk.json", r#"{"build":"build-tool","app":"node bin.js","plugin":["cdk-p","./local"]}"#)?
+        fknip.plugins.fixture_put("/p/bin.js", "")?
+        assert inputs_found([])? == [
+            "binary:build-tool optional",
+            "binary:node optional",
+            "deferResolveEntry:bin.js optional",
+            "deferResolve:cdk-p",
+            "deferResolve:./local",
+            "entry:/p/cdk.json",
+        ]
+    }
+}
+
+test "aws-cdk: one plugin as a text" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"aws-cdk":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/cdk.json", r#"{"app":1,"plugin":"ab"}"#)?
+        assert inputs_found([])? == [
+            "deferResolve:a",
+            "deferResolve:b",
+            "entry:/p/cdk.json",
+        ]
+    }
+}
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","aws-cdk":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "aws-cdk: command lines" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/my app/x", "")?
+        fknip.plugins.fixture_put("/p/bin.js", "")?
+        assert script_uses(r#"cdk synth --app "node bin.js""#)? == [
+            "binary:cdk",
+            "binary:node",
+            "deferResolveEntry:bin.js optional",
+        ]
+        assert script_uses("cdk deploy -a cdk.out")? == [
+            "binary:cdk",
+        ]
+        assert script_uses(r#"cdk deploy -a "my app""#)? == [
+            "binary:cdk",
+        ]
+        assert script_uses("cdk diff")? == [
+            "binary:cdk",
+        ]
+    }
+}

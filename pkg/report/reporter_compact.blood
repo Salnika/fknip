@@ -1,0 +1,165 @@
+namespace fknip.report
+
+/// One line of the compact reporters before it is formatted.
+priv struct CompactLine {
+    priv file_path: str
+    priv owner: str
+    priv symbols: str
+    priv parent_symbol: str
+    priv dimmed: bool
+}
+
+/// The lines for one kind: one per duplicate group, otherwise one per file with every
+/// symbol of the file. Files whose record is empty give no line.
+priv fn compact_lines(k: KindIssues, kind: fknip.model.IssueType) -> Vec<CompactLine> {
+    let lines: Vec<CompactLine> = []
+    for f in k.files {
+        if f.issues.len() == 0 {
+            continue
+        }
+        if kind == fknip.model.IssueType.Duplicates {
+            for issue in f.issues {
+                lines.push(CompactLine {
+                    file_path: issue.file_path.clone(),
+                    owner: "",
+                    symbols: join_symbols(issue.symbols, ", "),
+                    parent_symbol: issue.parent_symbol.clone(),
+                    dimmed: issue.severity == fknip.model.Severity.Warn,
+                })
+            }
+            continue
+        }
+        let symbols = ""
+        for i in 0..f.issues.len() {
+            if i > 0 {
+                symbols.push(", ")
+            }
+            symbols.push(f.issues[i].symbol)
+        }
+        let first = f.issues[0]
+        lines.push(CompactLine {
+            file_path: first.file_path.clone(),
+            owner: "",
+            symbols,
+            parent_symbol: first.parent_symbol.clone(),
+            dimmed: first.severity == fknip.model.Severity.Warn,
+        })
+    }
+    lines
+}
+
+/// The compact reporter (knip: `reporters/compact.ts`): per kind a title and one line per
+/// file, `path: symbol, symbol`.
+pub fn report_compact(results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) {
+    let out: Vec<str> = []
+    let total: u64 = 0
+    for kind in included_kinds(options) {
+        let lines = compact_lines(results.issues.of(kind), kind)
+        if lines.len() == 0 {
+            continue
+        }
+        out.push(colored_title(env.style, kind.title(), lines.len()))
+        // knip sorts with `a.filePath > b.filePath ? 1 : -1`, which puts the later of two
+        // lines for one file first.
+        let order: Vec<u32> = []
+        for i in 0..lines.len() {
+            order.push(i.to_u32())
+        }
+        order.sort_by { a, b =>
+            let o = compare_utf16(lines[a.to_u64()].file_path, lines[b.to_u64()].file_path)
+            if o == Ordering.Equal { b.cmp(a) } else { o }
+        }
+        for i in order {
+            let line = lines[i.to_u64()]
+            out.push(issue_line(env.style, "", fknip.vfs.relative(options.cwd, line.file_path), line.symbols, line.parent_symbol, line.dimmed))
+        }
+        total += lines.len()
+    }
+    if total == 0 && options.is_show_progress {
+        out.push(NO_ISSUES_MESSAGE.clone())
+    }
+    sink.write(std.text.join(out, "\n"))
+}
+
+/// The value of the string property `key` in the JSON text of `--reporter-options`.
+/// `.None` when the text is empty, has no such property, or the property is not a string.
+/// A text that is not JSON is reported on standard error, as knip does, and gives `.None`.
+priv fn reporter_option(options_text: str, key: str, mut sink: Sink) -> Option<str> {
+    if options_text == "" {
+        return .None
+    }
+    match try fknip.data.parse_json(options_text) {
+        .Ok(doc) => {
+            let v = doc.get(doc.root, key)
+            if doc.is_str(v) {
+                let text = ""
+                text.push(doc.as_str(v))
+                return .Some(text)
+            }
+            .None
+        },
+        .Err(e) => {
+            sink.warn("SyntaxError: ${e.message}")
+            .None
+        },
+    }
+}
+
+/// The codeowners reporter (knip: `reporters/codeowners.ts`): the compact report with the
+/// owner of each file in front, sorted by owner. The owners come from the CODEOWNERS file
+/// named by `path` in `--reporter-options` (`.github/CODEOWNERS` by default), which must
+/// exist. Fails too, as knip's reporter crashes, when a file is left with an empty record of
+/// issues.
+pub fn report_codeowners(results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) needs { std.sys.Fs } fails { Error } {
+    let path = reporter_option(options.reporter_options, "path", mut sink) ?? ".github/CODEOWNERS"
+    let codeowners_path = fknip.vfs.resolve(env.process_cwd, path)
+    let .Some(content) = fknip.vfs.read_text(codeowners_path) else {
+        fail Error { message: "ENOENT: no such file or directory, open '${codeowners_path}'" }
+    }
+    let owners = Codeowners.parse(content)
+    let multiple = included_kinds(options).len() > 1
+    let fallback = owners.first_owner("package.json") ?? "[no-owner]"
+    let out: Vec<str> = []
+    let total: u64 = 0
+    for kind in included_kinds(options) {
+        if kind != fknip.model.IssueType.Duplicates {
+            for f in results.issues.of(kind).files {
+                if f.issues.len() == 0 {
+                    // A file whose issues were all taken out again (ignored dependencies):
+                    // knip's reporter reads the first issue of the file and crashes.
+                    fail Error { message: "Cannot read properties of undefined (reading 'startsWith')" }
+                }
+            }
+        }
+        let lines = compact_lines(results.issues.of(kind), kind)
+        if lines.len() == 0 {
+            continue
+        }
+        for line in mut lines {
+            line.owner = owners.first_owner(fknip.vfs.relative(options.cwd, line.file_path)) ?? fallback.clone()
+        }
+        if total > 0 {
+            out.push("")
+        }
+        if multiple {
+            out.push(colored_title(env.style, kind.title(), lines.len()))
+        }
+        let order: Vec<u32> = []
+        for i in 0..lines.len() {
+            order.push(i.to_u32())
+        }
+        order.sort_by { a, b =>
+            let o = compare_utf16(lines[a.to_u64()].owner, lines[b.to_u64()].owner)
+            if o == Ordering.Equal { a.cmp(b) } else { o }
+        }
+        for i in order {
+            let line = lines[i.to_u64()]
+            out.push(issue_line(env.style, line.owner, fknip.vfs.relative(options.cwd, line.file_path), line.symbols, line.parent_symbol, false))
+        }
+        total += lines.len()
+    }
+    if total == 0 && options.is_show_progress {
+        out.push(NO_ISSUES_MESSAGE.clone())
+    }
+    sink.write(std.text.join(out, "\n"))
+}

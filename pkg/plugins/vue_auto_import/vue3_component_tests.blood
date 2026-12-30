@@ -1,0 +1,73 @@
+namespace fknip.plugins.vue_auto_import
+
+// The expected texts are what knip's compiler gives with Vue 3.5.47.
+
+priv const VUE3_DATA: str = "P\t3\t*\nI\tuseCart\t/p/useCart.ts\nI\tuseUser\t/p/useUser.ts\nI\tref\t/p/ref.ts\nI\titem\t/p/item.ts\nI\ttotal\t/p/total.ts\nI\tkey\t/p/key.ts\nI\tmod\t/p/mod.ts\nI\tmoney\t/p/money.ts\nC\tAppHeader\t/p/AppHeader.vue\nC\tCard\t/p/Card.vue\t/p/Card.client.vue\nC\tIcon\t/p/Icon.vue\n"
+
+priv fn vue3(source: str) -> str {
+    compile_vue(VUE3_DATA, source, "/p/App.vue")
+}
+
+test "Vue 3: the script, then what the template uses" {
+    assert vue3("<script setup lang=\"ts\">\nconst cart = useCart()\n</script>\n<template><app-header /><LazyCard :total=\"cart\">{{ useUser().name }}</LazyCard></template>") == "\nconst cart = useCart()\n;\nimport { useCart } from '/p/useCart.ts';;\nimport { useUser } from '/p/useUser.ts';;\nimport { default as AppHeader } from '/p/AppHeader.vue';;\nimport { default as Card } from '/p/Card.vue';;\nimport '/p/Card.client.vue';"
+}
+
+test "Vue 3: both scripts are kept, the second of a kind and blank ones are not" {
+    assert vue3("<script>\n</script><script>const a = useCart</script><script>const b = useUser</script><script setup>const c = ref</script>") == "const a = useCart;\nconst c = ref;\nimport { useCart } from '/p/useCart.ts';;\nimport { ref } from '/p/ref.ts';"
+}
+
+test "Vue 3: a script file next to a setup script does not count" {
+    assert vue3("<script src=\"./a.ts\">const a = useCart</script><script setup>const c = ref</script>") == "const c = ref;\nimport { ref } from '/p/ref.ts';;\nimport _sfc_main from \"./a.ts\";\nexport * from \"./a.ts\";\nexport default _sfc_main;"
+}
+
+test "Vue 3: directives, their dynamic arguments and slot names with modifiers" {
+    assert vue3("<template><p :[key]=\"1\" @click=\"useCart()\" .total=\"ref\" v-if=\"useUser\" class=\"item\" /></template>") == "import { useCart } from '/p/useCart.ts';;\nimport { useUser } from '/p/useUser.ts';;\nimport { ref } from '/p/ref.ts';;\nimport { key } from '/p/key.ts';"
+}
+
+test "Vue 3: the modifiers of a dynamic slot name belong to it" {
+    assert vue3("<template><p #[key].mod=\"{ item }\" /></template>") == "import { item } from '/p/item.ts';;\nimport { key } from '/p/key.ts';;\nimport { mod } from '/p/mod.ts';"
+}
+
+test "Vue 3: an expression with a syntax error gives nothing" {
+    assert vue3("<template><p v-for=\"item of total\" /><p v-for=\"(item, i) in total\" /></template>") == "import { item } from '/p/item.ts';;\nimport { total } from '/p/total.ts';"
+}
+
+test "Vue 3: v-pre turns directives and interpolations into text" {
+    assert vue3("<template><div v-pre :a=\"useCart\"><Card :a=\"ref\" />{{ item }}</div>{{ total }}</template>") == "import { total } from '/p/total.ts';;\nimport { default as Card } from '/p/Card.vue';;\nimport '/p/Card.client.vue';"
+}
+
+test "Vue 3: comments and raw text elements" {
+    assert vue3("<template><!-- <Card /> {{ item }} --><style><Card />{{ ref }}</style><textarea><Icon />{{ total }}</textarea></template>") == "import { total } from '/p/total.ts';"
+}
+
+test "Vue 3: raw text elements are ordinary ones in SVG" {
+    assert vue3("<template><svg><style><Card />{{ ref }}</style></svg></template>") == "import { ref } from '/p/ref.ts';;\nimport { default as Card } from '/p/Card.vue';;\nimport '/p/Card.client.vue';"
+}
+
+test "Vue 3: character references are decoded" {
+    assert vue3("<template><p v-if=\"1 &lt; total &amp;&amp; item\">{{ &quot;a&quot; + useCart }}</p></template>") == "import { useCart } from '/p/useCart.ts';;\nimport { item } from '/p/item.ts';;\nimport { total } from '/p/total.ts';"
+}
+
+test "Vue 3: a template in another language is text" {
+    assert vue3("<template lang=\"pug\">\nCard {{ item }}\n</template>") == ""
+}
+
+test "Vue 3: a template from a file is not read" {
+    assert vue3("<template src=\"./a.html\"><Card /></template>") == ""
+}
+
+test "Vue 3: the components named in an import of #components" {
+    assert vue3("<script>import { LazyCard, Icon as I } from '#components'</script>") == "import { LazyCard, Icon as I } from '#components';\nimport '/p/Card.vue';;\nimport '/p/Card.client.vue';;\nimport '/p/Icon.vue';"
+}
+
+test "Vue 3: files the blocks name" {
+    assert vue3("<script src=\"./a.ts\"></script><style src=\"./a.css\" /><template><Icon /></template>") == "import { default as Icon } from '/p/Icon.vue';;\nimport _sfc_main from \"./a.ts\";\nexport * from \"./a.ts\";\nexport default _sfc_main;\nimport \"./a.css\";"
+}
+
+test "Vue 3: a handler that is a function without a name" {
+    assert vue3("<template><p @click=\"function (e) { useCart(e) }\" /></template>") == "import { useCart } from '/p/useCart.ts';"
+}
+
+test "Vue 3: the file ends in the middle of a tag" {
+    assert vue3("<template><Card /><Icon :a=\"ref") == "import { default as Card } from '/p/Card.vue';;\nimport '/p/Card.client.vue';"
+}

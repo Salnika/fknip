@@ -1,0 +1,399 @@
+namespace fknip.text
+
+// fknip keeps byte offsets into UTF-8 source text. knip reports positions the way
+// JavaScript counts them: `pos` and `col` in UTF-16 code units, lines split at `\n` only
+// (`buildLineStarts` and `getLineAndCol` in knip's typescript/ast-nodes.ts). This file
+// turns one into the other.
+
+/// A place in a source text, counted the way JavaScript and knip count.
+@derive(Copy, Eq)
+pub struct Position {
+    /// Offset from the start of the text in UTF-16 code units: the index JavaScript uses.
+    pub offset: u32
+    /// Line number, starting at 1. Only `\n` ends a line; a `\r` before it is the last
+    /// character of the line.
+    pub line: u32
+    /// Column, starting at 1, in UTF-16 code units from the start of the line.
+    pub col: u32
+}
+
+/// Lines longer than this many bytes get `marks`, so that a position far into a long line
+/// of non-ASCII text (a minified bundle) is found without reading the line from its start.
+priv const LONG_LINE: u64 = 4096
+
+/// The distance in bytes between two `marks`.
+priv const MARK_STEP: u64 = 1024
+
+/// Where the lines of one source text start, in bytes and in UTF-16 code units.
+///
+/// Build it once per text (`build`, or `fill` to reuse the buffers of an old index), then
+/// ask it for as many positions as needed. Every question takes the same text again: the
+/// index does not keep it. Texts are limited to 4 GiB, as offsets are `u32`.
+pub struct LineIndex {
+    /// Byte offset of the first byte of each line; `starts[0]` is 0.
+    priv starts: Vec<u32> = []
+    /// UTF-16 offset of the first character of each line. Empty for an ASCII text, where
+    /// it would be equal to `starts`.
+    priv units: Vec<u32> = []
+    /// `marks[k]` is the UTF-16 length of the characters that start before byte
+    /// `k * MARK_STEP`. Only filled for a non-ASCII text with a line over `LONG_LINE`.
+    priv marks: Vec<u32> = []
+    /// True when every byte of the text is ASCII: byte offsets are UTF-16 offsets.
+    priv ascii: bool = true
+    /// Length of the text in bytes.
+    priv len: u32 = 0
+    /// Length of the text in UTF-16 code units.
+    priv total_units: u32 = 0
+}
+
+/// An index of the empty text, to be given to `fill`.
+pub fn LineIndex.new() -> LineIndex {
+    let idx = LineIndex {}
+    idx.starts.push(0)
+    idx
+}
+
+/// The index of `src`.
+pub fn LineIndex.build(src: str) -> LineIndex {
+    let idx = LineIndex {}
+    idx.fill(src)
+    idx
+}
+
+/// Makes `idx` the index of `src`, keeping the memory it already has.
+pub fn LineIndex.fill(mut idx: LineIndex, src: str) {
+    let b: [u8] = src
+    let n = b.len()
+    idx.starts.clear()
+    idx.units.clear()
+    idx.marks.clear()
+    idx.len = n.to_u32()
+    idx.starts.push(0)
+    idx.ascii = std.bytes.is_ascii(b)
+    if idx.ascii {
+        idx.total_units = idx.len
+        let at: u64 = 0
+        while at < n {
+            let nl = std.bytes.find_byte(b, at, n, '\n')
+            if nl == n {
+                break
+            }
+            at = nl + 1
+            idx.starts.push(at.to_u32())
+        }
+        return
+    }
+    idx.units.push(0)
+    let at: u64 = 0
+    let units: u64 = 0
+    let longest: u64 = 0
+    while at < n {
+        let nl = std.bytes.find_byte(b, at, n, '\n')
+        let end = if nl == n { n } else { nl + 1 }
+        units += count_units(b, at, end)
+        if end - at > longest {
+            longest = end - at
+        }
+        at = end
+        if nl < n {
+            idx.starts.push(end.to_u32())
+            idx.units.push(units.to_u32())
+        }
+    }
+    idx.total_units = units.to_u32()
+    if longest > LONG_LINE {
+        let seen: u64 = 0
+        let k: u64 = 0
+        while k * MARK_STEP <= n {
+            if k > 0 {
+                seen += count_units(b, (k - 1) * MARK_STEP, k * MARK_STEP)
+            }
+            idx.marks.push(seen.to_u32())
+            k += 1
+        }
+    }
+}
+
+/// The number of lines: one more than the number of `\n` in the text.
+pub fn LineIndex.line_count(idx: LineIndex) -> u32 {
+    idx.starts.len().to_u32()
+}
+
+/// True when the text is pure ASCII, so that byte offsets and UTF-16 offsets are the same.
+pub fn LineIndex.is_ascii(idx: LineIndex) -> bool {
+    idx.ascii
+}
+
+/// Byte offset of the first byte of line `line` (starting at 1). A line past the last one
+/// gives the length of the text.
+pub fn LineIndex.line_start(idx: LineIndex, line: u32) -> u32 {
+    if line == 0 {
+        return 0
+    }
+    let i = line.to_u64() - 1
+    if i >= idx.starts.len() {
+        return idx.len
+    }
+    idx.starts[i]
+}
+
+/// The JavaScript position of the byte at `byte_offset` in `src`, the text `idx` was
+/// built from. An offset past the end is the end; an offset inside a multi-byte character
+/// counts that character as passed. Allocates nothing.
+pub fn LineIndex.locate(idx: LineIndex, src: str, byte_offset: u32) -> Position {
+    let off = if byte_offset > idx.len { idx.len } else { byte_offset }
+    let row = row_of(idx.starts, off)
+    let from = idx.starts[row]
+    if idx.ascii {
+        return Position { offset: off, line: row.to_u32() + 1, col: off - from + 1 }
+    }
+    let base = idx.units[row]
+    let within = units_within_line(idx, src, row, off)
+    Position { offset: base + within, line: row.to_u32() + 1, col: within + 1 }
+}
+
+/// The UTF-16 offset of the byte at `byte_offset`: `locate(..).offset` without the line.
+pub fn LineIndex.utf16_offset(idx: LineIndex, src: str, byte_offset: u32) -> u32 {
+    let off = if byte_offset > idx.len { idx.len } else { byte_offset }
+    if idx.ascii {
+        return off
+    }
+    let row = row_of(idx.starts, off)
+    idx.units[row] + units_within_line(idx, src, row, off)
+}
+
+/// The byte offset in `src` of the character at UTF-16 offset `utf16_offset`: the reverse
+/// of `locate(..).offset`. An offset past the end is the length of the text; an offset
+/// between the two halves of a surrogate pair is the start of that character.
+pub fn LineIndex.byte_offset(idx: LineIndex, src: str, utf16_offset: u32) -> u32 {
+    if idx.ascii {
+        return if utf16_offset > idx.len { idx.len } else { utf16_offset }
+    }
+    if utf16_offset >= idx.total_units {
+        return idx.len
+    }
+    let row = row_of(idx.units, utf16_offset)
+    let from = idx.starts[row]
+    let base = idx.units[row]
+    let want = utf16_offset - base
+    if line_is_ascii(idx, row) {
+        return from + want
+    }
+    let b: [u8] = src
+    let start = from.to_u64()
+    let left = want.to_u64()
+    if idx.marks.len() > 0 && left > MARK_STEP {
+        // The last mark inside this line that is not past the target.
+        let lo = start / MARK_STEP + 1
+        let hi = idx.marks.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if idx.marks[mid] <= utf16_offset {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let k = lo - 1
+        if k * MARK_STEP > start {
+            start = k * MARK_STEP
+            left = (utf16_offset - idx.marks[k]).to_u64()
+        }
+    }
+    skip_units(b, start, left).to_u32()
+}
+
+/// The number of UTF-16 code units JavaScript uses for `s`: its `s.length`.
+pub fn utf16_len(s: str) -> u64 {
+    let b: [u8] = s
+    count_units(b, 0, b.len())
+}
+
+/// The UTF-16 offset in `s` of the byte offset `bytes`: `s.slice(0, i).length` for the
+/// JavaScript index `i` of that byte. Reads `s` from its start: for many offsets into one
+/// text use a `LineIndex`. An offset past the end is the end.
+pub fn byte_to_utf16(s: str, bytes: u64) -> u64 {
+    let b: [u8] = s
+    let to = if bytes > b.len() { b.len() } else { bytes }
+    count_units(b, 0, to)
+}
+
+/// The byte offset in `s` of the UTF-16 offset `units`: the reverse of `byte_to_utf16`.
+/// Reads `s` from its start. An offset past the end is the length of `s`; an offset
+/// between the two halves of a surrogate pair is the start of that character.
+pub fn utf16_to_byte(s: str, units: u64) -> u64 {
+    let b: [u8] = s
+    skip_units(b, 0, units)
+}
+
+/// A place in a text, in both counts: `bytes` is the byte offset of the character at UTF-16
+/// offset `units`. The start of any text is `TextPlace {}`.
+@derive(Copy, Eq)
+pub struct TextPlace {
+    pub units: u64 = 0
+    pub bytes: u64 = 0
+}
+
+/// The place of UTF-16 offset `units` in `s`, counted from `known`, a place of the same
+/// text: reading a text character by character costs one step per character, forwards and
+/// backwards. An offset past the end is the end; an offset between the two halves of a
+/// surrogate pair is the start of that character, so `units` in the answer is one less.
+pub fn place_at_unit(s: str, units: u64, known: TextPlace) -> TextPlace {
+    let b: [u8] = s
+    let at = known
+    if units < at.units {
+        if units < at.units / 2 {
+            at = TextPlace {}
+        } else {
+            while at.units > units {
+                at.bytes -= 1
+                while at.bytes > 0 && (b[at.bytes] & 0xC0) == 0x80 {
+                    at.bytes -= 1
+                }
+                at.units -= if b[at.bytes] >= 0xF0 { 2 } else { 1 }
+            }
+            return at
+        }
+    }
+    let n = b.len()
+    while at.bytes < n && at.units < units {
+        let c = b[at.bytes]
+        if c < 0x80 {
+            let left = units - at.units
+            if left < 16 {
+                at.bytes += 1
+                at.units += 1
+            } else {
+                // Skip a run of ASCII in one step.
+                let end = if left < n - at.bytes { at.bytes + left } else { n }
+                let run = std.bytes.find_non_ascii(b, at.bytes, end) - at.bytes
+                at.bytes += run
+                at.units += run
+            }
+        } else if c < 0xF0 {
+            at.bytes += if c < 0xE0 { 2 } else { 3 }
+            at.units += 1
+        } else {
+            if units - at.units < 2 {
+                break
+            }
+            at.bytes += 4
+            at.units += 2
+        }
+    }
+    at
+}
+
+/// The place of byte offset `bytes` in `s`, the start of a character, counted from `known`,
+/// a place of the same text. An offset past the end is the end.
+pub fn place_at_byte(s: str, bytes: u64, known: TextPlace) -> TextPlace {
+    let b: [u8] = s
+    let to = if bytes > b.len() { b.len() } else { bytes }
+    if to >= known.bytes {
+        return TextPlace { units: known.units + count_units(b, known.bytes, to), bytes: to }
+    }
+    if to < known.bytes / 2 {
+        return TextPlace { units: count_units(b, 0, to), bytes: to }
+    }
+    TextPlace { units: known.units - count_units(b, to, known.bytes), bytes: to }
+}
+
+/// The index of the last entry of `starts` that is not above `at`. `starts[0]` is 0, so
+/// there is always one.
+priv fn row_of(starts: [u32], at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if starts[mid] <= at {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    lo
+}
+
+/// True when line `row` of a non-ASCII text holds only ASCII: it is as long in bytes as in
+/// UTF-16 code units.
+priv fn line_is_ascii(idx: LineIndex, row: u64) -> bool {
+    let next = row + 1
+    let bytes_end = if next < idx.starts.len() { idx.starts[next] } else { idx.len }
+    let units_end = if next < idx.units.len() { idx.units[next] } else { idx.total_units }
+    bytes_end - idx.starts[row] == units_end - idx.units[row]
+}
+
+/// UTF-16 code units between the start of line `row` and the byte offset `off` on that
+/// line, in a non-ASCII text.
+priv fn units_within_line(idx: LineIndex, src: str, row: u64, off: u32) -> u32 {
+    let from = idx.starts[row]
+    if line_is_ascii(idx, row) {
+        return off - from
+    }
+    let b: [u8] = src
+    let start = from.to_u64()
+    let seen: u32 = 0
+    if idx.marks.len() > 0 && (off - from).to_u64() > MARK_STEP {
+        let k = off.to_u64() / MARK_STEP
+        if k * MARK_STEP > start {
+            start = k * MARK_STEP
+            seen = idx.marks[k] - idx.units[row]
+        }
+    }
+    seen + count_units(b, start, off.to_u64()).to_u32()
+}
+
+/// UTF-16 code units of the characters that start in `b[from..to]`: one per character,
+/// two for a character outside the Basic Multilingual Plane (a four-byte sequence).
+priv fn count_units(b: [u8], from: u64, to: u64) -> u64 {
+    let units = to - from
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c < 0x80 {
+            // Skip a run of ASCII in one step.
+            i = std.bytes.find_non_ascii(b, i, to)
+            continue
+        }
+        if (c & 0xC0) == 0x80 {
+            // A continuation byte belongs to a character that is already counted.
+            units -= 1
+        } else if c >= 0xF0 {
+            units += 1
+        }
+        i += 1
+    }
+    units
+}
+
+/// The byte offset reached from `from` after `want` UTF-16 code units of `b`. Stops at the
+/// end of `b`, and before a surrogate pair that `want` would cut in two. `from` may lie
+/// inside a character: the rest of that character is skipped for free.
+priv fn skip_units(b: [u8], from: u64, want: u64) -> u64 {
+    let n = b.len()
+    let i = from
+    let left = want
+    while i < n && (b[i] & 0xC0) == 0x80 {
+        i += 1
+    }
+    while i < n && left > 0 {
+        let c = b[i]
+        if c < 0x80 {
+            i += 1
+            left -= 1
+        } else if c < 0xE0 {
+            i += 2
+            left -= 1
+        } else if c < 0xF0 {
+            i += 3
+            left -= 1
+        } else {
+            if left < 2 {
+                break
+            }
+            i += 4
+            left -= 2
+        }
+    }
+    if i > n { n } else { i }
+}

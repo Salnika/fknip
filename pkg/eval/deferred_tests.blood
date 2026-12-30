@@ -1,0 +1,79 @@
+namespace fknip.eval
+
+/// Adds, in memory, package `name` whose `index.js` is `source`; `kind` is its `type`.
+priv fn install(name: str, kind: str, source: str) needs { std.sys.Fs } {
+    write_file("/p/node_modules/$name/package.json", "{\"name\":\"$name\",\"type\":\"$kind\",\"main\":\"index.js\"}")
+    write_file("/p/node_modules/$name/index.js", source)
+}
+
+/// The value of `/p/FILE` holding `source`, then what was printed while it was evaluated.
+priv fn evaluated(file: str, source: str) -> str needs { std.sys.Fs } {
+    write_file("/p/package.json", "{\"name\":\"case\"}")
+    write_file("/p/$file", source)
+    let ev = Evaluator.new()
+    let out: str = match ev.load("/p/$file") {
+        .Ok(v) => ev.to_probe_json(v),
+        .Err(e) => "error: ${e.message.lines()[0]}",
+    }
+    for line in ev.take_console() {
+        out.push("|${line.text}")
+    }
+    out
+}
+
+test "deferred: a required package that is not used is not evaluated" {
+    provide { std.sys.MemFs } {
+        install("loud", "commonjs", "console.log('loud'); module.exports = { a: 1, f: () => 2 }")
+        install("other", "commonjs", "console.log('other'); module.exports = { __esModule: true, default: 5 }")
+        assert evaluated("a.js", "const loud = require('loud')\nmodule.exports = { b: 2 }") == "{\"b\":2}"
+        assert evaluated("b.js", "const loud = require('loud'), { a, f: g } = require('loud')\nmodule.exports = { a: loud.a, b: a, g: g() }") == "{\"a\":1,\"b\":1,\"g\":2}|loud"
+        assert evaluated("c.js", "var __importDefault = m => m && m.__esModule ? m : { default: m }\nconst other_1 = __importDefault(require('other'))\nconst loud_1 = __importDefault(require('loud'))\nmodule.exports = () => 0\nmodule.exports = { v: other_1.default }") == "{\"v\":5}|other"
+    }
+}
+
+test "deferred: a package that is missing still fails where it is asked" {
+    provide { std.sys.MemFs } {
+        assert evaluated("a.js", "const gone = require('gone')\nmodule.exports = 1") == "error: Cannot find module 'gone'"
+        assert evaluated("b.mjs", "import gone from 'gone'\nexport default 1") == "error: Cannot find module 'gone'"
+    }
+}
+
+test "deferred: files of the project are evaluated right away" {
+    provide { std.sys.MemFs } {
+        write_file("/p/side.js", "console.log('side')")
+        assert evaluated("a.js", "const side = require('./side')\nmodule.exports = 1") == "1|side"
+    }
+}
+
+test "deferred: variables given a value before they were read" {
+    provide { std.sys.MemFs } {
+        install("loud", "commonjs", "console.log('loud'); module.exports = 'loud'")
+        assert evaluated("a.js", "let loud = require('loud')\nloud = 3\nvar again = require('loud')\nvar again = 4\nmodule.exports = [loud, again]") == "[3,4]"
+    }
+}
+
+test "deferred: a name a package passes on is read from where it is written" {
+    provide { std.sys.MemFs } {
+        install("barrel", "module", "import { inner as renamed } from './inner.js'\nimport './effect.js'\nexport { renamed }\nexport { default as deep } from './deep.js'\nexport * from './star.js'\nexport const own = 'own'\nconsole.log('barrel')")
+        write_file("/p/node_modules/barrel/inner.js", "export const inner = 'inner'")
+        write_file("/p/node_modules/barrel/effect.js", "console.log('effect')")
+        write_file("/p/node_modules/barrel/deep.js", "console.log('deep'); export default 'deep'")
+        write_file("/p/node_modules/barrel/star.js", "export const star = 'star'")
+        assert evaluated("a.mjs", "import { renamed, star } from 'barrel'\nexport default [renamed, star]") == "[\"inner\",\"star\"]"
+        assert evaluated("b.mjs", "import { deep } from 'barrel'\nexport default deep") == "\"deep\"|deep"
+        assert evaluated("c.mjs", "import { own, star } from 'barrel'\nexport default [own, star]") == "[\"own\",\"star\"]|effect|deep|barrel"
+    }
+}
+
+test "deferred: a function of a package too large to evaluate keeps the name it is asked by" {
+    provide { std.sys.MemFs } {
+        install("tool", "module", "import { p as defineConfig } from './chunk.js'\nexport { defineConfig }")
+        let chunk = "const p = c => c\nexport { p }\n//"
+        for _ in 0..MAX_PACKAGE_BYTES / 64 + 1 {
+            chunk.push("................................................................")
+        }
+        write_file("/p/node_modules/tool/chunk.js", chunk)
+        assert evaluated("a.config.mjs", "import { defineConfig } from 'tool'\nexport default defineConfig({ entry: 'x' })") == "{\"entry\":\"x\"}"
+        assert evaluated("a.config.ts", "import { defineConfig } from 'tool'\nexport default defineConfig({ entry: 'x' })") == "{\"entry\":\"x\"}"
+    }
+}

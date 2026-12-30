@@ -1,0 +1,31 @@
+namespace fknip.plugins.husky
+
+/// knip: `resolveConfig`. The `husky` section of `package.json` (husky 4) lists its
+/// hooks; a file in `.husky/` is a shell script.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if !ctx.truthy(config) || ctx.is_production {
+        return
+    }
+    if ctx.config_file_name == "package.json" {
+        let hooks = ctx.get(config, "hooks")
+        if ctx.truthy(hooks) {
+            out.dependency("husky")
+            let scripts: Vec<str> = []
+            for script in ctx.values(hooks) {
+                scripts.push(ctx.string_of(script))
+            }
+            out.append(ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun {}))
+            return
+        }
+    }
+    // Git runs hooks from the repository root.
+    let scripts: Vec<str> = [ctx.string_of(config)]
+    let found = ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun { optional_binaries: true })
+    for input in move found {
+        if input.dir.len() == 0 {
+            out.push(fknip.plugins.in_dir(move input, ctx.cwd))
+        } else {
+            out.push(input)
+        }
+    }
+}

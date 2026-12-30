@@ -1,0 +1,123 @@
+namespace fknip.syntax
+
+// The value of a numeric literal.
+
+/// The value of the numeric literal `n`, as JavaScript reads it: decimal with an
+/// optional fraction and exponent, `0x`, `0o`, `0b`, legacy octal (`017`), with `_`
+/// separators. 0 for any other node (a bigint literal included).
+pub fn Ast.number_value(a: Ast, src: str, n: u32) -> f64 {
+    let node = a.nodes[n]
+    if node.kind != .Literal || node.op != LIT_NUMBER {
+        return 0.0
+    }
+    number_text_value(src[node.start.to_u64()..node.end.to_u64()])
+}
+
+/// The value of the source text of a numeric literal.
+pub fn number_text_value(text: str) -> f64 {
+    let b: [u8] = text
+    let n = b.len()
+    if n == 0 {
+        return 0.0
+    }
+    if n >= 2 && b[0] == '0' {
+        let c = b[1] | 0x20
+        if c == 'x' {
+            return radix_value(b, 2, 4)
+        }
+        if c == 'o' {
+            return radix_value(b, 2, 3)
+        }
+        if c == 'b' {
+            return radix_value(b, 2, 1)
+        }
+        // A leading zero: octal, unless a digit 8 or 9 (or a fraction) says decimal.
+        let octal = true
+        for i in 1..n {
+            if b[i] < '0' || b[i] > '7' {
+                octal = false
+            }
+        }
+        if octal {
+            return radix_value(b, 1, 3)
+        }
+    }
+    if std.bytes.find_byte(b, 0, n, '_') == n {
+        return std.num.parse_f64(text) ?? decimal_fallback(b)
+    }
+    let digits = ""
+    for i in 0..n {
+        if b[i] != '_' {
+            digits.push_byte(b[i])
+        }
+    }
+    let d: [u8] = digits
+    std.num.parse_f64(digits) ?? decimal_fallback(d)
+}
+
+/// Reads forms the standard float reader may refuse, such as `5.` or `.5e1`, by
+/// giving them the digit they leave out.
+priv fn decimal_fallback(b: [u8]) -> f64 {
+    let fixed = ""
+    let n = b.len()
+    if n > 0 && b[0] == '.' {
+        fixed.push_byte('0')
+    }
+    for i in 0..n {
+        fixed.push_byte(b[i])
+        if b[i] == '.' && (i + 1 == n || b[i + 1] < '0' || b[i + 1] > '9') {
+            fixed.push_byte('0')
+        }
+    }
+    std.num.parse_f64(fixed) ?? 0.0
+}
+
+/// The value of the digits `b[from..]` in base 2, 8 or 16 (`shift` bits per digit),
+/// rounded to the nearest double the way JavaScript does.
+priv fn radix_value(b: [u8], from: u64, shift: u64) -> f64 {
+    let n = b.len()
+    // The top 64 significant bits, how many bits were dropped below them, and whether
+    // any dropped bit was set.
+    let acc: u64 = 0
+    let dropped: u64 = 0
+    let sticky = false
+    for i in from..n {
+        let c = b[i]
+        if c == '_' {
+            continue
+        }
+        let d = hex_value(c).to_u64()
+        if d > 15 {
+            continue
+        }
+        let k: u64 = 0
+        while k < shift {
+            let bit = (d >> (shift - 1 - k)) & 1
+            if acc >> 63 == 0 {
+                acc = (acc << 1) | bit
+            } else {
+                dropped += 1
+                if bit != 0 {
+                    sticky = true
+                }
+            }
+            k += 1
+        }
+    }
+    if dropped == 0 {
+        return acc.to_f64()
+    }
+    // `acc` has 64 bits and a double keeps 53: fold the sticky bit into the lowest bit
+    // so the conversion rounds as if all the bits were there.
+    if sticky {
+        acc = acc | 1
+    }
+    let v = acc.to_f64()
+    let scale = dropped
+    while scale > 0 {
+        let step: u64 = if scale > 512 { 512 } else { scale }
+        v = v * std.f64.pow(2.0, step.to_f64())
+        scale -= step
+    }
+    v
+}

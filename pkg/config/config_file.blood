@@ -1,0 +1,107 @@
+namespace fknip.config
+
+/// Where knip looks for its configuration, in order, when `--config` is absent. A `knip`
+/// key in `package.json` is the fallback.
+pub const CONFIG_LOCATIONS: [str; 8] = [
+    "knip.json",
+    "knip.jsonc",
+    ".knip.json",
+    ".knip.jsonc",
+    "knip.ts",
+    "knip.js",
+    "knip.config.ts",
+    "knip.config.js",
+]
+
+/// A file as it was read and parsed.
+pub struct Loaded {
+    /// The value of the file is `doc.root`.
+    pub doc: fknip.data.Doc
+    /// The text of the file; empty for a JavaScript or TypeScript module.
+    pub text: str = ""
+}
+
+/// The error knip raises when its loader cannot make sense of `path`: `Error loading
+/// PATH`, with the reason below it.
+priv fn load_failure(path: str, reason: str) -> Error {
+    Error.loader("Error loading $path", reason)
+}
+
+/// The reason knip gives when the text of a JSON file is refused. A `.json5` file is read
+/// as JSON with comments, and says so.
+priv fn parse_failure_reason(path: str) -> str {
+    let note = if fknip.vfs.extname(path) == ".json5" { "JSON5 features beyond comments and trailing commas are not fully supported. Consider converting to .jsonc format." } else { "" }
+    "Error parsing $path $note"
+}
+
+/// Reads and parses a data file the way knip's `load` does, choosing the reader by the
+/// name of the file: a name ending in `rc` is JSON with comments or else YAML, `.yaml`
+/// and `.yml` are YAML, `.json` is JSON (with comments and trailing commas tolerated),
+/// `.jsonc` and `.json5` are JSON with comments, `.toml` is TOML, and a relative or
+/// absolute name without extension is taken as plain text (a string value).
+///
+/// Fails with knip's `Error loading PATH` for a file that cannot be read or parsed. The
+/// reason of a YAML or TOML failure is worded by fknip's readers, not by the JavaScript
+/// libraries knip uses. A JavaScript or TypeScript module is not handled here: see
+/// `load_js_config`.
+pub fn load_data_file(path: str) -> Loaded needs { std.sys.Fs } fails { Error } {
+    let .Some(text) = fknip.vfs.read_text(path) else {
+        fail load_failure(path, "Error loading $path")
+    }
+    let ext = "${fknip.vfs.extname(path)}"
+    if path.ends_with("rc") {
+        let doc = fknip.data.parse_jsonc_or_yaml(text) catch {
+            fknip.data.Error { message, .. } => fail load_failure(path, message)
+        }
+        return Loaded { doc: doc, text: text }
+    }
+    if ext == ".yaml" || ext == ".yml" {
+        let doc = fknip.data.parse_yaml(text) catch {
+            fknip.data.Error { message, .. } => fail load_failure(path, message)
+        }
+        return Loaded { doc: doc, text: text }
+    }
+    if ext == "" && fknip.vfs.is_internal(path) {
+        let doc = fknip.data.Doc.new()
+        doc.root = doc.add_str(text)
+        return Loaded { doc: doc, text: text }
+    }
+    if ext == ".json" {
+        let doc = fknip.data.parse_json_or_jsonc(fknip.vfs.strip_bom(text)) catch {
+            fknip.data.Error { .. } => fail load_failure(path, parse_failure_reason(path))
+        }
+        return Loaded { doc: doc, text: text }
+    }
+    if ext == ".jsonc" || ext == ".json5" {
+        let doc = fknip.data.parse_jsonc(text) catch {
+            fknip.data.Error { .. } => fail load_failure(path, parse_failure_reason(path))
+        }
+        return Loaded { doc: doc, text: text }
+    }
+    if ext == ".toml" {
+        let doc = fknip.data.parse_toml(text) catch {
+            fknip.data.Error { message, .. } => fail load_failure(path, message)
+        }
+        return Loaded { doc: doc, text: text }
+    }
+    fail load_failure(path, "fknip cannot load this kind of file")
+}
+
+/// Loads the configuration file at `path` (knip's `loadResolvedConfigFile`): a data file
+/// by `load_data_file`, a JavaScript or TypeScript module by `load_js_config` (`args` is
+/// what a configuration function is called with). Fails when the file does not hold an
+/// object.
+pub fn load_config_file(path: str, args: Args, host: Host) -> ConfigFile needs { std.sys.Fs } fails { Error } {
+    let is_data = path.ends_with("rc") || !is_js_config(path)
+    let file = if is_data {
+        let loaded = load_data_file(path)?
+        ConfigFile { doc: loaded.doc }
+    } else {
+        load_js_config(path, args, host)?
+    }
+    let root = file.doc.root
+    if !file.doc.is_object(root) || is_function(file.doc, root) || regex_of(file.doc, root) is .Some(_) {
+        fail Error.configuration("Expected an object as configuration from $path")
+    }
+    file
+}

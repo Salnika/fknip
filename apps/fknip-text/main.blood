@@ -1,0 +1,235 @@
+namespace fknip_text
+
+priv const USAGE: str = "usage: fknip-text COMMAND FILE\nReads test vectors from FILE (one per line, fields separated by tabs, texts in hex) and\nprints one result per line. Commands: lines, string, collate, regex. See tools/layers/text/diff.cjs.\n"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 2
+    }
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(args[1])
+    let .Some(bytes) = read else {
+        std.sys.Stdio.eprintln("fknip-text: cannot read ${args[1]}")
+        return 1
+    }
+    let input = std.text.from_utf8_lossy(bytes)
+    let command = args[0]
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = input
+    let at: u64 = 0
+    while at < b.len() {
+        let nl = std.bytes.find_byte(b, at, b.len(), '\n')
+        let line: view str = input[at..nl]
+        at = nl + 1
+        if command == "lines" {
+            run_lines(line, mut out)
+        } else if command == "string" {
+            run_string(line, mut out)
+        } else if command == "collate" {
+            run_collate(line, mut out)
+        } else if command == "regex" {
+            run_regex(line, mut out)
+        } else {
+            std.sys.Stdio.write_out(USAGE) ?? ()
+            return 2
+        }
+        out.push_byte('\n')
+        if out.len() > 65536 {
+            std.sys.Stdio.write_out(out) ?? ()
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
+
+/// The `n`th tab-separated field of `line` (from 0); empty when there are fewer.
+priv fn field(line: str, n: u64) -> view str from { line } {
+    let b: [u8] = line
+    let start: u64 = 0
+    let k: u64 = 0
+    while k < n {
+        let tab = std.bytes.find_byte(b, start, b.len(), '\t')
+        if tab == b.len() {
+            return ""
+        }
+        start = tab + 1
+        k += 1
+    }
+    let end = std.bytes.find_byte(b, start, b.len(), '\t')
+    line[start..end]
+}
+
+/// The text a hex field stands for. A field that is not the hex form of UTF-8 text reads
+/// as the empty text.
+priv fn unhex(field: str) -> str {
+    let bytes = std.text.from_hex(field) ?? []
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// Appends the bytes of `s` as hex digits.
+priv fn push_hex(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    for i in 0..b.len() {
+        out.push_hex(b[i].to_u64(), 2, std.enc.Case.Lower)
+    }
+}
+
+/// The numbers of a comma-separated field.
+priv fn numbers(field: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if field.len() == 0 {
+        return out
+    }
+    for part in std.text.split_views(field, ",") {
+        out.push(std.num.parse_u64(part) ?? 0)
+    }
+    out
+}
+
+/// `lines`: SRC, BYTE_OFFSETS, UTF16_OFFSETS. Prints the UTF-16 length and the number of
+/// lines, then `offset:line:col` for each byte offset, then the byte offset of each
+/// UTF-16 offset.
+priv fn run_lines(line: str, mut out: std.bytes.Bytes) {
+    let src = unhex(field(line, 0))
+    let idx = fknip.text.LineIndex.build(src)
+    out.push_u64(fknip.text.utf16_len(src))
+    out.push_byte(' ')
+    out.push_u64(idx.line_count().to_u64())
+    out.push_byte('\t')
+    let first = true
+    for off in numbers(field(line, 1)) {
+        if !first {
+            out.push_byte(' ')
+        }
+        first = false
+        let p = idx.locate(src, off.to_u32())
+        out.push_u64(p.offset.to_u64())
+        out.push_byte(':')
+        out.push_u64(p.line.to_u64())
+        out.push_byte(':')
+        out.push_u64(p.col.to_u64())
+        // The helpers that read the text from its start must agree with the index.
+        if fknip.text.byte_to_utf16(src, off) != p.offset.to_u64() {
+            out.push_str("!byte_to_utf16")
+        }
+    }
+    out.push_byte('\t')
+    first = true
+    for unit in numbers(field(line, 2)) {
+        if !first {
+            out.push_byte(' ')
+        }
+        first = false
+        let at = idx.byte_offset(src, unit.to_u32())
+        out.push_u64(at.to_u64())
+        if fknip.text.utf16_to_byte(src, unit) != at.to_u64() {
+            out.push_str("!utf16_to_byte")
+        }
+    }
+}
+
+/// `string`: OP, TEXT[, WIDTH, FILL]. Prints the result in hex; the lines of `split`
+/// are separated by spaces.
+priv fn run_string(line: str, mut out: std.bytes.Bytes) {
+    let op = field(line, 0)
+    let s = unhex(field(line, 1))
+    if op == "lower" {
+        push_hex(mut out, fknip.text.to_lower_case(s))
+    } else if op == "upper" {
+        push_hex(mut out, fknip.text.to_upper_case(s))
+    } else if op == "trim" {
+        push_hex(mut out, fknip.text.trim(s))
+    } else if op == "trim_start" {
+        push_hex(mut out, fknip.text.trim_start(s))
+    } else if op == "trim_end" {
+        push_hex(mut out, fknip.text.trim_end(s))
+    } else if op == "split" {
+        let first = true
+        for line in fknip.text.split_lines(s) {
+            if !first {
+                out.push_byte(' ')
+            }
+            first = false
+            push_hex(mut out, line)
+        }
+    } else if op == "pad_start" || op == "pad_end" {
+        let width = std.num.parse_u64(field(line, 2)) ?? 0
+        let fill = unhex(field(line, 3))
+        if op == "pad_start" {
+            push_hex(mut out, fknip.text.pad_start(s, width, fill))
+        } else {
+            push_hex(mut out, fknip.text.pad_end(s, width, fill))
+        }
+    } else {
+        out.push_str("ERROR op")
+    }
+}
+
+/// `collate`: A, B. Prints -1, 0 or 1: the sign of `compare(A, B)`.
+priv fn run_collate(line: str, mut out: std.bytes.Bytes) {
+    let a = unhex(field(line, 0))
+    let b = unhex(field(line, 1))
+    match fknip.text.compare(a, b) {
+        .Less => out.push_str("-1"),
+        .Equal => out.push_str("0"),
+        .Greater => out.push_str("1"),
+    }
+}
+
+/// `regex`: SOURCE, FLAGS, REPLACEMENT, SUBJECT... Prints `SYNTAX` or `UNSUPPORTED why`
+/// when the pattern does not compile; otherwise `OK` (or `OK?` when the groups may differ
+/// from JavaScript's) and, for each subject, a field `SPANS REPLACED`: the byte span
+/// `lo,hi` of the match and of each group separated by `;` (`-` for a group that took no
+/// part, a single `-` for no match), then the subject after `replace_all`, in hex.
+priv fn run_regex(line: str, mut out: std.bytes.Bytes) {
+    let source = unhex(field(line, 0))
+    let flags = field(line, 1)
+    let replacement = unhex(field(line, 2))
+    let re = match try fknip.text.JsRegex.compile(source, flags) {
+        .Ok(re) => re,
+        .Err(e) => {
+            if e.kind == .Syntax {
+                out.push_str("SYNTAX")
+            } else {
+                out.push_str("UNSUPPORTED ")
+                out.push_str(e.message)
+            }
+            return
+        },
+    }
+    out.push_str(if re.exact_captures { "OK" } else { "OK?" })
+    let b: [u8] = line
+    let tabs = std.bytes.count_byte(b, '\t')
+    let k: u64 = 3
+    while k <= tabs {
+        let subject = unhex(field(line, k))
+        k += 1
+        out.push_byte('\t')
+        if re.captures(subject, 0) is .Some(groups) {
+            if !re.test(subject) {
+                out.push_str("!test")
+            }
+            for g in 0..groups.len() {
+                if g > 0 {
+                    out.push_byte(';')
+                }
+                if groups[g] is .Some(m) {
+                    out.push_u64(m.start)
+                    out.push_byte(',')
+                    out.push_u64(m.end)
+                } else {
+                    out.push_byte('-')
+                }
+            }
+        } else {
+            out.push_byte('-')
+            if re.test(subject) {
+                out.push_str("!test")
+            }
+        }
+        out.push_byte(' ')
+        push_hex(mut out, re.replace_all(subject, replacement))
+    }
+}

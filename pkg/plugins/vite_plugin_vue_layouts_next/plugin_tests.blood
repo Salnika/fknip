@@ -1,0 +1,38 @@
+namespace fknip.plugins.vite_plugin_vue_layouts_next
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: `layoutsDirs`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vite-plugin-vue-layouts":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import layouts from "vite-plugin-vue-layouts"; export default { plugins: [layouts({ layoutsDirs: ["l1", "l2"] })] };"#)?
+        assert found("vite-plugin-vue-layouts-next", [])? == [
+            "entry:/p/l1/**/*.vue production",
+            "entry:/p/l2/**/*.vue production",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: the default directory" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vite-plugin-vue-layouts":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import layouts from "vite-plugin-vue-layouts"; export default { plugins: [layouts()] };"#)?
+        assert found("vite-plugin-vue-layouts-next", [])? == [
+            "entry:/p/src/layouts/**/*.vue production",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}

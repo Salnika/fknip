@@ -1,0 +1,113 @@
+namespace fknip.graph
+
+// Reading the manifests of the installed dependencies: thousands of small files in a
+// monorepo, each found and read without regard to the others, so threads share the work.
+
+/// A dependency to look up: package `name` as Node finds it from directory `dir`.
+pub struct InstalledQuery {
+    pub dir: str
+    pub name: str
+}
+
+/// A peer dependency that an installed package asks for.
+pub struct PeerRequest {
+    pub name: str
+    /// Its `peerDependenciesMeta` marks it as optional.
+    pub is_optional: bool
+}
+
+/// What fknip needs from the `package.json` of an installed dependency.
+pub struct InstalledPackage {
+    /// False when the manifest was not found or is not JSON; the rest is then empty.
+    pub is_found: bool = false
+    /// The names of the programs it provides, scopes removed.
+    pub programs: Vec<str> = []
+    pub peers: Vec<PeerRequest> = []
+    /// It has `types` or `typings`.
+    pub has_types: bool = false
+}
+
+/// Queries a thread takes at a time.
+priv const QUERY_BATCH: u64 = 16
+
+/// One answer of a worker, with the position of its query.
+priv struct InstalledAnswer {
+    at: u64
+    package: InstalledPackage
+}
+
+/// The answers to `queries`, in the same order.
+pub fn read_installed_packages(queries: [InstalledQuery]) -> Vec<InstalledPackage> needs { std.sys.Fs, std.tasks.Tasks } {
+    let options = fknip.resolve.package_file_options()
+    let batches = (queries.len() + QUERY_BATCH - 1) / QUERY_BATCH
+    let width = std.tasks.Tasks.width()
+    if width > batches {
+        width = batches
+    }
+    if width < 2 {
+        let resolver = fknip.resolve.Resolver.new()
+        let out: Vec<InstalledPackage> = Vec.with_capacity(queries.len())
+        for query in queries {
+            out.push(read_installed_package(mut resolver, options, query))
+        }
+        return out
+    }
+    let next = std.sync.Atomic.new<u64>(0)
+    let found = std.tasks.run_workers<Vec<InstalledAnswer>>(width) { _worker =>
+        let resolver = fknip.resolve.Resolver.new()
+        let mine: Vec<InstalledAnswer> = []
+        loop {
+            let at = next.fetch_add(QUERY_BATCH, std.sync.Ordering.Relaxed)
+            if at >= queries.len() {
+                break
+            }
+            let end = if at + QUERY_BATCH < queries.len() { at + QUERY_BATCH } else { queries.len() }
+            while at < end {
+                mine.push(InstalledAnswer { at, package: read_installed_package(mut resolver, options, queries[at]) })
+                at += 1
+            }
+        }
+        mine
+    }
+    let out: Vec<InstalledPackage> = Vec.with_capacity(queries.len())
+    for _ in 0..queries.len() {
+        out.push(InstalledPackage {})
+    }
+    for answers in move found {
+        for answer in move answers {
+            out[answer.at] = answer.package
+        }
+    }
+    out
+}
+
+/// Finds and reads the manifest of one dependency (knip: `loadPackageManifest`).
+priv fn read_installed_package(mut resolver: fknip.resolve.Resolver, options: fknip.resolve.Options, query: InstalledQuery) -> InstalledPackage needs { std.sys.Fs } {
+    let .Ok(id) = try resolver.resolve_from_dir(options, query.dir, "${query.name}/package.json") else {
+        return InstalledPackage {}
+    }
+    let path = resolver.full_path(id)
+    let .Some(text) = fknip.vfs.read_text(path) else {
+        return InstalledPackage {}
+    }
+    let body: view str = fknip.vfs.strip_bom(text)
+    let .Ok(doc) = try fknip.data.parse_json(body.to_owned()) else {
+        return InstalledPackage {}
+    }
+    let root = doc.root
+    let out = InstalledPackage { is_found: true, has_types: doc.truthy(doc.get(root, "types")) || doc.truthy(doc.get(root, "typings")) }
+    let bin = doc.get(root, "bin")
+    if doc.is_str(bin) {
+        out.programs.push(dep_meta_unscoped(query.name))
+    } else {
+        for name in dep_meta_object_keys(doc, bin) {
+            out.programs.push(dep_meta_unscoped(name))
+        }
+    }
+    let meta = doc.get(root, "peerDependenciesMeta")
+    for peer in dep_meta_object_keys(doc, doc.get(root, "peerDependencies")) {
+        let optional = doc.get(doc.get(meta, peer), "optional")
+        out.peers.push(PeerRequest { name: peer.clone(), is_optional: doc.truthy(optional) })
+    }
+    out
+}

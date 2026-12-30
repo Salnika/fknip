@@ -1,0 +1,71 @@
+namespace fknip.plugins.rollup
+
+/// knip: `args.args`: `--watch.onEnd` becomes `--_exec`, whose value is a script.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        out.push(if arg.starts_with("--watch.onEnd") { "--_exec${arg[13..]}" } else { arg.clone() })
+    }
+    out
+}
+
+/// knip's `toPluginInputs`: the modules of a `--plugin` value, a list separated by commas
+/// or one plugin with its options (`name={...}`). A short name is looked for among the
+/// dependencies.
+priv fn add_plugins(value: str, manifest: fknip.model.Manifest, mut out: Vec<fknip.model.Input>) {
+    let has_options = value.contains("=") || value.contains("{") || value.contains("}")
+    let texts: Vec<str> = if has_options { [value.clone()] } else { value.split(",") }
+    for text in texts {
+        if text.len() == 0 || text.starts_with("{") {
+            continue
+        }
+        let name = match try text.find("=") {
+            .Ok(at) => "${text[0..at]}",
+            .Err(_) => text.clone(),
+        }
+        if name.starts_with(".") || name.starts_with("rollup-plugin-") || name.contains("/") || name.contains("@") || name.contains("\\") {
+            out.push(fknip.model.to_module(name))
+            continue
+        }
+        let found = "@rollup/plugin-$name"
+        for candidate in ["@rollup/plugin-$name", "rollup-plugin-$name", name.clone()] {
+            if manifest.all_dependencies.contains(candidate) {
+                found = candidate.clone()
+                break
+            }
+        }
+        out.push(fknip.model.to_module(found))
+    }
+}
+
+/// knip: `args.resolveInputs`: the plugins, then the files to bundle (`name=path` too).
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for option in ["plugin", "configPlugin"] {
+        for v in parsed.get(option) {
+            if fknip.plugins.arg_truthy(v) {
+                add_plugins(v.text, manifest, mut out)
+            }
+        }
+    }
+    let files: Vec<str> = []
+    for v in parsed.positionals {
+        files.push(v.text.clone())
+    }
+    for text in fknip.plugins.arg_texts(parsed, "input") {
+        files.push(text.clone())
+    }
+    for file in files {
+        let path = match try file.find("=") {
+            .Ok(at) => "${file[at + 1..]}",
+            .Err(_) => file.clone(),
+        }
+        out.push(fknip.model.Input { production: true, dir: cwd.clone(), ..fknip.model.to_entry_path(path) })
+    }
+    out
+}
+
+/// knip: `resolveFromAST`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    out.production_entries(fknip.plugins.collect_property_values(file, "input"))
+}

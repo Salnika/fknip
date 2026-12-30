@@ -1,0 +1,17 @@
+/// Static evaluation of JavaScript and TypeScript configuration modules: an interpreter
+/// over the `fknip.syntax` tree that computes the value knip gets by running the file.
+Package {
+    name: "fknip.eval"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "fknip.text" },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.glob", caps: [.Fs] },
+        Dep { name: "fknip.syntax" },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.resolve", caps: [.Fs] },
+    ]
+}

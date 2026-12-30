@@ -1,0 +1,295 @@
+namespace fknip.syntax
+
+// Functions: declarations, expressions, methods, parameter lists and bodies.
+
+/// What `parse_function` and `parse_function_rest` build.
+/// A declaration: `function f() {}`.
+priv const FN_DECLARATION: u8 = 0
+/// An expression: `function () {}`.
+priv const FN_EXPRESSION: u8 = 1
+/// `export default function () {}`: a declaration whose name may be missing.
+priv const FN_DEFAULT: u8 = 2
+/// The value of a class member: in TypeScript the body may be missing.
+priv const FN_METHOD: u8 = 3
+
+/// Parses a function declaration or expression; the current token is `function` and
+/// the node starts at `start` (where `async`, `declare` or `export default` is).
+/// `flags` are extra flags for the node (`FLAG_DECLARE`).
+priv fn parse_function(mut p: Parser, start: u32, mode: u8, is_async: bool, flags: u16) -> u32 {
+    next(mut p)
+    let generator = false
+    if p.tok == .Star {
+        generator = true
+        next(mut p)
+    }
+    let id: u32 = 0
+    if mode == FN_EXPRESSION {
+        if p.tok.is_ident() {
+            id = parse_ident_name(mut p)
+        }
+    } else if mode != FN_DEFAULT || p.tok.is_ident() {
+        id = parse_binding_ident(mut p)
+    }
+    parse_function_rest(mut p, start, mode, id, is_async, generator, flags)
+}
+
+/// Parses a method's function, `(params) { body }`, which starts at the current token.
+priv fn parse_method(mut p: Parser, is_async: bool, generator: bool) -> u32 {
+    let start = p.start
+    parse_function_rest(mut p, start, FN_EXPRESSION, 0, is_async, generator, 0)
+}
+
+/// Parses the rest of a function from its type parameters or `(` on: parameters,
+/// return type and body, and builds the node, which starts at `start`.
+priv fn parse_function_rest(mut p: Parser, start: u32, mode: u8, id: u32, is_async: bool, generator: bool, extra_flags: u16) -> u32 {
+    let saved = p.ctx
+    let ambient = if mode == FN_EXPRESSION { 0u32 } else { saved & CTX_AMBIENT }
+    p.ctx = ambient | CTX_FUNCTION | CTX_RETURN | (if is_async { CTX_AWAIT } else { 0u32 }) | (if generator { CTX_YIELD } else { 0u32 })
+    let type_params: u32 = 0
+    if p.tok == .Lt && p.ts {
+        type_params = parse_type_parameters(mut p)
+    }
+    let params = parse_params(mut p)
+    let return_type: u32 = 0
+    if p.tok == .Colon && p.ts {
+        return_type = parse_return_type(mut p)
+    }
+    let kind = if mode == FN_DECLARATION || mode == FN_DEFAULT { Kind.FunctionDeclaration } else { Kind.FunctionExpression }
+    let body: u32 = 0
+    if p.tok == .LBrace {
+        if ambient != 0 {
+            error_at(mut p, p.start, "An implementation cannot be declared in ambient contexts.")
+        }
+        body = parse_function_body(mut p)
+        if mode == FN_DECLARATION && (extra_flags & FLAG_DECLARE) != 0 {
+            // `declare function f() {}` stays a declaration without implementation for oxc.
+            kind = .TSDeclareFunction
+        }
+    } else if p.ts && mode != FN_EXPRESSION {
+        // A signature without body: an overload, or an ambient or abstract function.
+        if mode == FN_METHOD {
+            kind = .TSEmptyBodyFunctionExpression
+            if p.tok == .Semi {
+                next(mut p)
+            } else if !can_insert_semicolon(p) {
+                unexpected(mut p)
+            }
+        } else {
+            kind = .TSDeclareFunction
+            semicolon(mut p)
+        }
+    } else {
+        unexpected(mut p)
+    }
+    p.ctx = saved
+    if generator && ambient != 0 && !p.failed {
+        error_at(mut p, start, "Generators are not allowed in an ambient context.")
+    }
+    let flags = extra_flags | (if is_async { FLAG_ASYNC } else { 0u16 }) | (if generator { FLAG_GENERATOR } else { 0u16 })
+    let n = p.ast.begin(kind, start, p.prev_end, 0, flags)
+    p.ast.put(id)
+    p.ast.put(type_params)
+    p.ast.put_list(params)
+    p.ast.put(return_type)
+    if kind != .TSEmptyBodyFunctionExpression {
+        p.ast.put(body)
+    }
+    n
+}
+
+/// Parses a function body, `{ statements }`, as a `BlockStatement`. The caller has set
+/// the function's context.
+priv fn parse_function_body(mut p: Parser) -> u32 {
+    let start = p.start
+    if p.tok != .LBrace {
+        unexpected(mut p)
+        return 0
+    }
+    next(mut p)
+    let mark = p.scratch.len()
+    parse_statement_list(mut p, .RBrace, true)
+    expect(mut p, .RBrace)
+    let body = take_list(mut p, mark)
+    node_list(mut p, .BlockStatement, start, p.prev_end, body)
+}
+
+/// Parses a parameter list, from `(` to `)`.
+priv fn parse_params(mut p: Parser) -> List {
+    if p.tok != .LParen {
+        unexpected(mut p)
+        return List { from: 0, len: 0 }
+    }
+    next(mut p)
+    let saved = open_context(mut p)
+    let mark = p.scratch.len()
+    let seen_optional = false
+    while p.tok != .RParen && p.tok != .Eof {
+        let param = parse_param(mut p)
+        p.scratch.push(param)
+        let node = p.ast.nodes[param]
+        if node.kind == .RestElement {
+            if p.tok == .Comma {
+                if peek(mut p) == .RParen {
+                    if (p.ctx & CTX_AMBIENT) == 0 {
+                        error_at(mut p, p.start, "A rest parameter or binding pattern may not have a trailing comma.")
+                    }
+                } else {
+                    fail_at(mut p, node.start, "A rest parameter must be last in a parameter list")
+                }
+            }
+        } else if p.ts {
+            // `(a?, b)`: TypeScript wants the optional ones last.
+            let inner = if node.kind == .TSParameterProperty { p.ast.nodes[p.ast.extra[node.data.to_u64() + 2]] } else { node }
+            let optional = if inner.kind == .Identifier { (inner.op & IDENT_OPTIONAL) != 0 } else { (inner.flags & FLAG_OPTIONAL) != 0 }
+            if optional {
+                seen_optional = true
+            } else if seen_optional && inner.kind != .AssignmentPattern {
+                error_at(mut p, node.start, "A required parameter cannot follow an optional parameter.")
+                seen_optional = false
+            }
+        }
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    p.ctx = saved
+    expect(mut p, .RParen)
+    take_list(mut p, mark)
+}
+
+/// True when the current token is a parameter property modifier (`public`, `readonly`,
+/// ...) and not the name of the parameter: a binding follows it.
+priv fn param_modifier_ahead(mut p: Parser) -> bool {
+    let t = p.tok
+    if t != .Public && t != .Private && t != .Protected && t != .Readonly && t != .Override {
+        return false
+    }
+    let u = peek(mut p)
+    u.is_word() || u == .LBracket || u == .LBrace || u == .Ellipsis
+}
+
+/// Parses one parameter: decorators, TypeScript modifiers, `...`, the binding, `?`, a
+/// type annotation and a default value.
+priv fn parse_param(mut p: Parser) -> u32 {
+    let param_start = p.start
+    let decorators = List { from: 0, len: 0 }
+    if p.tok == .At {
+        decorators = parse_decorators(mut p)
+    }
+    // `constructor(private readonly x: T)`: a parameter property.
+    let property_flags: u16 = 0
+    let is_property = false
+    while param_modifier_ahead(mut p) {
+        let t = p.tok
+        typescript_only(mut p, p.start, "Parameter modifiers can only be used in TypeScript files.")
+        if t == .Public {
+            property_flags = property_flags | (ACCESS_PUBLIC << FLAG_ACCESS_SHIFT)
+        } else if t == .Protected {
+            property_flags = property_flags | (ACCESS_PROTECTED << FLAG_ACCESS_SHIFT)
+        } else if t == .Private {
+            property_flags = property_flags | (ACCESS_PRIVATE << FLAG_ACCESS_SHIFT)
+        } else if t == .Readonly {
+            property_flags = property_flags | FLAG_READONLY
+        } else {
+            property_flags = property_flags | FLAG_OVERRIDE
+        }
+        is_property = true
+        next(mut p)
+    }
+    let own_decorators = if is_property { List { from: 0, len: 0 } } else { decorators }
+    let pattern_start = p.start
+    let node: u32 = 0
+    if p.tok == .Ellipsis {
+        next(mut p)
+        let arg = parse_binding_target(mut p)
+        if p.tok == .Question && p.ts {
+            error_at(mut p, p.start, "A rest parameter cannot be optional")
+            next(mut p)
+        }
+        let annotation: u32 = 0
+        if p.tok == .Colon && p.ts {
+            annotation = parse_type_annotation(mut p)
+        }
+        if p.tok == .Eq {
+            error_at(mut p, p.start, "A rest parameter cannot have an initializer.")
+            next(mut p)
+            let value = parse_assign(mut p)
+            arg = assignment_pattern(mut p, p.ast.nodes[arg].start, List { from: 0, len: 0 }, arg, value, 0)
+        }
+        node = rest_element(mut p, if is_property && p.ts { pattern_start } else { param_start }, own_decorators, arg, annotation)
+    } else {
+        let target: u32 = 0
+        if p.tok == .This && p.ts {
+            target = p.ast.add_ident(p.start, 4)
+            next(mut p)
+        } else {
+            target = parse_binding_target(mut p)
+        }
+        let optional = false
+        if p.tok == .Question && p.ts {
+            optional = true
+            next(mut p)
+        }
+        let annotation: u32 = 0
+        if p.tok == .Colon && p.ts {
+            annotation = parse_type_annotation(mut p)
+        }
+        let outer_start = if is_property && p.ts { pattern_start } else { param_start }
+        if p.tok == .Eq {
+            let target_end = p.prev_end
+            next(mut p)
+            let value = parse_assign(mut p)
+            if annotation != 0 {
+                annotate_binding(mut p, target, annotation, p.ast.nodes[target].start, target_end, false, List { from: 0, len: 0 })
+            }
+            if optional {
+                error_at(mut p, outer_start, "A parameter cannot have a question mark and an initializer.")
+            }
+            node = assignment_pattern(mut p, outer_start, own_decorators, target, value, if optional { FLAG_OPTIONAL } else { 0u16 })
+        } else {
+            node = target
+            if optional || annotation != 0 || own_decorators.len != 0 {
+                // An optional binding spans the whole parameter (oxc knows where the `?`
+                // is only from there); otherwise it starts at its own name.
+                let from = if optional { outer_start } else { p.ast.nodes[target].start }
+                annotate_binding(mut p, target, annotation, from, p.prev_end, optional, own_decorators)
+            }
+        }
+    }
+    if !is_property || !p.ts {
+        // In a JavaScript file oxc reports the modifiers and leaves them out of the tree.
+        return node
+    }
+    let n = p.ast.begin(.TSParameterProperty, param_start, p.prev_end, 0, property_flags)
+    p.ast.put_list(decorators)
+    p.ast.put(node)
+    n
+}
+
+/// Gives the binding `target` (an Identifier or a pattern) its type annotation, `?`
+/// mark and decorators, and the span `start..end`.
+priv fn annotate_binding(mut p: Parser, target: u32, annotation: u32, start: u32, end: u32, optional: bool, decorators: List) {
+    let kind = p.ast.nodes[target].kind
+    if kind == .Identifier {
+        let at = p.ast.ident_slots(target)
+        p.ast.extra[at] = decorators.from
+        p.ast.extra[at + 1] = decorators.len
+        p.ast.extra[at + IDENT_SLOT_TYPE] = annotation
+        if optional {
+            p.ast.nodes[target].op = p.ast.nodes[target].op | IDENT_OPTIONAL
+        }
+    } else if kind == .ArrayPattern || kind == .ObjectPattern {
+        let at = p.ast.nodes[target].data.to_u64()
+        p.ast.extra[at] = decorators.from
+        p.ast.extra[at + 1] = decorators.len
+        p.ast.extra[at + 4] = annotation
+        if optional {
+            p.ast.nodes[target].flags = p.ast.nodes[target].flags | FLAG_OPTIONAL
+        }
+    } else {
+        return
+    }
+    p.ast.nodes[target].start = start
+    p.ast.nodes[target].end = end
+}

@@ -1,0 +1,118 @@
+namespace fknip.cli
+
+/// How much memory the program used at one point of a run, in bytes.
+pub struct MemoryMark {
+    pub label: str
+    /// Memory of its own that is in use: what it allocated and its stacks (`RssAnon`).
+    /// knip prints the JavaScript heap here.
+    pub heap_used: u64 = 0
+    /// Memory of its own that it asked for (`VmData`).
+    pub heap_total: u64 = 0
+    /// All its memory that is in RAM.
+    pub rss: u64 = 0
+    /// The most `rss` has been since the program started.
+    pub peak_rss: u64 = 0
+}
+
+/// Reads the memory use of the program now. Outside Linux only the total is known, and
+/// stands for the rest.
+pub fn MemoryMark.take(label: str) -> MemoryMark needs { std.sys.Fs } {
+    let mark = MemoryMark { label: "$label" }
+    if fknip.vfs.read_text("/proc/self/status") is .Some(status) {
+        read_status(mut mark, status)
+    }
+    if mark.rss == 0 {
+        mark.rss = std.perf.rss_bytes() ?? 0
+        mark.peak_rss = std.perf.peak_rss_bytes() ?? mark.rss
+        mark.heap_used = mark.rss
+        mark.heap_total = mark.rss
+    }
+    mark
+}
+
+/// Fills the mark from the text of `/proc/self/status`: lines like `VmRSS:	    5120 kB`.
+priv fn read_status(mut m: MemoryMark, status: str) {
+    for line in status.split("\n") {
+        let .Ok(colon) = try line.find(":") else {
+            continue
+        }
+        let name = line[..colon]
+        if name != "VmHWM" && name != "VmRSS" && name != "VmData" && name != "RssAnon" {
+            continue
+        }
+        let bytes: u64 = 0
+        let digits: [u8] = line
+        for i in colon + 1..digits.len() {
+            if digits[i] >= '0' && digits[i] <= '9' {
+                bytes = bytes * 10 + (digits[i] - '0').to_u64()
+            }
+        }
+        bytes *= 1024
+        if name == "VmHWM" {
+            m.peak_rss = bytes
+        } else if name == "VmRSS" {
+            m.rss = bytes
+        } else if name == "VmData" {
+            m.heap_total = bytes
+        } else {
+            m.heap_used = bytes
+        }
+    }
+}
+
+/// Bytes as megabytes with two decimals.
+pub fn megabytes(bytes: u64) -> str {
+    std.text.fmt_f64_fixed(bytes.to_f64() / 1_048_576.0, 2)
+}
+
+/// The head of the lines `--memory-realtime` prints.
+pub fn memory_line_head() -> str {
+    let columns: Vec<str> = []
+    for name in ["phase", "heapUsed", "heapTotal", "rss"] {
+        columns.push(fknip.text.pad_start(name, 10, " "))
+    }
+    std.text.join(columns, "  ")
+}
+
+/// The line `--memory-realtime` prints for a mark.
+pub fn MemoryMark.line(m: MemoryMark) -> str {
+    let columns: Vec<str> = [fknip.text.pad_start(m.label, 10, " ")]
+    for bytes in [m.heap_used, m.heap_total, m.rss] {
+        columns.push(fknip.text.pad_start(megabytes(bytes), 10, " "))
+    }
+    std.text.join(columns, "  ")
+}
+
+/// The table of `--memory` (knip: `getMemoryUsageTable`): a row per mark with the change
+/// since the one before, and the highest values.
+pub fn memory_table(marks: [MemoryMark], columns: u64) -> str {
+    let table = fknip.report.Table.new(columns)
+    table.with_header()
+    let peak_heap: u64 = 0
+    let peak_rss: u64 = 0
+    for i in 0..marks.len() {
+        let m = marks[i]
+        if m.heap_used > peak_heap {
+            peak_heap = m.heap_used
+        }
+        if m.peak_rss > peak_rss {
+            peak_rss = m.peak_rss
+        }
+        table.row()
+        table.cell("Phase", m.label)
+        table.cell_number_formatted("heapUsed", m.heap_used.to_i64(), megabytes(m.heap_used))
+        table.cell_number_formatted("rss", m.rss.to_i64(), megabytes(m.rss))
+        let change = ""
+        if i > 0 {
+            let before = marks[i - 1].heap_used
+            change = if m.heap_used > before { "+${megabytes(m.heap_used - before)}" } else if m.heap_used < before { "-${megabytes(before - m.heap_used)}" } else { "0.00" }
+        }
+        table.cell("Δheap", change)
+    }
+    table.row()
+    table.cell("Phase", "peak")
+    table.cell_number_formatted("heapUsed", peak_heap.to_i64(), megabytes(peak_heap))
+    table.cell_number_formatted("rss", peak_rss.to_i64(), megabytes(peak_rss))
+    table.cell("Δheap", "")
+    table.to_text()
+}

@@ -1,0 +1,28 @@
+namespace fknip.plugins.nano_staged
+
+/// knip: `resolveConfig`: what the commands of every glob of the configuration use.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if ctx.is_production {
+        return
+    }
+    let value = config
+    if ctx.is_func(value) {
+        value = ctx.call(value, [])
+    }
+    if !ctx.truthy(value) {
+        return
+    }
+    let staged = ctx.json("{\"filenames\":[\"./example.js\"]}")
+    for commands in ctx.values(value) {
+        for entry in ctx.one_or_many(commands) {
+            let result = if ctx.is_func(entry) { ctx.call(entry, [staged]) } else { entry }
+            let scripts: Vec<str> = []
+            for script in ctx.one_or_many(result) {
+                if ctx.is_str(script) {
+                    scripts.push(ctx.str(script))
+                }
+            }
+            out.append(ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun {}))
+        }
+    }
+}

@@ -1,0 +1,17 @@
+namespace fknip.plugins.start_server_and_test
+
+/// knip: `args.fromArgs`: the arguments that are commands (they hold a space).
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    let lines: Vec<str> = []
+    for v in parsed.positionals {
+        if v.kind == fknip.shell.ArgKind.Text && v.text.contains(" ") {
+            lines.push(v.text.clone())
+        }
+    }
+    for arg in parsed.rest {
+        if arg.contains(" ") {
+            lines.push(arg.clone())
+        }
+    }
+    .Text(fknip.plugins.join_strs(lines, "\n"))
+}

@@ -1,0 +1,25 @@
+namespace fknip.eval
+
+// The package here is a stand-in whose functions say that they were evaluated.
+priv fn install_yaml() needs { std.sys.Fs } {
+    write_file("/p/package.json", "{\"name\":\"case\"}")
+    write_file("/p/node_modules/yaml/package.json", "{\"name\":\"yaml\",\"version\":\"2.9.1\",\"main\":\"dist/index.js\"}")
+    write_file("/p/node_modules/yaml/dist/index.js", "exports.parse = require('./public-api.js').parse")
+    write_file("/p/node_modules/yaml/dist/public-api.js", "function parse(src, reviver, options) { return ['evaluated', src] }\nexports.parse = parse")
+}
+
+test "native package: yaml.parse of a text" {
+    provide { std.sys.MemFs } {
+        install_yaml()
+        write_file("/p/config.mjs", "import { parse } from 'yaml'\nexport default parse('a: [1, true, ~]\\nb:\\n  - é: \"x\"\\n')")
+        assert check_case("/p/config.mjs", "") == "{\"a\":[1,true,null],\"b\":[{\"é\":\"x\"}]}"
+    }
+}
+
+test "native package: what the YAML reader does not do is left to the package" {
+    provide { std.sys.MemFs } {
+        install_yaml()
+        write_file("/p/config.mjs", "import { parse } from 'yaml'\nexport default [parse('a: [1'), parse('a: 1', { version: '1.1' })]")
+        assert check_case("/p/config.mjs", "") == "[[\"evaluated\",\"a: [1\"],[\"evaluated\",\"a: 1\"]]"
+    }
+}

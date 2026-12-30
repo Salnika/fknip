@@ -1,0 +1,13 @@
+namespace fknip.plugins.msw
+
+/// knip: `resolveConfig`: the service worker script in each directory the `msw` section
+/// of `package.json` names.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let directory = ctx.get(config, "workerDirectory")
+    let dirs: Vec<str> = if ctx.truthy(directory) { ctx.strs(directory) } else { ["."] }
+    for dir in dirs {
+        for pattern in meta().entry {
+            out.entry(fknip.vfs.join(dir, pattern))
+        }
+    }
+}

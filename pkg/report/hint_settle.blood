@@ -1,0 +1,108 @@
+namespace fknip.report
+
+/// knip's name for a type of configuration hint.
+pub fn hint_type_name(kind: fknip.model.HintType) -> str {
+    match kind {
+        .Ignore => "ignore",
+        .IgnoreFiles => "ignoreFiles",
+        .IgnoreBinaries => "ignoreBinaries",
+        .IgnoreDependencies => "ignoreDependencies",
+        .IgnoreUnresolved => "ignoreUnresolved",
+        .CyclesAllow => "cycles.allow",
+        .Workspaces => "workspaces",
+        .IgnoreWorkspaces => "ignoreWorkspaces",
+        .EntryRedundant => "entry-redundant",
+        .ProjectRedundant => "project-redundant",
+        .EntryTopLevel => "entry-top-level",
+        .ProjectTopLevel => "project-top-level",
+        .EntryEmpty => "entry-empty",
+        .ProjectEmpty => "project-empty",
+        .ProjectExtensionUnregistered => "project-extension-unregistered",
+        .ProjectExtensionExcluded => "project-extension-excluded",
+        .PackageEntry => "package-entry",
+        .TopLevelUnconfigured => "top-level-unconfigured",
+        .WorkspaceUnconfigured => "workspace-unconfigured",
+    }
+}
+
+/// The hint type with knip's name `name`.
+pub fn hint_type_of_name(name: str) -> Option<fknip.model.HintType> {
+    let all: [fknip.model.HintType; 19] = [
+        .Ignore, .IgnoreFiles, .IgnoreBinaries, .IgnoreDependencies, .IgnoreUnresolved, .CyclesAllow, .Workspaces,
+        .IgnoreWorkspaces, .EntryRedundant, .ProjectRedundant, .EntryTopLevel, .ProjectTopLevel, .EntryEmpty,
+        .ProjectEmpty, .ProjectExtensionUnregistered, .ProjectExtensionExcluded, .PackageEntry,
+        .TopLevelUnconfigured, .WorkspaceUnconfigured,
+    ]
+    for kind in all {
+        if hint_type_name(kind) == name {
+            return .Some(kind)
+        }
+    }
+    .None
+}
+
+/// What JavaScript prints for the identifier of a hint in a template string: the text, or
+/// `/source/flags` for a regular expression.
+pub fn hint_identifier_text(hint: fknip.model.ConfigurationHint) -> str {
+    if hint.is_regex {
+        return "/${hint.identifier}/${hint.regex_flags}"
+    }
+    hint.identifier.clone()
+}
+
+/// Chooses the hints to report among the candidates (knip: `settleConfigurationHints`).
+///
+/// Candidates that say the same thing about one `workspaces` key (a key can be a glob that
+/// covers several workspaces) are grouped; the first of the group stands for it. Such a
+/// group is only reported when every workspace the key covers proposed it:
+/// `count_workspaces(config_key)` gives that number. Hints about project extensions are
+/// reported for a single workspace too.
+pub fn settle_configuration_hints(candidates: [fknip.model.ConfigurationHint], count_workspaces: str -> u64) -> Vec<fknip.model.ConfigurationHint> {
+    let group_of: Map<str, u32> = Map.new()
+    let firsts: Vec<u32> = []
+    let workspaces: Vec<Set<str>> = []
+    for i in 0..candidates.len() {
+        let hint = candidates[i]
+        let scope = if hint.config_key != "" {
+            hint.config_key.clone()
+        } else if hint.workspace_name != "" {
+            hint.workspace_name.clone()
+        } else {
+            "undefined"
+        }
+        let key = "${scope}::${hint_type_name(hint.kind)}::${hint_identifier_text(hint)}"
+        if group_of.get_view(key) is .Some(g) {
+            if hint.workspace_name != "" {
+                workspaces[g.to_u64()].insert(hint.workspace_name.clone())
+            }
+            continue
+        }
+        group_of.insert(key, firsts.len().to_u32())
+        firsts.push(i.to_u32())
+        let names: Set<str> = []
+        if hint.workspace_name != "" {
+            names.insert(hint.workspace_name.clone())
+        }
+        workspaces.push(names)
+    }
+    let coverage: Map<str, u64> = Map.new()
+    let hints: Vec<fknip.model.ConfigurationHint> = []
+    for g in 0..firsts.len() {
+        let hint = candidates[firsts[g].to_u64()]
+        let specific = hint.kind == fknip.model.HintType.ProjectExtensionUnregistered || hint.kind == fknip.model.HintType.ProjectExtensionExcluded
+        if hint.config_key != "" && hint.config_key != fknip.model.ROOT_WORKSPACE_NAME && !specific {
+            let count: u64 = 0
+            if coverage.get_view(hint.config_key) is .Some(known) {
+                count = known
+            } else {
+                count = count_workspaces(hint.config_key)
+                coverage.insert(hint.config_key.clone(), count)
+            }
+            if workspaces[g].len() < count {
+                continue
+            }
+        }
+        hints.push(hint.clone())
+    }
+    hints
+}

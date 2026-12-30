@@ -1,0 +1,34 @@
+namespace fknip.plugins.oxc_node
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_inputs: scripts, tests and preloads" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0","@oxc-node/cli":"1.0.0"},"gitHooks":{"h0":"oxnode a.ts x","h1":"oxnode watch a.ts","h2":"oxnode --test 't/*.ts' --test-reporter rep","h3":"oxnode --tsconfig tsconfig.x.json --exclude z -r ./q.js b.ts","h4":"oxnode --import foo -e 'x'"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:oxnode",
+            "yorkie deferResolveEntry:a.ts optional",
+            "yorkie binary:oxnode",
+            "yorkie deferResolveEntry:a.ts optional",
+            "yorkie binary:oxnode",
+            "yorkie entry:t/*.ts",
+            "yorkie deferResolveEntry:rep optional",
+            "yorkie binary:oxnode",
+            "yorkie deferResolveEntry:b.ts optional",
+            "yorkie deferResolve:./q.js",
+            "yorkie binary:oxnode",
+            "yorkie deferResolve:foo",
+        ]
+    }
+}

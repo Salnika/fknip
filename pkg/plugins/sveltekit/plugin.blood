@@ -1,0 +1,58 @@
+namespace fknip.plugins.sveltekit
+
+/// knip's `production` patterns: the files SvelteKit finds by their names.
+priv const PRODUCTION: [str; 6] = ["src/routes/**/+{page,server,page.server,error,layout,layout.server}{,@*}.{js,ts,svelte}", "src/hooks{,.server,.client}.{js,ts}", "src/params/*.{js,ts}", "src/service-worker.{js,ts}", "src/service-worker/index.{js,ts}", "src/instrumentation.server.{js,ts}"]
+
+/// knip's `findKitOptions`: the options given to `sveltekit()`, or to `withPwa()` around
+/// it; 0 when there are none.
+priv fn kit_options(file: fknip.plugins.ConfigSource) -> u32 {
+    let options = fknip.plugins.find_call_arg(file, "sveltekit")
+    if options != 0 { options } else { fknip.plugins.find_call_arg(file, "withPwa") }
+}
+
+/// knip's `isConfigInViteConfig`: SvelteKit ignores `svelte.config.js` when a Vite
+/// configuration in `dir` gives `sveltekit()` its options.
+priv fn is_config_in_vite_config(mut ctx: fknip.plugins.Ctx, dir: str) -> bool needs { std.sys.Fs } {
+    let patterns = fknip.plugins.vite.meta().config
+    for path in ctx.walker.glob(mut ctx.tree, patterns, fknip.glob.WalkOptions { cwd: dir.clone(), absolute: true }) {
+        let text = ctx.read_file(path)
+        if text.len() == 0 {
+            continue
+        }
+        let ast = fknip.syntax.Ast.new()
+        fknip.syntax.parse(text, fknip.syntax.Lang.of_path(path), mut ast)
+        if kit_options(fknip.plugins.ConfigSource { ast, src: text, path }) != 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `toInputs`: SvelteKit's own files and the modules it provides. `lib` is the
+/// directory `$lib` stands for.
+priv fn kit_inputs(lib: str, mut out: fknip.plugins.Inputs) {
+    out.production_entries(PRODUCTION)
+    out.alias("$$lib", ["./$lib"])
+    out.alias("$$lib/*", ["./$lib/*"])
+    out.ignore("\\$$app/.+", .Unresolved)
+    out.ignore("\\$$env/.+", .Unresolved)
+    out.ignore("\\$$service-worker", .Unresolved)
+}
+
+/// knip: `resolveFromAST`: the options are in `svelte.config.js`, or in the Vite
+/// configuration when that one gives them to `sveltekit()`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if ctx.config_file_name.starts_with("vite.config") {
+        if !fknip.plugins.has_import_specifier(file, "@sveltejs/kit/vite", "sveltekit") && !fknip.plugins.has_import_specifier(file, "@vite-pwa/sveltekit", "withPwa") {
+            return
+        }
+        let files = fknip.plugins.find_property(file, kit_options(file), "files")
+        kit_inputs(fknip.plugins.first_property_value(file, files, "lib") ?? "src/lib", mut out)
+        return
+    }
+    let dir = ctx.config_file_dir.clone()
+    if is_config_in_vite_config(mut ctx, dir) {
+        return
+    }
+    kit_inputs(fknip.plugins.collect_first_property_value(file, "lib") ?? "src/lib", mut out)
+}

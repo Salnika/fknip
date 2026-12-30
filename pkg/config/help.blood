@@ -1,0 +1,105 @@
+namespace fknip.config
+
+/// The version of fknip.
+pub const VERSION: str = "0.1.0"
+
+/// The version of knip whose behaviour fknip reproduces.
+pub const KNIP_VERSION: str = "6.59.0"
+
+/// What `--version` prints, without a line feed.
+pub fn version_text() -> str {
+    "fknip $VERSION (knip $KNIP_VERSION)"
+}
+
+/// What `--help` prints, without the final line feed: knip's help text with the name of
+/// the command changed.
+pub const HELP_TEXT: str = r#"✂️  Find unused dependencies, exports and files in your JavaScript and TypeScript projects
+
+Usage: fknip [options]
+
+Options:
+  -h, --help                   Print this help text
+  -V, --version                Print version
+  -n, --no-progress            Don't show dynamic progress updates (automatically enabled in CI environments)
+  -c, --config [file]          Configuration file path
+                               (default: [.]knip.json[c], knip.(js|ts), knip.config.(js|ts) or package.json#knip)
+      --use-tsconfig-files     Use tsconfig.json to define project files (override `project` patterns)
+  -t, --tsConfig [file]        TypeScript configuration path (default: tsconfig.json)
+
+Mode
+      --cache                  Enable caching
+      --cache-location         Change cache location (default: node_modules/.cache/knip)
+      --include-entry-exports  Include entry files when reporting unused exports
+      --include-subpath-exports  Report unused subpaths in package.json#exports
+      --no-gitignore           Don't respect .gitignore
+  -p, --production             Analyze production source files and omit unused devDependencies
+  -s, --strict                 Check each workspace's own dependencies (implies --production)
+  -w, --watch                  Watch mode
+
+Scope
+  -W, --workspace [filter]     Filter workspaces by name, directory, or glob (can be repeated)
+  -D, --directory [dir]        Run process from a different directory (default: cwd)
+      --include                Include provided issue type(s), can be comma-separated or repeated (1)
+      --exclude                Exclude provided issue type(s) from report, can be comma-separated or repeated (1)
+      --dependencies           Shortcut for --include dependencies,unlisted,binaries,unresolved,catalog,catalogReferences
+      --exports                Shortcut for --include exports,nsExports,types,nsTypes,enumMembers,namespaceMembers,duplicates
+      --files                  Shortcut for --include files
+      --cycles                 Shortcut for --include cycles (circular dependencies)
+      --tags                   Include or exclude tagged exports
+
+Fix
+  -f, --fix                    Fix issues (modifies files in your repo)
+      --fix-type               Fix only issues of type, can be comma-separated or repeated (2)
+      --allow-remove-files     Allow Knip to remove files (with --fix)
+  -F, --format                 Format modified files after --fix using the local formatter
+
+Suppressions
+      --suppress-all           Generate suppressions file for all current issues
+      --prune-suppressions     Remove entries that no longer apply from suppressions file
+      --check-suppressions     Fail if suppressions file needs updating
+      --suppressions-location  Override the default suppressions file for this mode
+      --no-suppressions        Ignore suppressions
+
+Output
+      --preprocessor           Preprocess the results before providing them to the reporter(s), can be repeated
+      --preprocessor-options   Pass extra options to the preprocessor (as JSON string, see --reporter-options example)
+      --reporter               Select reporter (default: symbols), can be repeated (3)
+      --reporter-options       Pass extra options to the reporter (as JSON string, see example)
+      --output-file            Write reporter output to a file instead of stdout ([reporter=]path), can be repeated
+      --no-config-hints        Suppress configuration hints
+      --no-tag-hints           Suppress tag hints
+      --treat-config-hints-as-errors   Exit with non-zero code (1) if there are any configuration hints
+      --treat-tag-hints-as-errors      Exit with non-zero code (1) if there are any tag hints
+      --max-issues             Maximum number of total issues before non-zero exit code (default: 0)
+      --max-show-issues        Maximum number of issues to display per type
+      --no-exit-code           Always exit with code zero (0)
+
+Troubleshooting
+  -d, --debug                  Show debug output
+      --memory                 Measure memory usage and display data table
+      --memory-realtime        Log memory usage in realtime
+      --performance            Measure count and running time of key functions and display stats table
+      --performance-fn [name]  Measure only function [name]
+  -u, --duration               Print run time and startup overhead (no instrumentation)
+      --trace                  Show trace output
+      --trace-dependency [name]  Show files that import the named dependency
+      --trace-export [name]    Show trace output for named export(s)
+      --trace-file [file]      Show trace output for exports in file
+
+(1) Issue types: files, subpaths, dependencies, unlisted, unresolved, exports, nsExports, types, nsTypes, enumMembers, namespaceMembers, duplicates, catalog, catalogReferences, cycles
+(2) Fixable issue types: dependencies, exports, types, files, catalog
+(3) Built-in reporters: symbols (default), compact, codeowners, cycles, json, codeclimate, markdown, disclosure, github-actions, sarif
+
+Examples:
+
+$ fknip
+$ fknip --production
+$ fknip --workspace packages/client --include files,dependencies
+$ fknip --workspace @myorg/* --workspace '!@myorg/legacy'
+$ fknip --workspace './apps/*' --workspace '@shared/utils'
+$ fknip -c ./config/knip.json --reporter compact
+$ fknip --reporter codeowners --reporter-options '{"path":".github/CODEOWNERS"}'
+$ fknip --reporter symbols --reporter json --output-file json=knip.json
+$ fknip --tags=-lintignore
+
+Website: https://knip.dev"#

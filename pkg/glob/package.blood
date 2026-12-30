@@ -1,0 +1,9 @@
+/// Glob patterns with picomatch's semantics, gitignore rules and the glob walker.
+Package {
+    name: "fknip.glob"
+    version: "0.1.0"
+    caps: [.Fs]
+    // Tests read directories on threads.
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "fknip.vfs", caps: [.Fs] }]
+}

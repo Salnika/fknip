@@ -1,0 +1,887 @@
+namespace fknip.syntax
+
+/// One node of the tree: 16 bytes, stored by value in `Ast.nodes`.
+///
+/// `start..end` is the byte span in the source. `data` is the index of the node's first
+/// slot in `Ast.extra` (0 when the node has no slots: every child field is empty), except
+/// for the leaf kinds of `is_leaf_payload`, which keep a small payload there.
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind
+    /// Operator or sub-kind: see the `OP_*`, `VAR_*`, `LIT_*`, `PROP_*`, `METHOD_*`,
+    /// `MODULE_*`, `TYPE_OP_*`, `MAPPED_*`, `PHASE_*` and `IDENT_*` constants.
+    pub op: u8
+    /// `FLAG_*` bits. Identifier, JSXIdentifier and PrivateIdentifier keep the byte length
+    /// of their name here instead.
+    pub flags: u16
+    pub start: u32
+    pub end: u32
+    pub data: u32
+}
+
+/// A comment, outside the tree. `start..end` covers the delimiters. A leading `#!` line
+/// of a JavaScript file is reported as a line comment, as oxc does.
+@derive(Copy)
+pub struct Comment {
+    pub block: bool
+    pub start: u32
+    pub end: u32
+}
+
+/// A syntax error at byte offset `at`.
+pub struct SyntaxError {
+    pub at: u32
+    pub message: str
+}
+
+/// A run of node ids in `Ast.extra`: the value of a list field.
+@derive(Copy)
+pub struct List {
+    pub from: u32
+    pub len: u32
+}
+
+/// The parsed file. Node ids are indexes into `nodes`; id 0 is the absent node.
+///
+/// A tree is built by one `parse` call and is read-only afterwards. `reset` empties it and
+/// keeps the capacity, so one worker can reuse one `Ast` for every file it parses.
+pub struct Ast {
+    pub nodes: Vec<Node>
+    /// Child slots, lists of node ids and leaf payloads.
+    pub extra: Vec<u32>
+    /// Text that differs from the source bytes (string values with escapes, template
+    /// text with `\r`): nodes refer to byte ranges of this one buffer.
+    pub cooked: str
+    pub comments: Vec<Comment>
+    /// Syntax errors. After an error the parser cannot recover from, `root` is an empty
+    /// `Program` spanning 0..0; other errors leave the tree in place, as oxc does.
+    pub errors: Vec<SyntaxError>
+    pub root: u32
+    /// What oxc reports as `module.hasModuleSyntax`: the file has an `import` or `export`
+    /// declaration, `import.meta`, or a top-level `await` expression.
+    pub has_module_syntax: bool
+    /// After an error the parser cannot recover from: the top-level statements that were
+    /// complete before the one with the error (their nodes are kept, but `root` does not
+    /// reach them). oxc's module record still lists their imports and exports. Empty
+    /// after a successful parse.
+    pub salvaged: Vec<u32> = []
+}
+
+// --- Node.flags bits. Each kind uses the ones that make sense for it; a bit that no
+// kind shares with another meaning has one name, the others are listed per kind.
+
+/// MemberExpression, Property, MethodDefinition, PropertyDefinition, AccessorProperty,
+/// the `TSAbstract*` members, TSPropertySignature, TSMethodSignature, TSEnumMember:
+/// the key is `[expr]`.
+pub const FLAG_COMPUTED: u16 = 1
+/// Property: `{ a }`.
+pub const FLAG_SHORTHAND: u16 = 2
+/// CallExpression and MemberExpression: `?.`; class members, signatures and
+/// TSNamedTupleMember: `name?`; patterns in parameters: `[a]?`, `{a}?`, `x? = 1`.
+/// (An optional Identifier has `IDENT_OPTIONAL` in `op`, see `Ast.is_optional`.)
+pub const FLAG_OPTIONAL: u16 = 4
+/// Class members and TSIndexSignature.
+pub const FLAG_STATIC: u16 = 8
+/// Functions and arrow functions.
+pub const FLAG_ASYNC: u16 = 16
+/// Functions.
+pub const FLAG_GENERATOR: u16 = 32
+/// Declarations (`declare const`, `declare class`, ...), TSDeclareFunction and
+/// PropertyDefinition.
+pub const FLAG_DECLARE: u16 = 64
+/// ClassDeclaration, ClassExpression and TSConstructorType.
+pub const FLAG_ABSTRACT: u16 = 128
+/// `import type`, `export type` and inline `type` specifiers: ESTree's
+/// `importKind`/`exportKind` is `"type"`.
+pub const FLAG_TYPE_ONLY: u16 = 256
+/// Property: `{ a() {} }`.
+pub const FLAG_METHOD: u16 = 512
+/// PropertyDefinition, AccessorProperty, TSPropertySignature, TSIndexSignature,
+/// TSParameterProperty and the abstract members.
+pub const FLAG_READONLY: u16 = 1024
+/// Class members and TSParameterProperty.
+pub const FLAG_OVERRIDE: u16 = 2048
+/// ForOfStatement: `for await`.
+pub const FLAG_AWAIT: u16 = 4096
+/// YieldExpression: `yield*`.
+pub const FLAG_DELEGATE: u16 = 4096
+/// UpdateExpression: `++x`. (A UnaryExpression is always a prefix.)
+pub const FLAG_PREFIX: u16 = 4096
+/// TemplateElement: the last quasi.
+pub const FLAG_TAIL: u16 = 4096
+/// ArrowFunctionExpression: the body is an expression.
+pub const FLAG_EXPRESSION: u16 = 4096
+/// TSEnumDeclaration: `const enum`; TSTypeParameter: `<const T>`.
+pub const FLAG_CONST: u16 = 4096
+/// VariableDeclarator and PropertyDefinition: `x!: T`.
+pub const FLAG_DEFINITE: u16 = 4096
+/// ExpressionStatement: a directive such as `"use strict"` (see `Ast.directive`).
+pub const FLAG_DIRECTIVE: u16 = 4096
+/// TSTypePredicate: `asserts x is T`.
+pub const FLAG_ASSERTS: u16 = 4096
+/// TSTypeParameter: `<in T>`.
+pub const FLAG_IN: u16 = 1
+/// TSTypeParameter: `<out T>`.
+pub const FLAG_OUT: u16 = 2
+/// Literal (string) and TemplateElement: the value is not the source text; it is kept
+/// in `Ast.cooked` (see `Ast.string_value`, `Ast.template_cooked`).
+pub const FLAG_COOKED: u16 = 8192
+/// TemplateElement: the raw text is kept in `Ast.cooked`, because the source has a `\r`.
+pub const FLAG_RAW_STORED: u16 = 1
+/// TemplateElement: an escape that is only legal in a tagged template; the cooked value
+/// is absent (`null` in ESTree).
+pub const FLAG_NO_COOKED: u16 = 2
+/// Literal (string) and TemplateElement: the value has an unpaired surrogate escape
+/// such as `\uD800`, which `Ast.cooked` holds as U+FFFD.
+pub const FLAG_LONE_SURROGATE: u16 = 4
+/// Accessibility of a class member or parameter property, in bits 14-15: see
+/// `Ast.accessibility`.
+pub const FLAG_ACCESS_SHIFT: u16 = 14
+pub const ACCESS_NONE: u16 = 0
+pub const ACCESS_PUBLIC: u16 = 1
+pub const ACCESS_PROTECTED: u16 = 2
+pub const ACCESS_PRIVATE: u16 = 3
+
+// --- Node.op of identifier-like kinds (Identifier, JSXIdentifier, PrivateIdentifier).
+/// `x?` in a parameter or binding.
+pub const IDENT_OPTIONAL: u8 = 1
+/// The name is spelled with an escape (`\u0061bc`): it is kept in `Ast.cooked`.
+pub const IDENT_COOKED: u8 = 2
+
+// --- Node.op of `Literal`.
+pub const LIT_NULL: u8 = 0
+pub const LIT_TRUE: u8 = 1
+pub const LIT_FALSE: u8 = 2
+pub const LIT_NUMBER: u8 = 3
+pub const LIT_BIGINT: u8 = 4
+pub const LIT_STRING: u8 = 5
+pub const LIT_REGEXP: u8 = 6
+
+// --- Node.op of `VariableDeclaration`.
+pub const VAR_VAR: u8 = 0
+pub const VAR_LET: u8 = 1
+pub const VAR_CONST: u8 = 2
+pub const VAR_USING: u8 = 3
+pub const VAR_AWAIT_USING: u8 = 4
+
+// --- Node.op of `Property` (init/get/set) and of `MethodDefinition`,
+// `TSAbstractMethodDefinition` and `TSMethodSignature`.
+pub const PROP_INIT: u8 = 0
+pub const PROP_GET: u8 = 1
+pub const PROP_SET: u8 = 2
+pub const METHOD_METHOD: u8 = 0
+pub const METHOD_GET: u8 = 1
+pub const METHOD_SET: u8 = 2
+pub const METHOD_CONSTRUCTOR: u8 = 3
+
+// --- Node.op of `TSModuleDeclaration`.
+pub const MODULE_NAMESPACE: u8 = 0
+pub const MODULE_MODULE: u8 = 1
+pub const MODULE_GLOBAL: u8 = 2
+
+// --- Node.op of `TSTypeOperator`.
+pub const TYPE_OP_KEYOF: u8 = 0
+pub const TYPE_OP_UNIQUE: u8 = 1
+pub const TYPE_OP_READONLY: u8 = 2
+
+// --- Node.op of `TSMappedType`: the `?` modifier in bits 0-1 and the `readonly`
+// modifier in bits 2-3 (see `Ast.mapped_optional`, `Ast.mapped_readonly`).
+pub const MAPPED_NONE: u8 = 0
+/// `?` or `readonly`.
+pub const MAPPED_TRUE: u8 = 1
+/// `+?` or `+readonly`.
+pub const MAPPED_PLUS: u8 = 2
+/// `-?` or `-readonly`.
+pub const MAPPED_MINUS: u8 = 3
+
+// --- Node.op of `ImportDeclaration` and `ImportExpression`: ESTree's `phase`.
+pub const PHASE_NONE: u8 = 0
+/// `import source x from "m"`, `import.source("m")`.
+pub const PHASE_SOURCE: u8 = 1
+/// `import defer * as x from "m"`, `import.defer("m")`.
+pub const PHASE_DEFER: u8 = 2
+
+// --- Node.op of BinaryExpression, LogicalExpression, AssignmentExpression,
+// UnaryExpression and UpdateExpression. An assignment `x op= y` is `OP_ASSIGN + op`.
+pub const OP_NONE: u8 = 0
+pub const OP_EQ: u8 = 1
+pub const OP_NE: u8 = 2
+pub const OP_STRICT_EQ: u8 = 3
+pub const OP_STRICT_NE: u8 = 4
+pub const OP_LT: u8 = 5
+pub const OP_LE: u8 = 6
+pub const OP_GT: u8 = 7
+pub const OP_GE: u8 = 8
+pub const OP_SHL: u8 = 9
+pub const OP_SHR: u8 = 10
+pub const OP_USHR: u8 = 11
+pub const OP_ADD: u8 = 12
+pub const OP_SUB: u8 = 13
+pub const OP_MUL: u8 = 14
+pub const OP_DIV: u8 = 15
+pub const OP_MOD: u8 = 16
+pub const OP_EXP: u8 = 17
+pub const OP_BIT_OR: u8 = 18
+pub const OP_BIT_XOR: u8 = 19
+pub const OP_BIT_AND: u8 = 20
+pub const OP_IN: u8 = 21
+pub const OP_INSTANCEOF: u8 = 22
+pub const OP_OR: u8 = 23
+pub const OP_AND: u8 = 24
+pub const OP_NULLISH: u8 = 25
+pub const OP_NOT: u8 = 26
+pub const OP_BIT_NOT: u8 = 27
+pub const OP_TYPEOF: u8 = 28
+pub const OP_VOID: u8 = 29
+pub const OP_DELETE: u8 = 30
+pub const OP_INC: u8 = 31
+pub const OP_DEC: u8 = 32
+/// Plain `=` is `OP_ASSIGN`; `+=` is `OP_ASSIGN + OP_ADD`, and so on.
+pub const OP_ASSIGN: u8 = 64
+
+/// Source spelling of every `OP_*` below `OP_ASSIGN`, indexed by the constant.
+priv const OP_TEXT: [str; 33] = [
+    "", "==", "!=", "===", "!==", "<", "<=", ">", ">=", "<<", ">>", ">>>", "+", "-", "*", "/", "%",
+    "**", "|", "^", "&", "in", "instanceof", "||", "&&", "??", "!", "~", "typeof", "void", "delete",
+    "++", "--",
+]
+
+/// Source spelling of every assignment operator, indexed by `op - OP_ASSIGN`.
+priv const ASSIGN_TEXT: [str; 26] = [
+    "=", "", "", "", "", "", "", "", "", "<<=", ">>=", ">>>=", "+=", "-=", "*=", "/=", "%=",
+    "**=", "|=", "^=", "&=", "", "", "||=", "&&=", "??=",
+]
+
+/// An empty tree, ready for `parse` or for building by hand.
+pub fn Ast.new() -> Ast {
+    let a = Ast { nodes: [], extra: [], cooked: "", comments: [], errors: [], root: 0, has_module_syntax: false }
+    a.reset()
+    a
+}
+
+/// Empties the tree and keeps its capacity.
+pub fn Ast.reset(mut a: Ast) {
+    a.nodes.clear()
+    a.extra.clear()
+    a.cooked.clear()
+    a.comments.clear()
+    a.errors.clear()
+    a.root = 0
+    a.has_module_syntax = false
+    a.salvaged.clear()
+    // Node 0 is the absent node and slot 0 is never a node's first slot.
+    a.nodes.push(Node { kind: .None, op: 0, flags: 0, start: 0, end: 0, data: 0 })
+    a.extra.push(0)
+}
+
+/// Kind of node `n`; `Kind.None` for the absent node 0.
+@inline
+pub fn Ast.kind(a: Ast, n: u32) -> Kind {
+    a.nodes[n].kind
+}
+
+/// True when node `n` has kind `kind`.
+@inline
+pub fn Ast.is(a: Ast, n: u32, kind: Kind) -> bool {
+    a.nodes[n].kind == kind
+}
+
+/// Byte offset where `n` starts.
+@inline
+pub fn Ast.start(a: Ast, n: u32) -> u32 {
+    a.nodes[n].start
+}
+
+/// Byte offset just past the end of `n`.
+@inline
+pub fn Ast.end(a: Ast, n: u32) -> u32 {
+    a.nodes[n].end
+}
+
+/// Operator or sub-kind of `n`: one of the `OP_*`, `VAR_*`, `LIT_*`... constants.
+@inline
+pub fn Ast.op(a: Ast, n: u32) -> u8 {
+    a.nodes[n].op
+}
+
+/// The `FLAG_*` bits of `n` (for identifier kinds, the byte length of the name).
+@inline
+pub fn Ast.flags(a: Ast, n: u32) -> u16 {
+    a.nodes[n].flags
+}
+
+/// True when `n` has one of the bits of `flag`. Not meaningful for identifier kinds,
+/// whose `flags` is a length.
+@inline
+pub fn Ast.has_flag(a: Ast, n: u32, flag: u16) -> bool {
+    (a.nodes[n].flags & flag) != 0
+}
+
+/// The node in single-node field `f` of `n`, or 0 when `n` has no such field or it is
+/// empty. Asking a list field for one node gives 0.
+@inline
+pub fn Ast.child(a: Ast, n: u32, f: Field) -> u32 {
+    let node = a.nodes[n]
+    let enc = FIELD_SLOT[std.arena.Ordinal.index(node.kind) * FIELD_COUNT + std.arena.Ordinal.index(f)]
+    if enc == 0 || enc >= 128 || node.data == 0 {
+        return 0
+    }
+    a.extra[node.data.to_u64() + enc.to_u64() - 1]
+}
+
+/// The nodes in list field `f` of `n`; empty when `n` has no such field. A hole in an
+/// array literal or pattern is node 0.
+@inline
+pub fn Ast.list(a: Ast, n: u32, f: Field) -> [u32] from { a } {
+    let node = a.nodes[n]
+    let enc = FIELD_SLOT[std.arena.Ordinal.index(node.kind) * FIELD_COUNT + std.arena.Ordinal.index(f)]
+    if enc < 128 || node.data == 0 {
+        return a.extra[0..0]
+    }
+    let at = node.data.to_u64() + (enc & 127).to_u64() - 1
+    let from = a.extra[at].to_u64()
+    a.extra[from..from + a.extra[at + 1].to_u64()]
+}
+
+/// Number of nodes in list field `f` of `n`.
+@inline
+pub fn Ast.list_len(a: Ast, n: u32, f: Field) -> u64 {
+    a.list(n, f).len()
+}
+
+/// Calls `visit` with every child node of `n` in ESTree visit order, skipping holes.
+pub fn Ast.each_child(a: Ast, n: u32, visit: u32 -> ()) {
+    let node = a.nodes[n]
+    if node.data == 0 || is_leaf_payload(node.kind) {
+        return
+    }
+    let k = std.arena.Ordinal.index(node.kind)
+    let lo = SHAPE_OFF[k].to_u64()
+    let hi = SHAPE_OFF[k + 1].to_u64()
+    let base = node.data.to_u64()
+    for i in lo..hi {
+        let enc = SHAPE[i]
+        if enc < 128 {
+            let c = a.extra[base + enc.to_u64() - 1]
+            if c != 0 {
+                visit(c)
+            }
+        } else {
+            let at = base + (enc & 127).to_u64() - 1
+            let from = a.extra[at].to_u64()
+            let to = from + a.extra[at + 1].to_u64()
+            for j in from..to {
+                let c = a.extra[j]
+                if c != 0 {
+                    visit(c)
+                }
+            }
+        }
+    }
+}
+
+/// Kinds whose `data` is a payload and not a slot index.
+@inline
+pub fn is_leaf_payload(kind: Kind) -> bool {
+    kind == .Literal || kind == .TemplateElement || kind == .JSXText || kind == .JSXIdentifier || kind == .PrivateIdentifier
+}
+
+/// Name of an Identifier, JSXIdentifier or PrivateIdentifier (without the `#`), with
+/// escapes resolved; empty for any other node, the absent node included.
+pub fn Ast.name(a: Ast, src: str, n: u32) -> view str from { a, src } {
+    let node = a.nodes[n]
+    let len = node.flags.to_u64()
+    if node.kind == .Identifier {
+        if node.data == 0 {
+            let from = node.start.to_u64()
+            return src[from..from + len]
+        }
+        // An identifier with slots keeps where its name starts after its fields: its span
+        // may start at a decorator and end after a type annotation.
+        let base = node.data.to_u64()
+        if (node.op & IDENT_COOKED) != 0 {
+            let from = a.extra[base + IDENT_SLOT_COOKED].to_u64()
+            return a.cooked[from..from + len]
+        }
+        let from = a.extra[base + IDENT_SLOT_NAME_START].to_u64()
+        return src[from..from + len]
+    }
+    if node.kind == .JSXIdentifier || node.kind == .PrivateIdentifier {
+        if (node.op & IDENT_COOKED) != 0 {
+            let from = node.data.to_u64()
+            return a.cooked[from..from + len]
+        }
+        let from = node.start.to_u64() + (if node.kind == .PrivateIdentifier { 1u64 } else { 0u64 })
+        return src[from..from + len]
+    }
+    ""
+}
+
+/// True when `n` is an Identifier named `name`.
+pub fn Ast.is_ident(a: Ast, src: str, n: u32, name: str) -> bool {
+    a.nodes[n].kind == .Identifier && a.name(src, n) == name
+}
+
+/// True when `n` is an Identifier written `x?` (an optional parameter or binding).
+@inline
+pub fn Ast.is_optional(a: Ast, n: u32) -> bool {
+    let node = a.nodes[n]
+    if node.kind == .Identifier {
+        return (node.op & IDENT_OPTIONAL) != 0
+    }
+    (node.flags & FLAG_OPTIONAL) != 0
+}
+
+/// True when `n` is a string literal.
+@inline
+pub fn Ast.is_string(a: Ast, n: u32) -> bool {
+    let node = a.nodes[n]
+    node.kind == .Literal && node.op == LIT_STRING
+}
+
+/// The value of a string literal (escapes resolved); empty for any other node. An
+/// unpaired surrogate escape reads as U+FFFD (`FLAG_LONE_SURROGATE` is set then).
+pub fn Ast.string_value(a: Ast, src: str, n: u32) -> view str from { a, src } {
+    let node = a.nodes[n]
+    if node.kind != .Literal || node.op != LIT_STRING {
+        return ""
+    }
+    if (node.flags & FLAG_COOKED) != 0 {
+        let from = a.extra[node.data].to_u64()
+        return a.cooked[from..from + a.extra[node.data.to_u64() + 1].to_u64()]
+    }
+    src[node.start.to_u64() + 1..node.end.to_u64() - 1]
+}
+
+/// The text of a directive statement such as `"use strict"`: the raw source between the
+/// quotes, as ESTree's `directive`. Empty when `n` is not a directive.
+pub fn Ast.directive(a: Ast, src: str, n: u32) -> view str from { src } {
+    let node = a.nodes[n]
+    if node.kind != .ExpressionStatement || (node.flags & FLAG_DIRECTIVE) == 0 {
+        return ""
+    }
+    let lit = a.nodes[a.extra[node.data]]
+    src[lit.start.to_u64() + 1..lit.end.to_u64() - 1]
+}
+
+/// The raw text of a TemplateElement (ESTree's `value.raw`: the source between the
+/// delimiters, with `\r\n` and `\r` read as `\n`); empty for any other node.
+pub fn Ast.template_raw(a: Ast, src: str, n: u32) -> view str from { a, src } {
+    let node = a.nodes[n]
+    if node.kind != .TemplateElement {
+        return ""
+    }
+    if (node.flags & FLAG_RAW_STORED) != 0 {
+        let from = a.extra[node.data.to_u64() + 2].to_u64()
+        return a.cooked[from..from + a.extra[node.data.to_u64() + 3].to_u64()]
+    }
+    src[node.start.to_u64()..node.end.to_u64()]
+}
+
+/// The cooked text of a TemplateElement (ESTree's `value.cooked`: escapes resolved).
+/// Empty when the element has `FLAG_NO_COOKED` (an escape that is only legal in a tagged
+/// template, `null` in ESTree) and for any other node.
+pub fn Ast.template_cooked(a: Ast, src: str, n: u32) -> view str from { a, src } {
+    let node = a.nodes[n]
+    if node.kind != .TemplateElement || (node.flags & FLAG_NO_COOKED) != 0 {
+        return ""
+    }
+    if (node.flags & FLAG_COOKED) != 0 {
+        let from = a.extra[node.data].to_u64()
+        return a.cooked[from..from + a.extra[node.data.to_u64() + 1].to_u64()]
+    }
+    a.template_raw(src, n)
+}
+
+/// The text of a JSXText node, as written (entities are not decoded); empty for any
+/// other node.
+pub fn Ast.jsx_text(a: Ast, src: str, n: u32) -> view str from { src } {
+    let node = a.nodes[n]
+    if node.kind != .JSXText {
+        return ""
+    }
+    src[node.start.to_u64()..node.end.to_u64()]
+}
+
+/// The source text of `n`.
+pub fn Ast.text(a: Ast, src: str, n: u32) -> view str from { src } {
+    let node = a.nodes[n]
+    src[node.start.to_u64()..node.end.to_u64()]
+}
+
+/// The operator of `n` as the source spells it: `"+"`, `"&&"`, `"+="`, `"typeof"`,
+/// `"++"` for the expression kinds, `"keyof"`, `"unique"`, `"readonly"` for a
+/// TSTypeOperator. Empty for a node without operator.
+pub fn Ast.op_text(a: Ast, n: u32) -> str {
+    let node = a.nodes[n]
+    let op = node.op
+    match node.kind {
+        .BinaryExpression | .LogicalExpression | .UnaryExpression | .UpdateExpression => {
+            if op < OP_ASSIGN { OP_TEXT[op] } else { "" }
+        },
+        .AssignmentExpression => {
+            if op >= OP_ASSIGN { ASSIGN_TEXT[op - OP_ASSIGN] } else { "" }
+        },
+        .TSTypeOperator => {
+            if op == TYPE_OP_KEYOF {
+                "keyof"
+            } else if op == TYPE_OP_UNIQUE {
+                "unique"
+            } else {
+                "readonly"
+            }
+        },
+        _ => "",
+    }
+}
+
+/// ESTree's `kind` string of `n`: `var`/`let`/`const`/`using`/`await using` for a
+/// VariableDeclaration, `init`/`get`/`set` for a Property, `constructor`/`method`/`get`/
+/// `set` for a method, `global`/`module`/`namespace` for a TSModuleDeclaration. Empty
+/// for any other node.
+pub fn Ast.kind_text(a: Ast, n: u32) -> str {
+    let node = a.nodes[n]
+    let op = node.op
+    match node.kind {
+        .VariableDeclaration => {
+            if op == VAR_VAR {
+                "var"
+            } else if op == VAR_LET {
+                "let"
+            } else if op == VAR_CONST {
+                "const"
+            } else if op == VAR_USING {
+                "using"
+            } else {
+                "await using"
+            }
+        },
+        .Property => {
+            if op == PROP_GET {
+                "get"
+            } else if op == PROP_SET {
+                "set"
+            } else {
+                "init"
+            }
+        },
+        .MethodDefinition | .TSAbstractMethodDefinition | .TSMethodSignature => {
+            if op == METHOD_GET {
+                "get"
+            } else if op == METHOD_SET {
+                "set"
+            } else if op == METHOD_CONSTRUCTOR {
+                "constructor"
+            } else {
+                "method"
+            }
+        },
+        .TSModuleDeclaration => {
+            if op == MODULE_GLOBAL {
+                "global"
+            } else if op == MODULE_MODULE {
+                "module"
+            } else {
+                "namespace"
+            }
+        },
+        _ => "",
+    }
+}
+
+/// Accessibility of a class member or parameter property: one of `ACCESS_NONE`,
+/// `ACCESS_PUBLIC`, `ACCESS_PROTECTED`, `ACCESS_PRIVATE`.
+@inline
+pub fn Ast.accessibility(a: Ast, n: u32) -> u16 {
+    let node = a.nodes[n]
+    if node.kind == .Identifier || node.kind == .JSXIdentifier || node.kind == .PrivateIdentifier {
+        return ACCESS_NONE
+    }
+    node.flags >> FLAG_ACCESS_SHIFT
+}
+
+/// The `?` modifier of a TSMappedType: one of the `MAPPED_*` constants.
+@inline
+pub fn Ast.mapped_optional(a: Ast, n: u32) -> u8 {
+    a.nodes[n].op & 3
+}
+
+/// The `readonly` modifier of a TSMappedType: one of the `MAPPED_*` constants.
+@inline
+pub fn Ast.mapped_readonly(a: Ast, n: u32) -> u8 {
+    (a.nodes[n].op >> 2) & 3
+}
+
+/// True when `n` is a `null`, `true` or `false` literal with that `LIT_*` value.
+@inline
+pub fn Ast.is_literal(a: Ast, n: u32, lit: u8) -> bool {
+    let node = a.nodes[n]
+    node.kind == .Literal && node.op == lit
+}
+
+/// The pattern of a regular expression literal (the text between the slashes); empty
+/// for any other node.
+pub fn Ast.regex_pattern(a: Ast, src: str, n: u32) -> view str from { src } {
+    let node = a.nodes[n]
+    if node.kind != .Literal || node.op != LIT_REGEXP {
+        return ""
+    }
+    let b: [u8] = src
+    let end = regex_body_end(b, node.start.to_u64(), node.end.to_u64())
+    src[node.start.to_u64() + 1..end]
+}
+
+/// The flags of a regular expression literal; empty for any other node.
+pub fn Ast.regex_flags(a: Ast, src: str, n: u32) -> view str from { src } {
+    let node = a.nodes[n]
+    if node.kind != .Literal || node.op != LIT_REGEXP {
+        return ""
+    }
+    let b: [u8] = src
+    let end = regex_body_end(b, node.start.to_u64(), node.end.to_u64())
+    src[end + 1..node.end.to_u64()]
+}
+
+/// Offset of the `/` that closes the regular expression literal `b[start..end]`.
+priv fn regex_body_end(b: [u8], start: u64, end: u64) -> u64 {
+    let i = end
+    while i > start + 1 && b[i - 1] != '/' {
+        i -= 1
+    }
+    i - 1
+}
+
+// --- Building. Only the parser calls these.
+
+/// Slots of an Identifier that has a slot block: its two fields (the decorators list and
+/// the type annotation) come first, as for every kind.
+pub const IDENT_SLOT_TYPE: u64 = 2
+/// Byte offset where the name starts.
+pub const IDENT_SLOT_NAME_START: u64 = 3
+/// Offset of the name in `Ast.cooked`, when `IDENT_COOKED`.
+pub const IDENT_SLOT_COOKED: u64 = 4
+
+/// Appends a node with no slots (a leaf, or a node whose fields are all empty) and
+/// returns its id.
+@inline
+pub fn Ast.add(mut a: Ast, kind: Kind, start: u32, end: u32) -> u32 {
+    let id = a.nodes.len().to_u32()
+    a.nodes.push(Node { kind, op: 0, flags: 0, start, end, data: 0 })
+    id
+}
+
+/// Appends a node with no slots, with an operator/sub-kind and flags.
+@inline
+pub fn Ast.add_with(mut a: Ast, kind: Kind, start: u32, end: u32, op: u8, flags: u16) -> u32 {
+    let id = a.nodes.len().to_u32()
+    a.nodes.push(Node { kind, op, flags, start, end, data: 0 })
+    id
+}
+
+/// Appends a node whose slot block starts at the end of `extra`, and returns its id.
+/// The caller then pushes one value per slot of the kind, in the kind's field order
+/// (`SHAPE` in kinds.blood): `put` for a single-node field, `put_list` for a list field.
+@inline
+pub fn Ast.begin(mut a: Ast, kind: Kind, start: u32, end: u32, op: u8, flags: u16) -> u32 {
+    let id = a.nodes.len().to_u32()
+    a.nodes.push(Node { kind, op, flags, start, end, data: a.extra.len().to_u32() })
+    id
+}
+
+/// Pushes the next slot of the node started with `begin`: a single-node field.
+@inline
+pub fn Ast.put(mut a: Ast, c: u32) {
+    a.extra.push(c)
+}
+
+/// Pushes the next two slots of the node started with `begin`: a list field.
+@inline
+pub fn Ast.put_list(mut a: Ast, l: List) {
+    a.extra.push(l.from)
+    a.extra.push(l.len)
+}
+
+/// Copies `items` to `extra` and returns where they are, for `put_list`. Call it before
+/// `begin`: a node's slots are contiguous.
+pub fn Ast.add_list(mut a: Ast, items: [u32]) -> List {
+    if items.len() == 0 {
+        return List { from: 0, len: 0 }
+    }
+    let from = a.extra.len().to_u32()
+    for c in items {
+        a.extra.push(c)
+    }
+    List { from, len: items.len().to_u32() }
+}
+
+/// Appends an Identifier named by the `len` source bytes at `start`.
+@inline
+pub fn Ast.add_ident(mut a: Ast, start: u32, len: u32) -> u32 {
+    let id = a.nodes.len().to_u32()
+    a.nodes.push(Node { kind: .Identifier, op: 0, flags: len.to_u16(), start, end: start + len, data: 0 })
+    id
+}
+
+/// Gives Identifier `n` its slot block if it has none, and returns the block's index.
+/// Call it before the node's span changes: the block records where the name starts.
+pub fn Ast.ident_slots(mut a: Ast, n: u32) -> u64 {
+    let data = a.nodes[n].data
+    if data != 0 {
+        return data.to_u64()
+    }
+    let at = a.extra.len()
+    a.extra.push(0)
+    a.extra.push(0)
+    a.extra.push(0)
+    a.extra.push(a.nodes[n].start)
+    a.extra.push(0)
+    a.nodes[n].data = at.to_u32()
+    at
+}
+
+/// Value of slot `i` of `n`. Traps or reads garbage when `n` has no slot block.
+@inline
+pub fn Ast.slot(a: Ast, n: u32, i: u64) -> u32 {
+    a.extra[a.nodes[n].data.to_u64() + i]
+}
+
+/// Sets slot `i` of `n`, which must have a slot block.
+@inline
+pub fn Ast.set_slot(mut a: Ast, n: u32, i: u64, v: u32) {
+    let at = a.nodes[n].data.to_u64() + i
+    a.extra[at] = v
+}
+
+@inline
+pub fn Ast.set_span(mut a: Ast, n: u32, start: u32, end: u32) {
+    a.nodes[n].start = start
+    a.nodes[n].end = end
+}
+
+@inline
+pub fn Ast.set_start(mut a: Ast, n: u32, start: u32) {
+    a.nodes[n].start = start
+}
+
+@inline
+pub fn Ast.set_end(mut a: Ast, n: u32, end: u32) {
+    a.nodes[n].end = end
+}
+
+@inline
+pub fn Ast.set_op(mut a: Ast, n: u32, op: u8) {
+    a.nodes[n].op = op
+}
+
+@inline
+pub fn Ast.set_kind(mut a: Ast, n: u32, kind: Kind) {
+    a.nodes[n].kind = kind
+}
+
+@inline
+pub fn Ast.add_flags(mut a: Ast, n: u32, flags: u16) {
+    a.nodes[n].flags = a.nodes[n].flags | flags
+}
+
+/// Gives `n` its block of slots if it has none yet, and returns the block's index.
+priv fn slots_of(mut a: Ast, n: u32) -> u64 {
+    let data = a.nodes[n].data
+    if data != 0 {
+        return data.to_u64()
+    }
+    if a.nodes[n].kind == .Identifier {
+        return a.ident_slots(n)
+    }
+    let at = a.extra.len()
+    let count = SLOT_COUNT[std.arena.Ordinal.index(a.nodes[n].kind)].to_u64()
+    for _ in 0..count {
+        a.extra.push(0)
+    }
+    a.nodes[n].data = at.to_u32()
+    at
+}
+
+/// Puts node `c` in single-node field `f` of `n`, by field name. Setting 0 is a no-op.
+/// Traps when the kind of `n` has no such single-node field: that is a parser bug.
+pub fn Ast.set_child(mut a: Ast, n: u32, f: Field, c: u32) {
+    if c == 0 {
+        return
+    }
+    let enc = FIELD_SLOT[std.arena.Ordinal.index(a.nodes[n].kind) * FIELD_COUNT + std.arena.Ordinal.index(f)]
+    assert enc != 0 && enc < 128
+    let base = slots_of(mut a, n)
+    a.extra[base + enc.to_u64() - 1] = c
+}
+
+/// Puts `items` in list field `f` of `n`, by field name. An empty list is a no-op.
+pub fn Ast.set_list(mut a: Ast, n: u32, f: Field, items: [u32]) {
+    if items.len() == 0 {
+        return
+    }
+    let enc = FIELD_SLOT[std.arena.Ordinal.index(a.nodes[n].kind) * FIELD_COUNT + std.arena.Ordinal.index(f)]
+    assert enc >= 128
+    let base = slots_of(mut a, n)
+    let from = a.extra.len()
+    for c in items {
+        a.extra.push(c)
+    }
+    let at = base + (enc & 127).to_u64() - 1
+    a.extra[at] = from.to_u32()
+    a.extra[at + 1] = items.len().to_u32()
+}
+
+/// Puts an already stored list in list field `f` of `n`, by field name.
+pub fn Ast.set_list_ref(mut a: Ast, n: u32, f: Field, l: List) {
+    if l.len == 0 {
+        return
+    }
+    let enc = FIELD_SLOT[std.arena.Ordinal.index(a.nodes[n].kind) * FIELD_COUNT + std.arena.Ordinal.index(f)]
+    assert enc >= 128
+    let base = slots_of(mut a, n)
+    let at = base + (enc & 127).to_u64() - 1
+    a.extra[at] = l.from
+    a.extra[at + 1] = l.len
+}
+
+/// Checks the shape of the whole tree: every slot block lies inside `extra`, every child
+/// is a node id, every list is a run of node ids. Returns the id of the first broken
+/// node, or 0 when the tree is sound. For tests and the `fknip-ast --verify` dev flag.
+pub fn Ast.verify(a: Ast) -> u32 {
+    let node_count = a.nodes.len()
+    let extra_len = a.extra.len()
+    for n in 1..node_count {
+        let node = a.nodes[n]
+        if node.start > node.end {
+            return n.to_u32()
+        }
+        if node.data == 0 || is_leaf_payload(node.kind) {
+            continue
+        }
+        let k = std.arena.Ordinal.index(node.kind)
+        let base = node.data.to_u64()
+        if base + SLOT_COUNT[k].to_u64() > extra_len {
+            return n.to_u32()
+        }
+        for i in SHAPE_OFF[k].to_u64()..SHAPE_OFF[k + 1].to_u64() {
+            let enc = SHAPE[i]
+            if enc < 128 {
+                if a.extra[base + enc.to_u64() - 1].to_u64() >= node_count {
+                    return n.to_u32()
+                }
+            } else {
+                let at = base + (enc & 127).to_u64() - 1
+                let from = a.extra[at].to_u64()
+                let to = from + a.extra[at + 1].to_u64()
+                if to > extra_len {
+                    return n.to_u32()
+                }
+                for j in from..to {
+                    if a.extra[j].to_u64() >= node_count {
+                        return n.to_u32()
+                    }
+                }
+            }
+        }
+    }
+    0
+}

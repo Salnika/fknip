@@ -1,0 +1,50 @@
+namespace fknip.plugins.panda_css
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("panda-css ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: presets by name and a design system in the project" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@pandacss/dev":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/panda.config.js", "module.exports={presets:['@pandacss/preset-base',{},'./p.js'],designSystem:'./ds'}")?
+        assert found([])? == [
+            "panda-css deferResolve:@pandacss/preset-base",
+            "panda-css deferResolve:./p.js",
+            "panda-css deferResolveEntry:./ds/panda/lib.json dir=/p",
+            "panda-css dependency:postcss",
+            "panda-css entry:/p/panda.config.js",
+        ]
+    }
+}
+
+test "resolve_config: a design system in a package" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@pandacss/dev":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/panda.config.js", "module.exports={designSystem:'@acme/ds'}")?
+        assert found([])? == [
+            "panda-css dependency:@acme/ds/panda/lib.json dir=/p",
+            "panda-css dependency:postcss",
+            "panda-css entry:/p/panda.config.js",
+        ]
+    }
+}
+
+test "resolve_config: PostCSS is always in use" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@pandacss/dev":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/panda.config.js", "module.exports={designSystem:''}")?
+        assert found([])? == [
+            "panda-css dependency:postcss",
+            "panda-css entry:/p/panda.config.js",
+        ]
+    }
+}

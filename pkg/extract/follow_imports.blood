@@ -1,0 +1,155 @@
+namespace fknip.extract
+
+/// The module specifiers of a file, without the analysis (knip's `extractSpecifiers`):
+/// what is needed to follow imports through a file whose exports nobody asks about (a
+/// file outside the project, a config file).
+///
+/// In order: the static imports, the re-exports (`export ... from`, and the exported
+/// names that are imports), the `import("x")` calls whose argument is one literal
+/// without `$$` or `+`, then (not for a file in `node_modules`) `require("x")`,
+/// `require.resolve("x")` and `import x = require("x")`, and last the `import("x")`
+/// types in block comments. A specifier is listed as often as it occurs.
+pub fn extract_specifiers(mut scratch: Scratch, path: str, source: str) -> Vec<str> {
+    fknip.syntax.parse(source, parse_lang(path), mut scratch.ast)
+    let a: view fknip.syntax.Ast = scratch.ast
+    let out: Vec<str> = []
+    let salvaged = a.salvaged.len() > 0
+    let body: [u32] = if salvaged { a.salvaged } else { a.list(a.root, .Body) }
+    // Names bound by a static import, to find the `export { name }` that pass one on.
+    let imported: Map<str, u32> = Map.new()
+    for stmt in body {
+        if a.nodes[stmt].kind != .ImportDeclaration {
+            continue
+        }
+        let source_node = a.child(stmt, .Source)
+        out.push(own(a.string_value(source, source_node)))
+        for spec in a.list(stmt, .Specifiers) {
+            imported.insert(own(a.name(source, a.child(spec, .Local))), source_node)
+        }
+    }
+    // oxc lists the re-exports by statement; an exported import counts with its
+    // `import` statement.
+    let order: Vec<u64> = []
+    let sources: Vec<u32> = []
+    for stmt in body {
+        let kind = a.nodes[stmt].kind
+        if kind != .ExportAllDeclaration && kind != .ExportNamedDeclaration {
+            continue
+        }
+        let source_node = a.child(stmt, .Source)
+        if source_node != 0 {
+            let count = if kind == .ExportAllDeclaration { 1 } else { a.list_len(stmt, .Specifiers) }
+            for _ in 0..count {
+                order.push((a.start(stmt).to_u64() << 32) | sources.len())
+                sources.push(source_node)
+            }
+            continue
+        }
+        if kind != .ExportNamedDeclaration {
+            continue
+        }
+        for spec in a.list(stmt, .Specifiers) {
+            let local = a.child(spec, .Local)
+            if is_id(a, local) {
+                if imported.lookup_str(a.name(source, local)) is .Some(from) {
+                    // The source literal lies inside its import statement, and no other
+                    // statement starts between the two.
+                    order.push((import_start(a, body, from).to_u64() << 32) | sources.len())
+                    sources.push(from)
+                }
+            }
+        }
+    }
+    std.slice.sort_u64(mut order)
+    for key in order {
+        out.push(own(a.string_value(source, sources[key & 0xffff_ffff])))
+    }
+
+    let follow_requires = !fknip.vfs.is_in_node_modules(path)
+    let required: Vec<str> = []
+    let stack: Vec<u32> = []
+    if salvaged {
+        let i = body.len()
+        while i > 0 {
+            i -= 1
+            stack.push(body[i])
+        }
+    } else {
+        stack.push(a.root)
+    }
+    loop {
+        let n = stack.pop() ?? 0
+        if n == 0 {
+            break
+        }
+        match a.nodes[n].kind {
+            .ImportExpression => {
+                let argument = a.child(n, .Source)
+                let text: view str = strip_quotes(source[a.start(argument).to_u64()..a.end(argument).to_u64()])
+                if text.len() > 0 && !std.text.contains(text, "$$") && !std.text.contains(text, "+") {
+                    out.push(own(text))
+                }
+            },
+            .CallExpression => {
+                if follow_requires {
+                    let callee = a.child(n, .Callee)
+                    let is_require = is_id(a, callee) && a.name(source, callee) == "require"
+                    let is_require_resolve = false
+                    if is_dot_member(a, callee) {
+                        let object = a.child(callee, .Object)
+                        is_require_resolve = is_id(a, object) && a.name(source, object) == "require" && a.name(source, a.child(callee, .Property)) == "resolve"
+                    }
+                    if is_require || is_require_resolve {
+                        let arguments = a.list(n, .Arguments)
+                        if arguments.len() > 0 && is_text(a, arguments[0]) {
+                            required.push(own(text_of(a, source, arguments[0])))
+                        }
+                    }
+                }
+            },
+            .TSImportEqualsDeclaration => {
+                if follow_requires {
+                    let reference = a.child(n, .ModuleReference)
+                    if a.nodes[reference].kind == .TSExternalModuleReference {
+                        let expr = a.child(reference, .Expression)
+                        if is_text(a, expr) {
+                            required.push(own(text_of(a, source, expr)))
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        push_children(a, n, mut stack, 0)
+    }
+    out.append_move(move required)
+
+    if scratch.patterns.list.len() > 0 {
+        for c in a.comments {
+            if !c.block {
+                continue
+            }
+            let value = own(source[c.start.to_u64() + 2..c.end.to_u64() - 2])
+            let at: u64 = 0
+            while scratch.patterns.list[P_JSDOC_IMPORT].captures(value, at) is .Some(caps) {
+                let .Some(whole) = caps[0] else {
+                    break
+                }
+                at = after_match(whole)
+                out.push(own(group_text(value, caps, 1)))
+            }
+        }
+    }
+    out
+}
+
+/// The start of the statement of `body` that holds the node `inside`.
+priv fn import_start(a: fknip.syntax.Ast, body: [u32], inside: u32) -> u32 {
+    let at = a.start(inside)
+    for stmt in body {
+        if a.start(stmt) <= at && at < a.end(stmt) {
+            return a.start(stmt)
+        }
+    }
+    at
+}

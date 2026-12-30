@@ -1,0 +1,310 @@
+namespace fknip.report
+
+/// The kinds of issue in the order knip stores and reports them (`ISSUE_TYPES` in knip's
+/// constants.ts). It is not the order of `fknip.model.IssueType`: reporters walk the kinds
+/// in this order, so the sections of a report come out in it.
+pub const REPORT_ORDER: [fknip.model.IssueType; 18] = [
+    fknip.model.IssueType.Files,
+    fknip.model.IssueType.Subpaths,
+    fknip.model.IssueType.Dependencies,
+    fknip.model.IssueType.DevDependencies,
+    fknip.model.IssueType.OptionalPeerDependencies,
+    fknip.model.IssueType.Unlisted,
+    fknip.model.IssueType.Binaries,
+    fknip.model.IssueType.Unresolved,
+    fknip.model.IssueType.Exports,
+    fknip.model.IssueType.NsExports,
+    fknip.model.IssueType.Types,
+    fknip.model.IssueType.NsTypes,
+    fknip.model.IssueType.EnumMembers,
+    fknip.model.IssueType.NamespaceMembers,
+    fknip.model.IssueType.Duplicates,
+    fknip.model.IssueType.Catalog,
+    fknip.model.IssueType.CatalogReferences,
+    fknip.model.IssueType.Cycles,
+]
+
+/// The issues of one kind in one file (knip: `issues[type][file]`), in the order
+/// JavaScript lists the keys of that object.
+pub struct FileIssues {
+    /// The path of the file relative to the run's directory: the key of the record.
+    pub file: str
+    /// The key of each issue: its symbol, or `parent.symbol` for a member.
+    pub names: Vec<str>
+    /// The issues, `issues[i]` under the key `names[i]`.
+    pub issues: Vec<fknip.model.Issue>
+    priv index: Map<str, u32>
+}
+
+/// The issues of one kind (knip: `issues[type]`), file by file in JavaScript's key order.
+pub struct KindIssues {
+    pub files: Vec<FileIssues>
+    priv index: Map<str, u32>
+}
+
+/// Every issue of a run: `issues[type][relative file][symbol key]`, as knip's `Issues`.
+///
+/// The order of files and of the issues in a file is the order JavaScript gives the keys
+/// of an object: the order they were added in, except that keys that look like an array
+/// index (`"0"`, `"12"`) come first, in numeric order. Reporters print in this order.
+pub struct Issues {
+    /// One record per kind, at `std.arena.Ordinal.index(kind)`.
+    pub kinds: Vec<KindIssues>
+}
+
+/// How many issues of each kind were found, and how many files were looked at (knip:
+/// `Counters`).
+pub struct Counters {
+    /// One count per kind, at `std.arena.Ordinal.index(kind)`.
+    pub kinds: Vec<u64>
+    pub processed: u64 = 0
+    pub total: u64 = 0
+}
+
+pub fn Counters.new() -> Counters {
+    Counters { kinds: Vec.filled(fknip.model.ISSUE_TYPE_COUNT, 0) }
+}
+
+/// The count of one kind.
+pub fn Counters.of(c: Counters, kind: fknip.model.IssueType) -> u64 {
+    c.kinds[std.arena.Ordinal.index(kind)]
+}
+
+/// Sets the count of one kind.
+pub fn Counters.set(mut c: Counters, kind: fknip.model.IssueType, n: u64) {
+    c.kinds[std.arena.Ordinal.index(kind)] = n
+}
+
+/// No issues of any kind.
+pub fn Issues.new() -> Issues {
+    let kinds: Vec<KindIssues> = []
+    for _ in 0..fknip.model.ISSUE_TYPE_COUNT {
+        kinds.push(KindIssues { files: [], index: Map.new() })
+    }
+    Issues { kinds }
+}
+
+/// The record of one kind.
+pub fn Issues.of(s: Issues, kind: fknip.model.IssueType) -> view KindIssues from { s } {
+    s.kinds[std.arena.Ordinal.index(kind)]
+}
+
+/// The issues of `kind` in the file with the relative path `file`, when there is such a record.
+pub fn Issues.file(s: Issues, kind: fknip.model.IssueType, file: str) -> Option<view FileIssues> from { s } {
+    s.kinds[std.arena.Ordinal.index(kind)].file(file)
+}
+
+/// The record of the file with the relative path `file`.
+pub fn KindIssues.file(k: KindIssues, file: str) -> Option<view FileIssues> from { k } {
+    let .Some(at) = k.index.get_view(file) else {
+        return .None
+    }
+    .Some(k.files[at.to_u64()])
+}
+
+/// The position in `files` of the record of the file with the relative path `file`.
+pub fn KindIssues.file_at(k: KindIssues, file: str) -> Option<u64> {
+    let .Some(at) = k.index.get_view(file) else {
+        return .None
+    }
+    .Some(at.to_u64())
+}
+
+/// How many issues the record holds, all files together.
+pub fn KindIssues.count(k: KindIssues) -> u64 {
+    let n: u64 = 0
+    for f in k.files {
+        n += f.issues.len()
+    }
+    n
+}
+
+/// The issue stored under the key `name`.
+pub fn FileIssues.get(f: FileIssues, name: str) -> Option<view fknip.model.Issue> from { f } {
+    let .Some(at) = f.index.get_view(name) else {
+        return .None
+    }
+    .Some(f.issues[at.to_u64()])
+}
+
+/// True when an issue is stored under the key `name`.
+pub fn FileIssues.has(f: FileIssues, name: str) -> bool {
+    f.index.contains(name)
+}
+
+/// `issues[kind][file] = issues[kind][file] ?? {}`: makes sure the file has a record (it may
+/// stay empty) and returns its position in `files`.
+pub fn Issues.touch_file(mut s: Issues, kind: fknip.model.IssueType, file: str) -> u64 {
+    let k = std.arena.Ordinal.index(kind)
+    if s.kinds[k].index.get_view(file) is .Some(at) {
+        return at.to_u64()
+    }
+    let record = FileIssues { file: file.clone(), names: [], issues: [], index: Map.new() }
+    let at = js_key_slot(s.kinds[k].index, file)
+    if at == s.kinds[k].files.len() {
+        s.kinds[k].index.insert(file.clone(), at.to_u32())
+        s.kinds[k].files.push(record)
+    } else {
+        s.kinds[k].files.insert(at, move record) ?? ()
+        reindex_files(mut s.kinds[k])
+    }
+    at
+}
+
+/// `issues[kind][file][name] ??= issue`: stores the issue unless the key is taken. Returns
+/// true when it was stored.
+pub fn Issues.add(mut s: Issues, kind: fknip.model.IssueType, file: str, name: str, move issue: fknip.model.Issue) -> bool {
+    let k = std.arena.Ordinal.index(kind)
+    let f = s.touch_file(kind, file)
+    if s.kinds[k].files[f].index.contains(name) {
+        return false
+    }
+    put_new(mut s.kinds[k].files[f], name, move issue)
+    true
+}
+
+/// `issues[kind][file][name] = issue`: stores the issue, replacing the one under that key.
+pub fn Issues.put(mut s: Issues, kind: fknip.model.IssueType, file: str, name: str, move issue: fknip.model.Issue) {
+    let k = std.arena.Ordinal.index(kind)
+    let f = s.touch_file(kind, file)
+    if s.kinds[k].files[f].index.get_view(name) is .Some(at) {
+        let i = at.to_u64()
+        s.kinds[k].files[f].issues[i] = issue
+        return
+    }
+    put_new(mut s.kinds[k].files[f], name, move issue)
+}
+
+/// `issues[kind][file] = {}`: empties the record of a file and keeps its place.
+pub fn Issues.clear_file(mut s: Issues, kind: fknip.model.IssueType, file: str) {
+    let k = std.arena.Ordinal.index(kind)
+    if s.kinds[k].index.get_view(file) is .Some(at) {
+        let f = at.to_u64()
+        s.kinds[k].files[f].names = []
+        s.kinds[k].files[f].issues = []
+        s.kinds[k].files[f].index = Map.new()
+    }
+}
+
+/// `delete issues[kind][file][name]`: takes one issue out. The record of the file stays,
+/// even empty, as in knip. Returns true when there was such an issue.
+pub fn Issues.remove(mut s: Issues, kind: fknip.model.IssueType, file: str, name: str) -> bool {
+    let k = std.arena.Ordinal.index(kind)
+    let .Some(file_at) = s.kinds[k].index.get_view(file) else {
+        return false
+    }
+    let f = file_at.to_u64()
+    let .Some(issue_at) = s.kinds[k].files[f].index.get_view(name) else {
+        return false
+    }
+    let i = issue_at.to_u64()
+    s.kinds[k].files[f].names.remove(i) ?? ""
+    let _ = try s.kinds[k].files[f].issues.remove(i)
+    reindex_issues(mut s.kinds[k].files[f])
+    true
+}
+
+/// Takes one issue out, as `remove` does, and hands it over.
+pub fn Issues.take(mut s: Issues, kind: fknip.model.IssueType, file: str, name: str) -> Option<fknip.model.Issue> {
+    let k = std.arena.Ordinal.index(kind)
+    let .Some(file_at) = s.kinds[k].index.get_view(file) else {
+        return .None
+    }
+    let f = file_at.to_u64()
+    let .Some(issue_at) = s.kinds[k].files[f].index.get_view(name) else {
+        return .None
+    }
+    let i = issue_at.to_u64()
+    s.kinds[k].files[f].names.remove(i) ?? ""
+    let .Ok(issue) = try s.kinds[k].files[f].issues.remove(i) else {
+        return .None
+    }
+    reindex_issues(mut s.kinds[k].files[f])
+    .Some(issue)
+}
+
+/// `delete issues[kind][file]`: drops the record of a file.
+pub fn Issues.remove_file(mut s: Issues, kind: fknip.model.IssueType, file: str) {
+    let k = std.arena.Ordinal.index(kind)
+    let .Some(file_at) = s.kinds[k].index.get_view(file) else {
+        return
+    }
+    let f = file_at.to_u64()
+    let _ = try s.kinds[k].files.remove(f)
+    reindex_files(mut s.kinds[k])
+}
+
+/// The number of issues of every kind, in a fresh `Counters` (files counts are zero).
+pub fn Issues.count_into(s: Issues, mut counters: Counters) {
+    for k in 0..s.kinds.len() {
+        counters.kinds[k] = s.kinds[k].count()
+    }
+}
+
+priv fn put_new(mut f: FileIssues, name: str, move issue: fknip.model.Issue) {
+    let at = js_key_slot(f.index, name)
+    if at == f.issues.len() {
+        f.index.insert(name.clone(), at.to_u32())
+        f.names.push(name.clone())
+        f.issues.push(issue)
+        return
+    }
+    f.names.insert(at, name.clone()) ?? ()
+    f.issues.insert(at, move issue) ?? ()
+    reindex_issues(mut f)
+}
+
+priv fn reindex_issues(mut f: FileIssues) {
+    f.index = Map.new()
+    for i in 0..f.names.len() {
+        f.index.insert(f.names[i].clone(), i.to_u32())
+    }
+}
+
+priv fn reindex_files(mut k: KindIssues) {
+    k.index = Map.new()
+    for i in 0..k.files.len() {
+        k.index.insert(k.files[i].file.clone(), i.to_u32())
+    }
+}
+
+/// Where a new key goes among the keys of a JavaScript object (`index` maps each key to its
+/// position): at the end, unless it is an array index, which goes among the other array
+/// indices at the front, in numeric order.
+priv fn js_key_slot(index: Map<str, u32>, key: str) -> u64 {
+    let total = index.len()
+    let .Some(n) = array_index(key) else {
+        return total
+    }
+    // Rare: count the array-index keys below `n`.
+    let at: u64 = 0
+    for existing in index.keys_view() {
+        if array_index(existing) is .Some(m) && m < n {
+            at += 1
+        }
+    }
+    at
+}
+
+/// The number a property key stands for when JavaScript treats it as an array index: a
+/// canonical decimal integer below 2^32 - 1.
+priv fn array_index(key: str) -> Option<u64> {
+    let b: [u8] = key
+    if b.len() == 0 || b.len() > 10 {
+        return .None
+    }
+    if b[0] == '0' && b.len() > 1 {
+        return .None
+    }
+    let n: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' {
+            return .None
+        }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n >= 4294967295 {
+        return .None
+    }
+    .Some(n)
+}

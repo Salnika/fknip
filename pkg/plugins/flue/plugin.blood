@@ -1,0 +1,31 @@
+namespace fknip.plugins.flue
+
+priv const EXTENSIONS: str = "{ts,mts,js,mjs}"
+
+/// knip's `getSourceRoot`: `.flue` or `src` in `dir` when there is one, else `dir`.
+priv fn source_root(mut ctx: fknip.plugins.Ctx, dir: str) -> str needs { std.sys.Fs } {
+    for name in [".flue", "src"] {
+        let path = fknip.vfs.join(dir, name)
+        if ctx.is_dir(path) {
+            return path
+        }
+    }
+    dir.clone()
+}
+
+/// knip: `resolveFromAST`: the files the configuration names, and the usual place of
+/// those it does not.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let dir = ctx.config_file_dir.clone()
+    let root = source_root(mut ctx, dir)
+    for name in ["app", "db", "cloudflare"] {
+        let path = fknip.plugins.collect_first_property_value(file, name) ?? ""
+        if path.len() > 0 {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.join(dir, path))))
+        } else {
+            out.production_entry(fknip.vfs.join(root, "$name.$EXTENSIONS"))
+        }
+    }
+    let agents = fknip.plugins.collect_first_property_value(file, "agents") ?? "{agent,agents/*,agents/*/agent}.$EXTENSIONS"
+    out.production_entry(fknip.vfs.join(root, agents))
+}

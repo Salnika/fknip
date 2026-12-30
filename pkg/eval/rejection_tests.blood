@@ -1,0 +1,70 @@
+namespace fknip.eval
+
+/// Loads `/p/config.js` with the text `source`, lets its timers run out, and answers
+/// `file: message` for every rejection nothing handled.
+priv fn floating_rejections(source: str) -> str needs { std.sys.Fs } {
+    write_file("/p/package.json", "{\"name\":\"case\"}")
+    write_file("/p/config.js", source)
+    let ev = Evaluator.new()
+    if ev.load("/p/config.js") is .Ok(value) && ev.is_function(value) {
+        let _ = ev.try_call(value, 0, [])
+    }
+    let _ = ev.run_pending()
+    let out: Vec<str> = []
+    for r in ev.take_rejections() {
+        out.push("${r.file}: ${r.message}")
+    }
+    std.text.join(out, "\n")
+}
+
+test "rejections: a promise nothing listens to" {
+    provide { std.sys.MemFs } {
+        assert floating_rejections("Promise.reject(new Error('a')); module.exports = {}") == "/p/config.js: a"
+        assert floating_rejections("const f = async () => { throw new TypeError('b') }; f(); module.exports = {}") == "/p/config.js: b"
+        assert floating_rejections("new Promise((ok, no) => no(new Error('c'))); module.exports = {}") == "/p/config.js: c"
+        assert floating_rejections("Promise.reject(new Error('d')).then(() => {}); module.exports = {}") == "/p/config.js: d"
+        assert floating_rejections("Promise.reject(new Error('e')).catch(() => { throw new Error('f') }); module.exports = {}") == "/p/config.js: f"
+    }
+}
+
+test "rejections: a handler, an await, the caller" {
+    provide { std.sys.MemFs } {
+        assert floating_rejections("const p = Promise.reject(new Error('a')); p.catch(() => {}); module.exports = {}") == ""
+        assert floating_rejections("Promise.reject(new Error('a')).then(() => {}).catch(() => {}); module.exports = {}") == ""
+        assert floating_rejections("module.exports = async () => { try { await Promise.reject(new Error('a')) } catch {} return {} }") == ""
+        assert floating_rejections("module.exports = async () => { throw new Error('a') }") == ""
+        assert floating_rejections("Promise.allSettled([Promise.reject(new Error('a'))]); module.exports = {}") == ""
+        assert floating_rejections("Promise.race([1, new Promise((_, no) => setTimeout(() => no(new Error('late')), 50))]); module.exports = {}") == ""
+    }
+}
+
+test "rejections: a condition nobody knows does not count" {
+    provide { std.sys.MemFs } {
+        assert floating_rejections("if (require('absent').x) Promise.reject(new Error('a')); module.exports = {}") == ""
+    }
+}
+
+test "rejections: timers run when the program waits and when it is done" {
+    provide { std.sys.MemFs } {
+        assert floating_rejections("setTimeout(() => Promise.reject(new Error('a')), 300); module.exports = {}") == "/p/config.js: a"
+        assert floating_rejections("const t = setTimeout(() => Promise.reject(new Error('a')), 300); clearTimeout(t); module.exports = {}") == ""
+        assert floating_rejections("setTimeout(() => Promise.reject(new Error('a')), 300).unref(); module.exports = {}") == ""
+        assert floating_rejections("setTimeout(() => Promise.reject(new Error('second')), 20); module.exports = async () => { Promise.reject(new Error('first')); await new Promise(ok => setTimeout(ok, 50)); Promise.reject(new Error('third')); return {} }") == "/p/config.js: first\n/p/config.js: second\n/p/config.js: third"
+    }
+}
+
+test "rejections: an interval runs while something else is waited for" {
+    provide { std.sys.MemFs } {
+        assert floating_rejections("let n = 0; setInterval(() => { if (++n === 3) Promise.reject(new Error('third')) }, 10).unref(); setTimeout(() => {}, 100); module.exports = {}") == "/p/config.js: third"
+        assert floating_rejections("setInterval(() => Promise.reject(new Error('a')), 10); module.exports = {}") == ""
+        assert floating_rejections("const t = setInterval(() => { clearInterval(t); Promise.reject(new Error('once')) }, 10); setTimeout(() => {}, 100); module.exports = {}") == "/p/config.js: once"
+    }
+}
+
+test "timers: an awaited one gives its value" {
+    provide { std.sys.MemFs } {
+        write_file("/p/package.json", "{\"name\":\"case\"}")
+        write_file("/p/config.js", "module.exports = (async () => ({ entry: await new Promise(ok => setTimeout(() => ok('a.ts'), 5)) }))()")
+        assert check_case("/p/config.js", "") == "{\"entry\":\"a.ts\"}"
+    }
+}

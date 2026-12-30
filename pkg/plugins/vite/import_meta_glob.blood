@@ -1,0 +1,73 @@
+namespace fknip.plugins.vite
+
+// knip's `createImportMetaGlobVisitor`: `import.meta.glob('./pages/*.vue')` counts as an
+// import of the files it matches.
+
+/// The node kinds the visitor looks at.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    [.CallExpression]
+}
+
+/// `/(\?|&)raw(?:&|$)/` on a query with or without its question mark.
+priv fn is_raw_query(query: str) -> bool {
+    let text = if query.starts_with("?") { query.clone() } else { "?$query" }
+    for part in text.split("&") {
+        // The expression accepts a `?` in front of the word at any place.
+        if part == "raw" || part.ends_with("?raw") {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the options of a glob ask for the text of the files (`as: 'raw'`,
+/// `query: '?raw'`, `query: { raw: '' }`): their exports are not used then.
+priv fn is_raw(file: fknip.plugins.ConfigSource, options: u32) -> bool {
+    if fknip.plugins.string_or_empty(file, fknip.plugins.find_property(file, options, "as")) == "raw" {
+        return true
+    }
+    let query = fknip.plugins.find_property(file, options, "query")
+    if fknip.plugins.string_value(file, query) is .Some(text) {
+        return is_raw_query(text)
+    }
+    (fknip.plugins.string_value(file, fknip.plugins.find_property(file, query, "raw")) ?? "-") == ""
+}
+
+/// knip: the visitor's `CallExpression` handler. An alias of the package's `imports`
+/// without a wildcard (`#content`) is an import of one module, used as an entry.
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    if ast.kind(n) != .CallExpression {
+        return
+    }
+    let callee = ast.child(n, .Callee)
+    if ast.kind(callee) != .MemberExpression || ast.has_flag(callee, fknip.syntax.FLAG_COMPUTED) {
+        return
+    }
+    if ast.kind(ast.child(callee, .Object)) != .MetaProperty || ast.name(src, ast.child(callee, .Property)) != "glob" {
+        return
+    }
+    let args = ast.list(n, .Arguments)
+    if args.len() < 1 {
+        return
+    }
+    let file = fknip.plugins.ConfigSource { ast, src, path }
+    let patterns: Vec<str> = []
+    if fknip.plugins.string_value(file, args[0]) is .Some(pattern) {
+        if pattern.starts_with("#") && !pattern.contains("*") {
+            vc.add_import(pattern, ast.start(args[0]), fknip.model.IMPORT_ENTRY)
+            return
+        }
+        patterns.push(pattern)
+    } else {
+        for element in fknip.plugins.elements(file, args[0]) {
+            if fknip.plugins.string_value(file, element) is .Some(pattern) {
+                patterns.push(pattern)
+            }
+        }
+    }
+    if patterns.len() == 0 {
+        return
+    }
+    let analyze_exports = args.len() > 1 && ast.kind(args[1]) == .ObjectExpression && is_raw(file, args[1])
+    vc.add_import_glob(fknip.model.ImportGlob { patterns, analyze_exports })
+}

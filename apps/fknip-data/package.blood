@@ -1,0 +1,8 @@
+/// Dev tool: runs the `fknip.data` readers on files and prints what they read as JSON, to
+/// compare with the JavaScript libraries knip uses (`tools/layers/data/diff.cjs`).
+Package {
+    name: "fknip-data"
+    version: "0.1.0"
+    entry: "fknip_data.main"
+    deps: [Dep { name: "fknip.data" }]
+}

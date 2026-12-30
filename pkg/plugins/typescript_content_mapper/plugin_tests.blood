@@ -1,0 +1,31 @@
+namespace fknip.plugins.typescript_content_mapper
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("typescript-content-mapper ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: the command, one argument each" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"},"typescript":{"contentMapper":{"exec":["npx","map tool","--x"]}}}"#)?
+        assert found([])? == [
+            "typescript-content-mapper binary:map tool optional",
+        ]
+    }
+}
+
+test "resolve_config: `exec` must be a list of texts" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"},"typescript":{"contentMapper":{"exec":["a",5]}}}"#)?
+        assert found([])? == [
+
+        ]
+    }
+}

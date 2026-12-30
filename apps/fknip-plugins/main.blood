@@ -1,0 +1,151 @@
+namespace fknip_plugins
+
+priv const USAGE: str = "usage: fknip-plugins DIR [--loads FILE] [--evaluated FILE] [--all-loads] [-- KNIP_FLAGS...]\n  runs the plugins of every workspace of the project in DIR and prints the `enabled`,\n  `plugin` and `inputs` events of tools/probe as JSON lines, then an `errors` line.\n  --loads FILE: FILE is a recording of tools/probe (JSON lines); its `load` events are used. The value of a\n                JavaScript or TypeScript configuration file is taken from them and the\n                file is not evaluated, unless the value has a function in it.\n  --all-loads:  take the value of every recorded file from the recording, also of the\n                data files (JSON, YAML, TOML) fknip would read itself.\n  --evaluated FILE: the value of the project's JavaScript knip configuration, as for\n                fknip-config.\nfknip-plugins --inputs JOBS\n  answers the jobs of tools/layers/shell/inputs-diff.cjs with the plugin registry.\nfknip-plugins --files JOBS --roots FILE\n  answers the jobs of tools/layers/extract/diff.cjs with the visitors and compilers of the\n  plugins; FILE lists project directories, one per line (tools/layers/plugins/files-diff.cjs).\n"
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        run()
+    }
+}
+
+priv fn fail_with(e: fknip.config.Error) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(e.stderr_text()) ?? ()
+    e.status
+}
+
+/// True for a file whose value fknip gets from a reader of its own, not from the
+/// evaluator.
+priv fn is_data_file(path: str) -> bool {
+    let ext = fknip.vfs.extname(path)
+    path.ends_with("rc") || ext == ".yaml" || ext == ".yml" || ext == "" || ext == ".json" || ext == ".jsonc" || ext == ".json5" || ext == ".toml"
+}
+
+/// Hands the recorded `load` events to the context.
+priv fn preload(mut ctx: fknip.plugins.Ctx, text: str, all: bool) {
+    for line in text.lines() {
+        if !line.starts_with("{\"t\":\"load\"") {
+            continue
+        }
+        let .Ok(doc) = try fknip.data.parse_json(line) else {
+            continue
+        }
+        let file = doc.as_str(doc.get(doc.root, "file")).to_owned()
+        if file.len() == 0 || (!all && is_data_file(file)) {
+            continue
+        }
+        // A value with a function in it cannot be handed over (a recording does not
+        // hold what the function does): fknip evaluates that file itself.
+        if line.contains("{\"$$function\":") {
+            continue
+        }
+        if doc.has(doc.root, "error") {
+            ctx.preloaded_errors.insert(file, doc.as_str(doc.get(doc.root, "error")).to_owned())
+        } else {
+            let value = probe_value(mut ctx.ev, doc, doc.get(doc.root, "value"))
+            ctx.preloaded.insert(file, value)
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        let .Some(arg) = std.sys.Env.arg(i) else {
+            break
+        }
+        args.push(arg)
+        i += 1
+    }
+    if args.len() == 0 {
+        std.sys.Stdio.write_err_bytes(USAGE) ?? ()
+        return 2
+    }
+    if args[0] == "--inputs" && args.len() == 2 {
+        return run_input_jobs(args[1])
+    }
+    if args[0] == "--files" && args.len() == 4 && args[2] == "--roots" {
+        return run_file_jobs(args[1], args[3])
+    }
+    let host = fknip.config.Host { cwd: args[0].clone() }
+    let flags: Vec<str> = []
+    let loads = ""
+    let all_loads = false
+    let k: u64 = 1
+    let in_flags = false
+    while k < args.len() {
+        if in_flags {
+            flags.push(args[k].clone())
+        } else if args[k] == "--" {
+            in_flags = true
+        } else if args[k] == "--all-loads" {
+            all_loads = true
+        } else if args[k] == "--loads" && k + 1 < args.len() {
+            k += 1
+            loads = fknip.vfs.read_text(args[k]) ?? ""
+        } else if args[k] == "--evaluated" && k + 1 < args.len() {
+            k += 1
+            host.evaluated_config = .Some(fknip.vfs.read_text(args[k]) ?? "")
+        } else {
+            std.sys.Stdio.write_err_bytes(USAGE) ?? ()
+            return 2
+        }
+        k += 1
+    }
+    let parsed = match try fknip.config.parse_args(flags) {
+        .Ok(parsed) => parsed,
+        .Err(e) => {
+            std.sys.Stdio.write_err_bytes("${e.message}\n") ?? ()
+            return 1
+        },
+    }
+    let tree = fknip.vfs.Tree.new()
+    let walker = fknip.glob.Walker.new()
+    let project = match try fknip.config.create_options(parsed, host, mut tree) {
+        .Ok(project) => project,
+        .Err(e) => return fail_with(e),
+    }
+    let chief = match try fknip.config.Chief.build(project, mut tree, mut walker) {
+        .Ok(chief) => chief,
+        .Err(e) => return fail_with(e),
+    }
+
+    let manifests = fknip.plugins.workspace_manifests(chief)
+    let runner = fknip.plugins.Runner.new(chief.cwd, chief.is_production, move manifests)
+    runner.keep_trace = true
+    runner.ctx.ev.use_process_env()
+    preload(mut runner.ctx, loads, all_loads)
+    let config_inputs = ConfigInputs.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let out = std.bytes.Bytes.new()
+    for w in 0..chief.workspaces.len() {
+        if chief.workspaces[w].package is .None {
+            continue
+        }
+        let name = chief.workspaces[w].name.clone()
+        let dir = chief.workspaces[w].dir.clone()
+        // The module graph layer says which extensions have a compiler already; this
+        // tool has no graph and passes none.
+        let setup = runner.begin_workspace(chief, w, [])
+        enabled_event(mut out, name, dir, setup.enabled)
+        let config = chief.config_for_workspace(name, setup.compiler_extensions)
+        runner.trace = []
+        let inputs = runner.run_workspace(chief, w, config, { input => config_inputs.handle(chief, mut resolver, input) })
+        for run in runner.trace {
+            plugin_event(mut out, name, dir, run)
+        }
+        inputs_event(mut out, name, dir, inputs)
+    }
+    out.push_str("{\"t\":\"errors\",\"lines\":[")
+    for n in 0..runner.error_lines.len() {
+        if n > 0 {
+            out.push_byte(',')
+        }
+        fknip.data.write_json_string(mut out, runner.error_lines[n])
+    }
+    out.push_str("],\"crashed\":")
+    out.push_str(if runner.crashed { "true" } else { "false" })
+    out.push_str("}\n")
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}

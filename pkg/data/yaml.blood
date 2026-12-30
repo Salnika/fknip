@@ -1,0 +1,670 @@
+namespace fknip.data
+
+/// A tape node whose value is not known yet.
+priv const NOT_YET: u32 = 0xffff_ffff
+
+/// What a map key was before it became a property name. Two keys of one map are duplicates,
+/// which the npm package refuses, when they have the same kind and the same name; a key of
+/// kind `KEY_OTHER` (an alias, a collection, NaN) duplicates nothing.
+priv const KEY_OTHER: u8 = 0
+priv const KEY_NULL: u8 = 1
+priv const KEY_BOOL: u8 = 2
+priv const KEY_NUM: u8 = 3
+priv const KEY_STR: u8 = 4
+
+/// The types a plain scalar may turn out to be, as a bit set.
+priv const TRY_NULL: u8 = 1
+priv const TRY_BOOL: u8 = 2
+priv const TRY_INT: u8 = 4
+priv const TRY_FLOAT: u8 = 8
+priv const TRY_ALL: u8 = 15
+
+/// How deep collections may nest. The npm package has no limit of its own (it stops when
+/// JavaScript's stack does); the Blood parser needs one.
+priv const YAML_MAX_DEPTH: u64 = 10_000
+
+/// The npm package refuses a document where an anchor is used through aliases so often that
+/// this is exceeded (its `maxAliasCount` option, which knip leaves alone).
+priv const MAX_ALIAS_COUNT: u64 = 100
+
+/// Reads YAML: gives what the npm package `yaml` returns from `parse(text)` under the YAML
+/// 1.2 core schema. Plain scalars become `null`, booleans and numbers where the schema says
+/// so; quoted and block scalars are strings; map keys become property names as JavaScript
+/// spells them; an alias is the value of its anchor; `<<` is an ordinary key. Text without a
+/// document is `null`, text with more than one document is refused. Tags that the schema
+/// does not know are ignored, as that package ignores them after a warning.
+pub fn parse_yaml(text: str) -> Doc fails { Error } {
+    let d = Doc.new()
+    parse_yaml_into(mut d, text)?
+    d
+}
+
+/// `parse_yaml` into a document that already exists. Returns the id of the value and makes
+/// it the root; on failure the document keeps what it had.
+pub fn parse_yaml_into(mut d: Doc, text: str) -> u32 fails { Error } {
+    let tape = yaml_tape(text)?
+    if tape.doc_count() > 1 {
+        // The tape keeps no positions: errors found after parsing point at the start.
+        fail error_at(text, 0, "the text holds more than one YAML document")
+    }
+    let walk = YamlWalk.new(tape.node_count())
+    let v = yaml_document(mut d, tape, 0, mut walk)?
+    d.root = v
+    v
+}
+
+/// Reads every document of a YAML stream: gives the array that knip makes with
+/// `parseAllDocuments(text).map(document => document.toJS())`, one item per document and none
+/// for text without a document.
+pub fn parse_yaml_all(text: str) -> Doc fails { Error } {
+    let d = Doc.new()
+    parse_yaml_all_into(mut d, text)?
+    d
+}
+
+/// `parse_yaml_all` into a document that already exists. Returns the id of the array and
+/// makes it the root; on failure the document keeps what it had.
+pub fn parse_yaml_all_into(mut d: Doc, text: str) -> u32 fails { Error } {
+    let tape = yaml_tape(text)?
+    let walk = YamlWalk.new(tape.node_count())
+    let values: Vec<u32> = []
+    for i in 0..tape.doc_count() {
+        values.push(yaml_document(mut d, tape, i, mut walk)?)
+    }
+    let v = d.add_array(values)
+    d.root = v
+    v
+}
+
+/// Parses `text` with the Blood `yaml` package into its flat tape of nodes. Three things the
+/// npm package takes and the Blood parser does not are spelled the other way first: a last
+/// line without a line end (a block scalar there still ends with one), a `]` or `}` that
+/// closes a flow collection at the indent of the block around it, and a `%YAML` line with a
+/// version that is not 1.x.
+priv fn yaml_tape(text: str) -> yaml.Doc fails { Error } {
+    // Duplicate keys are judged here, by the npm package's rule, not by the parser's.
+    let options = yaml.Options { max_depth: YAML_MAX_DEPTH, allow_duplicate_keys: true }
+    let spelled = ""
+    let respelled = false
+    if text.len() > 0 && !text.ends_with("\n") {
+        // A last line of blanks alone counts for nothing; any other gets its line end.
+        let b: [u8] = text
+        let end = b.len()
+        while end > 0 && (b[end - 1] == ' ' || b[end - 1] == '\t') {
+            end -= 1
+        }
+        if end > 0 && b[end - 1] == '\n' {
+            spelled.push(text[0..end])
+        } else {
+            spelled = text.clone()
+            spelled.push("\n")
+        }
+        respelled = true
+    }
+    // Bytes added before the place of an error, and the line of the last change.
+    let added: u64 = 0
+    let last_line: u64 = 0xffff_ffff_ffff_ffff
+    for _ in 0..YAML_MAX_RESPELL {
+        let outcome = if respelled { try yaml.parse_all_with(spelled, options) } else { try yaml.parse_all_with(text, options) }
+        match outcome {
+            .Ok(tape) => return tape,
+            .Err(e) => {
+                let in_flow = e.msg.starts_with("flow continuation")
+                let again = if respelled { yaml_respelled(spelled, e.offset, in_flow, mut last_line) } else { yaml_respelled(text, e.offset, in_flow, mut last_line) }
+                if again is .Some(next) {
+                    added += next.len() - (if respelled { spelled.len() } else { text.len() })
+                    spelled = next
+                    respelled = true
+                } else {
+                    let at = if e.offset >= added { e.offset - added } else { 0 }
+                    fail error_at(text, std.num.min(at, text.len()), e.msg)
+                }
+            },
+        }
+    }
+    fail error_at(text, 0, "too many flow collections end at the indent of their parent")
+}
+
+/// How many times `yaml_tape` spells a text again before it gives up.
+priv const YAML_MAX_RESPELL: u64 = 512
+
+/// After the Blood parser refused `text` at byte `at`: the same text spelled so that it takes
+/// what the npm package takes there, or `None` when this is not such a place. `in_flow` says
+/// that the parser found a line of a flow collection indented too little. `last_line` is
+/// the start of the line changed by the previous call; a line is changed once.
+priv fn yaml_respelled(text: str, at: u64, in_flow: bool, mut last_line: u64) -> Option<str> {
+    let b: [u8] = text
+    if at >= b.len() {
+        return .None
+    }
+    let line = at
+    while line > 0 && b[line - 1] != '\n' {
+        line -= 1
+    }
+    if line == last_line {
+        return .None
+    }
+    if in_flow && (b[at] == ']' || b[at] == '}') {
+        // The end of a flow collection at the indent of the block it is in: the npm package
+        // takes it for the outermost collection, so nothing of the same collection follows.
+        for i in line..at {
+            if b[i] != ' ' {
+                return .None
+            }
+        }
+        let next = at + 1
+        while next < b.len() && (b[next] == ' ' || b[next] == '\t') {
+            next += 1
+        }
+        if next < b.len() && (b[next] == ',' || b[next] == ']' || b[next] == '}') {
+            return .None
+        }
+        last_line = line
+        let out = ""
+        out.push(text[0..line])
+        out.push(" ")
+        out.push(text[line..])
+        return .Some(out)
+    }
+    if text[line..].starts_with("%YAML ") {
+        // A version the npm package only warns about: digits, a dot, digits.
+        let i = line + 6
+        let digits = i
+        while i < b.len() && is_digit(b[i]) {
+            i += 1
+        }
+        if i == digits || i >= b.len() || b[i] != '.' {
+            return .None
+        }
+        i += 1
+        digits = i
+        while i < b.len() && is_digit(b[i]) {
+            i += 1
+        }
+        if i == digits || (i < b.len() && b[i] != '\n' && b[i] != '\r') {
+            return .None
+        }
+        last_line = line
+        let out = ""
+        out.push(text[0..line])
+        out.push("#")
+        out.push(text[line + 1..])
+        return .Some(out)
+    }
+    .None
+}
+
+/// One collection being converted.
+@derive(Copy)
+priv struct YamlFrame {
+    /// Tape index of the collection.
+    priv node: u32
+    /// Tape index after its last descendant.
+    priv end: u32
+    priv is_map: bool
+    /// In a map: the next child is a key.
+    priv at_key: bool
+    /// Where the kinds of this map's keys start in `YamlWalk.key_kinds`.
+    priv keys: u32
+}
+
+/// What the conversion of one tape needs to remember.
+priv struct YamlWalk {
+    /// The value made of each tape node, `NOT_YET` until it is complete.
+    priv value_of: Vec<u32>
+    /// For a tape node used through an alias: 1 plus the number of aliases resolved so far
+    /// (`count` in the npm package), 0 when there was none. Filled on first need.
+    priv uses: Vec<u32>
+    /// For such a node: the weight of one use (`aliasCount` in the npm package).
+    priv weight: Vec<u32>
+    priv frames: Vec<YamlFrame>
+    /// `KEY_*` of each key of the maps being converted.
+    priv key_kinds: Vec<u8>
+}
+
+priv fn YamlWalk.new(nodes: u64) -> YamlWalk {
+    let value_of: Vec<u32> = Vec.with_capacity(nodes)
+    for _ in 0..nodes {
+        value_of.push(NOT_YET)
+    }
+    YamlWalk { value_of, uses: [], weight: [], frames: [], key_kinds: [] }
+}
+
+/// Converts document `index` of the tape and returns the id of its value: `null` for a
+/// document without content. On failure the builder of `d` is left as it was.
+priv fn yaml_document(mut d: Doc, tape: yaml.Doc, index: u64, mut w: YamlWalk) -> u32 fails { Error } {
+    let .Some(root) = tape.doc_root(index) else { return NULL }
+    let frames = d.frames.len()
+    let stack = d.stack.len()
+    w.frames.clear()
+    w.key_kinds.clear()
+    match try yaml_value(mut d, tape, root, mut w) {
+        .Ok(v) => v,
+        .Err(e) => {
+            d.frames.truncate(frames)
+            d.stack.truncate(stack)
+            fail e
+        },
+    }
+}
+
+priv fn yaml_error(message: str) -> Error {
+    Error { at: 0, line: 1, column: 1, message: message.clone() }
+}
+
+/// Converts tape node `root` and everything below it. Collections are walked with
+/// `w.frames`, not with the machine stack.
+priv fn yaml_value(mut d: Doc, tape: yaml.Doc, root: yaml.NodeId, mut w: YamlWalk) -> u32 fails { Error } {
+    let cur = root.idx
+    loop {
+        let id = yaml.NodeId { idx: cur }
+        let kind = tape.kind(id)
+        let v: u32 = NULL
+        let descend = false
+        if kind == .Scalar {
+            v = yaml_scalar(mut d, tape, id)?
+        } else if kind == .Alias {
+            v = yaml_alias(tape, id, mut w)?
+        } else if kind == .Map || kind == .Seq {
+            let is_map = kind == .Map
+            if is_map {
+                d.begin_object()
+            } else {
+                d.begin_array()
+            }
+            if tape.child_count(id) == 0 {
+                v = if is_map { d.end_object() } else { d.end_array() }
+            } else {
+                w.frames.push(YamlFrame { node: cur, end: tape.subtree_end(id), is_map, at_key: is_map, keys: w.key_kinds.len().to_u32() })
+                // The first child follows its parent on the tape.
+                cur += 1
+                descend = true
+            }
+        }
+        // `v` is the value of tape node `done`: hand it to the collection around it, which
+        // may be complete in turn.
+        let done = cur
+        while !descend {
+            w.value_of[done.to_u64()] = v
+            let top = w.frames.len()
+            if top == 0 {
+                return v
+            }
+            let f = w.frames[top - 1]
+            if f.is_map && f.at_key {
+                yaml_key(mut d, tape, yaml.NodeId { idx: done }, v, mut w)?
+                w.frames[top - 1].at_key = false
+            } else {
+                d.push(v)
+                w.frames[top - 1].at_key = f.is_map
+            }
+            let next = tape.subtree_end(yaml.NodeId { idx: done })
+            if next < f.end {
+                cur = next
+                descend = true
+            } else {
+                if f.is_map {
+                    let base = (d.frames[d.frames.len() - 1] & ~FRAME_OBJECT).to_u64()
+                    if yaml_has_duplicate_key(d, base, w.key_kinds, f.keys.to_u64()) {
+                        fail yaml_error("Map keys must be unique")
+                    }
+                    w.key_kinds.truncate(f.keys.to_u64())
+                    v = d.end_object()
+                } else {
+                    v = d.end_array()
+                }
+                done = f.node
+                w.frames.truncate(top - 1)
+            }
+        }
+    }
+}
+
+// --- Scalars.
+
+/// Adds the value of scalar node `id`: typed by the core schema when it is plain or carries
+/// a core tag, a string otherwise.
+priv fn yaml_scalar(mut d: Doc, tape: yaml.Doc, id: yaml.NodeId) -> u32 fails { Error } {
+    let bytes = tape.as_bytes(id)
+    if tape.tag(id) is .Some(tag) {
+        let only: u8 = if std.bytes.eq(tag, "tag:yaml.org,2002:null") {
+            TRY_NULL
+        } else if std.bytes.eq(tag, "tag:yaml.org,2002:bool") {
+            TRY_BOOL
+        } else if std.bytes.eq(tag, "tag:yaml.org,2002:int") {
+            TRY_INT
+        } else if std.bytes.eq(tag, "tag:yaml.org,2002:float") {
+            TRY_FLOAT
+        } else {
+            // `!`, `!!str`, and every tag the schema does not know: a string.
+            0
+        }
+        // A core tag applies when the text has the shape of its type, whatever the quotes;
+        // when it has not, the npm package warns and keeps the text.
+        return yaml_typed(mut d, bytes, only)?
+    }
+    if tape.scalar_style(id) == .Plain {
+        return yaml_typed(mut d, bytes, TRY_ALL)?
+    }
+    yaml_str(mut d, bytes)?
+}
+
+/// Adds `bytes` as a string.
+priv fn yaml_str(mut d: Doc, bytes: [u8]) -> u32 fails { Error } {
+    let at = d.text.len()
+    if at + bytes.len() > MAX_TEXT {
+        fail yaml_error("the text is too large")
+    }
+    match try d.text.push_utf8(bytes) {
+        .Ok(_) => {},
+        .Err(_) => fail yaml_error("a scalar is not valid UTF-8"),
+    }
+    add_str_span(mut d, at, bytes.len())
+}
+
+/// True when all of `b[from..]` are decimal digits, and there is at least one.
+priv fn all_digits(b: [u8], from: u64) -> bool {
+    if from >= b.len() {
+        return false
+    }
+    for i in from..b.len() {
+        if !is_digit(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Adds the value the core schema gives to scalar text `b`, trying only the types in `only`:
+/// the first of null, boolean, integer (octal, decimal, hexadecimal) and float whose shape
+/// the text has, else a string.
+priv fn yaml_typed(mut d: Doc, b: [u8], only: u8) -> u32 fails { Error } {
+    let n = b.len()
+    if (only & TRY_NULL) != 0 {
+        if n == 0 || (n == 1 && b[0] == '~') || std.bytes.eq(b, "null") || std.bytes.eq(b, "Null") || std.bytes.eq(b, "NULL") {
+            return NULL
+        }
+    }
+    if n == 0 || n > 4096 {
+        return yaml_str(mut d, b)?
+    }
+    if (only & TRY_BOOL) != 0 {
+        if std.bytes.eq(b, "true") || std.bytes.eq(b, "True") || std.bytes.eq(b, "TRUE") {
+            return TRUE
+        }
+        if std.bytes.eq(b, "false") || std.bytes.eq(b, "False") || std.bytes.eq(b, "FALSE") {
+            return FALSE
+        }
+    }
+    let c = b[0]
+    // Every number starts with a digit, a sign or a dot.
+    if !(is_digit(c) || c == '-' || c == '+' || c == '.') {
+        return yaml_str(mut d, b)?
+    }
+    let signed: u64 = if c == '-' || c == '+' { 1 } else { 0 }
+    if (only & TRY_INT) != 0 {
+        if n > 2 && c == '0' && b[1] == 'o' {
+            let octal = true
+            for i in 2..n {
+                if b[i] < '0' || b[i] > '7' {
+                    octal = false
+                }
+            }
+            if octal {
+                return add_int_f64(mut d, radix_value(b[2..n], 3))
+            }
+        }
+        if all_digits(b, signed) {
+            let x = decimal_value(strip_zeros(b[signed..n]))
+            return add_int_f64(mut d, if c == '-' { -x } else { x })
+        }
+        if n > 2 && c == '0' && b[1] == 'x' {
+            let hex = true
+            for i in 2..n {
+                if hex_value(b[i]) == 255 {
+                    hex = false
+                }
+            }
+            if hex {
+                return add_int_f64(mut d, radix_value(b[2..n], 4))
+            }
+        }
+    }
+    if (only & TRY_FLOAT) != 0 {
+        let rest = b[signed..n]
+        if std.bytes.eq(rest, ".inf") || std.bytes.eq(rest, ".Inf") || std.bytes.eq(rest, ".INF") {
+            return d.add_num(if c == '-' { -std.f64.INFINITY } else { std.f64.INFINITY })
+        }
+        if std.bytes.eq(b, ".nan") || std.bytes.eq(b, ".NaN") || std.bytes.eq(b, ".NAN") {
+            return d.add_num(std.f64.NAN)
+        }
+        if float_value(b) is .Some(x) {
+            return d.add_num(x)
+        }
+    }
+    yaml_str(mut d, b)?
+}
+
+// --- Aliases.
+
+/// The value of the anchor that alias node `id` names, counted against the limit the npm
+/// package sets on alias use.
+priv fn yaml_alias(tape: yaml.Doc, id: yaml.NodeId, mut w: YamlWalk) -> u32 fails { Error } {
+    let .Some(target) = tape.resolve(id) else {
+        fail yaml_error("Unresolved alias (the anchor must be set before the alias)")
+    }
+    let t = target.idx.to_u64()
+    if target.idx >= id.idx || tape.kind(target) == .Alias {
+        fail yaml_error("Unresolved alias (the anchor must be set before the alias)")
+    }
+    let v = w.value_of[t]
+    if v == NOT_YET {
+        // JavaScript builds a circular value here; a `Doc` cannot hold one.
+        fail yaml_error("an alias inside the collection it names is not supported")
+    }
+    if w.uses.len() == 0 {
+        for _ in 0..w.value_of.len() {
+            w.uses.push(0)
+            w.weight.push(0)
+        }
+    }
+    if w.uses[t] == 0 {
+        w.uses[t] = 1
+    }
+    w.uses[t] += 1
+    if w.weight[t] == 0 {
+        w.weight[t] = yaml_alias_weight(tape, target, w)
+    }
+    if w.uses[t].to_u64() * w.weight[t].to_u64() > MAX_ALIAS_COUNT {
+        fail yaml_error("Excessive alias count indicates a resource exhaustion attack")
+    }
+    v
+}
+
+/// What one use of anchored node `target` weighs: 1 for a scalar, and for a collection the
+/// largest weight inside it, where an alias weighs what its own anchor has cost so far.
+priv fn yaml_alias_weight(tape: yaml.Doc, target: yaml.NodeId, w: YamlWalk) -> u32 {
+    let heaviest: u64 = 0
+    let end = tape.subtree_end(target)
+    let i = target.idx
+    while i < end {
+        let id = yaml.NodeId { idx: i }
+        let kind = tape.kind(id)
+        if kind == .Scalar {
+            heaviest = std.num.max(heaviest, 1)
+        } else if kind == .Alias {
+            if tape.resolve(id) is .Some(source) {
+                let s = source.idx.to_u64()
+                if s < w.uses.len() {
+                    heaviest = std.num.max(heaviest, w.uses[s].to_u64() * w.weight[s].to_u64())
+                }
+            }
+        }
+        i += 1
+    }
+    std.num.min(heaviest, 0xffff_ffff).to_u32()
+}
+
+// --- Map keys.
+
+/// Names the next entry of the map being built after key node `id`, whose value is `v`: the
+/// property name JavaScript gives it. Records the kind of the key in `w.key_kinds`.
+priv fn yaml_key(mut d: Doc, tape: yaml.Doc, id: yaml.NodeId, v: u32, mut w: YamlWalk) fails { Error } {
+    let n = d.nodes[v.to_u64()]
+    let is_alias = tape.kind(id) == .Alias
+    let kind = KEY_OTHER
+    match n.kind {
+        .Null => {
+            d.field("")
+            kind = KEY_NULL
+        },
+        .Bool => {
+            d.field(if n.flags == FLAG_TRUE { "true" } else { "false" })
+            kind = KEY_BOOL
+        },
+        .Num => {
+            let x = std.f64.from_bits(n.a.to_u64() | (n.b.to_u64() << 32))
+            d.field(js_number_text(x))
+            if !x.is_nan() {
+                kind = KEY_NUM
+            }
+        },
+        .Str => {
+            // The key shares the bytes of the string.
+            field_span(mut d, n.a.to_u64(), n.b.to_u64())
+            kind = KEY_STR
+        },
+        .Array => d.field(yaml_collection_key(tape, id)),
+        .Object => d.field(yaml_collection_key(tape, id)),
+        .Undefined => d.field(""),
+        .Func => d.field(""),
+        .Opaque => d.field(""),
+    }
+    // The npm package compares key nodes, and an alias node is no scalar node.
+    w.key_kinds.push(if is_alias { KEY_OTHER } else { kind })
+}
+
+/// True when two keys of the map whose entries wait at `d.stack[base..]` are duplicates.
+/// `kinds[first..]` holds the kind of each key.
+priv fn yaml_has_duplicate_key(d: Doc, base: u64, kinds: Vec<u8>, first: u64) -> bool {
+    let count = kinds.len() - first
+    let text: [u8] = d.text
+    if count <= 24 {
+        for j in 1..count {
+            let kind = kinds[first + j]
+            if kind == KEY_OTHER {
+                continue
+            }
+            for i in 0..j {
+                if kinds[first + i] == kind && same_key(text, d.lone, d.stack, base + i * 3, base + j * 3) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    // Many keys: sort them by hash, and compare the neighbours that share one.
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let kind = kinds[first + i]
+        if kind != KEY_OTHER {
+            let from = d.stack[base + i * 3].to_u64()
+            let hash = std.hash.fnv1a(text[from..from + d.stack[base + i * 3 + 1].to_u64()])
+            order.push(((hash ^ kind.to_u64()) << 24) | i)
+        }
+    }
+    order.sort_u64()
+    let mask: u64 = 0xff_ffff
+    for a in 0..order.len() {
+        let b = a + 1
+        while b < order.len() && (order[b] >> 24) == (order[a] >> 24) {
+            let i = order[a] & mask
+            let j = order[b] & mask
+            if kinds[first + i] == kinds[first + j] && same_key(text, d.lone, d.stack, base + i * 3, base + j * 3) {
+                return true
+            }
+            b += 1
+        }
+    }
+    false
+}
+
+/// The property name of a key that is a collection: the YAML flow text the npm package
+/// prints for it (`[ a, b ]`, `{ a: 1 }`), or `*name` for an alias of a collection. Simple
+/// content comes out as that package prints it; its re-spelling of numbers (`1e3` becomes
+/// `1e+3`), its choice of quotes and its folding of long keys over several lines are not
+/// reproduced.
+priv fn yaml_collection_key(tape: yaml.Doc, id: yaml.NodeId) -> str {
+    let out = ""
+    yaml_flow_text(tape, id, mut out, 0)
+    out
+}
+
+/// True for a node that stands for nothing written: a plain, empty scalar without a tag.
+priv fn yaml_is_empty(tape: yaml.Doc, id: yaml.NodeId) -> bool {
+    tape.kind(id) == .Scalar && tape.scalar_style(id) == .Plain && tape.as_bytes(id).len() == 0 && tape.tag(id) is .None
+}
+
+/// Appends the flow text of tape node `id` to `out`. `depth` counts the collections around
+/// it; past a limit nothing more is written.
+priv fn yaml_flow_text(tape: yaml.Doc, id: yaml.NodeId, mut out: str, depth: u64) {
+    let kind = tape.kind(id)
+    if kind == .Alias {
+        out.push("*")
+        out.push(std.text.from_utf8_lossy(tape.as_bytes(id)))
+        return
+    }
+    if kind == .Scalar {
+        yaml_flow_scalar(tape, id, mut out)
+        return
+    }
+    let is_map = kind == .Map
+    if tape.child_count(id) == 0 || depth > 100 {
+        out.push(if is_map { "{}" } else { "[]" })
+        return
+    }
+    out.push(if is_map { "{ " } else { "[ " })
+    let end = tape.subtree_end(id)
+    let child = id.idx + 1
+    let first = true
+    while child < end {
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        let node = yaml.NodeId { idx: child }
+        yaml_flow_text(tape, node, mut out, depth + 1)
+        child = tape.subtree_end(node)
+        if is_map && child < end {
+            // The value of the key just written; an empty one is left out with its colon.
+            let value = yaml.NodeId { idx: child }
+            if !yaml_is_empty(tape, value) {
+                out.push(": ")
+                yaml_flow_text(tape, value, mut out, depth + 1)
+            }
+            child = tape.subtree_end(value)
+        }
+    }
+    out.push(if is_map { " }" } else { " ]" })
+}
+
+/// Appends scalar node `id` as it is written inside a flow collection: plain text as it
+/// is, quoted text in quotes.
+priv fn yaml_flow_scalar(tape: yaml.Doc, id: yaml.NodeId, mut out: str) {
+    let bytes = tape.as_bytes(id)
+    let text = std.text.from_utf8_lossy(bytes)
+    let style = tape.scalar_style(id)
+    if style == .Plain {
+        out.push(text)
+        return
+    }
+    if style == .Single && !text.contains("'") && !text.contains("\n") {
+        out.push("'")
+        out.push(text)
+        out.push("'")
+        return
+    }
+    let quoted = std.bytes.Bytes.new()
+    std.json.push_str_bytes(mut quoted, bytes)
+    out.push(quoted.into_str() ?? "")
+}

@@ -1,0 +1,49 @@
+namespace fknip.plugins.vue_auto_import
+
+// The expected texts are what knip's compiler gives with Vue 2.7.16.
+
+priv const VUE2_DATA: str = "P\t2\t*\nI\tuseCart\t/p/useCart.ts\nI\tuseUser\t/p/useUser.ts\nI\tref\t/p/ref.ts\nI\titem\t/p/item.ts\nI\ttotal\t/p/total.ts\nI\tkey\t/p/key.ts\nI\tmod\t/p/mod.ts\nI\tmoney\t/p/money.ts\nC\tAppHeader\t/p/AppHeader.vue\nC\tCard\t/p/Card.vue\t/p/Card.client.vue\nC\tIcon\t/p/Icon.vue\n"
+
+priv fn vue2(source: str) -> str {
+    compile_vue(VUE2_DATA, source, "/p/App.vue")
+}
+
+test "Vue 2: the names an expression takes from the component" {
+    assert vue2("<script>export default { a: ref }</script><template><div :a=\"useCart(b.item)\" @click=\"total = 1\">{{ useUser }}</div></template>") == "export default { a: ref };\nimport { useCart } from '/p/useCart.ts';;\nimport { useUser } from '/p/useUser.ts';;\nimport { ref } from '/p/ref.ts';;\nimport { total } from '/p/total.ts';"
+}
+
+test "Vue 2: v-for and slots declare names for their content" {
+    assert vue2("<template><div><p v-for=\"(item, i) in total\" :a=\"item\">{{ item }}</p><Card v-slot=\"{ key }\">{{ key }}</Card><i :b=\"item\" /></div></template>") == "import { item } from '/p/item.ts';;\nimport { total } from '/p/total.ts';;\nimport { default as Card } from '/p/Card.vue';;\nimport '/p/Card.client.vue';"
+}
+
+test "Vue 2: functions declare their parameters" {
+    assert vue2("<template><div @click=\"item => useCart(item)\" :a=\"function (total) { var ref = total; return ref }\" /></template>") == "import { useCart } from '/p/useCart.ts';"
+}
+
+test "Vue 2: filters are not values, their arguments are" {
+    assert vue2("<template><div>{{ total | money | round(ref) }}</div></template>") == "import { ref } from '/p/ref.ts';;\nimport { total } from '/p/total.ts';"
+}
+
+test "Vue 2: an error in the template leaves only its elements" {
+    assert vue2("<template><div :a=\"useCart +\"><Card /></div></template>") == "import { default as Card } from '/p/Card.vue';;\nimport '/p/Card.client.vue';"
+}
+
+test "Vue 2: a second root is dropped" {
+    assert vue2("<template><div><Card /></div><Icon :a=\"ref\" /></template>") == "import { default as Card } from '/p/Card.vue';;\nimport '/p/Card.client.vue';"
+}
+
+test "Vue 2: v-else continues v-if at the root" {
+    assert vue2("<template><Card v-if=\"ref\" /><Icon v-else /></template>") == "import { ref } from '/p/ref.ts';;\nimport { default as Card } from '/p/Card.vue';;\nimport '/p/Card.client.vue';;\nimport { default as Icon } from '/p/Icon.vue';"
+}
+
+test "Vue 2: interpolations in v-pre are text" {
+    assert vue2("<template><div><p v-pre :a=\"ref\">{{ item }}</p>{{ total }}</div></template>") == "import { total } from '/p/total.ts';"
+}
+
+test "Vue 2: the last block of a kind counts" {
+    assert vue2("<script>const a = useCart</script><script>const b = ref</script>") == "const b = ref;\nimport { ref } from '/p/ref.ts';"
+}
+
+test "Vue 2: a template with a language, even HTML, is left to its compiler" {
+    assert vue2("<template lang=\"html\"><div><Card /></div></template>") == ""
+}

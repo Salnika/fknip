@@ -1,0 +1,92 @@
+namespace fknip.plugins.ava
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("ava ") {
+            out.push(line[4..].clone())
+        }
+    }
+    out
+}
+
+test "ava: files, node arguments, required modules and TypeScript" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"ava":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/ava.config.js", "export default () => ({ files: ['t/*.js', '!t/_*'], nodeArguments: ['--import=tsx', null, '--no-warnings'], require: ['./setup.js', 'dotenv/config'], typescript: false })")?
+        assert inputs_found([])? == [
+            "entry:t/*.js",
+            "entry:!t/_*",
+            "binary:node optional dir=/p",
+            "deferResolve:tsx dir=/p",
+            "deferResolve:./setup.js dir=/p",
+            "deferResolve:dotenv/config dir=/p",
+            "dependency:@ava/typescript",
+            "entry:/p/ava.config.js",
+        ]
+    }
+}
+
+test "ava: the default files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"ava":"1"},"ava":{"require":[]}}"#)?
+        assert inputs_found([])? == [
+            "entry:test.{js,cjs,mjs,ts}",
+            "entry:{src,source}/test.{js,cjs,mjs,ts}",
+            "entry:**/__tests__/**/*.{js,cjs,mjs,ts}",
+            "entry:**/*.spec.{js,cjs,mjs,ts}",
+            "entry:**/*.test.{js,cjs,mjs,ts}",
+            "entry:**/test-*.{js,cjs,mjs,ts}",
+            "entry:**/test/**/*.{js,cjs,mjs,ts}",
+            "entry:**/tests/**/*.{js,cjs,mjs,ts}",
+            "entry:!**/__tests__/**/__{helper,fixture}?(s)__/**/*",
+            "entry:!**/test?(s)/**/{helper,fixture}?(s)/**/*",
+            "entry:test.{js,cjs,mjs,ts}",
+            "entry:{src,source}/test.{js,cjs,mjs,ts}",
+            "entry:**/__tests__/**/*.{js,cjs,mjs,ts}",
+            "entry:**/*.spec.{js,cjs,mjs,ts}",
+            "entry:**/*.test.{js,cjs,mjs,ts}",
+            "entry:**/test-*.{js,cjs,mjs,ts}",
+            "entry:**/test/**/*.{js,cjs,mjs,ts}",
+            "entry:**/tests/**/*.{js,cjs,mjs,ts}",
+            "entry:!**/__tests__/**/__{helper,fixture}?(s)__/**/*",
+            "entry:!**/test?(s)/**/{helper,fixture}?(s)/**/*",
+            "binary:node optional dir=/p",
+        ]
+    }
+}
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","ava":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "ava: command lines" {
+    provide { std.sys.MemFs } {
+        assert script_uses(r#"ava --node-arguments="--import=tsx""#)? == [
+            "binary:ava",
+            "binary:node",
+            "deferResolve:tsx",
+        ]
+        assert script_uses(r#"ava --node-arguments a --node-arguments="-r ./b.js""#)? == [
+            "binary:ava",
+            "binary:node",
+            "deferResolve:./b.js",
+        ]
+        assert script_uses("ava")? == [
+            "binary:ava",
+        ]
+        assert script_uses("ava --config test/ava.config.js -c 2")? == [
+            "binary:ava",
+            "config:test/ava.config.js plugin=ava",
+        ]
+    }
+}

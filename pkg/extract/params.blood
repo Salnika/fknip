@@ -1,0 +1,45 @@
+namespace fknip.extract
+
+/// knip's `ignoreExportsUsedInFile` setting: which exports count as used when their own
+/// file refers to them.
+@derive(Copy)
+pub struct UsedInFile {
+    /// The setting is `true` or an object: references inside the file are collected.
+    pub on: bool = false
+    /// The setting is `true`: every kind of export counts.
+    pub all: bool = false
+    /// The setting is an object: bit `1 << ordinal` is set for each `SymbolType` it enables.
+    pub kinds: u32 = 0
+}
+
+/// knip's `shouldCountRefs`.
+pub fn UsedInFile.counts(u: UsedInFile, kind: fknip.model.SymbolType) -> bool {
+    if u.all {
+        return true
+    }
+    if !u.on || kind == .Unknown {
+        return false
+    }
+    let one: u32 = 1
+    (u.kinds & (one << std.arena.Ordinal.index(kind).to_u32())) != 0
+}
+
+/// How one file is analysed (the arguments of knip's `getImportsAndExports` that are not
+/// the file itself).
+pub struct Params {
+    /// `--fix` is on for exports: record where each export can be removed.
+    pub is_fix_exports: bool = false
+    /// `--fix` is on for types.
+    pub is_fix_types: bool = false
+    /// Exports are reported in this run; without it no export is collected.
+    pub is_report_exports: bool = true
+    /// The `--tags` option: tags an unresolved import needs, and tags that hide it.
+    pub tags_include: Vec<str> = []
+    pub tags_exclude: Vec<str> = []
+    pub used_in_file: UsedInFile = UsedInFile {}
+    /// This file's exports are not collected (an entry file whose exports are not reported).
+    pub skip_exports_for_file: bool = false
+    /// Plugin visitors run (they always do in a normal run; the analysis of published
+    /// type dependencies runs without them).
+    pub plugins: bool = true
+}

@@ -1,0 +1,39 @@
+namespace fknip.plugins.tailwind
+
+/// True when `url` starts with a scheme: `https:`, `data:`.
+priv fn has_scheme(url: str) -> bool {
+    let b: [u8] = url
+    for i in 0..b.len() {
+        let c = b[i]
+        let is_letter = (c | 0x20) >= 'a' && (c | 0x20) <= 'z'
+        if i > 0 && c == ':' {
+            return true
+        }
+        if !is_letter && (i == 0 || !((c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-')) {
+            return false
+        }
+    }
+    false
+}
+
+/// The specifier of the file that a `url(...)` in a style sheet names, without its query
+/// and fragment (knip: `getUrlSpecifier`). Empty for what is not a file of the project:
+/// a remote or absolute URL, a fragment, a computed URL.
+priv fn asset_specifier(url: str) -> str {
+    if url.starts_with("/") || has_scheme(url) || url.contains("$$") || url.contains("(") {
+        return ""
+    }
+    let b: [u8] = url
+    let end: u64 = 0
+    while end < b.len() && b[end] != '?' && b[end] != '#' {
+        end += 1
+    }
+    if end == 0 {
+        return ""
+    }
+    // `@scope/pkg`, the aliases `@/` and `~`, and relative paths stay as they are.
+    if b[0] == '@' || b[0] == '~' || b[0] == '.' {
+        return "${url[0..end]}"
+    }
+    "./${url[0..end]}"
+}

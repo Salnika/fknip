@@ -1,0 +1,186 @@
+namespace fknip.cli
+
+// Running the JavaScript of a project: preprocessors and reporters. knip imports them;
+// fknip has no JavaScript engine and lets the evaluator of configuration files run them.
+// A script that needs more than the evaluator knows is refused rather than run wrongly.
+
+/// Why a script ended the run.
+pub enum ScriptStop {
+    /// knip reports an error of its own, or fknip cannot run the script: exit status 2.
+    Refused(fknip.report.Error),
+    /// The script threw and nobody caught it: Node prints this line and ends with status 1.
+    Crashed(str),
+    /// The script called `process.exit` with this status.
+    Exited(u8),
+}
+
+/// The evaluator that runs every script of a run, as Node runs them in one process.
+pub struct ScriptRun {
+    pub ev: fknip.eval.Evaluator
+    /// The working directory of the process.
+    pub cwd: str
+}
+
+/// What one script may take: steps of the evaluator, and bytes of its values.
+priv const MAX_STEPS: u64 = 400_000_000
+priv const MAX_BYTES: u64 = 2_000_000_000
+
+pub fn ScriptRun.new(process: Process) -> ScriptRun needs { std.sys.Fs, std.sys.Clock } {
+    let ev = fknip.eval.Evaluator.new()
+    ev.cwd = process.cwd.clone()
+    ev.env = process.env.clone()
+    ev.max_steps = MAX_STEPS
+    ev.max_bytes = MAX_BYTES
+    ev.run_scripts(fknip.eval.ScriptHost {
+        now_ms: (std.time.wall_ns() / 1_000_000).to_f64(),
+        is_utc: is_utc(process.env),
+        is_tty: process.is_tty,
+        columns: process.columns,
+        rows: 24,
+        colors: process.style.on,
+    })
+    ScriptRun { ev, cwd: process.cwd.clone() }
+}
+
+/// True when the local time of the process is UTC.
+priv fn is_utc(env: Map<str, str>) -> bool needs { std.sys.Fs } {
+    if env.get_view("TZ") is .Some(zone) && zone.len() > 0 {
+        return zone == "UTC" || zone == "Etc/UTC" || zone == ":UTC" || zone == "UTC0"
+    }
+    let zone = std.sys.Fs.read_link("/etc/localtime") ?? ""
+    if zone.len() == 0 {
+        return fknip.vfs.stat_kind("/etc/localtime") is .None
+    }
+    zone.ends_with("/UTC") || zone.ends_with("/UCT") || zone.ends_with("/Universal") || zone.ends_with("/Zulu")
+}
+
+/// Loads the module `name` and returns its default export, or `UNDEFINED` when that is not
+/// a function: knip only finds out when it calls it. `name` is an absolute path or the name
+/// of a package; `role` says what the script is for ("reporter").
+pub fn ScriptRun.load(mut s: ScriptRun, name: str, role: str, mut sink: fknip.report.Sink) -> u32 needs { std.sys.Fs } fails { ScriptStop } {
+    let failed = "Error loading $name"
+    let is_path = fknip.vfs.is_absolute(name)
+    let ext = fknip.vfs.extname(name)
+    let is_data = ext == ".json" || ext == ".jsonc" || ext == ".json5" || ext == ".yaml" || ext == ".yml" || ext == ".toml" || (ext == "" && is_path) || name.ends_with("rc")
+    if is_data {
+        // Read as data or as text, which is never a function.
+        if !fknip.vfs.is_file(name) {
+            fail ScriptStop.Refused(fknip.report.Error { message: failed.clone(), cause: failed, is_loader: true })
+        }
+        return fknip.data.UNDEFINED
+    }
+    let from = fknip.vfs.join(s.cwd, "_index.js")
+    let path = s.ev.find_module(name, from)
+    if path.len() == 0 {
+        fail ScriptStop.Refused(fknip.report.Error { message: failed, cause: "Cannot find module '$name'\nRequire stack:\n- $from", is_loader: true })
+    }
+    let loaded = s.ev.load(path)
+    if s.ev.exit_status() is .Some(status) {
+        s.print(mut sink)
+        fail ScriptStop.Exited(status)
+    }
+    let value = match loaded {
+        .Ok(value) => value,
+        .Err(e) => {
+            s.print(mut sink)
+            fail ScriptStop.Refused(fknip.report.Error { message: failed, cause: e.message, is_loader: true })
+        },
+    }
+    let abort = s.ev.last_abort().to_owned()
+    if abort.starts_with("syntax error: ") {
+        fail ScriptStop.Refused(fknip.report.Error { message: failed, cause: abort, is_loader: true })
+    }
+    s.refuse_guesses(role, name, value)?
+    s.print(mut sink)
+    if s.ev.is_function(value) { value } else { fknip.data.UNDEFINED }
+}
+
+/// Calls function `f` of the script `name` with `argument` and returns what it answers,
+/// awaited. What it prints goes to `sink`, and so does what it gives to `write`, unless
+/// `to_file` is true: `file_text` gets that then.
+pub fn ScriptRun.call(mut s: ScriptRun, f: u32, argument: u32, role: str, name: str, to_file: bool, mut file_text: str, mut sink: fknip.report.Sink) -> u32 needs { std.sys.Fs } fails { ScriptStop } {
+    let returned = s.ev.try_call(f, fknip.data.UNDEFINED, [argument])
+    let value: u32 = if returned is .Ok(v) { v } else { fknip.data.UNDEFINED }
+    if s.ev.exit_status() is .None {
+        s.refuse_guesses(role, name, value)?
+    }
+    for line in s.ev.take_console() {
+        if line.report && to_file {
+            file_text.push(line.text)
+            file_text.push("\n")
+        } else {
+            print_script_line(line, mut sink)
+        }
+    }
+    if s.ev.exit_status() is .Some(status) {
+        fail ScriptStop.Exited(status)
+    }
+    if returned is .Err(_) {
+        fail ScriptStop.Crashed(s.ev.thrown_line())
+    }
+    value
+}
+
+/// Runs what the scripts left for later: the callbacks of their timers.
+pub fn ScriptRun.finish(mut s: ScriptRun, mut sink: fknip.report.Sink) needs { std.sys.Fs } fails { ScriptStop } {
+    let ended = s.ev.run_pending()
+    let value: u32 = if ended is .Ok(v) { v } else { fknip.data.UNDEFINED }
+    if s.ev.exit_status() is .None {
+        s.refuse_guesses("script", "", value)?
+    }
+    s.print(mut sink)
+    if s.ev.exit_status() is .Some(status) {
+        fail ScriptStop.Exited(status)
+    }
+    if ended is .Err(_) {
+        fail ScriptStop.Crashed(s.ev.thrown_line())
+    }
+}
+
+/// Fails when the last run of a script depends on something the evaluator does not know;
+/// what the script printed is dropped. `value` is what the run gave.
+priv fn ScriptRun.refuse_guesses(mut s: ScriptRun, role: str, name: str, value: u32) fails { ScriptStop } {
+    let why: str = ""
+    why.push(s.ev.doubt())
+    if why.len() == 0 && s.ev.is_unknown(value) {
+        why.push(s.ev.last_abort())
+        if why.len() == 0 {
+            why.push(s.ev.value_words(value))
+        }
+    }
+    if why.len() == 0 {
+        return
+    }
+    let _ = s.ev.take_console()
+    fail refusal(role, name, why)
+}
+
+/// The error for a script that fknip cannot run; `why` is what it needs.
+pub fn refusal(role: str, name: str, why: str) -> ScriptStop {
+    let subject = if name.len() > 0 { "the $role $name" } else { "a $role" }
+    ScriptStop.Refused(fknip.report.Error {
+        message: "fknip cannot run $subject",
+        cause: "fknip evaluates scripts without Node.js, and this one depends on something it does not know: $why",
+    })
+}
+
+/// Prints what a script wrote since the last time.
+priv fn ScriptRun.print(mut s: ScriptRun, mut sink: fknip.report.Sink) {
+    for line in s.ev.take_console() {
+        print_script_line(line, mut sink)
+    }
+}
+
+/// Prints one text a script wrote: to standard error for `console.error` and the like, and
+/// without a line break of its own when it was given to `process.stdout.write`.
+priv fn print_script_line(line: fknip.eval.ConsoleLine, mut sink: fknip.report.Sink) {
+    let text = line.text.clone()
+    if !line.raw {
+        text.push("\n")
+    }
+    if line.err {
+        sink.err.push(text)
+    } else {
+        sink.out.push(text)
+    }
+}

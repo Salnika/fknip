@@ -1,0 +1,120 @@
+namespace fknip.plugins.eleventy
+
+// The `eleventyConfig` object that knip passes to a configuration function
+// (`DummyEleventyConfig`): the methods and fields of Eleventy's own `UserConfig`, of
+// which only the ones below that say so do something.
+
+/// The methods that do nothing and answer `undefined`.
+priv const IDLE_METHODS: str = "
+    _getUniqueId reset versionCheck on emit _enablePluginExecution addMarkdownHighlighter
+    addLiquidTag addLiquidFilter addNunjucksAsyncFilter addNunjucksFilter
+    addHandlebarsHelper addFilter addAsyncFilter getFilter addNunjucksTag addGlobalData
+    addNunjucksGlobal addTransform addLinter addLayoutAlias setLayoutResolution
+    enableLayoutResolution getCollections addCollection addPlugin _getPluginName
+    _executePlugin getNamespacedName namespace _normalizeTemplateFormats
+    setTemplateFormats addTemplateFormats setLibrary amendLibrary setPugOptions
+    setLiquidOptions setNunjucksEnvironmentOptions setNunjucksPrecompiledTemplates
+    setEjsOptions setDynamicPermalinks setUseGitIgnore addShortcode addAsyncShortcode
+    addNunjucksAsyncShortcode addNunjucksShortcode addLiquidShortcode
+    addHandlebarsShortcode addPairedShortcode addPairedAsyncShortcode
+    addPairedNunjucksAsyncShortcode addPairedNunjucksShortcode addPairedLiquidShortcode
+    addPairedHandlebarsShortcode addJavaScriptFunction setDataDeepMerge
+    isDataDeepMergeModified addWatchTarget setWatchJavaScriptDependencies
+    setServerOptions setBrowserSyncConfig setChokidarConfig setWatchThrottleWaitTime
+    setFrontMatterParsingOptions setQuietMode addExtension addDataExtension
+    setUseTemplateCache setPrecompiledCollections setServerPassthroughCopyBehavior
+    addUrlTransform setDataFileSuffixes setDataFileBaseName getMergingConfigObject
+    isVirtualTemplate setFreezeReservedData addDateParsing addBundle"
+
+/// The methods of Eleventy 3 that knip's object does not have: a configuration that calls
+/// one does not load. The error names the object `eleventyConfig`, as nearly every
+/// configuration does.
+priv const MISSING_METHODS: str = "
+    once setEventEmitterMode getFilters getShortcode getShortcodes getPairedShortcode
+    getPairedShortcodes addJavaScriptFilter addJavaScriptShortcode
+    addPairedJavaScriptShortcode isPluginExecution resolvePlugin hasPlugin
+    setLiquidParameterParsing addTemplate addPreprocessor configureErrorReporting
+    configureTemplateHandling augmentFunctionContext setConcurrency getConcurrency"
+
+/// The fields that start as an empty object.
+priv const EMPTY_FIELDS: str = "
+    _uniqueId events benchmarkManager benchmarks collections precompiledCollections
+    templateFormats liquidOptions liquidTags liquidFilters liquidShortcodes
+    liquidPairedShortcodes nunjucksEnvironmentOptions nunjucksPrecompiledTemplates
+    nunjucksFilters nunjucksAsyncFilters nunjucksTags nunjucksGlobals nunjucksShortcodes
+    nunjucksAsyncShortcodes nunjucksPairedShortcodes nunjucksAsyncPairedShortcodes
+    javascriptFunctions libraryOverrides passthroughCopies directoryAssignments
+    layoutAliases linters transforms DateTime serverOptions globalData chokidarConfig
+    libraryAmendments templateFormatsAdded"
+
+/// The fields that start as something else, as JavaScript.
+priv const OTHER_FIELDS: str = "
+    markdownHighlighter = null
+    layoutResolution = true
+    activeNamespace = ''
+    dynamicPermalinks = true
+    useGitIgnore = true
+    ignores = new Set()
+    watchIgnores = new Set()
+    dataDeepMerge = true
+    extensionMap = new Set()
+    watchJavaScriptDependencies = true
+    additionalWatchTargets = []
+    watchThrottleWaitTime = 0
+    dataExtensions = new Map()
+    quietMode = false
+    plugins = []
+    _pluginExecution = false
+    useTemplateCache = true
+    dataFilterSelectors = new Set()
+    serverPassthroughCopyBehavior = ''
+    urlTransforms = []
+    dataFileSuffixesOverride = false
+    dataFileDirBaseNameOverride = false
+    frontMatterParsingOptions = { engines: {} }
+"
+
+/// The methods whose effect knip reads afterwards: the copied paths are the keys of
+/// `passthroughCopies`, the directories the values of `directoryAssignments`.
+priv const RECORDING_METHODS: str = "
+    addPassthroughCopy(input) {
+        for (const path of typeof input === 'string' ? [input] : Object.keys(input)) this.passthroughCopies[path] = {}
+    }
+    setInputDirectory(dir) { this.directoryAssignments.input = dir }
+    setOutputDirectory(dir) { this.directoryAssignments.output = dir }
+    setDataDirectory(dir) { this.directoryAssignments.data = dir }
+    setIncludesDirectory(dir) { this.directoryAssignments.includes = dir }
+    setLayoutsDirectory(dir) { this.directoryAssignments.layouts = dir }
+"
+
+/// The words of a list written over several lines.
+priv fn words(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in list.split("\n") {
+        for word in line.split(" ") {
+            if word.len() > 0 {
+                out.push(word.clone())
+            }
+        }
+    }
+    out
+}
+
+/// A new `eleventyConfig` object, a value of `ctx`.
+priv fn user_config(mut ctx: fknip.plugins.Ctx) -> u32 needs { std.sys.Fs } {
+    let source = "class UserConfig {\n"
+    for name in words(EMPTY_FIELDS) {
+        source.push("$name = {}\n")
+    }
+    source.push(OTHER_FIELDS)
+    for name in words(IDLE_METHODS) {
+        source.push("$name() {}\n")
+    }
+    for name in words(MISSING_METHODS) {
+        source.push("$name() { throw new TypeError('eleventyConfig.$name is not a function') }\n")
+    }
+    source.push(RECORDING_METHODS)
+    source.push("}\nmodule.exports = UserConfig\n")
+    let class = ctx.js_module("user-config", source)
+    ctx.ev.construct(class, [])
+}

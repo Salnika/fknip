@@ -1,0 +1,99 @@
+namespace fknip.plugins.rspress
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: every option that names a file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rspress/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rspress.config.ts", r#"export default { root: "site", themeDir: "th", globalStyles: "styles/x.css", globalUIComponents: ["./ui.tsx", ["pkg-ui", { a: 1 }], 3], search: { searchHooks: "./hooks.ts" }, route: { extensions: [".tsx", "md", ""], include: ["more/**"], exclude: ["no/**", "!yes"], excludeConvention: ["_x"] }, markdown: { globalComponents: ["./gc.tsx"] }, builderConfig: { source: { entry: { a: "./b.ts" } }, resolve: { alias: { "@": "./src" } } } };"#)?
+        assert found("rspress", [])? == [
+            "entry:**/*.tsx production dir=/p/site",
+            "entry:more/** production dir=/p/site",
+            "entry:!no/** production dir=/p/site",
+            "entry:!yes production dir=/p/site",
+            "entry:!_x production dir=/p/site",
+            "entry:!public/** production dir=/p/site",
+            "entry:!**/*.d.ts production dir=/p/site",
+            "entry:index.{js,jsx,ts,tsx,mjs} production dir=/p/th",
+            "alias:@theme dir=/p",
+            "alias:@theme/* dir=/p",
+            "deferResolveEntry:styles/x.css production dir=/p",
+            "deferResolve:./ui.tsx production dir=/p",
+            "deferResolve:pkg-ui production dir=/p",
+            "deferResolveEntry:./gc.tsx production dir=/p",
+            "deferResolveEntry:./hooks.ts production dir=/p",
+            "alias:@/* dir=/p",
+            "entry:./b.ts production",
+            "entry:/p/rspress.config.ts",
+            "dependency:react optional production",
+            "dependency:react-dom optional production",
+            r#"ignore:^@theme(-original)?(/|$)"#,
+        ]
+    }
+}
+
+test "resolve_config: no page extensions left" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rspress/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rspress.config.ts", r#"export default { route: { extensions: ["md"] }, search: false };"#)?
+        assert found("rspress", [])? == [
+            "entry:!**/_[^_]* production dir=/p/docs",
+            "entry:!public/** production dir=/p/docs",
+            "entry:!**/*.d.ts production dir=/p/docs",
+            "entry:index.{js,jsx,ts,tsx,mjs} production dir=/p/theme",
+            "alias:@theme dir=/p",
+            "alias:@theme/* dir=/p",
+            "entry:/p/rspress.config.ts",
+            "dependency:react optional production",
+            "dependency:react-dom optional production",
+            r#"ignore:^@theme(-original)?(/|$)"#,
+        ]
+    }
+}
+
+test "resolve_config: a function that answers for one command" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rspress/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rspress.config.ts", r#"export default ({ command }) => command === "dev" ? null : { root: "docs-" + command };"#)?
+        assert found("rspress", [])? == [
+            "entry:**/*.{js,jsx,ts,tsx,mdx} production dir=/p/docs-build",
+            "entry:!**/_[^_]* production dir=/p/docs-build",
+            "entry:!public/** production dir=/p/docs-build",
+            "entry:!**/*.d.ts production dir=/p/docs-build",
+            "entry:index.{js,jsx,ts,tsx,mjs} production dir=/p/theme",
+            "alias:@theme dir=/p",
+            "alias:@theme/* dir=/p",
+            "entry:/p/rspress.config.ts",
+            "dependency:react optional production",
+            "dependency:react-dom optional production",
+            r#"ignore:^@theme(-original)?(/|$)"#,
+        ]
+    }
+}
+
+test "resolve_config: a `builderConfig` that throws" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rspress/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rspress.config.ts", r#"export default { builderConfig: () => { throw new Error("b"); } };"#)?
+        assert found("rspress", [])? == [
+            "entry:/p/rspress.config.ts",
+            "dependency:react optional production",
+            "dependency:react-dom optional production",
+            r#"ignore:^@theme(-original)?(/|$)"#,
+            "error Error loading rspress.config.ts (b)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}

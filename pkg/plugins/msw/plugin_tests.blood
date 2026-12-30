@@ -1,0 +1,45 @@
+namespace fknip.plugins.msw
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("msw ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: several worker directories" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"msw":"1"},"msw":{"workerDirectory":["public","./static/"]}}"#)?
+        assert found()? == [
+            "msw entry:mockServiceWorker.js",
+            "msw entry:public/mockServiceWorker.js",
+            "msw entry:static/mockServiceWorker.js",
+        ]
+    }
+}
+
+test "resolve_config: one directory" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"msw":"1"},"msw":{"workerDirectory":"public"}}"#)?
+        assert found()? == [
+            "msw entry:mockServiceWorker.js",
+            "msw entry:public/mockServiceWorker.js",
+        ]
+    }
+}
+
+test "resolve_config: empty section" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"msw":"1"},"msw":{}}"#)?
+        assert found()? == [
+            "msw entry:mockServiceWorker.js",
+            "msw entry:mockServiceWorker.js",
+        ]
+    }
+}

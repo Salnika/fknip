@@ -1,0 +1,195 @@
+namespace fknip.report
+
+priv fn fix_options() -> fknip.model.Options {
+    let options = sample_options()
+    options.is_fix = true
+    options
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } {
+    fknip.vfs.read_text(path) ?? "<missing>"
+}
+
+priv fn export_fix(source: str, symbol: str, file: str, range: str, flags: u32) -> fknip.model.Issue {
+    let issue = fknip.model.Issue { kind: .Exports, file_path: "/p/${file}", workspace: ".", symbol: symbol.clone() }
+    let start = source.find(range) ?? 0
+    issue.fixes.push(fknip.model.Fix { start: start.to_u32(), end: (start + range.len()).to_u32(), flags })
+    issue
+}
+
+test "fix: exports and types are cut out of the sources" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/p/src")?
+        let source = "export const used = 1;\nexport const unused = 2;\nexport type Gone = string;\nexport { AB, CD } from './x';\n"
+        std.sys.write_text("/p/src/a.ts", source)?
+        let results = Results.new()
+        results.issues.put(.Exports, "src/a.ts", "unused", export_fix(source, "unused", "src/a.ts", "export const unused", 0))
+        results.issues.kinds[std.arena.Ordinal.index(fknip.model.IssueType.Exports)].files[0].issues[0].fixes[0].end -= 12
+        results.issues.put(.Exports, "src/a.ts", "CD", export_fix(source, "CD", "src/a.ts", "CD", 3))
+        results.issues.put(.Exports, "src/a.ts", "nofix", fknip.model.Issue { kind: .Exports, file_path: "/p/src/a.ts", workspace: ".", symbol: "nofix" })
+        let gone = export_fix(source, "Gone", "src/a.ts", "export type Gone", 0)
+        gone.kind = fknip.model.IssueType.Types
+        gone.fixes[0].end -= 9
+        results.issues.put(.Types, "src/a.ts", "Gone", move gone)
+        results.issues.count_into(mut results.counters)
+        let none: Vec<CatalogSource> = []
+
+        // Only types: the exports stay.
+        let types_only = fix_options()
+        types_only.is_fix_unused_exports = false
+        let touched = fix_issues(mut results.issues, types_only, none)?
+        assert touched.len() == 1 && touched[0] == "/p/src/a.ts"
+        assert read("/p/src/a.ts") == "export const used = 1;\nexport const unused = 2;\ntype Gone = string;\nexport { AB, CD } from './x';\n"
+
+        std.sys.write_text("/p/src/a.ts", source)?
+        fix(mut results, fix_options(), none, "/p", "")?
+        assert read("/p/src/a.ts") == "export const used = 1;\nconst unused = 2;\ntype Gone = string;\nexport { AB,  } from './x';\n"
+        let record = results.issues.file(.Exports, "src/a.ts").get()?
+        assert record.get("unused").get()?.is_fixed && record.get("CD").get()?.is_fixed
+        assert !record.get("nofix").get()?.is_fixed
+        // Fixed issues leave the counters.
+        assert results.counters.of(.Exports) == 1
+        assert results.counters.of(.Types) == 0
+    }
+}
+
+test "fix: unused files are removed only when allowed" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/unused.ts", "x")?
+        let results = Results.new()
+        results.issues.put(.Files, "unused.ts", "unused.ts", fknip.model.Issue { kind: .Files, file_path: "/p/unused.ts", workspace: ".", symbol: "unused.ts" })
+        results.counters.set(.Files, 1)
+        let none: Vec<CatalogSource> = []
+        fix(mut results, fix_options(), none, "/p", "")?
+        assert read("/p/unused.ts") == "x"
+        assert results.counters.of(.Files) == 1
+        let allowed = fix_options()
+        allowed.is_fix_files = true
+        fix(mut results, allowed, none, "/p", "")?
+        assert read("/p/unused.ts") == "<missing>"
+        assert results.counters.of(.Files) == 0
+        // The file is gone: a second run fails as knip's does.
+        assert (try fix(mut results, allowed, none, "/p", "")) is .Err(_)
+    }
+}
+
+test "fix: dependencies leave package.json, its layout stays" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.json", "{\r\n\t\"name\": \"x\",\r\n\t\"dependencies\": {\r\n\t\t\"used\": \"*\",\r\n\t\t\"unused\": \"*\",\r\n\t\t\"kept\": \"*\"\r\n\t},\r\n\t\"devDependencies\": {\r\n\t\t\"dev-unused\": \"1\"\r\n\t}\r\n}\r\n")?
+        let results = Results.new()
+        results.issues.put(.Dependencies, "package.json", "unused", issue_at(.Dependencies, "package.json", "unused", 5, 4, 50))
+        let kept = issue_at(.Dependencies, "package.json", "kept", 6, 4, 70)
+        kept.is_fixable = false
+        results.issues.put(.Dependencies, "package.json", "kept", move kept)
+        results.issues.put(.DevDependencies, "package.json", "dev-unused", issue_at(.DevDependencies, "package.json", "dev-unused", 9, 4, 110))
+        results.issues.count_into(mut results.counters)
+        let none: Vec<CatalogSource> = []
+
+        let not_dependencies = fix_options()
+        not_dependencies.is_fix_dependencies = false
+        assert fix_issues(mut results.issues, not_dependencies, none)?.len() == 0
+
+        fix(mut results, fix_options(), none, "/p", "")?
+        assert read("/p/package.json") == "{\r\n\t\"name\": \"x\",\r\n\t\"dependencies\": {\r\n\t\t\"used\": \"*\",\r\n\t\t\"kept\": \"*\"\r\n\t},\r\n\t\"devDependencies\": {}\r\n}\r\n"
+        assert results.counters.of(.Dependencies) == 1
+        assert results.counters.of(.DevDependencies) == 0
+    }
+}
+
+priv fn catalog_issue(file: str, catalog: str, name: str, line: u32) -> fknip.model.Issue {
+    let issue = fknip.model.Issue { kind: .Catalog, file_path: "/p/${file}", workspace: ".", symbol: name.clone(), parent_symbol: catalog.clone() }
+    if line > 0 {
+        issue.fixes.push(fknip.model.Fix { start: line, end: 0, flags: 0 })
+    }
+    issue
+}
+
+test "fix: catalog entries leave the YAML file line by line" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/pnpm-workspace.yaml", "packages:\n  - 'packages/*'\ncatalog:\n  react: ^18\n  lodash: ^4\ncatalogs:\n  legacy:\n    left-pad: ^1\n  next:\n    react: ^19\n    vue: ^3\n")?
+        let results = Results.new()
+        results.issues.put(.Catalog, "pnpm-workspace.yaml", "default.lodash", catalog_issue("pnpm-workspace.yaml", "default", "lodash", 5))
+        results.issues.put(.Catalog, "pnpm-workspace.yaml", "legacy.left-pad", catalog_issue("pnpm-workspace.yaml", "legacy", "left-pad", 8))
+        results.issues.put(.Catalog, "pnpm-workspace.yaml", "next.vue", catalog_issue("pnpm-workspace.yaml", "next", "vue", 11))
+        results.issues.count_into(mut results.counters)
+        let source = CatalogSource { file_path: "/p/pnpm-workspace.yaml" }
+        source.named.push(NamedCatalog { name: "legacy", entries: 1 })
+        source.named.push(NamedCatalog { name: "next", entries: 2 })
+        let touched = fix_issues(mut results.issues, fix_options(), [source])?
+        // The last entry of a catalog becomes `{}`, so the catalog stays a mapping.
+        assert read("/p/pnpm-workspace.yaml") == "packages:\n  - 'packages/*'\ncatalog:\n  react: ^18\ncatalogs:\n  legacy:\n    {}\n  next:\n    react: ^19\n"
+        assert touched.len() == 1 && touched[0] == "pnpm-workspace.yaml"
+    }
+}
+
+test "fix: catalog entries leave package.json" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.json", "{\n  \"workspaces\": {\n    \"packages\": [\"packages/*\"],\n    \"catalog\": { \"react\": \"^18\", \"lodash\": \"^4\" },\n    \"catalogs\": { \"legacy\": { \"left-pad\": \"^1\" } }\n  }\n}\n")?
+        let results = Results.new()
+        results.issues.put(.Catalog, "package.json", "default.lodash", catalog_issue("package.json", "default", "lodash", 0))
+        results.issues.put(.Catalog, "package.json", "legacy.left-pad", catalog_issue("package.json", "legacy", "left-pad", 0))
+        results.issues.count_into(mut results.counters)
+        let none: Vec<CatalogSource> = []
+        fix(mut results, fix_options(), none, "/p", "")?
+        assert read("/p/package.json") == "{\n  \"workspaces\": {\n    \"packages\": [\n      \"packages/*\"\n    ],\n    \"catalog\": {\n      \"react\": \"^18\"\n    },\n    \"catalogs\": {\n      \"legacy\": {}\n    }\n  }\n}\n"
+        assert results.counters.of(.Catalog) == 0
+    }
+}
+
+test "formatter: found from the configuration file, the scripts, the manifest" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/p/sub")?
+        std.sys.Fs.make_dir_all("/q/.config")?
+        std.sys.Fs.make_dir_all("/none")?
+        assert detect_formatter("/none", "").is_none()
+        std.sys.write_text("/p/package.json", "{\"scripts\":{\"lint\":\"eslint . && prettier --check .\",\"fmt\":\"biome format --write\"}}")?
+        // A script that formats wins over one that merely mentions a formatter.
+        assert detect_formatter("/p", "") == .Some(Formatter.Biome)
+        // The manifest is the nearest one above the directory.
+        assert detect_formatter("/p/sub", "") == .Some(Formatter.Biome)
+        std.sys.write_text("/p/sub/.prettierrc.yaml", "")?
+        assert detect_formatter("/p/sub", "") == .Some(Formatter.Prettier)
+        std.sys.write_text("/p/sub/deno.jsonc", "{}")?
+        assert detect_formatter("/p/sub", "") == .Some(Formatter.Deno)
+        std.sys.write_text("/q/.config/dprint.json", "{}")?
+        assert detect_formatter("/q", "") == .Some(Formatter.Dprint)
+        // The `.config` directory of the home directory is not looked into.
+        assert detect_formatter("/q", "/q").is_none()
+        std.sys.write_text("/q/package.json", "{\"prettier\":{}}")?
+        assert detect_formatter("/q", "/q") == .Some(Formatter.Prettier)
+    }
+}
+
+test "formatter: the command line" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/p/sub/node_modules/.bin")?
+        std.sys.Fs.make_dir_all("/q/sub")?
+        std.sys.write_text("/p/node_modules-not", "")?
+        assert join_list(formatter_command_line(Formatter.Deno, ["a.ts"], "/q"), " ") == "deno fmt a.ts"
+        // No lock file: npm.
+        assert detect_package_manager("/q/sub") == "npm"
+        assert join_list(formatter_command_line(Formatter.Biome, ["a.ts", "b.ts"], "/q/sub"), " ") == "npx --no -- @biomejs/biome format --no-errors-on-unmatched --write a.ts b.ts"
+        std.sys.write_text("/q/pnpm-lock.yaml", "")?
+        assert detect_package_manager("/q/sub") == "pnpm"
+        assert join_list(formatter_command_line(Formatter.Dprint, ["a.ts"], "/q/sub"), " ") == "pnpm exec dprint fmt --allow-no-files a.ts"
+        std.sys.write_text("/q/package.json", "{\"packageManager\":\"yarn@4.1.0\"}")?
+        assert detect_package_manager("/q/sub") == "yarn@berry"
+        std.sys.write_text("/q/package.json", "{\"packageManager\":\"yarn@1.22.0\"}")?
+        assert join_list(formatter_command_line(Formatter.Oxfmt, ["a.ts"], "/q/sub"), " ") == "yarn exec oxfmt -- --no-error-on-unmatched-pattern a.ts"
+        std.sys.write_text("/q/package.json", "{\"devEngines\":{\"packageManager\":{\"name\":\"pnpm\",\"version\":\"^6.1\"}}}")?
+        assert detect_package_manager("/q/sub") == "pnpm@6"
+        // An installed program is run directly.
+        std.sys.write_text("/p/sub/node_modules/.bin/prettier", "")?
+        assert join_list(formatter_command_line(Formatter.Prettier, ["a.ts"], "/p/sub"), " ") == "/p/sub/node_modules/.bin/prettier --log-level warn --write --ignore-unknown a.ts"
+        // Nothing to format, or no formatter: nothing runs.
+        let none: Vec<str> = []
+        {
+            assert format_files(none, "/q", "")?.is_none()
+            assert format_files(["a.ts"], "/none", "")?.is_none()
+        }
+    }
+}

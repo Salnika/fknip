@@ -1,0 +1,384 @@
+namespace fknip.data
+
+/// The largest integer JavaScript holds exactly; smol-toml refuses TOML integers beyond it.
+priv const MAX_SAFE_INTEGER: i64 = 9007199254740991
+
+/// Reads TOML: gives what the npm package `smol-toml` returns from `parse(text)`, seen through
+/// `JSON.stringify`. Tables are objects, integers and floats are numbers (`inf` and `nan`
+/// print as `null`, as they do in JavaScript), and a date or time is a string holding the ISO
+/// text of the JavaScript date that package makes of it: `1979-05-27`, `07:32:00.000`,
+/// `1979-05-27T07:32:00.000`, `1979-05-27T07:32:00.000Z`, `1979-05-27T07:32:00.000-07:00`.
+pub fn parse_toml(text: str) -> Doc fails { Error } {
+    let d = Doc.new()
+    parse_toml_into(mut d, text)?
+    d
+}
+
+/// `parse_toml` into a document that already exists. Returns the id of the root table and
+/// makes it the root; on failure the document keeps what it had.
+pub fn parse_toml_into(mut d: Doc, text: str) -> u32 fails { Error } {
+    let bytes: [u8] = text
+    // smol-toml skips a byte order mark.
+    let bom: u64 = if has_bom(bytes) { 3 } else { 0 }
+    let tree = match try toml_tree(text[bom..]) {
+        .Ok(tree) => tree,
+        .Err(e) => fail error_at(bytes, e.offset + bom, e.msg),
+    }
+    let frames = d.frames.len()
+    let stack = d.stack.len()
+    match try toml_value(mut d, tree) {
+        .Ok(v) => {
+            d.root = v
+            v
+        },
+        .Err(e) => {
+            d.frames.truncate(frames)
+            d.stack.truncate(stack)
+            fail e
+        },
+    }
+}
+
+/// Adds TOML value `v` and everything below it. The TOML parser caps nesting, so the depth
+/// of this recursion is bounded.
+priv fn toml_value(mut d: Doc, v: toml.Value) -> u32 fails { Error } {
+    match v {
+        .Str { v: s } => d.add_str(s),
+        .Int { v: n } => {
+            if n > MAX_SAFE_INTEGER || n < -MAX_SAFE_INTEGER {
+                fail Error { at: 0, line: 1, column: 1, message: "integer value cannot be represented losslessly" }
+            }
+            d.add_int(n)
+        },
+        .Float { v: x } => d.add_num(x),
+        .Bool { v: b } => d.add_bool(b),
+        .DateTime { raw, kind } => {
+            let .Some(iso) = toml_date_text(raw, kind) else {
+                fail Error { at: 0, line: 1, column: 1, message: "invalid date" }
+            }
+            d.add_str(iso)
+        },
+        .Array { items } => {
+            d.begin_array()
+            for item in items {
+                let id = toml_value(mut d, item)?
+                d.push(id)
+            }
+            d.end_array()
+        },
+        .Table { entries } => {
+            d.begin_object()
+            for entry in entries {
+                d.field(entry.key)
+                let id = toml_value(mut d, entry.value)?
+                d.push(id)
+            }
+            d.end_object()
+        },
+    }
+}
+
+/// The ISO text of a TOML date or time as smol-toml's date object prints it. `raw` is the
+/// value as written (`1979-05-27 07:32Z`); seconds are filled in, the separator is `T`, and
+/// the fraction is cut to milliseconds the way V8 reads fractions. `None` for a leap second
+/// (`23:59:60`), which a JavaScript date cannot hold: smol-toml refuses it.
+priv fn toml_date_text(raw: str, kind: toml.DateKind) -> Option<str> {
+    let b: [u8] = raw
+    let n = b.len()
+    let out = ""
+    let at: u64 = 0
+    if kind != .LocalTime {
+        if n < 10 {
+            return .Some(raw.clone())
+        }
+        out.push(raw[0..10])
+        if kind == .LocalDate {
+            return .Some(out)
+        }
+        out.push("T")
+        at = 11
+    }
+    if at + 5 > n {
+        return .Some(raw.clone())
+    }
+    out.push(raw[at..at + 5])
+    at += 5
+    if at + 3 <= n && b[at] == ':' {
+        if b[at + 1] == '6' {
+            return .None
+        }
+        out.push(raw[at..at + 3])
+        at += 3
+    } else {
+        out.push(":00")
+    }
+    let millis: u64 = 0
+    if at < n && b[at] == '.' {
+        at += 1
+        let start = at
+        // V8 skips the leading zeros of the fraction, keeps nine digits of what follows, and
+        // then scales by the count of all the digits (capped at nine): `.0123456789` is 123.
+        while at < n && b[at] == '0' {
+            at += 1
+        }
+        let kept: u64 = 0
+        let value: u64 = 0
+        while at < n && b[at] >= '0' && b[at] <= '9' {
+            if kept < 9 {
+                value = value * 10 + (b[at] - '0').to_u64()
+                kept += 1
+            }
+            at += 1
+        }
+        let len = std.num.min(at - start, 9)
+        millis = value
+        for _ in len..3 {
+            millis = millis * 10
+        }
+        for _ in 3..len {
+            millis = millis / 10
+        }
+    }
+    out.push(".")
+    out.push_byte('0' + (millis / 100 % 10).to_u8())
+    out.push_byte('0' + (millis / 10 % 10).to_u8())
+    out.push_byte('0' + (millis % 10).to_u8())
+    if kind == .OffsetDateTime && at < n {
+        if b[at] == 'Z' || b[at] == 'z' {
+            out.push("Z")
+        } else {
+            out.push(raw[at..])
+        }
+    }
+    .Some(out)
+}
+
+/// Parses `text` with the `toml` package, bending two of its rules to what smol-toml does:
+/// a day past the end of its month rolls over into the next month, as JavaScript dates do,
+/// and a CRLF inside a multi-line string stays a CRLF.
+priv fn toml_tree(text: str) -> toml.Value fails { toml.Error } {
+    let first = match try toml.parse(text) {
+        .Ok(tree) => return toml_with_crlf(text, move tree),
+        .Err(e) => e,
+    }
+    let .Some(rolled) = toml_roll_date(text, first.offset) else { fail first }
+    let current = rolled
+    // One more try per date; a text with more such dates than this is refused.
+    for _ in 0..64u64 {
+        match try toml.parse(current) {
+            .Ok(tree) => return toml_with_crlf(current, move tree),
+            .Err(e) => {
+                // The dates keep their length, so `e` points into `text` as well.
+                let .Some(next) = toml_roll_date(current, e.offset) else { fail e }
+                current = next
+            },
+        }
+    }
+    fail first
+}
+
+/// Days in `month` (1 to 12) of `year`.
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// The value of the two digits at `at`, or 100 when they are not digits.
+@inline
+priv fn two_digits(b: [u8], at: u64) -> u64 {
+    if b[at] < '0' || b[at] > '9' || b[at + 1] < '0' || b[at + 1] > '9' {
+        return 100
+    }
+    (b[at] - '0').to_u64() * 10 + (b[at + 1] - '0').to_u64()
+}
+
+/// When byte `at` of `text` is the day of a date such as `2021-02-30`, at most 31 but past
+/// the end of its month, returns the text with the date JavaScript makes of it (`2021-03-02`)
+/// in its place. `at` is where the TOML parser stops on such a date.
+priv fn toml_roll_date(text: str, at: u64) -> Option<str> {
+    let b: [u8] = text
+    if at < 8 || at + 2 > b.len() || b[at - 1] != '-' || b[at - 4] != '-' {
+        return .None
+    }
+    let century = two_digits(b, at - 8)
+    let years = two_digits(b, at - 6)
+    let month = two_digits(b, at - 3)
+    let day = two_digits(b, at)
+    if century > 99 || years > 99 || month < 1 || month > 12 || day > 31 {
+        return .None
+    }
+    let length = days_in_month(century * 100 + years, month)
+    if day <= length {
+        return .None
+    }
+    // December has 31 days, so the next month is in the same year.
+    let rolled = ""
+    rolled.push(text[0..at - 3])
+    rolled.push_byte('0' + ((month + 1) / 10).to_u8())
+    rolled.push_byte('0' + ((month + 1) % 10).to_u8())
+    rolled.push("-0")
+    rolled.push_byte('0' + (day - length).to_u8())
+    rolled.push(text[at + 2..])
+    .Some(rolled)
+}
+
+/// `tree`, or `text` parsed again in a form that keeps the CRLF line ends inside its
+/// multi-line strings: the `toml` package reads them as LF, smol-toml keeps them.
+priv fn toml_with_crlf(text: str, move tree: toml.Value) -> toml.Value {
+    let b: [u8] = text
+    if std.bytes.find_byte(b, 0, b.len(), '\r') == b.len() {
+        return tree
+    }
+    let .Some(spelled) = toml_spell_crlf(text) else { return tree }
+    match try toml.parse(spelled) {
+        .Ok(again) => again,
+        .Err(_) => tree,
+    }
+}
+
+/// Rewrites TOML `text` so that every CRLF that is content of a multi-line string is spelled
+/// with the escape `\r` before the line feed (a literal `'''` string becomes a basic `"""`
+/// one for that). `None` when there is nothing to rewrite. `text` is known to be valid TOML.
+priv fn toml_spell_crlf(text: str) -> Option<str> {
+    let b: [u8] = text
+    let n = b.len()
+    let out = std.bytes.Bytes.new()
+    let changed = false
+    // `b[run..i]` is read and not yet written.
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '#' {
+            i = std.bytes.find_byte(b, i, n, '\n')
+        } else if c != '"' && c != '\'' {
+            i += 1
+        } else if i + 2 >= n || b[i + 1] != c || b[i + 2] != c {
+            // A one-line string or quoted key: it ends at its quote.
+            let j = i + 1
+            while j < n && b[j] != c && b[j] != '\n' {
+                if c == '"' && b[j] == '\\' {
+                    j += 1
+                }
+                j += 1
+            }
+            i = std.num.min(j + 1, n)
+        } else {
+            // A multi-line string. A line end right after the opening quotes is not content.
+            let j = i + 3
+            if j < n && b[j] == '\n' {
+                j += 1
+            } else if j + 1 < n && b[j] == '\r' && b[j + 1] == '\n' {
+                j += 2
+            }
+            if c == '"' {
+                // 0: content. 1: after a backslash. 2: after a backslash and blanks.
+                // 3: after a backslash and a line end, where blanks and line ends are skipped.
+                let state: u8 = 0
+                while j < n {
+                    let e = b[j]
+                    if e == '\r' && j + 1 < n && b[j + 1] == '\n' {
+                        if state == 0 {
+                            out.push_bytes(b[run..j])
+                            out.push_str("\\r")
+                            run = j + 1
+                            changed = true
+                        } else {
+                            state = 3
+                        }
+                        j += 2
+                    } else if e == '\n' {
+                        if state != 0 {
+                            state = 3
+                        }
+                        j += 1
+                    } else if state == 0 {
+                        if e == '\\' {
+                            state = 1
+                        } else if e == '"' && j + 2 < n && b[j + 1] == '"' && b[j + 2] == '"' {
+                            // The closing quotes; one or two more before them are content.
+                            j += 3
+                            if j < n && b[j] == '"' {
+                                j += 1
+                            }
+                            if j < n && b[j] == '"' {
+                                j += 1
+                            }
+                            break
+                        }
+                        j += 1
+                    } else if state == 1 {
+                        state = if e == ' ' || e == '\t' { 2u8 } else { 0u8 }
+                        j += 1
+                    } else if e == ' ' || e == '\t' {
+                        j += 1
+                    } else if state == 3 && e == '\\' {
+                        state = 1
+                        j += 1
+                    } else {
+                        // Content again: look at this byte as such.
+                        state = 0
+                    }
+                }
+                i = j
+            } else {
+                let from = j
+                let k = j
+                while k + 2 < n && !(b[k] == '\'' && b[k + 1] == '\'' && b[k + 2] == '\'') {
+                    k += 1
+                }
+                if k + 2 >= n {
+                    break
+                }
+                // One or two more quotes before the closing ones are content.
+                if k + 3 < n && b[k + 3] == '\'' {
+                    k += 1
+                    if k + 3 < n && b[k + 3] == '\'' {
+                        k += 1
+                    }
+                }
+                let crlf = false
+                for at in from..k {
+                    if b[at] == '\r' {
+                        crlf = true
+                    }
+                }
+                if crlf {
+                    // The same content as a basic string, where a CR can be spelled.
+                    out.push_bytes(b[run..i])
+                    out.push_str("\"\"\"")
+                    out.push_bytes(b[i + 3..from])
+                    for at in from..k {
+                        let e = b[at]
+                        if e == '\\' {
+                            out.push_str("\\\\")
+                        } else if e == '"' {
+                            out.push_str("\\\"")
+                        } else if e == '\r' {
+                            out.push_str("\\r")
+                        } else {
+                            out.push_byte(e)
+                        }
+                    }
+                    out.push_str("\"\"\"")
+                    run = k + 3
+                    changed = true
+                }
+                i = k + 3
+            }
+        }
+    }
+    if !changed {
+        return .None
+    }
+    out.push_bytes(b[run..n])
+    match try out.into_str() {
+        .Ok(spelled) => .Some(spelled),
+        .Err(_) => .None,
+    }
+}

@@ -1,0 +1,362 @@
+namespace fknip.eval
+
+// Programs that are run for what they do (a reporter, a preprocessor) and not for the value
+// of a configuration. They get a clock, a standard output, and may write files; what they
+// print is kept in order; and the evaluator notes the first thing it had to guess, so that
+// the embedder can refuse a result that may be wrong.
+
+/// The surroundings of a program that is run for what it does.
+@derive(Copy)
+pub struct ScriptHost {
+    /// What `Date.now()` answers: milliseconds since 1970.
+    pub now_ms: f64 = 0.0
+    /// Local time is UTC: dates can be shown in local time.
+    pub is_utc: bool = false
+    /// Standard output is a terminal, and its size.
+    pub is_tty: bool = false
+    pub columns: u64 = 0
+    pub rows: u64 = 0
+    /// `console.log` colours the values it shows.
+    pub colors: bool = false
+}
+
+/// From now on the programs are run for what they do, in surroundings `host`. Set
+/// `max_steps` and `max_bytes` to what such a program may take.
+pub fn Evaluator.run_scripts(mut ev: Evaluator, host: ScriptHost) {
+    ev.is_script = true
+    ev.host = host
+}
+
+/// The first thing a program did that depends on something the evaluator does not know, in
+/// words for the user: what it printed or decided may be wrong. Empty when there is none.
+pub fn Evaluator.doubt(ev: Evaluator) -> view str from { ev } {
+    ev.doubt
+}
+
+/// The status given to `process.exit`, once a program called it; nothing runs after that.
+pub fn Evaluator.exit_status(ev: Evaluator) -> Option<u8> {
+    if ev.has_exited { .Some(ev.exit_code) } else { .None }
+}
+
+/// Makes the function called `name` that a program prints its report with: `write(text)`
+/// adds a line to what `take_console` answers, marked `report`; an empty text adds nothing.
+pub fn Evaluator.output_function(mut ev: Evaluator, name: str) -> u32 {
+    let sym = intern(mut ev, name)
+    new_func(mut ev, FuncRec { kind: F_HOST, arrow: false, module: HOST_OUTPUT, node: 0, scope: 0, this_val: 0, name: sym, props: 0, extra: 0, home: 0 })
+}
+
+/// The mode of a host function made by `output_function`.
+priv const HOST_OUTPUT: u32 = 3
+
+/// Makes `obj` print and behave as an object made by `Object.create(null)`.
+pub fn Evaluator.remove_prototype(mut ev: Evaluator, obj: u32) {
+    let _ = ev.bare_objects.insert(obj)
+}
+
+/// Runs the callbacks given to timers and to `process.nextTick` that have not run yet: what
+/// Node does once the program itself is done. In configuration files (see `run_scripts`) one
+/// that throws does not stop the others.
+pub fn Evaluator.run_pending(mut ev: Evaluator) -> Result<u32, LoadError> needs { std.sys.Fs } {
+    begin_run(mut ev)
+    let start = mark(ev)
+    settle_rejections(mut ev)
+    let r = try run_tasks(mut ev, 0)
+    if r is .Ok(_) {
+        r = try end_program(mut ev)
+    }
+    rewind(mut ev, start)
+    match r {
+        .Ok(_) => .Ok(0),
+        .Err(signal) => outcome(mut ev, .Err(signal)),
+    }
+}
+
+/// What happens when nothing is left to run.
+priv fn end_program(mut ev: Evaluator) -> u32 needs { std.sys.Fs } fails { Signal } {
+    call_exit_listeners(mut ev)?
+    0
+}
+
+/// A callback that waits for the program to pause.
+@derive(Copy)
+priv struct Task {
+    callback: u32
+    /// Array of its arguments.
+    args: u32
+    /// When it is due, in milliseconds.
+    due: f64
+    /// Milliseconds from one call to the next, for `setInterval`; 0 for a single call.
+    every: f64
+    /// The program does not end before it has run.
+    lasts: bool
+    /// The object the program got for it; 0 for none.
+    timer: u32
+    /// What `Evaluator.origin` was when it was made.
+    origin: u32
+}
+
+/// How often the callback of a `setInterval` runs at most.
+priv const MAX_REPEATS: u64 = 1000
+
+/// Notes that `callback` runs `delay` milliseconds after the program pauses.
+priv fn add_task(mut ev: Evaluator, callback: u32, delay: f64, args: [u32]) {
+    let list = new_array(mut ev, args)
+    let task = Task { callback, args: list, due: 0.0, every: 0.0, lasts: true, timer: 0, origin: ev.origin }
+    insert_task(mut ev, task, delay)
+}
+
+/// Puts `task` in its place among those that wait: `delay` milliseconds from now.
+priv fn insert_task(mut ev: Evaluator, given: Task, delay: f64) {
+    // Time passes from one callback to the next.
+    let now = if ev.next_task > 0 { ev.tasks[ev.next_task - 1].due } else { 0.0 }
+    let due = if delay > 0.0 { now + delay } else { now }
+    let at = ev.tasks.len()
+    while at > ev.next_task && ev.tasks[at - 1].due > due {
+        at -= 1
+    }
+    let task = Task { due, ..given }
+    if at == ev.tasks.len() {
+        ev.tasks.push(task)
+    } else {
+        ev.tasks.insert(at, task) ?? ()
+    }
+}
+
+/// Runs the waiting callbacks in the order they are due, until none is left or promise
+/// `promise` (0: none) is settled.
+priv fn run_tasks(mut ev: Evaluator, promise: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    while ev.next_task < ev.tasks.len() {
+        if promise != 0 && is_settled(ev, promise) {
+            break
+        }
+        if promise == 0 && !has_lasting_task(ev) {
+            break
+        }
+        settle_rejections(mut ev)
+        let t = ev.tasks[ev.next_task]
+        ev.next_task += 1
+        let origin = ev.origin
+        ev.origin = t.origin
+        if t.every > 0.0 && ev.next_task < MAX_REPEATS {
+            insert_task(mut ev, t, t.every)
+        }
+        let start = mark(ev)
+        ev.printed_early = false
+        let r = try call_value(mut ev, t.callback, 0, items_of(ev, t.args))
+        ev.printed_early = false
+        ev.origin = origin
+        ev.short = false
+        if r is .Err(signal) {
+            if ev.is_script {
+                fail signal
+            }
+            // Another configuration file may have set the timer: the code that waits
+            // here has nothing to do with it.
+            rewind(mut ev, start)
+            if t.timer != 0 {
+                cancel_timer(mut ev, t.timer)
+            }
+        }
+        settle_rejections(mut ev)
+    }
+    0
+}
+
+/// True when a callback waits that the program does not end without.
+priv fn has_lasting_task(ev: Evaluator) -> bool {
+    for i in ev.next_task..ev.tasks.len() {
+        if ev.tasks[i].lasts {
+            return true
+        }
+    }
+    false
+}
+
+/// True when pending promise `v` has got its value since it was made.
+priv fn is_settled(ev: Evaluator, v: u32) -> bool {
+    ev.doc.tag_b(v) == PROMISE_WAITS && ev.doc.has(ev.doc.tag_a(v), "settled")
+}
+
+/// Notes the reason of a result that may be wrong. Only the first one counts, and only when
+/// programs are run for what they do. What a package does while it is loaded does not count:
+/// packages look around for features nobody uses.
+priv fn doubt_why(mut ev: Evaluator, why: str) {
+    if ev.is_script && ev.loading_package == 0 && ev.doubt.len() == 0 {
+        ev.doubt = why.clone()
+    }
+}
+
+/// Notes that the program used unknown value `v` for something that shows.
+priv fn doubt_value(mut ev: Evaluator, v: u32) {
+    if ev.is_script && ev.loading_package == 0 && ev.doubt.len() == 0 {
+        let words = unknown_words(ev, v)
+        ev.doubt = words
+    }
+}
+
+/// Notes a doubt when `v` is unknown.
+@inline
+priv fn doubt_if_unknown(mut ev: Evaluator, v: u32) {
+    if ev.is_script && is_unknown(ev, v) {
+        doubt_value(mut ev, v)
+    }
+}
+
+/// What unknown value `v` is, in words for the user: `"execSync" of a module of Node.js`.
+priv fn unknown_words(ev: Evaluator, v: u32) -> str {
+    if ev.doc.tag(v) == TAG_PROMISE {
+        return "a promise that nothing settles"
+    }
+    if ev.doc.tag(v) == TAG_DATE {
+        return "a date"
+    }
+    if ev.doc.tag(v) != TAG_NONE {
+        return "a value of type ${ns_label(ev.doc.tag_b(v))}"
+    }
+    let name = ev.sym_names[ev.doc.tag_a(v)]
+    let why = ev.sym_names[ev.doc.tag_b(v)]
+    if why == "import:node" {
+        return if name.len() > 0 { "\"$name\" of a module of Node.js" } else { "a module of Node.js" }
+    }
+    if why.starts_with("import:") {
+        let package = why[7..]
+        return if name.len() > 0 { "\"$name\" of \"$package\"" } else { "the package \"$package\"" }
+    }
+    if why == "global" {
+        return "the global \"$name\""
+    }
+    let words = if why.starts_with("number: ") || why.starts_with("string: ") { why[8..] } else { why[0..] }
+    if name.len() > 0 { "\"$name\" ($words)" } else { words.clone() }
+}
+
+/// `setTimeout(callback, delay, ...args)` and the like: `rest` is where the arguments of the
+/// callback start. Answers the timer.
+priv fn timer(mut ev: Evaluator, args: [u32], rest: u64, delay: f64) -> u32 {
+    let callback = arg(args, 0)
+    let given: Vec<u32> = []
+    for i in rest..args.len() {
+        given.push(args[i])
+    }
+    let made = new_object(mut ev)
+    let unref = timer_method(mut ev, made, TIMER_UNREF)
+    ev.doc.set(made, "unref", unref)
+    let again = timer_method(mut ev, made, TIMER_REF)
+    ev.doc.set(made, "ref", again)
+    if !ev.is_script && (ev.uncertain > 0 || ev.loading_package > 0) {
+        // It may well not be set, or is the business of a package.
+        return made
+    }
+    let list = new_array(mut ev, given)
+    insert_task(mut ev, Task { callback, args: list, due: 0.0, every: 0.0, lasts: true, timer: made, origin: ev.origin }, delay)
+    made
+}
+
+// --- What a method of a timer does (`NS_TIMER`).
+priv const TIMER_UNREF: u32 = 0
+priv const TIMER_REF: u32 = 1
+
+priv fn timer_method(mut ev: Evaluator, timer: u32, what: u32) -> u32 {
+    new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: NS_TIMER, node: what, scope: 0, this_val: timer, name: 0, props: 0, extra: 0, home: 0 })
+}
+
+/// Whether the program ends without waiting for `timer`.
+priv fn set_timer_lasts(mut ev: Evaluator, timer: u32, lasts: bool) {
+    for i in ev.next_task..ev.tasks.len() {
+        if ev.tasks[i].timer == timer {
+            ev.tasks[i].lasts = lasts
+        }
+    }
+}
+
+/// Makes `timer` one of `setInterval`. The program does not wait for it: it would never
+/// end.
+priv fn repeat_timer(mut ev: Evaluator, timer: u32, every: f64) {
+    for i in ev.next_task..ev.tasks.len() {
+        if ev.tasks[i].timer == timer {
+            ev.tasks[i].every = every
+            ev.tasks[i].lasts = false
+        }
+    }
+}
+
+/// The delay in milliseconds that `setTimeout` or `setInterval` is given.
+priv fn delay_of(ev: Evaluator, args: [u32]) -> f64 {
+    let delay = if ev.doc.kind(arg(args, 1)) == .Num { ev.doc.as_num(args[1]) } else { 1.0 }
+    if delay >= 1.0 { delay } else { 1.0 }
+}
+
+/// `clearTimeout(timer)`.
+priv fn cancel_timer(mut ev: Evaluator, timer: u32) {
+    if ev.doc.kind(timer) != .Object {
+        return
+    }
+    for i in ev.next_task..ev.tasks.len() {
+        if ev.tasks[i].timer == timer {
+            let _ = try ev.tasks.remove(i)
+            return
+        }
+    }
+}
+
+// --- What an embedder needs to exchange values with a program.
+
+/// The file that package or path `spec` names for a module at `from`, as `require` finds
+/// it; empty when there is none.
+pub fn Evaluator.find_module(mut ev: Evaluator, spec: str, from: str) -> str needs { std.sys.Fs } {
+    ev.resolve_base = from.clone()
+    resolve_specifier(mut ev, spec, false)
+}
+
+/// True for a value the evaluator did not compute; `value_words` says what it is.
+pub fn Evaluator.is_unknown(ev: Evaluator, v: u32) -> bool {
+    is_unknown(ev, v)
+}
+
+/// What unknown value `v` is, in words for the user.
+pub fn Evaluator.value_words(ev: Evaluator, v: u32) -> str {
+    unknown_words(ev, v)
+}
+
+/// True for a value that can be called.
+pub fn Evaluator.is_function(ev: Evaluator, v: u32) -> bool {
+    is_callable(ev, v)
+}
+
+/// The first line of what Node prints for the error that the last `load` or `try_call`
+/// failed with and nobody caught: its class and its message.
+pub fn Evaluator.thrown_line(mut ev: Evaluator) -> str {
+    let message = error_message(mut ev, ev.thrown)
+    let k = ev.doc.kind(ev.thrown)
+    let fields = if k == .Opaque && ev.doc.tag(ev.thrown) == TAG_ERROR { ev.doc.tag_a(ev.thrown) } else { ev.thrown }
+    if k != .Object && fields == ev.thrown {
+        return message
+    }
+    let name = ev.doc.get(fields, "name")
+    let class = if ev.doc.kind(name) == .Str { owned(ev, name) } else { "Error" }
+    if message.len() > 0 { "$class: $message" } else { class }
+}
+
+/// `new Set(items)` for items that are all different.
+pub fn Evaluator.new_set(mut ev: Evaluator, items: [u32]) -> u32 {
+    let list = new_array(mut ev, items)
+    ev.doc.add_tagged(TAG_SET, list, 0)
+}
+
+/// The items of a `Set`, as an array value; `.None` when `v` is something else.
+pub fn Evaluator.set_items(ev: Evaluator, v: u32) -> Option<u32> {
+    if ev.doc.kind(v) == .Opaque && ev.doc.tag(v) == TAG_SET { .Some(ev.doc.tag_a(v)) } else { .None }
+}
+
+/// The regular expression `/source/flags`.
+pub fn Evaluator.new_regexp(mut ev: Evaluator, source: str, flags: str) -> u32 {
+    make_regexp(mut ev, source, flags)
+}
+
+/// The source and the flags of a regular expression; `.None` when `v` is something else.
+pub fn Evaluator.regexp_parts(ev: Evaluator, v: u32) -> Option<(str, str)> {
+    if ev.doc.kind(v) != .Opaque || ev.doc.tag(v) != TAG_REGEXP {
+        return .None
+    }
+    let fields = ev.doc.tag_a(v)
+    .Some((owned(ev, ev.doc.get(fields, "source")), owned(ev, ev.doc.get(fields, "flags"))))
+}

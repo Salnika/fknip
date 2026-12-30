@@ -1,0 +1,1586 @@
+namespace fknip.shell
+
+// The shell grammar: builds the tree from the lexer's tokens, with unbash's error
+// recovery and messages.
+
+/// Parses a shell script into `out` (whose buffers are reused). `out.root` is the
+/// `Script` node; `out.failed` is set when the script nests deeper than the parser is
+/// willing to follow.
+pub fn parse(script: str, mut out: Script) {
+    out.reset()
+    work_reset(mut out)
+    let src: [u8] = script
+    let _ = add_source(mut out, src)
+    let root = parse_region(mut out, src, 0, 0, src.len(), 0, false, false)
+    out.root = root
+}
+
+/// Parses a shell script into a new tree.
+pub fn parse_script(script: str) -> Script {
+    let out = Script.new()
+    parse(script, mut out)
+    out
+}
+
+@inline
+priv fn abs(lx: Lx, pos: u64) -> u64 {
+    lx.base.to_u64() + pos
+}
+
+/// Reports a grammar error at source position `pos`.
+priv fn p_error(mut t: Script, lx: Lx, pos: u64, message: str) {
+    fault(mut t, lx.base, pos, false, message.clone())
+}
+
+/// The value of a token as text (for messages).
+priv fn token_text(mut t: Script, mut lx: Lx, src: [u8], tok: Token) -> str {
+    let mark = t.work.txt.len()
+    push_token_value(mut t, mut lx, src, tok)
+    let text = std.text.from_utf8_lossy(t.work.txt[mark..t.work.txt.len()])
+    t.work.txt.truncate(mark)
+    text
+}
+
+priv fn unexpected_token(mut t: Script, mut lx: Lx, src: [u8], tok: Token) {
+    let what = if tok.kind == .Newline { "newline" } else { token_text(mut t, mut lx, src, tok) }
+    fault(mut t, lx.base, tok.pos, false, "unexpected token '${what}'")
+}
+
+priv fn is_list_terminator(kind: Tok) -> bool {
+    match kind {
+        .Eof | .RParen | .RBrace | .Then | .Else | .Elif | .Fi | .Do | .Done | .Esac | .DoubleSemi | .SemiAmp | .DoubleSemiAmp => true,
+        _ => false,
+    }
+}
+
+priv fn is_command_start(kind: Tok) -> bool {
+    match kind {
+        .Word | .Assignment | .Bang | .LParen | .LBrace | .DblLBracket | .If | .For | .While | .Until | .Case | .Function | .Select | .ArithCmd | .Coproc | .Redirect => true,
+        _ => false,
+    }
+}
+
+/// Parses the window `[start, end)` of `src` as a script and returns its `Script` node.
+/// `base` is where `src` starts in the arena; `depth` counts the substitutions around the
+/// window; `decoded` marks a source of its own (a backtick command with its escapes
+/// removed).
+priv fn parse_region(mut t: Script, src: [u8], base: u32, start: u64, end: u64, depth: u32, paren_boundary: bool, decoded: bool) -> u32 {
+    let script = add_node(mut t, .Script, base.to_u64() + start, base.to_u64() + end)
+    if decoded {
+        set_flag(mut t, script, F_MARK)
+    }
+    if t.work.dry > 0 {
+        return script
+    }
+    if t.work.guard + 4 > GUARD_LIMIT {
+        t.failed = true
+        return script
+    }
+    t.work.guard += 4
+    let lx = lx_open(t, src, start, end, paren_boundary, depth, base)
+    let heredoc_mark = t.work.heredocs.len()
+    if depth > MAX_NESTING {
+        p_error(mut t, lx, start, "maximum substitution nesting depth exceeded")
+    }
+    if start == 0 && at(src, 0) == '#' && at(src, 1) == '!' {
+        let nl = find_byte(src, 0, src.len(), '\n')
+        set_flag(mut t, script, F_MARK2)
+        t.nodes[script.to_u64()].a = base
+        t.nodes[script.to_u64()].b = base + (if nl >= src.len() { src.len() } else { nl }).to_u32()
+    }
+    let mark = t.work.ids.len()
+    list(mut t, mut lx, src)
+    loop {
+        let unexpected = peek(mut t, mut lx, src, .CommandStart)
+        if unexpected.kind == .Eof {
+            break
+        }
+        unexpected_token(mut t, mut lx, src, unexpected)
+        if !is_list_terminator(unexpected.kind) && unexpected.kind != .In {
+            break
+        }
+        let _ = next(mut t, mut lx, src, .CommandStart)
+        let separator = peek(mut t, mut lx, src, .CommandStart).kind
+        if separator != .Semi && separator != .Newline && separator != .Amp {
+            break
+        }
+        while separator == .Semi || separator == .Newline || separator == .Amp {
+            let _ = next(mut t, mut lx, src, .CommandStart)
+            separator = peek(mut t, mut lx, src, .CommandStart).kind
+        }
+        list(mut t, mut lx, src)
+    }
+    // Here-document bodies have their final extent now.
+    let h = heredoc_mark
+    while h < t.work.heredocs.len() {
+        let hd = t.work.heredocs[h]
+        heredoc_body_parts(mut t, src, base, depth, hd)
+        h += 1
+    }
+    t.work.heredocs.truncate(heredoc_mark)
+    take_kids(mut t, script, mark)
+    // Errors: the grammar's, then the lexer's, in order of position.
+    let count = t.work.faults.len() - lx.fault_mark
+    if count > 0 {
+        let keys: Vec<u64> = []
+        for i in 0..count {
+            let f = t.work.faults[lx.fault_mark + i]
+            keys.push((f.pos.to_u64() << 32) | (if f.lexer { 1 << 31 } else { 0 }) | i)
+        }
+        std.slice.sort(mut keys)
+        let first = t.errors.len()
+        for i in 0..count {
+            let f = t.work.faults[lx.fault_mark + (keys[i] & 0x7FFFFFFF)]
+            let message = t.work.messages[f.message.to_u64()].clone()
+            t.errors.push(SyntaxError { pos: f.pos - base, message })
+        }
+        t.links.push(first.to_u32())
+        t.links.push(count.to_u32())
+        set_flag(mut t, script, F_THREE)
+    }
+    lx_close(mut t, lx)
+    t.work.guard -= 4
+    script
+}
+
+/// Finds where the substitution body that starts at `start` ends by parsing it with the
+/// grammar: the position after its closing `)`, or -1. Results are remembered per start.
+priv fn find_substitution_end(mut t: Script, mut lx: Lx, src: [u8], start: u64, end: u64, depth: u32) -> i64 {
+    let key = lx.base.to_u64() + start
+    let abs_end = lx.base.to_u64() + end
+    if lx.search {
+        if t.work.boundaries.lookup(key) is .Some(known) {
+            return if known <= abs_end { (known - lx.base.to_u64()).to_i64() } else { -1 }
+        }
+        if t.work.wl_bounds.lookup(key) is .Some(b) {
+            if b != -2 {
+                return if b <= end.to_i64() { b } else { -1 }
+            }
+            return -1
+        }
+        let _ = t.work.wl_bounds.put(key, -2)
+        t.work.wl_pending.push(Boundary { start, end, depth })
+        return -1
+    }
+    if t.work.failures.lookup(key) is .Some(tried) {
+        if abs_end <= tried {
+            return -1
+        }
+    }
+    if t.work.guard + 8 > GUARD_LIMIT {
+        t.failed = true
+        return -1
+    }
+    t.work.guard += 8
+    t.work.wl_bounds.clear()
+    t.work.wl_pending.clear()
+    let _ = t.work.wl_bounds.put(key, -2)
+    t.work.wl_pending.push(Boundary { start, end, depth })
+    t.work.dry += 1
+    let nodes_mark = t.nodes.len()
+    let links_mark = t.links.len()
+    let ids_mark = t.work.ids.len()
+    let txt_mark = t.work.txt.len()
+    while t.work.wl_pending.len() > 0 {
+        let count = t.work.wl_pending.len()
+        let boundary = t.work.wl_pending[count - 1]
+        let sl = lx_open(t, src, boundary.start, boundary.end, true, boundary.depth, lx.base)
+        sl.search = true
+        list(mut t, mut sl, src)
+        let found: i64 = -1
+        if peek(mut t, mut sl, src, .Normal).kind == .RParen {
+            found = next(mut t, mut sl, src, .Normal).end.to_i64()
+        }
+        lx_close(mut t, sl)
+        t.nodes.truncate(nodes_mark)
+        t.links.truncate(links_mark)
+        t.work.ids.truncate(ids_mark)
+        t.work.txt.truncate(txt_mark)
+        if t.work.wl_pending.len() == count {
+            let bkey = lx.base.to_u64() + boundary.start
+            let _ = t.work.wl_bounds.put(bkey, found)
+            if found != -1 {
+                let _ = t.work.boundaries.put(bkey, lx.base.to_u64() + found.to_u64())
+            } else {
+                let tried = t.work.failures.lookup(bkey) ?? 0
+                let bend = lx.base.to_u64() + boundary.end
+                let _ = t.work.failures.put(bkey, if tried > bend { tried } else { bend })
+            }
+            if t.work.wl_pending.len() > 0 { t.work.wl_pending.truncate(t.work.wl_pending.len() - 1) }
+        }
+        if t.failed {
+            t.work.wl_pending.clear()
+        }
+    }
+    t.work.dry -= 1
+    t.work.guard -= 8
+    let result = t.work.wl_bounds.lookup(key) ?? -1
+    if result == -2 { -1 } else { result }
+}
+
+// ---- small steps ----
+
+priv fn skip_semi(mut t: Script, mut lx: Lx, src: [u8]) {
+    if peek(mut t, mut lx, src, .Normal).kind == .Semi {
+        let _ = next(mut t, mut lx, src, .Normal)
+    }
+}
+
+/// Consumes the next token when it is of `kind`.
+priv fn accept(mut t: Script, mut lx: Lx, src: [u8], kind: Tok, ctx: Ctx) -> bool {
+    if peek(mut t, mut lx, src, ctx).kind == kind {
+        let _ = next(mut t, mut lx, src, ctx)
+        return true
+    }
+    false
+}
+
+/// Consumes the next token when it is of `kind` and returns its end, else -1.
+priv fn accept_end(mut t: Script, mut lx: Lx, src: [u8], kind: Tok, ctx: Ctx) -> i64 {
+    if peek(mut t, mut lx, src, ctx).kind == kind {
+        return next(mut t, mut lx, src, ctx).end.to_i64()
+    }
+    -1
+}
+
+priv fn skip_newlines(mut t: Script, mut lx: Lx, src: [u8], ctx: Ctx) {
+    while peek(mut t, mut lx, src, ctx).kind == .Newline {
+        let _ = next(mut t, mut lx, src, ctx)
+    }
+}
+
+/// A `Statement` around command `cmd`.
+priv fn make_statement(mut t: Script, cmd: u32) -> u32 {
+    let node = t.nodes[cmd.to_u64()]
+    let n = add_node(mut t, .Statement, node.start.to_u64(), node.end.to_u64())
+    set_kid(mut t, n, cmd)
+    n
+}
+
+/// A `CompoundList` of the statements above `mark` on the id stack. An empty list sits
+/// at the lexer position.
+priv fn make_compound_list(mut t: Script, lx: Lx, mark: u64) -> u32 {
+    let p = abs(lx, lx.pos)
+    let start = p
+    let end = p
+    if t.work.ids.len() > mark {
+        start = t.nodes[t.work.ids[mark].to_u64()].start.to_u64()
+        end = t.nodes[t.work.ids[t.work.ids.len() - 1].to_u64()].end.to_u64()
+    }
+    let n = add_node(mut t, .CompoundList, start, end)
+    take_kids(mut t, n, mark)
+    n
+}
+
+priv fn empty_list_at(mut t: Script, lx: Lx, pos: u64) -> u32 {
+    add_node(mut t, .CompoundList, abs(lx, pos), abs(lx, pos))
+}
+
+/// Where an empty list stopped (the next token), or -1 for a list with commands.
+priv fn empty_list_pos(mut t: Script, mut lx: Lx, src: [u8], mark: u64) -> i64 {
+    if t.work.ids.len() == mark {
+        return peek(mut t, mut lx, src, .CommandStart).pos.to_i64()
+    }
+    -1
+}
+
+/// Takes `weight` units of the recursion budget; false (and the parse has failed) when
+/// there is not that much left. The caller gives the units back when it returns.
+priv fn guard_enter(mut t: Script, weight: u32) -> bool {
+    if t.work.guard + weight > GUARD_LIMIT {
+        t.failed = true
+        return false
+    }
+    t.work.guard += weight
+    true
+}
+
+// ---- lists and pipelines ----
+
+/// list := and_or ((';' | '&' | NEWLINE) and_or)* [';' | '&' | NEWLINE]. The statements
+/// are pushed on the id stack.
+priv fn list(mut t: Script, mut lx: Lx, src: [u8]) {
+    skip_newlines(mut t, mut lx, src, .CommandStart)
+    let k = peek(mut t, mut lx, src, .CommandStart).kind
+    if is_list_terminator(k) || !is_command_start(k) {
+        return
+    }
+    if !guard_enter(mut t, 3) {
+        return
+    }
+    let first = and_or(mut t, mut lx, src)
+    if first != 0 {
+        let st = make_statement(mut t, first)
+        t.work.ids.push(st)
+    }
+    loop {
+        if t.failed {
+            break
+        }
+        k = peek_follow(mut t, mut lx, src).kind
+        if k != .Semi && k != .Newline && k != .Amp {
+            break
+        }
+        let background = k == .Amp
+        let sep_end = next(mut t, mut lx, src, .Normal).end
+        if background {
+            let last = t.work.ids[t.work.ids.len() - 1]
+            set_flag(mut t, last, F_MARK)
+            t.nodes[last.to_u64()].end = lx.base + sep_end.to_u32()
+        }
+        skip_newlines(mut t, mut lx, src, .CommandStart)
+        k = peek(mut t, mut lx, src, .CommandStart).kind
+        if is_list_terminator(k) || !is_command_start(k) {
+            break
+        }
+        let node = and_or(mut t, mut lx, src)
+        if node != 0 {
+            let st = make_statement(mut t, node)
+            t.work.ids.push(st)
+        }
+    }
+    t.work.guard -= 3
+}
+
+priv fn op_code(op: Op) -> u8 {
+    std.arena.Ordinal.index(op).to_u8()
+}
+
+/// and_or := pipeline (('&&' | '||') newlines pipeline)*
+priv fn and_or(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let first = pipeline(mut t, mut lx, src)
+    if first == 0 {
+        return 0
+    }
+    let k = peek(mut t, mut lx, src, .Normal).kind
+    if k != .And && k != .Or {
+        return first
+    }
+    let mark = t.work.ids.len()
+    let ops_mark = t.work.closers.len()
+    t.work.ids.push(first)
+    loop {
+        let operator_token = next(mut t, mut lx, src, .Normal)
+        let slot = lx.cur_b
+        let op = if operator_token.kind == .And { Op.AndAnd } else { Op.OrOr }
+        skip_newlines(mut t, mut lx, src, .CommandStart)
+        let nx = pipeline(mut t, mut lx, src)
+        if nx == 0 {
+            let at_end = slot_token(lx, slot).end
+            fault(mut t, lx.base, at_end, false, "expected command after '${op.text()}'")
+            break
+        }
+        t.work.closers.push(op_code(op))
+        t.work.ids.push(nx)
+        k = peek(mut t, mut lx, src, .Normal).kind
+        if k != .And && k != .Or {
+            break
+        }
+    }
+    let start = t.nodes[first.to_u64()].start.to_u64()
+    let end = t.nodes[t.work.ids[t.work.ids.len() - 1].to_u64()].end.to_u64()
+    let n = add_node(mut t, .AndOr, start, end)
+    take_kids(mut t, n, mark)
+    let ops = t.work.closers.len() - ops_mark
+    for i in 0..ops {
+        t.links.push(t.work.closers[ops_mark + i].to_u32())
+    }
+    t.work.closers.truncate(ops_mark)
+    t.nodes[n.to_u64()].b = ops.to_u32()
+    n
+}
+
+/// A compound command with the redirects that follow it.
+priv fn with_redirects(mut t: Script, mut lx: Lx, src: [u8], command: u32) -> u32 {
+    let mark = t.work.ids.len()
+    t.work.ids.push(command)
+    while peek_follow(mut t, mut lx, src).kind == .Redirect {
+        let r = read_redirect(mut t, mut lx, src, .Normal)
+        t.work.ids.push(r)
+    }
+    if t.work.ids.len() == mark + 1 {
+        t.work.ids.truncate(mark)
+        return command
+    }
+    let start = t.nodes[command.to_u64()].start.to_u64()
+    let end = t.nodes[t.work.ids[t.work.ids.len() - 1].to_u64()].end.to_u64()
+    let n = add_node(mut t, .Redirected, start, end)
+    take_kids(mut t, n, mark)
+    n
+}
+
+/// pipeline := ('!' | 'time' ['-p'] ['--'])* command ('|' command)*
+priv fn pipeline(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let mark = t.work.ids.len()
+    loop {
+        let token = peek(mut t, mut lx, src, .CommandStart)
+        let is_time = token.kind == .Word && token.keyword_eligible && word_is(mut t, mut lx, src, token, "time")
+        if token.kind != .Bang && !is_time {
+            break
+        }
+        let prefix = next(mut t, mut lx, src, .CommandStart)
+        if !is_time {
+            let n = add_node(mut t, .Negation, abs(lx, prefix.pos), abs(lx, prefix.end))
+            t.work.ids.push(n)
+            continue
+        }
+        let end = prefix.end
+        let has_posix = false
+        let posix_pos: u64 = 0
+        let posix_end: u64 = 0
+        let has_eoo = false
+        let eoo_pos: u64 = 0
+        let eoo_end: u64 = 0
+        let flag = peek(mut t, mut lx, src, .CommandStart)
+        if flag.kind == .Word && flag.keyword_eligible && word_is(mut t, mut lx, src, flag, "-p") {
+            let _ = next(mut t, mut lx, src, .CommandStart)
+            has_posix = true
+            posix_pos = flag.pos
+            posix_end = flag.end
+            end = flag.end
+            flag = peek(mut t, mut lx, src, .CommandStart)
+        }
+        if flag.kind == .Word && flag.keyword_eligible && word_is(mut t, mut lx, src, flag, "--") {
+            let _ = next(mut t, mut lx, src, .CommandStart)
+            has_eoo = true
+            eoo_pos = flag.pos
+            eoo_end = flag.end
+            end = flag.end
+        }
+        let n = add_node(mut t, .Time, abs(lx, prefix.pos), abs(lx, end))
+        t.nodes[n.to_u64()].a = lx.base + prefix.end.to_u32()
+        t.nodes[n.to_u64()].b = t.links.len().to_u32()
+        t.links.push(lx.base + posix_pos.to_u32())
+        t.links.push(lx.base + posix_end.to_u32())
+        t.links.push(lx.base + eoo_pos.to_u32())
+        t.links.push(lx.base + eoo_end.to_u32())
+        if has_posix {
+            set_flag(mut t, n, F_MARK)
+        }
+        if has_eoo {
+            set_flag(mut t, n, F_MARK2)
+        }
+        t.work.ids.push(n)
+    }
+    let prefixes = t.work.ids.len() - mark
+    let command = pipeline_commands(mut t, mut lx, src)
+    if prefixes == 0 {
+        return command
+    }
+    let start = t.nodes[t.work.ids[mark].to_u64()].start.to_u64()
+    if command != 0 && t.nodes[command.to_u64()].kind == .Pipeline {
+        let node = t.nodes[command.to_u64()]
+        for i in 0..node.count.to_u64() {
+            t.work.ids.push(t.links[node.kids.to_u64() + i])
+        }
+        let ops_from = node.kids.to_u64() + node.count.to_u64()
+        take_kids(mut t, command, mark)
+        for i in 0..node.b.to_u64() {
+            let code = t.links[ops_from + i]
+            t.links.push(code)
+        }
+        t.nodes[command.to_u64()].a = prefixes.to_u32()
+        t.nodes[command.to_u64()].start = start.to_u32()
+        return command
+    }
+    let end = if command != 0 { t.nodes[command.to_u64()].end.to_u64() } else { t.nodes[t.work.ids[t.work.ids.len() - 1].to_u64()].end.to_u64() }
+    if command != 0 {
+        t.work.ids.push(command)
+    }
+    let n = add_node(mut t, .Pipeline, start, end)
+    take_kids(mut t, n, mark)
+    t.nodes[n.to_u64()].a = prefixes.to_u32()
+    n
+}
+
+priv fn pipeline_commands(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let first = command(mut t, mut lx, src)
+    if first == 0 {
+        return 0
+    }
+    if peek(mut t, mut lx, src, .Normal).kind != .Pipe {
+        return first
+    }
+    let mark = t.work.ids.len()
+    let ops_mark = t.work.closers.len()
+    t.work.ids.push(first)
+    while peek(mut t, mut lx, src, .Normal).kind == .Pipe {
+        let pipe_token = next(mut t, mut lx, src, .Normal)
+        let slot = lx.cur_b
+        let op = pipe_token.op
+        skip_newlines(mut t, mut lx, src, .CommandStart)
+        let cmd = command(mut t, mut lx, src)
+        if cmd == 0 {
+            let at_end = slot_token(lx, slot).end
+            fault(mut t, lx.base, at_end, false, "expected command after '${op.text()}'")
+            break
+        }
+        t.work.closers.push(op_code(op))
+        t.work.ids.push(cmd)
+    }
+    if t.work.ids.len() == mark + 1 {
+        t.work.ids.truncate(mark)
+        t.work.closers.truncate(ops_mark)
+        return first
+    }
+    let start = t.nodes[first.to_u64()].start.to_u64()
+    let end = t.nodes[t.work.ids[t.work.ids.len() - 1].to_u64()].end.to_u64()
+    let n = add_node(mut t, .Pipeline, start, end)
+    take_kids(mut t, n, mark)
+    let ops = t.work.closers.len() - ops_mark
+    for i in 0..ops {
+        t.links.push(t.work.closers[ops_mark + i].to_u32())
+    }
+    t.work.closers.truncate(ops_mark)
+    t.nodes[n.to_u64()].b = ops.to_u32()
+    n
+}
+
+/// command := compound_command | function_def | simple_command; 0 when none starts here.
+priv fn command(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let compound: u32 = 0
+    match peek(mut t, mut lx, src, .CommandStart).kind {
+        .LParen => {
+            let pos = next(mut t, mut lx, src, .CommandStart).pos
+            compound = subshell_body(mut t, mut lx, src, pos)
+        },
+        .LBrace => { compound = brace_group(mut t, mut lx, src) },
+        .If => { compound = if_clause(mut t, mut lx, src) },
+        .For => { compound = for_clause(mut t, mut lx, src) },
+        .While => { compound = while_or_until(mut t, mut lx, src, false) },
+        .Until => { compound = while_or_until(mut t, mut lx, src, true) },
+        .Case => { compound = case_clause(mut t, mut lx, src) },
+        .Function => { return function_def(mut t, mut lx, src) },
+        .Select => { compound = select_clause(mut t, mut lx, src) },
+        .DblLBracket => { compound = test_command(mut t, mut lx, src) },
+        .ArithCmd => {
+            let tok = next(mut t, mut lx, src, .CommandStart)
+            compound = add_node(mut t, .ArithmeticCommand, abs(lx, tok.pos), abs(lx, tok.end))
+            t.nodes[compound.to_u64()].a = lx.base + (tok.pos + 2).to_u32()
+            t.nodes[compound.to_u64()].b = lx.base + tok.body_end.to_u32()
+            let e = arith_expression(mut t, src, lx.base, tok.pos + 2, tok.body_end, lx.depth, lx.depth)
+            if e != 0 {
+                set_kid(mut t, compound, e)
+            }
+        },
+        .Coproc => { return coproc_command(mut t, mut lx, src) },
+        .Word | .Assignment | .Redirect => { return simple_command_or_function(mut t, mut lx, src, false) },
+        _ => { return 0 },
+    }
+    with_redirects(mut t, mut lx, src, compound)
+}
+
+/// coproc := COPROC ([name] compound_command [redirections] | simple_command)
+priv fn coproc_command(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let start = next(mut t, mut lx, src, .CommandStart)
+    let start_slot = lx.cur_b
+    let pos = start.pos
+    let first = peek(mut t, mut lx, src, .CommandStart)
+    let name: u32 = 0
+    if first.kind == .Word {
+        let la = lx_fork(t, src, lx, first.end, lx.stop, false)
+        let named = false
+        match peek(mut t, mut la, src, .CommandStart).kind {
+            .LParen => {
+                let _ = next(mut t, mut la, src, .CommandStart)
+                named = peek(mut t, mut la, src, .Normal).kind != .RParen
+            },
+            .LBrace | .If | .For | .While | .Until | .Case | .Select | .DblLBracket | .ArithCmd => { named = true },
+            _ => {},
+        }
+        lx_close(mut t, la)
+        if named {
+            let tok = next(mut t, mut lx, src, .CommandStart)
+            name = to_word(mut t, lx, src, tok)
+        }
+    }
+    let cmd: u32 = 0
+    if guard_enter(mut t, 2) {
+        cmd = if first.kind == .Word && name == 0 { simple_command_or_function(mut t, mut lx, src, true) } else { command(mut t, mut lx, src) }
+        t.work.guard -= 2
+    }
+    let n = add_node(mut t, .Coproc, abs(lx, pos), abs(lx, pos))
+    let body = cmd
+    if !(cmd != 0 && t.nodes[cmd.to_u64()].kind != .Function && t.nodes[cmd.to_u64()].kind != .Coproc) {
+        let start_end = slot_token(lx, start_slot).end
+        if cmd != 0 {
+            fault(mut t, lx.base, t.nodes[cmd.to_u64()].start.to_u64() - lx.base.to_u64(), false, "expected command after 'coproc'")
+            let mark = t.work.ids.len()
+            let st = make_statement(mut t, cmd)
+            t.work.ids.push(st)
+            body = make_compound_list(mut t, lx, mark)
+        } else {
+            p_error(mut t, lx, start_end, "expected command after 'coproc'")
+            body = empty_list_at(mut t, lx, start_end)
+        }
+    }
+    t.nodes[n.to_u64()].end = t.nodes[body.to_u64()].end
+    if name != 0 {
+        set_kids2(mut t, n, name, body)
+        set_flag(mut t, n, F_ONE)
+    } else {
+        set_kid(mut t, n, body)
+    }
+    n
+}
+
+/// Continues a subshell whose `(` at `pos` is consumed.
+priv fn subshell_body(mut t: Script, mut lx: Lx, src: [u8], pos: u64) -> u32 {
+    let n = add_node(mut t, .Subshell, abs(lx, pos), abs(lx, pos))
+    let close_end: i64 = -1
+    let mark = t.work.ids.len()
+    if lx.syntax_depth >= MAX_NESTING {
+        p_error(mut t, lx, pos, "maximum subshell nesting depth exceeded")
+        let _ = extract_balanced(mut t, mut lx, src, false, false)
+        close_end = if lx.unbalanced { -1 } else { lx.pos.to_i64() }
+        if close_end < 0 {
+            p_error(mut t, lx, lx.pos, "expected ')' to close subshell")
+        }
+    } else {
+        lx.syntax_depth += 1
+        list(mut t, mut lx, src)
+        lx.syntax_depth -= 1
+        if t.work.ids.len() == mark {
+            p_error(mut t, lx, pos, "expected command in subshell")
+        }
+        close_end = accept_end(mut t, mut lx, src, .RParen, .Normal)
+        if close_end < 0 {
+            p_error(mut t, lx, lx.pos, "expected ')' to close subshell")
+        }
+    }
+    if close_end >= 0 {
+        t.nodes[n.to_u64()].end = lx.base + close_end.to_u32()
+    }
+    let body = make_compound_list(mut t, lx, mark)
+    set_kid(mut t, n, body)
+    n
+}
+
+/// Closes a compound command that was skipped or parsed: reports a missing closer and
+/// returns the end to use.
+priv fn close_or(mut t: Script, lx: Lx, close_end: i64, fallback: u64, message: str) -> u64 {
+    if close_end < 0 {
+        p_error(mut t, lx, lx.pos, message)
+        return fallback
+    }
+    close_end.to_u64()
+}
+
+/// brace_group := '{' list '}'
+priv fn brace_group(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let pos = next(mut t, mut lx, src, .CommandStart).pos
+    let n = add_node(mut t, .BraceGroup, abs(lx, pos), abs(lx, pos))
+    let mark = t.work.ids.len()
+    let close_end: i64 = -1
+    if lx.syntax_depth >= MAX_NESTING {
+        p_error(mut t, lx, pos, "maximum brace group nesting depth exceeded")
+        close_end = skip_compound_body(mut t, mut lx, src, .RBrace)
+    } else {
+        lx.syntax_depth += 1
+        list(mut t, mut lx, src)
+        lx.syntax_depth -= 1
+        if t.work.ids.len() == mark {
+            p_error(mut t, lx, pos, "expected command in brace group")
+        }
+        close_end = accept_end(mut t, mut lx, src, .RBrace, .Normal)
+    }
+    let end = close_or(mut t, lx, close_end, pos, "expected '}' to close brace group")
+    t.nodes[n.to_u64()].end = lx.base + end.to_u32()
+    let body = make_compound_list(mut t, lx, mark)
+    set_kid(mut t, n, body)
+    n
+}
+
+/// if_clause := IF list THEN list (ELIF list THEN list)* [ELSE list] FI
+priv fn if_clause(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let pos = next(mut t, mut lx, src, .CommandStart).pos
+    let n = add_node(mut t, .If, abs(lx, pos), abs(lx, pos))
+    if lx.syntax_depth >= MAX_NESTING {
+        p_error(mut t, lx, pos, "maximum if nesting depth exceeded")
+        let close_end = skip_compound_body(mut t, mut lx, src, .Fi)
+        let end = close_or(mut t, lx, close_end, pos, "expected 'fi' to close 'if'")
+        t.nodes[n.to_u64()].end = lx.base + end.to_u32()
+        let m = t.work.ids.len()
+        let clause = make_compound_list(mut t, lx, m)
+        let then_ = make_compound_list(mut t, lx, m)
+        set_kids2(mut t, n, clause, then_)
+        return n
+    }
+    lx.syntax_depth += 1
+    let kids = t.work.ids.len()
+    let elifs: u32 = 0
+    let branch_pos = pos
+    let is_first = true
+    loop {
+        let m = t.work.ids.len()
+        list(mut t, mut lx, src)
+        let empty_clause = empty_list_pos(mut t, mut lx, src, m)
+        let clause = make_compound_list(mut t, lx, m)
+        skip_semi(mut t, mut lx, src)
+        let has_then = accept(mut t, mut lx, src, .Then, .CommandStart)
+        let then_slot = lx.cur_b
+        if !has_then {
+            p_error(mut t, lx, lx.pos, "expected 'then'")
+        } else if empty_clause >= 0 {
+            p_error(mut t, lx, empty_clause.to_u64(), if is_first { "expected command after 'if'" } else { "expected command after 'elif'" })
+        }
+        let m2 = t.work.ids.len()
+        list(mut t, mut lx, src)
+        let then_empty = t.work.ids.len() == m2
+        let then_ = make_compound_list(mut t, lx, m2)
+        if has_then && then_empty {
+            let p = peek(mut t, mut lx, src, .CommandStart).pos
+            p_error(mut t, lx, p, "expected command after 'then'")
+            let te = lx.base + slot_token(lx, then_slot).end.to_u32()
+            t.nodes[then_.to_u64()].start = te
+            t.nodes[then_.to_u64()].end = te
+        }
+        if is_first {
+            t.work.ids.push(clause)
+            t.work.ids.push(then_)
+        } else {
+            let e = add_node(mut t, .Elif, abs(lx, branch_pos), t.nodes[then_.to_u64()].end.to_u64())
+            set_kids2(mut t, e, clause, then_)
+            t.work.ids.push(e)
+            elifs += 1
+        }
+        is_first = false
+        skip_semi(mut t, mut lx, src)
+        if peek(mut t, mut lx, src, .CommandStart).kind != .Elif {
+            break
+        }
+        branch_pos = next(mut t, mut lx, src, .CommandStart).pos
+        if t.failed {
+            break
+        }
+    }
+    if accept(mut t, mut lx, src, .Else, .CommandStart) {
+        let m = t.work.ids.len()
+        list(mut t, mut lx, src)
+        let empty_else = empty_list_pos(mut t, mut lx, src, m)
+        if empty_else >= 0 {
+            p_error(mut t, lx, empty_else.to_u64(), "expected command after 'else'")
+        }
+        let else_ = make_compound_list(mut t, lx, m)
+        t.work.ids.push(else_)
+        set_flag(mut t, n, F_TWO)
+        skip_semi(mut t, mut lx, src)
+    }
+    let close_end = accept_end(mut t, mut lx, src, .Fi, .CommandStart)
+    let end = close_or(mut t, lx, close_end, branch_pos, "expected 'fi' to close 'if'")
+    t.nodes[n.to_u64()].end = lx.base + end.to_u32()
+    lx.syntax_depth -= 1
+    take_kids(mut t, n, kids)
+    t.nodes[n.to_u64()].a = elifs
+    n
+}
+
+/// The word a clause needs after its keyword; a missing word stays empty.
+priv fn read_required_word(mut t: Script, mut lx: Lx, src: [u8], message: str) -> u32 {
+    let tok = peek(mut t, mut lx, src, .Normal)
+    if tok.kind == .Word {
+        let w = next(mut t, mut lx, src, .Normal)
+        return to_word(mut t, lx, src, w)
+    }
+    if tok.kind != .Eof {
+        p_error(mut t, lx, tok.pos, message)
+    }
+    let n = add_node(mut t, .Word, abs(lx, tok.pos), abs(lx, tok.pos))
+    set_flag(mut t, n, F_SAME)
+    n
+}
+
+/// The rest of `for name ...` or `select name ...` after the keyword at `pos`.
+priv fn for_or_select(mut t: Script, mut lx: Lx, src: [u8], pos: u64, kind: Kind) -> u32 {
+    let is_for = kind == .For
+    let n = add_node(mut t, kind, abs(lx, pos), abs(lx, pos))
+    let name = read_required_word(mut t, mut lx, src, if is_for { "expected word after 'for'" } else { "expected word after 'select'" })
+    let kids = t.work.ids.len()
+    t.work.ids.push(name)
+    skip_newlines(mut t, mut lx, src, .CommandStart)
+    if peek(mut t, mut lx, src, .CommandStart).kind == .In {
+        let _ = next(mut t, mut lx, src, .CommandStart)
+        set_flag(mut t, n, F_TWO)
+        while peek(mut t, mut lx, src, .Normal).kind == .Word {
+            let tok = next(mut t, mut lx, src, .Normal)
+            let w = to_word(mut t, lx, src, tok)
+            t.work.ids.push(w)
+        }
+    }
+    skip_semi(mut t, mut lx, src)
+    skip_newlines(mut t, mut lx, src, .CommandStart)
+    let end = pos
+    let body: u32 = 0
+    if peek(mut t, mut lx, src, .CommandStart).kind == .LBrace {
+        let bg = brace_group(mut t, mut lx, src)
+        body = t.links[t.nodes[bg.to_u64()].kids.to_u64()]
+        end = (t.nodes[bg.to_u64()].end - lx.base).to_u64()
+    } else {
+        let has_do = accept(mut t, mut lx, src, .Do, .CommandStart)
+        if !has_do {
+            p_error(mut t, lx, lx.pos, "expected 'do'")
+        }
+        let close_message = if is_for { "expected 'done' to close 'for'" } else { "expected 'done' to close 'select'" }
+        let m = t.work.ids.len()
+        let close_end: i64 = -1
+        if lx.syntax_depth >= MAX_NESTING {
+            p_error(mut t, lx, pos, if is_for { "maximum for nesting depth exceeded" } else { "maximum select nesting depth exceeded" })
+            close_end = skip_compound_body(mut t, mut lx, src, .Done)
+        } else {
+            lx.syntax_depth += 1
+            do_body(mut t, mut lx, src, has_do, m)
+            lx.syntax_depth -= 1
+            skip_semi(mut t, mut lx, src)
+            close_end = accept_end(mut t, mut lx, src, .Done, .CommandStart)
+        }
+        end = close_or(mut t, lx, close_end, pos, close_message)
+        body = make_compound_list(mut t, lx, m)
+    }
+    t.work.ids.push(body)
+    t.nodes[n.to_u64()].end = lx.base + end.to_u32()
+    take_kids(mut t, n, kids)
+    n
+}
+
+/// The list after `do`; an empty one is an error when the `do` was there.
+priv fn do_body(mut t: Script, mut lx: Lx, src: [u8], has_do: bool, mark: u64) {
+    list(mut t, mut lx, src)
+    if has_do {
+        let empty = empty_list_pos(mut t, mut lx, src, mark)
+        if empty >= 0 {
+            p_error(mut t, lx, empty.to_u64(), "expected command after 'do'")
+        }
+    }
+}
+
+/// for_clause := FOR word [IN word* (';'|NL)] DO list DONE | FOR '((' expr '))' ...
+priv fn for_clause(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let pos = next(mut t, mut lx, src, .CommandStart).pos
+    if peek(mut t, mut lx, src, .Normal).kind == .LParen {
+        return c_style_for(mut t, mut lx, src, pos)
+    }
+    for_or_select(mut t, mut lx, src, pos, .For)
+}
+
+priv fn select_clause(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let pos = next(mut t, mut lx, src, .CommandStart).pos
+    for_or_select(mut t, mut lx, src, pos, .Select)
+}
+
+/// The three expressions of a C-style `for` header: spans without surrounding white
+/// space; an expression that is not there has `set` false.
+@derive(Copy)
+priv struct ForExprs {
+    from: [u64; 3] = [0, 0, 0]
+    to: [u64; 3] = [0, 0, 0]
+}
+
+/// Reads `( init; test; update ))` after the first `(` of a C-style `for`.
+priv fn read_c_style_for(mut t: Script, mut lx: Lx, src: [u8]) -> ForExprs {
+    lx.has_peek = false
+    let len = lx.end
+    while lx.pos < len && (src[lx.pos] == ' ' || src[lx.pos] == '\t') {
+        lx.pos += 1
+    }
+    let open_pos = lx.pos
+    if lx.pos < len && src[lx.pos] == '(' {
+        lx.pos += 1
+    }
+    let out = ForExprs {}
+    let idx: u64 = 0
+    let depth: u64 = 1
+    let part_start = lx.pos
+    let extra = false
+    let txt_mark = t.work.txt.len()
+    while lx.pos < len && depth > 0 {
+        let c = src[lx.pos]
+        if c == '(' {
+            depth += 1
+            lx.pos += 1
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 {
+                if !extra {
+                    out.from[idx] = js_trim_start(src, part_start, lx.pos)
+                    out.to[idx] = js_trim_end(src, out.from[idx], lx.pos)
+                }
+                if idx < 2 {
+                    lex_fault(mut t, lx, lx.pos, "expected three arithmetic expressions in for header")
+                }
+                lx.pos += 1
+                while lx.pos < len && (src[lx.pos] == ' ' || src[lx.pos] == '\t') {
+                    lx.pos += 1
+                }
+                if lx.pos < len && src[lx.pos] == ')' {
+                    lx.pos += 1
+                }
+                break
+            }
+            lx.pos += 1
+        } else if c == ';' && depth == 1 {
+            if idx == 2 {
+                if !extra {
+                    out.from[idx] = js_trim_start(src, part_start, lx.pos)
+                    out.to[idx] = js_trim_end(src, out.from[idx], lx.pos)
+                    lex_fault(mut t, lx, lx.pos, "expected three arithmetic expressions in for header")
+                }
+                extra = true
+                lx.pos += 1
+                continue
+            }
+            out.from[idx] = js_trim_start(src, part_start, lx.pos)
+            out.to[idx] = js_trim_end(src, out.from[idx], lx.pos)
+            idx += 1
+            lx.pos += 1
+            part_start = lx.pos
+        } else if c == '$' {
+            read_dollar(mut t, mut lx, src, false)
+        } else if c == '`' {
+            read_backtick(mut t, mut lx, src, false)
+        } else if c == '\\' {
+            lx.pos = if lx.pos + 1 < len { after_escape(src, lx.pos) } else { lx.pos + 1 }
+        } else if c == '\'' {
+            lx.pos += 1
+            skip_sq(mut lx, src)
+        } else if c == '"' {
+            lx.pos += 1
+            skip_dq(mut t, mut lx, src)
+        } else {
+            lx.pos += 1
+        }
+    }
+    t.work.txt.truncate(txt_mark)
+    if depth > 0 {
+        if !extra {
+            let stop = if lx.pos < src.len() { lx.pos } else { src.len() }
+            out.from[idx] = js_trim_start(src, part_start, stop)
+            out.to[idx] = js_trim_end(src, out.from[idx], stop)
+        }
+        lex_fault(mut t, lx, open_pos, "unterminated arithmetic for header")
+    }
+    out
+}
+
+/// C-style for: (( expr; expr; expr )) [;|NL] do list done | { list }
+priv fn c_style_for(mut t: Script, mut lx: Lx, src: [u8], pos: u64) -> u32 {
+    let exprs = read_c_style_for(mut t, mut lx, src)
+    if peek(mut t, mut lx, src, .CommandStart).kind == .Semi {
+        let _ = next(mut t, mut lx, src, .CommandStart)
+    }
+    skip_newlines(mut t, mut lx, src, .CommandStart)
+    let n = add_node(mut t, .ArithmeticFor, abs(lx, pos), abs(lx, pos))
+    let end = pos
+    let body: u32 = 0
+    if peek(mut t, mut lx, src, .CommandStart).kind == .LBrace {
+        let bg = brace_group(mut t, mut lx, src)
+        body = t.links[t.nodes[bg.to_u64()].kids.to_u64()]
+        end = (t.nodes[bg.to_u64()].end - lx.base).to_u64()
+    } else {
+        let has_do = accept(mut t, mut lx, src, .Do, .CommandStart)
+        if !has_do {
+            p_error(mut t, lx, lx.pos, "expected 'do'")
+        }
+        let m = t.work.ids.len()
+        let close_end: i64 = -1
+        if lx.syntax_depth >= MAX_NESTING {
+            p_error(mut t, lx, pos, "maximum for nesting depth exceeded")
+            close_end = skip_compound_body(mut t, mut lx, src, .Done)
+        } else {
+            lx.syntax_depth += 1
+            do_body(mut t, mut lx, src, has_do, m)
+            lx.syntax_depth -= 1
+            close_end = accept_end(mut t, mut lx, src, .Done, .CommandStart)
+        }
+        end = close_or(mut t, lx, close_end, pos, "expected 'done' to close 'for'")
+        body = make_compound_list(mut t, lx, m)
+    }
+    t.nodes[n.to_u64()].end = lx.base + end.to_u32()
+    let kids = t.work.ids.len()
+    for i in 0..3 {
+        if exprs.to[i] > exprs.from[i] {
+            let e = arith_expression(mut t, src, lx.base, exprs.from[i], exprs.to[i], lx.depth, lx.depth)
+            if e != 0 {
+                t.work.ids.push(e)
+                set_flag(mut t, n, if i == 0 { F_ONE } else if i == 1 { F_TWO } else { F_THREE })
+            }
+        }
+    }
+    t.work.ids.push(body)
+    take_kids(mut t, n, kids)
+    n
+}
+
+priv fn while_or_until(mut t: Script, mut lx: Lx, src: [u8], until: bool) -> u32 {
+    let pos = next(mut t, mut lx, src, .CommandStart).pos
+    let n = add_node(mut t, .While, abs(lx, pos), abs(lx, pos))
+    if until {
+        set_flag(mut t, n, F_MARK)
+    }
+    let close_message = if until { "expected 'done' to close 'until'" } else { "expected 'done' to close 'while'" }
+    if lx.syntax_depth >= MAX_NESTING {
+        p_error(mut t, lx, pos, if until { "maximum until nesting depth exceeded" } else { "maximum while nesting depth exceeded" })
+        let close_end = skip_compound_body(mut t, mut lx, src, .Done)
+        let end = close_or(mut t, lx, close_end, pos, close_message)
+        t.nodes[n.to_u64()].end = lx.base + end.to_u32()
+        let m = t.work.ids.len()
+        let clause = make_compound_list(mut t, lx, m)
+        let body = make_compound_list(mut t, lx, m)
+        set_kids2(mut t, n, clause, body)
+        return n
+    }
+    lx.syntax_depth += 1
+    let m = t.work.ids.len()
+    list(mut t, mut lx, src)
+    let empty_clause = empty_list_pos(mut t, mut lx, src, m)
+    let clause = make_compound_list(mut t, lx, m)
+    skip_semi(mut t, mut lx, src)
+    let has_do = accept(mut t, mut lx, src, .Do, .CommandStart)
+    if !has_do {
+        p_error(mut t, lx, lx.pos, "expected 'do'")
+    } else if empty_clause >= 0 {
+        p_error(mut t, lx, empty_clause.to_u64(), if until { "expected command after 'until'" } else { "expected command after 'while'" })
+    }
+    do_body(mut t, mut lx, src, has_do, m)
+    skip_semi(mut t, mut lx, src)
+    let close_end = accept_end(mut t, mut lx, src, .Done, .CommandStart)
+    let end = close_or(mut t, lx, close_end, pos, close_message)
+    lx.syntax_depth -= 1
+    let body = make_compound_list(mut t, lx, m)
+    t.nodes[n.to_u64()].end = lx.base + end.to_u32()
+    set_kids2(mut t, n, clause, body)
+    n
+}
+
+/// case_clause := CASE word IN (pattern) list (;; | ;& | ;;&) ... ESAC
+priv fn case_clause(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let pos = next(mut t, mut lx, src, .CommandStart).pos
+    let n = add_node(mut t, .Case, abs(lx, pos), abs(lx, pos))
+    let word = read_required_word(mut t, mut lx, src, "expected word after 'case'")
+    skip_newlines(mut t, mut lx, src, .CommandStart)
+    if !accept(mut t, mut lx, src, .In, .CommandStart) {
+        p_error(mut t, lx, lx.pos, "expected 'in' after 'case' word")
+    }
+    skip_newlines(mut t, mut lx, src, .CasePattern)
+    let kids = t.work.ids.len()
+    t.work.ids.push(word)
+    if lx.syntax_depth >= MAX_NESTING {
+        p_error(mut t, lx, pos, "maximum case nesting depth exceeded")
+        let close_end = skip_compound_body(mut t, mut lx, src, .Esac)
+        let end = close_or(mut t, lx, close_end, pos, "expected 'esac' to close 'case'")
+        t.nodes[n.to_u64()].end = lx.base + end.to_u32()
+        take_kids(mut t, n, kids)
+        return n
+    }
+    lx.syntax_depth += 1
+    let invalid = false
+    let k = peek(mut t, mut lx, src, .CasePattern).kind
+    while k != .Esac && k != .Eof {
+        let item_pos = peek(mut t, mut lx, src, .Normal).pos
+        let _ = accept(mut t, mut lx, src, .LParen, .Normal)
+        let item_kids = t.work.ids.len()
+        let expect_word = true
+        let nx = peek(mut t, mut lx, src, .Normal)
+        while nx.kind != .RParen && nx.kind != .Eof {
+            let valid = if expect_word { nx.kind == .Word } else { nx.kind == .Pipe }
+            if valid {
+                expect_word = !expect_word
+            } else if !invalid {
+                unexpected_token(mut t, mut lx, src, nx)
+                invalid = true
+            }
+            let tok = next(mut t, mut lx, src, .Normal)
+            if tok.kind == .Word {
+                let w = to_word(mut t, lx, src, tok)
+                t.work.ids.push(w)
+            }
+            nx = peek(mut t, mut lx, src, .Normal)
+        }
+        if expect_word && nx.kind == .RParen && !invalid {
+            unexpected_token(mut t, mut lx, src, nx)
+            invalid = true
+        }
+        let rparen_end = accept_end(mut t, mut lx, src, .RParen, .Normal)
+        let patterns = t.work.ids.len() - item_kids
+        let m = t.work.ids.len()
+        list(mut t, mut lx, src)
+        let body_pos: u64 = if rparen_end >= 0 { abs(lx, rparen_end.to_u64()) } else if patterns > 0 { t.nodes[t.work.ids[m - 1].to_u64()].end.to_u64() } else { abs(lx, item_pos) }
+        let item_end = body_pos
+        let body: u32 = 0
+        if t.work.ids.len() > m {
+            item_end = t.nodes[t.work.ids[t.work.ids.len() - 1].to_u64()].end.to_u64()
+            body = make_compound_list(mut t, lx, m)
+        } else {
+            body = add_node(mut t, .CompoundList, body_pos, body_pos)
+        }
+        let item = add_node(mut t, .CaseItem, abs(lx, item_pos), item_end)
+        t.nodes[item.to_u64()].a = patterns.to_u32()
+        let after = peek(mut t, mut lx, src, .CommandStart)
+        k = after.kind
+        if k == .DoubleSemi || k == .SemiAmp || k == .DoubleSemiAmp {
+            let term = next(mut t, mut lx, src, .CommandStart)
+            t.nodes[item.to_u64()].op = if k == .DoubleSemi { Op.DoubleSemi } else if k == .SemiAmp { Op.SemiAmp } else { Op.DoubleSemiAmp }
+            t.nodes[item.to_u64()].end = lx.base + term.end.to_u32()
+        } else if k != .Esac && k != .Eof && !invalid {
+            unexpected_token(mut t, mut lx, src, after)
+            invalid = true
+        }
+        t.work.ids.push(body)
+        take_kids(mut t, item, item_kids)
+        t.work.ids.push(item)
+        skip_newlines(mut t, mut lx, src, .CasePattern)
+        k = peek(mut t, mut lx, src, .CasePattern).kind
+        if t.failed {
+            break
+        }
+    }
+    let close_end = accept_end(mut t, mut lx, src, .Esac, .CommandStart)
+    let end = close_or(mut t, lx, close_end, pos, "expected 'esac' to close 'case'")
+    lx.syntax_depth -= 1
+    t.nodes[n.to_u64()].end = lx.base + end.to_u32()
+    take_kids(mut t, n, kids)
+    n
+}
+
+// ---- [[ ]] ----
+
+priv fn test_command(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let pos = next(mut t, mut lx, src, .CommandStart).pos
+    let n = add_node(mut t, .TestCommand, abs(lx, pos), abs(lx, pos))
+    let expr = test_or(mut t, mut lx, src)
+    let close_end = accept_end(mut t, mut lx, src, .DblRBracket, .TestMode)
+    let end = close_or(mut t, lx, close_end, pos, "expected ']]' to close '[['")
+    t.nodes[n.to_u64()].end = lx.base + end.to_u32()
+    set_kid(mut t, n, expr)
+    n
+}
+
+priv fn test_logical(mut t: Script, mut lx: Lx, src: [u8], or: bool) -> u32 {
+    let first = if or { test_logical(mut t, mut lx, src, false) } else { test_not(mut t, mut lx, src) }
+    let want = if or { Tok.Or } else { Tok.And }
+    if peek(mut t, mut lx, src, .TestMode).kind != want {
+        return first
+    }
+    let mark = t.work.ids.len()
+    t.work.ids.push(first)
+    loop {
+        let _ = next(mut t, mut lx, src, .TestMode)
+        let operand = if or { test_logical(mut t, mut lx, src, false) } else { test_not(mut t, mut lx, src) }
+        t.work.ids.push(operand)
+        if peek(mut t, mut lx, src, .TestMode).kind != want {
+            break
+        }
+    }
+    let start = t.nodes[first.to_u64()].start.to_u64()
+    let end = t.nodes[t.work.ids[t.work.ids.len() - 1].to_u64()].end.to_u64()
+    let n = add_node(mut t, .TestLogical, start, end)
+    t.nodes[n.to_u64()].op = if or { Op.OrOr } else { Op.AndAnd }
+    take_kids(mut t, n, mark)
+    n
+}
+
+priv fn test_or(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    test_logical(mut t, mut lx, src, true)
+}
+
+priv fn is_test_negation(mut t: Script, mut lx: Lx, src: [u8], tok: Token) -> bool {
+    tok.kind == .Word && tok.keyword_eligible && word_is(mut t, mut lx, src, tok, "!")
+}
+
+priv fn test_not(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let tok = peek(mut t, mut lx, src, .TestMode)
+    if !is_test_negation(mut t, mut lx, src, tok) {
+        return test_primary(mut t, mut lx, src)
+    }
+    let mark = t.work.ids.len()
+    while is_test_negation(mut t, mut lx, src, tok) {
+        let bang = next(mut t, mut lx, src, .TestMode)
+        let neg = add_node(mut t, .Negation, abs(lx, bang.pos), abs(lx, bang.end))
+        t.work.ids.push(neg)
+        tok = peek(mut t, mut lx, src, .TestMode)
+    }
+    let negations = t.work.ids.len() - mark
+    let operand = test_primary(mut t, mut lx, src)
+    let start = t.nodes[t.work.ids[mark].to_u64()].start.to_u64()
+    let n = add_node(mut t, .TestNot, start, t.nodes[operand.to_u64()].end.to_u64())
+    t.work.ids.push(operand)
+    take_kids(mut t, n, mark)
+    t.nodes[n.to_u64()].a = negations.to_u32()
+    n
+}
+
+priv fn empty_word(mut t: Script, lx: Lx, pos: u64) -> u32 {
+    let n = add_node(mut t, .Word, abs(lx, pos), abs(lx, pos))
+    set_flag(mut t, n, F_SAME)
+    n
+}
+
+priv fn test_unary(mut t: Script, lx: Lx, pos: u64, end_abs: u64, op: Op, operand: u32) -> u32 {
+    let n = add_node(mut t, .TestUnary, abs(lx, pos), end_abs)
+    t.nodes[n.to_u64()].op = op
+    set_kid(mut t, n, operand)
+    n
+}
+
+/// An operand of a `[[ ]]` operator; an unquoted `<` or `>` there is an error.
+priv fn read_test_operand(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let tok = next(mut t, mut lx, src, .TestMode)
+    if tok.keyword_eligible && tok.kind == .Word && tok.end == tok.pos + 1 && tok.verbatim {
+        let c = if src[tok.pos] == '<' { "<" } else { ">" }
+        fault(mut t, lx.base, tok.pos, false, "unexpected argument '${c}' to conditional operator")
+    }
+    to_word(mut t, lx, src, tok)
+}
+
+/// test_primary := '(' test_or ')' | unary_op word | word binary_op word | word
+priv fn test_primary(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    if peek(mut t, mut lx, src, .TestMode).kind == .LParen {
+        let open_pos = next(mut t, mut lx, src, .TestMode).pos
+        let n = add_node(mut t, .TestGroup, abs(lx, open_pos), abs(lx, open_pos))
+        let expr: u32 = 0
+        let close_end: i64 = -1
+        if lx.syntax_depth >= MAX_NESTING || t.work.guard + 2 > GUARD_LIMIT {
+            if lx.syntax_depth < MAX_NESTING {
+                t.failed = true
+            }
+            p_error(mut t, lx, open_pos, "maximum test group nesting depth exceeded")
+            close_end = skip_test_group(mut t, mut lx, src)
+            let operand = empty_word(mut t, lx, open_pos)
+            expr = test_unary(mut t, lx, open_pos, abs(lx, open_pos), .TestN, operand)
+        } else {
+            lx.syntax_depth += 1
+            t.work.guard += 2
+            expr = test_or(mut t, mut lx, src)
+            t.work.guard -= 2
+            lx.syntax_depth -= 1
+            close_end = accept_end(mut t, mut lx, src, .RParen, .TestMode)
+        }
+        let end = close_or(mut t, lx, close_end, open_pos, "expected ')' to close test group")
+        t.nodes[n.to_u64()].end = lx.base + end.to_u32()
+        set_kid(mut t, n, expr)
+        return n
+    }
+    let first = next(mut t, mut lx, src, .TestMode)
+    if first.kind == .And || first.kind == .Or {
+        unexpected_token(mut t, mut lx, src, first)
+    }
+    if first.keyword_eligible {
+        let mark = t.work.txt.len()
+        push_token_value(mut t, mut lx, src, first)
+        let op = unary_test_op(t.work.txt[mark..t.work.txt.len()])
+        t.work.txt.truncate(mark)
+        if op != .None {
+            if peek(mut t, mut lx, src, .TestMode).kind == .Word {
+                let operand = read_test_operand(mut t, mut lx, src)
+                return test_unary(mut t, lx, first.pos, t.nodes[operand.to_u64()].end.to_u64(), op, operand)
+            }
+            p_error(mut t, lx, first.end, "expected operand after unary test operator")
+            let operand = empty_word(mut t, lx, first.end)
+            return test_unary(mut t, lx, first.pos, abs(lx, first.end), op, operand)
+        }
+    }
+    let nt = peek(mut t, mut lx, src, .TestMode)
+    if nt.kind == .Word && nt.keyword_eligible {
+        let mark = t.work.txt.len()
+        push_token_value(mut t, mut lx, src, nt)
+        let op = binary_test_op(t.work.txt[mark..t.work.txt.len()])
+        t.work.txt.truncate(mark)
+        if op != .None {
+            let _ = next(mut t, mut lx, src, .TestMode)
+            let right: u32 = 0
+            if op == .EqTilde {
+                let tok = read_test_regex_word(mut t, mut lx, src)
+                right = embedded_word(mut t, lx, src, tok.pos, tok.end)
+            } else {
+                right = read_test_operand(mut t, mut lx, src)
+            }
+            let left = to_word(mut t, lx, src, first)
+            let n = add_node(mut t, .TestBinary, abs(lx, first.pos), t.nodes[right.to_u64()].end.to_u64())
+            t.nodes[n.to_u64()].op = op
+            set_kids2(mut t, n, left, right)
+            return n
+        }
+    }
+    let w = to_word(mut t, lx, src, first)
+    test_unary(mut t, lx, first.pos, t.nodes[w.to_u64()].end.to_u64(), .TestN, w)
+}
+
+/// Reads the right-hand operand of `=~`: it ends at white space, `)`, `;`, `&`, `<` or
+/// `>` outside parentheses; a `(` opens a group that runs to its matching `)`.
+priv fn read_test_regex_word(mut t: Script, mut lx: Lx, src: [u8]) -> Token {
+    lx.has_peek = false
+    lx.pos = skip_blanks(src, lx.pos, lx.end)
+    let len = lx.end
+    let start = lx.pos
+    let depth: u64 = 0
+    let txt_mark = t.work.txt.len()
+    let ids_mark = t.work.ids.len()
+    while lx.pos < len {
+        let ch = src[lx.pos]
+        if ch == '(' {
+            depth += 1
+            lx.pos += 1
+            continue
+        }
+        if ch == '\\' {
+            lx.pos = if lx.pos + 1 < len { after_escape(src, lx.pos) } else { lx.pos + 1 }
+            continue
+        }
+        if ch == '\'' {
+            let quote_pos = lx.pos
+            lx.pos += 1
+            let ansi = quote_pos > start && src[quote_pos - 1] == '$'
+            while lx.pos < len && src[lx.pos] != '\'' {
+                if ansi && src[lx.pos] == '\\' && lx.pos + 1 < len {
+                    lx.pos += 1
+                }
+                lx.pos += 1
+            }
+            if lx.pos < len {
+                lx.pos += 1
+            } else {
+                lex_fault(mut t, lx, quote_pos, if ansi { "unterminated ANSI-C quote" } else { "unterminated single quote" })
+            }
+            continue
+        }
+        if ch == '"' {
+            lx.pos += 1
+            read_double_quoted(mut t, mut lx, src, false)
+            continue
+        }
+        if ch == '`' {
+            read_backtick(mut t, mut lx, src, false)
+            continue
+        }
+        if depth > 0 {
+            if ch == ')' {
+                depth -= 1
+            }
+            lx.pos += 1
+            continue
+        }
+        if ch == '$' {
+            read_dollar(mut t, mut lx, src, false)
+            continue
+        }
+        if (ch == '<' || ch == '>') && lx.pos + 1 < len && src[lx.pos + 1] == '(' {
+            let sub_pos = lx.pos
+            lx.pos += 2
+            let _ = extract_balanced(mut t, mut lx, src, true, false)
+            if lx.unbalanced {
+                lex_fault(mut t, lx, sub_pos, "unterminated process substitution")
+            }
+            continue
+        }
+        if is_meta(ch) && ch != '|' {
+            break
+        }
+        lx.pos += 1
+    }
+    t.work.txt.truncate(txt_mark)
+    t.work.ids.truncate(ids_mark)
+    let tok = Token { kind: .Word, pos: start, end: lx.pos, verbatim: true }
+    set_slot(mut lx, lx.cur_b, tok)
+    tok
+}
+
+// ---- functions and simple commands ----
+
+/// The command that serves as a function body; anything but a compound command is an
+/// error and is wrapped in a list.
+priv fn command_as_body(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let cmd: u32 = 0
+    if guard_enter(mut t, 2) {
+        cmd = command(mut t, mut lx, src)
+        t.work.guard -= 2
+    }
+    if cmd != 0 {
+        let kind = t.nodes[cmd.to_u64()].kind
+        if kind != .Command && kind != .Function && kind != .Coproc {
+            return cmd
+        }
+        fault(mut t, lx.base, t.nodes[cmd.to_u64()].start.to_u64() - lx.base.to_u64(), false, "expected compound command as function body")
+        let mark = t.work.ids.len()
+        let st = make_statement(mut t, cmd)
+        t.work.ids.push(st)
+        return make_compound_list(mut t, lx, mark)
+    }
+    p_error(mut t, lx, lx.pos, "expected compound command as function body")
+    let mark = t.work.ids.len()
+    make_compound_list(mut t, lx, mark)
+}
+
+priv fn function_node(mut t: Script, start_abs: u64, name: u32, body: u32) -> u32 {
+    let n = add_node(mut t, .Function, start_abs, t.nodes[body.to_u64()].end.to_u64())
+    set_kids2(mut t, n, name, body)
+    set_flag(mut t, n, F_ONE)
+    n
+}
+
+/// A function definition that starts with the `function` keyword.
+priv fn function_def(mut t: Script, mut lx: Lx, src: [u8]) -> u32 {
+    let pos = next(mut t, mut lx, src, .CommandStart).pos
+    let name_tok = next(mut t, mut lx, src, .FunctionName)
+    let name = to_word(mut t, lx, src, name_tok)
+    let body: u32 = 0
+    if peek(mut t, mut lx, src, .CommandStart).kind == .LParen {
+        let open_pos = next(mut t, mut lx, src, .CommandStart).pos
+        if peek(mut t, mut lx, src, .CommandStart).kind == .RParen {
+            let _ = next(mut t, mut lx, src, .CommandStart)
+            skip_newlines(mut t, mut lx, src, .CommandStart)
+            body = command_as_body(mut t, mut lx, src)
+        } else {
+            let sub = subshell_body(mut t, mut lx, src, open_pos)
+            body = with_redirects(mut t, mut lx, src, sub)
+        }
+    } else {
+        skip_newlines(mut t, mut lx, src, .CommandStart)
+        body = command_as_body(mut t, mut lx, src)
+    }
+    function_node(mut t, abs(lx, pos), name, body)
+}
+
+/// simple_command, or a function definition `name () body`.
+priv fn simple_command_or_function(mut t: Script, mut lx: Lx, src: [u8], coproc: bool) -> u32 {
+    let mark = t.work.ids.len()
+    let cmd_pos = peek(mut t, mut lx, src, .CommandStart).pos
+    let last_end = abs(lx, cmd_pos)
+    let ctx = Ctx.CommandStart
+    loop {
+        let k = peek(mut t, mut lx, src, ctx).kind
+        if k == .Assignment {
+            let tok = next(mut t, mut lx, src, ctx)
+            last_end = abs(lx, tok.end)
+            let a = assignment(mut t, lx, src, tok)
+            t.work.ids.push(a)
+        } else if k == .Redirect {
+            let r = read_redirect(mut t, mut lx, src, ctx)
+            t.work.ids.push(r)
+            last_end = t.nodes[r.to_u64()].end.to_u64()
+        } else {
+            break
+        }
+        ctx = .CommandPrefix
+    }
+    let prefix = t.work.ids.len() - mark
+    if peek(mut t, mut lx, src, .Normal).kind != .Word {
+        let n = add_node(mut t, .Command, abs(lx, cmd_pos), last_end)
+        take_kids(mut t, n, mark)
+        t.nodes[n.to_u64()].a = prefix.to_u32()
+        return n
+    }
+    let name_tok = next(mut t, mut lx, src, .Normal)
+    ctx = .Normal
+    if name_tok.keyword_eligible {
+        if word_is(mut t, mut lx, src, name_tok, "local") || word_is(mut t, mut lx, src, name_tok, "alias") || word_is(mut t, mut lx, src, name_tok, "export") || word_is(mut t, mut lx, src, name_tok, "declare") || word_is(mut t, mut lx, src, name_tok, "typeset") || word_is(mut t, mut lx, src, name_tok, "readonly") {
+            ctx = .Declaration
+        } else if word_is(mut t, mut lx, src, name_tok, "eval") || word_is(mut t, mut lx, src, name_tok, "let") {
+            ctx = .EvalArgument
+        }
+    }
+    let name = to_word(mut t, lx, src, name_tok)
+    last_end = t.nodes[name.to_u64()].end.to_u64()
+    t.work.ids.push(name)
+    let suffix_mark = t.work.ids.len()
+    if coproc {
+        while peek(mut t, mut lx, src, .CommandPrefix).kind == .Assignment {
+            let tok = next(mut t, mut lx, src, .CommandPrefix)
+            let w = if ctx == .Declaration { assignment(mut t, lx, src, tok) } else { to_word(mut t, lx, src, tok) }
+            t.work.ids.push(w)
+            last_end = t.nodes[w.to_u64()].end.to_u64()
+        }
+    }
+    if peek(mut t, mut lx, src, ctx).kind == .LParen && t.work.ids.len() == suffix_mark {
+        let _ = next(mut t, mut lx, src, .Normal)
+        if peek(mut t, mut lx, src, .Normal).kind == .RParen {
+            let _ = next(mut t, mut lx, src, .Normal)
+            skip_newlines(mut t, mut lx, src, .CommandStart)
+            let body = command_as_body(mut t, mut lx, src)
+            t.work.ids.truncate(mark)
+            return function_node(mut t, t.nodes[name.to_u64()].start.to_u64(), name, body)
+        }
+    }
+    loop {
+        let k = peek(mut t, mut lx, src, ctx).kind
+        if k == .Word || k == .Assignment {
+            let tok = next(mut t, mut lx, src, ctx)
+            let w = if k == .Assignment { assignment(mut t, lx, src, tok) } else { to_word(mut t, lx, src, tok) }
+            t.work.ids.push(w)
+            last_end = t.nodes[w.to_u64()].end.to_u64()
+        } else if k == .Redirect {
+            let r = read_redirect(mut t, mut lx, src, ctx)
+            t.work.ids.push(r)
+            last_end = t.nodes[r.to_u64()].end.to_u64()
+        } else {
+            break
+        }
+    }
+    let suffix = t.work.ids.len() - suffix_mark
+    let n = add_node(mut t, .Command, abs(lx, cmd_pos), last_end)
+    take_kids(mut t, n, mark)
+    t.nodes[n.to_u64()].a = prefix.to_u32()
+    t.nodes[n.to_u64()].b = suffix.to_u32()
+    set_flag(mut t, n, F_ONE)
+    n
+}
+
+/// Reads a redirect token into a `Redirect`, `HereString` or `HereDoc` node.
+priv fn read_redirect(mut t: Script, mut lx: Lx, src: [u8], ctx: Ctx) -> u32 {
+    let tok = next(mut t, mut lx, src, ctx)
+    let mark = t.work.ids.len()
+    let flags: u16 = 0
+    if tok.descriptor == 1 {
+        let d = add_node(mut t, .FileDescriptor, abs(lx, tok.pos), abs(lx, tok.descriptor_end))
+        t.work.ids.push(d)
+        flags = F_ONE
+    } else if tok.descriptor == 2 {
+        let d = add_node(mut t, .FileDescriptorVariable, abs(lx, tok.pos), abs(lx, tok.descriptor_end))
+        t.work.ids.push(d)
+        flags = F_ONE
+    }
+    let has_target = tok.target_end > tok.target_pos
+    if !has_target {
+        p_error(mut t, lx, tok.target_pos, "expected redirect target")
+    }
+    if tok.op == .LtLt || tok.op == .LtLtDash {
+        let n = add_node(mut t, .HereDoc, abs(lx, tok.pos), abs(lx, tok.end))
+        if has_target {
+            let d = add_node(mut t, .HereDocDelimiter, abs(lx, tok.target_pos), abs(lx, tok.target_end))
+            if t.work.dry == 0 {
+                let delims = std.mem.take(mut t.work.delims)
+                let from = tok.content_at.to_u64()
+                set_value(mut t, d, delims[from..from + tok.content_len.to_u64()])
+                t.work.delims = delims
+            }
+            if tok.delimiter_quoted {
+                set_flag(mut t, d, F_MARK)
+            }
+            t.work.ids.push(d)
+            flags = flags | F_TWO
+        }
+        let body = add_node(mut t, .HereDocBody, abs(lx, tok.end), abs(lx, tok.end))
+        if tok.delimiter_quoted {
+            set_flag(mut t, body, F_MARK)
+        }
+        t.work.ids.push(body)
+        take_kids(mut t, n, mark)
+        t.nodes[n.to_u64()].op = tok.op
+        set_flag(mut t, n, flags)
+        if has_target {
+            register_heredoc(mut t, lx, n)
+        }
+        if t.work.dry == 0 {
+            t.work.heredocs.push(n)
+        }
+        return n
+    }
+    if has_target {
+        let w = make_word(mut t, lx, src, tok.target_pos, tok.target_end)
+        t.work.ids.push(w)
+        flags = flags | F_TWO
+    }
+    let n = add_node(mut t, if tok.op == .LtLtLt { Kind.HereString } else { Kind.Redirect }, abs(lx, tok.pos), abs(lx, tok.end))
+    take_kids(mut t, n, mark)
+    t.nodes[n.to_u64()].op = tok.op
+    set_flag(mut t, n, flags)
+    n
+}

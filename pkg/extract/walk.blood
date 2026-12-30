@@ -1,0 +1,614 @@
+namespace fknip.extract
+
+/// Marks a stack entry as "leave this node" (knip's `:exit` handlers).
+priv const EXIT: u32 = 0x8000_0000
+
+@inline
+priv fn enter_scope(mut w: Walk, a: fknip.syntax.Ast, n: u32) {
+    w.scope_starts.push(a.start(n))
+    w.scope_ends.push(a.end(n))
+}
+
+/// knip's `_restoreScopedImports`: bindings made in a block stop at its end.
+priv fn restore_scoped_imports(mut w: Walk, end: u32) {
+    loop {
+        let n = w.scoped.len()
+        if n == 0 || w.scoped[n - 1].end > end {
+            return
+        }
+        let top = w.scoped[n - 1]
+        w.scoped.truncate(n - 1)
+        w.info[top.name].local = top.prev
+    }
+}
+
+@inline
+priv fn exit_scope(mut w: Walk, a: fknip.syntax.Ast, n: u32) {
+    let _ = w.scope_starts.pop() ?? 0
+    let _ = w.scope_ends.pop() ?? 0
+    restore_scoped_imports(mut w, a.end(n))
+}
+
+/// knip's `_addShadow`: `name` is declared in the innermost block.
+priv fn add_shadow(mut w: Walk, name: str) {
+    let i = w.scope_starts.len() - 1
+    let id = name_id(mut w, name)
+    add_shadow_range(mut w, id, w.scope_starts[i], w.scope_ends[i])
+}
+
+/// knip's `_collectBindingNames`: every name of a binding pattern shadows in the range.
+priv fn shadow_binding_names(mut w: Walk, a: fknip.syntax.Ast, s: str, pattern: u32, start: u32, end: u32) {
+    if pattern == 0 {
+        return
+    }
+    if is_id(a, pattern) {
+        let id = name_id(mut w, a.name(s, pattern))
+        add_shadow_range(mut w, id, start, end)
+        return
+    }
+    let base = w.work.len()
+    w.work.push(pattern)
+    while w.work.len() > base {
+        let n = w.work.pop() ?? 0
+        if n == 0 {
+            continue
+        }
+        let kind = a.nodes[n].kind
+        if kind == .Identifier {
+            let id = name_id(mut w, a.name(s, n))
+            add_shadow_range(mut w, id, start, end)
+        } else if kind == .ObjectPattern {
+            let props = a.list(n, .Properties)
+            let i = props.len()
+            while i > 0 {
+                i -= 1
+                let v = a.child(props[i], .Value)
+                w.work.push(if v != 0 { v } else { a.child(props[i], .Argument) })
+            }
+        } else if kind == .ArrayPattern {
+            let els = a.list(n, .Elements)
+            let i = els.len()
+            while i > 0 {
+                i -= 1
+                w.work.push(els[i])
+            }
+        } else if kind == .AssignmentPattern {
+            w.work.push(a.child(n, .Left))
+        } else if kind == .RestElement {
+            w.work.push(a.child(n, .Argument))
+        }
+    }
+}
+
+/// Entering a function: its `try` blocks are its own, its parameters shadow in its body.
+priv fn enter_function(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32) {
+    w.try_bases.push(w.try_base)
+    w.try_base = w.try_ends.len()
+    let body = a.child(n, .Body)
+    if body == 0 {
+        return
+    }
+    let start = a.start(body)
+    let end = a.end(body)
+    for p in a.list(n, .Params) {
+        shadow_binding_names(mut w, a, s, p, start, end)
+    }
+}
+
+@inline
+priv fn exit_function(mut w: Walk) {
+    w.try_ends.truncate(w.try_base)
+    w.try_base = w.try_bases.pop() ?? 0
+}
+
+/// Notes the kind of a declared name (knip: localDeclarationTypes).
+@inline
+priv fn declare_type(mut w: Walk, id: u32, kind: fknip.model.SymbolType) {
+    w.info[id].decl_type = std.arena.Ordinal.index(kind).to_u32() + 1
+}
+
+/// knip's `_splitQualifiedName` + `_addQualifiedRefs` / memberRefsInFile for `A.B.C`.
+/// `uses` is where the references go, or `NONE` to note them as references inside the file.
+priv fn qualified_refs(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, root_name: str, uses: u32) {
+    w.chain.clear()
+    let cur = n
+    while a.nodes[cur].kind == .TSQualifiedName {
+        let right = a.child(cur, .Right)
+        if is_id(a, right) {
+            w.chain.push(right)
+        }
+        cur = a.child(cur, .Left)
+    }
+    if w.chain.len() == 0 {
+        if uses != NONE {
+            use_ref(mut w, uses, root_name)
+        }
+        return
+    }
+    let path = ""
+    let i = w.chain.len()
+    while i > 0 {
+        i -= 1
+        if path.len() > 0 {
+            path.push(".")
+        }
+        path.push(a.name(s, w.chain[i]))
+        if uses != NONE {
+            use_member_ref(mut w, uses, root_name, path)
+        } else {
+            note_member_ref(mut w, root_name, path)
+        }
+    }
+}
+
+/// The leftmost node of a qualified name `A.B.C`.
+priv fn qualified_root(a: fknip.syntax.Ast, n: u32) -> u32 {
+    let cur = n
+    while a.nodes[cur].kind == .TSQualifiedName {
+        cur = a.child(cur, .Left)
+    }
+    cur
+}
+
+/// A type position names an import: `x: Imported`, `typeof imported`.
+priv fn type_ref(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32) {
+    if !is_id(a, n) {
+        return
+    }
+    let name: view str = a.name(s, n)
+    let id = name_find(w, name)
+    if id == NONE || is_shadowed(w, id, a.start(n)) {
+        return
+    }
+    if local_of(w, id) is .Some(import) {
+        let uses = uses_of_import(w, import)
+        if uses != NONE {
+            use_ref(mut w, uses, name)
+        }
+    }
+}
+
+/// The core "enter" handler of node `n` (knip's `coreVisitorObject`).
+priv fn enter_node(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, kind: fknip.syntax.Kind, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    match kind {
+        .MemberExpression => member_expression(mut w, a, s, n, resolve),
+        .CallExpression => {
+            call_expression(mut w, a, s, n, resolve)
+            import_then(mut w, a, s, n, resolve)
+        },
+        .BlockStatement => enter_scope(mut w, a, n),
+        .ForStatement => enter_scope(mut w, a, n),
+        .SwitchStatement => enter_scope(mut w, a, n),
+        .ExpressionStatement => expression_statement(mut w, a, s, n, resolve),
+        .VariableDeclaration => {
+            w.current_var_decl = a.start(n)
+            let is_var = a.nodes[n].op == fknip.syntax.VAR_VAR
+            let declarators = a.list(n, .Declarations)
+            for d in declarators {
+                variable_declarator(mut w, a, s, d, is_var, resolve)
+            }
+            let depth = w.scope_starts.len()
+            if depth > 0 {
+                let start = w.scope_starts[depth - 1]
+                let end = w.scope_ends[depth - 1]
+                for d in declarators {
+                    let id = a.child(d, .Id)
+                    if is_id(a, id) {
+                        let name = name_id(mut w, a.name(s, id))
+                        declare_type(mut w, name, .Variable)
+                    }
+                    shadow_binding_names(mut w, a, s, id, start, end)
+                }
+            } else {
+                for d in declarators {
+                    let id = a.child(d, .Id)
+                    if is_id(a, id) {
+                        let name = name_id(mut w, a.name(s, id))
+                        declare_type(mut w, name, .Variable)
+                        w.info[name].decl = d
+                    }
+                }
+            }
+        },
+        .VariableDeclarator => track_element_registry(mut w, a, s, n),
+        .ObjectExpression => {
+            for p in a.list(n, .Properties) {
+                if a.nodes[p].kind == .Property {
+                    mark_namespace_ref_node(mut w, a, s, a.child(p, .Value), true)
+                }
+            }
+        },
+        .ArrayExpression => {
+            for el in a.list(n, .Elements) {
+                if el == 0 || !is_id(a, el) {
+                    continue
+                }
+                if local_of(w, name_find(w, a.name(s, el))) is .Some(import) {
+                    if import.is_namespace {
+                        let uses = uses_of_import(w, import)
+                        if uses != NONE {
+                            use_opaque(mut w, uses)
+                        }
+                    }
+                }
+            }
+        },
+        .ReturnStatement => mark_namespace_ref_node(mut w, a, s, a.child(n, .Argument), true),
+        .AssignmentExpression => mark_namespace_ref_node(mut w, a, s, a.child(n, .Right), false),
+        .SpreadElement => mark_namespace_ref_node(mut w, a, s, a.child(n, .Argument), true),
+        .ArrowFunctionExpression => enter_function(mut w, a, s, n),
+        .FunctionExpression => enter_function(mut w, a, s, n),
+        .FunctionDeclaration => {
+            w.try_bases.push(w.try_base)
+            w.try_base = w.try_ends.len()
+            let id = a.child(n, .Id)
+            if id != 0 {
+                let name = name_id(mut w, a.name(s, id))
+                declare_type(mut w, name, .Function)
+                w.info[name].decl = n
+                if w.scope_starts.len() > 0 {
+                    add_shadow(mut w, a.name(s, id))
+                }
+            }
+            let body = a.child(n, .Body)
+            if body != 0 {
+                let start = a.start(body)
+                let end = a.end(body)
+                for p in a.list(n, .Params) {
+                    shadow_binding_names(mut w, a, s, p, start, end)
+                }
+            }
+        },
+        .ClassDeclaration => {
+            let id = a.child(n, .Id)
+            if id != 0 && a.name(s, id).len() > 0 {
+                let name = name_id(mut w, a.name(s, id))
+                w.class_names.push(name)
+                declare_type(mut w, name, .Class)
+                w.info[name].decl = n
+                if w.scope_starts.len() > 0 {
+                    add_shadow(mut w, a.name(s, id))
+                }
+            } else {
+                w.class_names.push(NONE)
+            }
+        },
+        .ClassExpression => {
+            let id = a.child(n, .Id)
+            if id != 0 && a.name(s, id).len() > 0 {
+                let name = name_id(mut w, a.name(s, id))
+                w.class_names.push(name)
+            } else {
+                w.class_names.push(NONE)
+            }
+        },
+        .StaticBlock => {
+            w.static_block_depth += 1
+            enter_scope(mut w, a, n)
+        },
+        .CatchClause => {
+            let param = a.child(n, .Param)
+            let body = a.child(n, .Body)
+            if is_id(a, param) && body != 0 {
+                let id = name_id(mut w, a.name(s, param))
+                add_shadow_range(mut w, id, a.start(body), a.end(body))
+            }
+        },
+        .TryStatement => {
+            if a.child(n, .Handler) != 0 {
+                w.try_ends.push(a.end(a.child(n, .Block)))
+            }
+        },
+        .AwaitExpression => {
+            if w.try_ends.len() > w.try_base {
+                let argument = a.child(n, .Argument)
+                if a.nodes[argument].kind == .ImportExpression {
+                    let _ = w.caught_imports.insert(a.start(argument))
+                } else {
+                    let all = promise_all_array(a, s, argument)
+                    if all != 0 {
+                        for el in a.list(all, .Elements) {
+                            if a.nodes[el].kind == .ImportExpression {
+                                let _ = w.caught_imports.insert(a.start(el))
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .ImportExpression => import_expression(mut w, a, s, n, resolve),
+        .NewExpression => new_expression(mut w, a, s, n, resolve),
+        .JSXMemberExpression => jsx_member_expression(mut w, a, s, n),
+        .ForInStatement => {
+            enter_scope(mut w, a, n)
+            let right = a.child(n, .Right)
+            if is_id(a, right) {
+                let id = name_find(w, a.name(s, right))
+                if !is_shadowed(w, id, a.start(right)) {
+                    if local_of(w, id) is .Some(import) {
+                        let uses = uses_of_import(w, import)
+                        if uses != NONE {
+                            if import.is_namespace {
+                                use_opaque(mut w, uses)
+                            } else {
+                                mark_whole_read(mut w, uses, import.imported)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .ForOfStatement => {
+            enter_scope(mut w, a, n)
+            let right = a.child(n, .Right)
+            if is_id(a, right) {
+                let id = name_find(w, a.name(s, right))
+                if !is_shadowed(w, id, a.start(right)) {
+                    if local_of(w, id) is .Some(import) {
+                        if import.is_namespace {
+                            let uses = uses_of_import(w, import)
+                            if uses != NONE {
+                                use_opaque(mut w, uses)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .ExportNamedDeclaration => export_named(mut w, a, s, n),
+        .ExportDefaultDeclaration => export_default(mut w, a, s, n),
+        .TSExportAssignment => export_assignment(mut w, a, s, n),
+        .TSTypeReference => type_ref(mut w, a, s, a.child(n, .TypeName)),
+        .TSTypeQuery => type_ref(mut w, a, s, a.child(n, .ExprName)),
+        .TSQualifiedName => {
+            let root = qualified_root(a, n)
+            if is_id(a, root) {
+                let root_name: view str = a.name(s, root)
+                let id = name_find(w, root_name)
+                if !is_shadowed(w, id, a.start(root)) {
+                    if local_of(w, id) is .Some(import) {
+                        let uses = uses_of_import(w, import)
+                        if uses != NONE {
+                            qualified_refs(mut w, a, s, n, root_name, uses)
+                        }
+                    } else {
+                        qualified_refs(mut w, a, s, n, root_name, NONE)
+                    }
+                }
+            }
+        },
+        .TSEnumDeclaration => {
+            let id = a.child(n, .Id)
+            if a.name(s, id).len() > 0 {
+                let name = name_id(mut w, a.name(s, id))
+                declare_type(mut w, name, .Enum)
+            }
+        },
+        .TSInterfaceDeclaration => {
+            if w.scope_starts.len() == 0 && !in_namespace(w, a, n) {
+                let name = name_id(mut w, a.name(s, a.child(n, .Id)))
+                if w.info[name].iface != 0 || has_flag(w, name, NF_INTERFACE_TWICE) {
+                    w.info[name].iface = 0
+                    set_flag(mut w, name, NF_INTERFACE_TWICE)
+                } else {
+                    w.info[name].iface = n
+                }
+            }
+        },
+        .TSModuleDeclaration => module_declaration(mut w, a, s, n, resolve),
+        .TSImportType => {
+            let source = a.child(n, .Source)
+            if is_text(a, source) {
+                let specifier: view str = text_of(a, s, source)
+                let qualifier = a.child(n, .Qualifier)
+                let root = if qualifier != 0 { qualified_root(a, qualifier) } else { 0u32 }
+                let root_name: view str = if root != 0 && is_id(a, root) { a.name(s, root) } else { s[0..0] }
+                let _ = add_import(mut w, s, specifier, root_name, "", "", a.start(source), fknip.model.IMPORT_TYPE_ONLY, NONE, NONE, resolve)
+                if root_name.len() > 0 {
+                    let uses = uses_of_specifier(mut w, specifier, resolve)
+                    if uses != NONE {
+                        qualified_refs(mut w, a, s, qualifier, root_name, uses)
+                    }
+                }
+            }
+        },
+        .TSImportEqualsDeclaration => {
+            let reference = a.child(n, .ModuleReference)
+            let rk = a.nodes[reference].kind
+            if rk == .TSExternalModuleReference {
+                let expr = a.child(reference, .Expression)
+                if is_text(a, expr) {
+                    let specifier: view str = text_of(a, s, expr)
+                    let id = a.child(n, .Id)
+                    let local: view str = a.name(s, id)
+                    let _ = add_import(mut w, s, specifier, "default", local, "", a.start(id), fknip.model.IMPORT_NONE, NONE, NONE, resolve)
+                    if local.len() > 0 {
+                        let path = internal_path(mut w, specifier, resolve)
+                        if path != NONE {
+                            let local_id = name_id(mut w, local)
+                            let imported = name_id(mut w, "default")
+                            local_set(mut w, local_id, LocalImport { imported, path, is_namespace: false })
+                        }
+                    }
+                }
+            } else if rk == .TSQualifiedName {
+                let left = a.child(reference, .Left)
+                let right = a.child(reference, .Right)
+                if is_id(a, left) && is_id(a, right) {
+                    let ns: view str = a.name(s, left)
+                    if local_of(w, name_find(w, ns)) is .Some(import) {
+                        if import.is_namespace {
+                            let uses = uses_of_import(w, import)
+                            if uses != NONE {
+                                use_member_ref(mut w, uses, ns, a.name(s, right))
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// knip's `TSModuleDeclaration` handler: `declare module "x" { ... }` augments or
+/// declares module `x`.
+priv fn module_declaration(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    w.ns_ranges.push(Span { start: a.start(n), end: a.end(n) })
+    let id = a.child(n, .Id)
+    if a.nodes[n].op == fknip.syntax.MODULE_GLOBAL || !is_text(a, id) {
+        return
+    }
+    if w.is_module_file {
+        let specifier: view str = text_of(a, s, id)
+        let refs = augmentation_refs(mut w, a, s, n)
+        for name in refs {
+            let _ = add_import(mut w, s, specifier, name, "", "", a.start(id), fknip.model.IMPORT_TYPE_ONLY | fknip.model.IMPORT_AUGMENT, NONE, NONE, resolve)
+        }
+        return
+    }
+    let block = a.child(n, .Body)
+    if a.nodes[block].kind != .TSModuleBlock {
+        return
+    }
+    for stmt in a.list(block, .Body) {
+        let kind = a.nodes[stmt].kind
+        if kind == .ImportDeclaration || kind == .ExportAllDeclaration || kind == .ExportNamedDeclaration {
+            let source = a.child(stmt, .Source)
+            if source != 0 {
+                add_bare_import(mut w, s, a.string_value(s, source), a.start(source), fknip.model.IMPORT_TYPE_ONLY | fknip.model.IMPORT_OPAQUE, resolve)
+            }
+        }
+    }
+}
+
+/// The "exit" handler of node `n`.
+priv fn exit_node(mut w: Walk, a: fknip.syntax.Ast, n: u32, kind: fknip.syntax.Kind) {
+    match kind {
+        .BlockStatement => {
+            exit_scope(mut w, a, n)
+            let len = w.try_ends.len()
+            if len > w.try_base && w.try_ends[len - 1] == a.end(n) {
+                w.try_ends.truncate(len - 1)
+            }
+        },
+        .ForStatement => exit_scope(mut w, a, n),
+        .SwitchStatement => exit_scope(mut w, a, n),
+        .ForInStatement => exit_scope(mut w, a, n),
+        .ForOfStatement => exit_scope(mut w, a, n),
+        .ClassDeclaration => {
+            let _ = w.class_names.pop() ?? NONE
+        },
+        .ClassExpression => {
+            let _ = w.class_names.pop() ?? NONE
+        },
+        .StaticBlock => {
+            w.static_block_depth -= 1
+            exit_scope(mut w, a, n)
+        },
+        .FunctionDeclaration => exit_function(mut w),
+        .FunctionExpression => exit_function(mut w),
+        .ArrowFunctionExpression => {
+            exit_function(mut w)
+            restore_scoped_imports(mut w, a.end(n))
+        },
+        _ => {},
+    }
+}
+
+/// True for the kinds `exit_node` does something for.
+@inline
+priv fn has_exit(kind: fknip.syntax.Kind) -> bool {
+    kind == .BlockStatement || kind == .ArrowFunctionExpression || kind == .FunctionExpression || kind == .FunctionDeclaration || kind == .ForStatement || kind == .SwitchStatement || kind == .ForInStatement || kind == .ForOfStatement || kind == .ClassDeclaration || kind == .ClassExpression || kind == .StaticBlock
+}
+
+/// Carries out what a plugin visitor asked for through its `VisitContext`.
+priv fn apply_visit_ops(mut w: Walk, s: str, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    if w.plugin.ops.len() == 0 {
+        return
+    }
+    let ops: Vec<VisitOp> = std.mem.take(mut w.plugin.ops)
+    for op in ops {
+        if op.kind == OP_SCRIPT {
+            add_script(mut w, op.text)
+        } else if op.kind == OP_IMPORT {
+            add_bare_import(mut w, s, op.text, op.pos, op.modifiers, resolve)
+        } else if op.kind == OP_HANDLED {
+            let _ = w.handled_imports.insert(op.pos)
+        } else if op.kind == OP_GLOB {
+            if op.glob is .Some(g) {
+                w.facts.import_globs.push(g.clone())
+            }
+        } else if op.kind == OP_REGISTERED {
+            let id = name_id(mut w, op.text)
+            set_flag(mut w, id, NF_REGISTERED_ELEMENT)
+        } else if op.kind == OP_UNLESS_SHADOWED {
+            if is_shadowed(w, name_find(w, op.text), op.pos) {
+                return
+            }
+        } else if op.kind == OP_NOTE {
+            let _ = w.plugin.notes.insert(own(op.text))
+        } else if op.kind == OP_IMPORT_AT_END {
+            w.plugin.at_end.push(VisitOp { kind: OP_IMPORT, text: own(op.text), pos: op.pos, modifiers: op.modifiers, unless_noted: own(op.unless_noted) })
+        }
+    }
+}
+
+/// Records the imports the visitors left for the end of the file.
+priv fn apply_imports_at_end(mut w: Walk, s: str, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    if w.plugin.at_end.len() == 0 {
+        return
+    }
+    let ops: Vec<VisitOp> = std.mem.take(mut w.plugin.at_end)
+    for op in ops {
+        if op.unless_noted.len() == 0 || !w.plugin.notes.contains(op.unless_noted) {
+            add_bare_import(mut w, s, op.text, op.pos, op.modifiers, resolve)
+        }
+    }
+}
+
+/// Visits the whole tree in knip's order: for each node the core handler, the
+/// local-reference handler, then the plugin visitors; children in oxc's visit order.
+priv fn walk_tree<H: Host>(mut w: Walk, host: H, a: fknip.syntax.Ast, s: str, plugins: bool, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    let stack: Vec<u32> = std.mem.take(mut w.stack)
+    stack.clear()
+    stack.push(a.root)
+    let local_refs = w.count_local_refs
+    loop {
+        let top = stack.pop() ?? NONE
+        if top == NONE {
+            break
+        }
+        if (top & EXIT) != 0 {
+            let n = top & 0x7fff_ffff
+            exit_node(mut w, a, n, a.nodes[n].kind)
+            continue
+        }
+        let kind = a.nodes[top].kind
+        enter_node(mut w, a, s, top, kind, resolve)
+        if local_refs {
+            local_refs_node(mut w, a, s, top, kind)
+        }
+        if plugins {
+            if kind == .TaggedTemplateExpression && a.is_ident(s, a.child(top, .Tag), "$$") {
+                // knip's built-in Bun shell visitor: $`command`.
+                let script = script_from_template(a, s, a.child(top, .Quasi))
+                if script.len() > 0 {
+                    add_script(mut w, script)
+                }
+            }
+            if host.wants(kind) {
+                host.visit(a, s, w.path, top, mut w.plugin)
+                apply_visit_ops(mut w, s, resolve)
+            }
+        }
+        if has_exit(kind) {
+            stack.push(top | EXIT)
+        }
+        push_children(a, top, mut stack, 0)
+    }
+    if plugins {
+        apply_imports_at_end(mut w, s, resolve)
+    }
+    w.stack = stack
+}

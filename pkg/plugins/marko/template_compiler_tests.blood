@@ -1,0 +1,32 @@
+namespace fknip.plugins.marko
+
+// The expected values are what the compiler of the real knip returns.
+
+/// What `tag_packages` finds in a project where `<a-tag>` is in two packages.
+priv const TAGLIBS: str = "tl-x\na-tag tl-a tl-b\nc-tag tl-a"
+
+test "compile_template: tags bring the packages that define them" {
+    assert compile_template("<a-tag/>\n<div>", TAGLIBS) == "import \"marko\";\nimport \"tl-x\";\nimport \"tl-a\";\nimport \"tl-b\";\n\n"
+    assert compile_template("c-tag -- hi\nunknown-tag", TAGLIBS) == "import \"marko\";\nimport \"tl-x\";\nimport \"tl-a\";\nc-tag -- hi\nunknown-tag"
+    assert compile_template("<!-- <a-tag/> -->", TAGLIBS) == "import \"marko\";\nimport \"tl-x\";\n"
+}
+
+test "compile_template: style sheets in each syntax" {
+    assert compile_template("<style.less>@import \"k\";</style>\n", TAGLIBS) == "import \"marko\";\nimport \"tl-x\";\nimport _$$0 from './k.less';\n\n"
+    assert compile_template("<style lang=\"stylus\">@import \"m\"</style><STYLE>@use \"n\";</STYLE>", TAGLIBS) == "import \"marko\";\nimport \"tl-x\";\nimport _$$0 from './m.styl';\nimport _$$1 from './m/index.styl';\nimport _$$0 from './n.scss';\nimport _$$1 from './_n.scss';\nimport _$$2 from './n.sass';\nimport _$$3 from './_n.sass';\nimport _$$4 from './n/_index.scss';\nimport _$$5 from './n/index.scss';\nimport _$$6 from './n/_index.sass';\nimport _$$7 from './n/index.sass';\n"
+    assert compile_template("style.scss {\n  @use \"l\";\n}\nstyle.module.less {\n @import \"~p\";\n}\n", TAGLIBS) == "import \"marko\";\nimport \"tl-x\";\nimport _$$0 from './l.scss';\nimport _$$1 from './_l.scss';\nimport _$$2 from './l.sass';\nimport _$$3 from './_l.sass';\nimport _$$4 from './l/_index.scss';\nimport _$$5 from './l/index.scss';\nimport _$$6 from './l/_index.sass';\nimport _$$7 from './l/index.sass';\nimport _$$0 from 'p';\n\n\n"
+}
+
+test "compile_template: statements become JavaScript" {
+    assert compile_template("import B from \"<b-tag>\"\nimport type T, { a } from \"<t>\" with { type: \"x\" };\nimport q from \"q\"\n", TAGLIBS) == "import \"marko\";\nimport \"tl-x\";\nimport q from \"q\"\n"
+    assert compile_template("static import q from \"q\"\nserver import s from \"srv\"\n$$ const z = require(\"z\");\n", TAGLIBS) == "import \"marko\";\nimport \"tl-x\";\nimport q from \"q\"\nimport s from \"srv\"\nconst z = require(\"z\");\n"
+    assert compile_template("static {\n  import(\"blk\")\n}\nstatic const u = 1\n", TAGLIBS) == "import \"marko\";\nimport \"tl-x\";\n{\n  import(\"blk\")\n}\nconst u = 1\n"
+    assert compile_template("class {\n  static { import(\"s1\") }\n  onCreate() { import(\"in\") }\n}\n", TAGLIBS) == "import \"marko\";\nimport \"tl-x\";\nclass MarkoComponent {\n  static { import(\"s1\") }\n  onCreate() { import(\"in\") }\n}\n"
+    assert compile_template("export const v = import(\"exp\")\nexport default class {\n}\nexport { v }\nexport { w } from \"w\"\nexport type T = 1\n", TAGLIBS) == "import \"marko\";\nimport \"tl-x\";\nconst v = import(\"exp\")\nclass MarkoComponent {\n}\n\nexport { w } from \"w\"\ntype T = 1\n"
+}
+
+test "every expression compiles" {
+    for source in [COMMENT, STYLE_ELEMENT, STYLE_BLOCK, STYLE_EXTENSION, TAG_NAME[0], TAG_NAME[1], TAG_IMPORT, MARKUP_LINE, SIDE_PREFIX, STATIC_PREFIX, STATIC_BLOCK, CLASS_BODY, CLASS_STATIC_BLOCK, NAMELESS_CLASS, EXPORT_PREFIX, EXPORT_LIST] {
+        assert expression(source, "gm") is .Some(_)
+    }
+}

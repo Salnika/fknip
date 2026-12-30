@@ -1,0 +1,43 @@
+namespace fknip.plugins.webpack
+
+// knip's `createRequireContextVisitor`: `require.context('./dir', true, /\.js$/)` counts
+// as an import of the files it matches.
+
+/// The node kinds the visitor looks at.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    [.CallExpression]
+}
+
+/// knip: the visitor's `CallExpression` handler. The first argument is the directory,
+/// a literal `false` as second argument means "not below it", a regular expression as
+/// third argument filters the files.
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    if ast.kind(n) != .CallExpression {
+        return
+    }
+    let callee = ast.child(n, .Callee)
+    if ast.kind(callee) != .MemberExpression || ast.has_flag(callee, fknip.syntax.FLAG_COMPUTED) {
+        return
+    }
+    if !ast.is_ident(src, ast.child(callee, .Object), "require") || ast.name(src, ast.child(callee, .Property)) != "context" {
+        return
+    }
+    let args = ast.list(n, .Arguments)
+    if args.len() < 1 {
+        return
+    }
+    let file = fknip.plugins.ConfigSource { ast, src, path }
+    let .Some(base) = fknip.plugins.string_value(file, args[0]) else {
+        return
+    }
+    let recursive = !(args.len() > 1 && ast.is_literal(args[1], fknip.syntax.LIT_FALSE))
+    let filter = ""
+    if args.len() > 2 && ast.kind(args[2]) == .Literal && ast.op(args[2]) == fknip.syntax.LIT_REGEXP {
+        let pattern = ast.regex_pattern(src, args[2])
+        let flags = ast.regex_flags(src, args[2])
+        // A filter with flags is passed as a literal, one without as its source.
+        filter = if flags.len() > 0 { "/$pattern/$flags" } else { "$pattern" }
+    }
+    let patterns: Vec<str> = [if recursive { "**/*" } else { "*" }]
+    vc.add_import_glob(fknip.model.ImportGlob { patterns, base, filter })
+}

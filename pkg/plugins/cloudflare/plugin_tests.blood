@@ -1,0 +1,28 @@
+namespace fknip.plugins.cloudflare
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("cloudflare ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: workers" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"cf":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/cloudflare.config.ts", "import worker from './src/w.ts' with { type: 'cf-worker' }\nimport other from './o.json' with { type: 'json' }\nimport w2 from './src/w2.ts' with { 'type': 'cf-worker' }\nimport { defineWorker as dw, defineConfig, defineWorker } from 'cf/config'\nexport const a = defineWorker(() => ({ entrypoint: './src/a.ts' }))\nexport const b = dw({ entrypoint: './src/no.ts' })\nexport default defineConfig({ worker: { entrypoint: `./src/b.ts` } })\ndefineWorker({ entrypoint: x })\n")?
+        assert found()? == [
+            "cloudflare deferResolveEntry:./src/w.ts production",
+            "cloudflare deferResolveEntry:./src/w2.ts production",
+            "cloudflare deferResolveEntry:./src/a.ts production",
+            "cloudflare deferResolveEntry:./src/b.ts production",
+            "cloudflare entry:/p/cloudflare.config.ts",
+        ]
+    }
+}

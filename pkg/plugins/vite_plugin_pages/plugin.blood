@@ -1,0 +1,16 @@
+namespace fknip.plugins.vite_plugin_pages
+
+/// knip: `resolveFromAST`: the page components in the `dirs` of the plugin's options.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let dirs = fknip.plugins.vite.plugin_dirs(file, ["vite-plugin-pages"], "dirs") ?? ["src/pages"]
+    for dir in dirs {
+        out.production_entry(fknip.vfs.join(ctx.config_file_dir, "$dir/**/*.{vue,jsx,tsx,md,mdx}"))
+    }
+}
+
+/// knip: `resolve`: the modules the plugin provides.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    for name in ["~pages", "~react-pages", "~solid-pages"] {
+        out.ignore(name, .Unresolved)
+    }
+}

@@ -1,0 +1,48 @@
+namespace fknip.plugins.execa
+
+// knip's `createExecaVisitor`: the commands a source file runs with execa.
+
+/// The node kinds the visitor looks at.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    [.TaggedTemplateExpression, .CallExpression]
+}
+
+/// knip: the visitor's handlers.
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    if ast.kind(n) == .TaggedTemplateExpression {
+        // `$` or `$({ cwd: "x" })` before the template.
+        let tag = ast.child(n, .Tag)
+        if ast.kind(tag) == .CallExpression {
+            tag = ast.child(tag, .Callee)
+        }
+        if ast.kind(tag) != .Identifier {
+            return
+        }
+        let name = ast.name(src, tag)
+        let is_node = name == "execaNode"
+        if is_node || name == "$$" || name == "$$sync" {
+            add_script(script_from_template(ast, src, ast.child(n, .Quasi)), is_node, mut vc)
+        }
+        return
+    }
+    let callee = ast.child(n, .Callee)
+    if ast.kind(callee) != .Identifier {
+        return
+    }
+    let name = ast.name(src, callee)
+    let args = ast.list(n, .Arguments)
+    let first: u32 = if args.len() > 0 { args[0] } else { 0 }
+    let second: u32 = if args.len() > 1 { args[1] } else { 0 }
+    if name == "execaCommand" || name == "execaCommandSync" {
+        add_script(script_from_arg(ast, src, first), false, mut vc)
+    } else if name == "execa" || name == "execaSync" || name == "execaNode" || name == "$$sync" {
+        add_script(safe_script_from_args(ast, src, first, second), name == "execaNode", mut vc)
+    }
+}
+
+/// Reports a command, one that Node.js runs when `is_node`; nothing for an empty text.
+priv fn add_script(script: str, is_node: bool, mut vc: fknip.extract.VisitContext) {
+    if script.len() > 0 {
+        vc.add_script(if is_node { "node $script" } else { script.clone() })
+    }
+}

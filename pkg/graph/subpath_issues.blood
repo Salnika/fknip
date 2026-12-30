@@ -1,0 +1,118 @@
+namespace fknip.graph
+
+/// knip's `getEntriesFromExports(value).some(...)`: does the value of an `exports` key
+/// lead to a module? A target counts when it has no extension or one fknip analyses.
+priv fn subpath_has_module_target(principal: Principal, doc: fknip.data.Doc, v: u32, depth: u32) -> bool {
+    if doc.is_str(v) {
+        let target: view str = doc.as_str(v)
+        return fknip.vfs.extname(target).len() == 0 || principal.has_accepted_extension("$target")
+    }
+    if depth > 64 {
+        return false
+    }
+    if doc.is_array(v) {
+        for item in doc.items(v) {
+            if subpath_has_module_target(principal, doc, item, depth + 1) {
+                return true
+            }
+        }
+        return false
+    }
+    if doc.is_object(v) {
+        for i in 0..doc.len(v) {
+            if subpath_has_module_target(principal, doc, doc.value(v, i), depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// JavaScript's truthiness of a manifest value.
+priv fn subpath_is_truthy(doc: fknip.data.Doc, v: u32) -> bool {
+    if doc.is_str(v) {
+        return doc.as_str(v).len() > 0
+    }
+    if doc.is_bool(v) {
+        return doc.as_bool(v)
+    }
+    if doc.is_num(v) {
+        return doc.as_num(v) != 0.0
+    }
+    doc.is_object(v) || doc.is_array(v)
+}
+
+priv fn subpath_issue(peeker: PackagePeeker, w: fknip.config.Workspace, section: str, key: str) -> fknip.model.Issue {
+    let issue = fknip.model.Issue {
+        kind: fknip.model.IssueType.Subpaths,
+        file_path: w.manifest_path.clone(),
+        workspace: w.name.clone(),
+        symbol: key.clone(),
+    }
+    match peeker.property_location(section, key) {
+        .Some(at) => {
+            issue.at = at
+        },
+        .None => {
+            if peeker.property_location(section, "") is .Some(at) {
+                issue.at = at
+            }
+        },
+    }
+    issue
+}
+
+/// The unused subpaths of the workspace packages (knip: `SubpathReferences.getIssues`):
+/// every `#name` key of `imports` nothing imports, and, for a workspace with
+/// `includeSubpathExports`, every key of `exports` that leads to a module and that no
+/// other workspace imports. Each issue points at the key in the `package.json`.
+priv fn subpath_issues(a: Analysis, chief: fknip.config.Chief) -> Vec<fknip.model.Issue> {
+    let issues: Vec<fknip.model.Issue> = []
+    for w in chief.workspaces {
+        let .Some(p) = w.package else {
+            continue
+        }
+        let pkg: view fknip.config.WorkspacePackage = chief.packages[p]
+        let doc: view fknip.data.Doc = pkg.manifest.doc
+        let peeker = PackagePeeker.new(pkg.manifest_text)
+        let imports = doc.get(doc.root, "imports")
+        if doc.is_object(imports) {
+            for i in 0..doc.len(imports) {
+                let key: view str = doc.key(imports, i)
+                if key.starts_with("#") && !doc.is_null(doc.value(imports, i)) && !a.subpaths.is_referenced(w.name, "$key") {
+                    issues.push(subpath_issue(peeker, w, "imports", "$key"))
+                }
+            }
+        }
+        let exports = doc.get(doc.root, "exports")
+        if !subpath_is_truthy(doc, exports) || !w.config.is_include_subpath_exports {
+            continue
+        }
+        let has_dot_keys = false
+        if doc.is_object(exports) {
+            for i in 0..doc.len(exports) {
+                if doc.key(exports, i).starts_with(".") {
+                    has_dot_keys = true
+                    break
+                }
+            }
+        }
+        if !has_dot_keys {
+            if !a.subpaths.is_referenced(w.name, ".") && subpath_has_module_target(a.principal, doc, exports, 0) {
+                issues.push(subpath_issue(peeker, w, "exports", "."))
+            }
+            continue
+        }
+        for i in 0..doc.len(exports) {
+            let key: view str = doc.key(exports, i)
+            if !key.starts_with(".") {
+                continue
+            }
+            let value = doc.value(exports, i)
+            if !doc.is_null(value) && !a.subpaths.is_referenced(w.name, "$key") && subpath_has_module_target(a.principal, doc, value, 0) {
+                issues.push(subpath_issue(peeker, w, "exports", "$key"))
+            }
+        }
+    }
+    issues
+}

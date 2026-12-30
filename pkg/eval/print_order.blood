@@ -1,0 +1,60 @@
+namespace fknip.eval
+
+// The order of what a program prints. The evaluator runs asynchronous code at once: a
+// function goes on after its `await`, and `p.then(f)` calls `f`. Node does that later, when
+// the code that runs now has ended or waits itself. Usually nobody can tell; but when a
+// program prints in such a place and the code around it prints next, before it waits, the
+// two texts would change places. That is noted as a doubt.
+
+/// The state of the function that runs, put back when the one it calls is done.
+@derive(Copy)
+priv struct PrintOrder {
+    has_waited: bool
+    printed_after_wait: bool
+    printed: u64
+}
+
+/// Everything that was started has ended.
+priv fn forget_order(mut ev: Evaluator) {
+    ev.has_waited = false
+    ev.printed_after_wait = false
+    ev.printed_early = false
+}
+
+/// Called for each printed line.
+priv fn note_print(mut ev: Evaluator) {
+    ev.printed += 1
+    if ev.printed_early {
+        doubt_why(mut ev, "the order in which asynchronous functions print")
+    }
+    if ev.has_waited {
+        ev.printed_after_wait = true
+    }
+}
+
+/// An asynchronous function starts.
+priv fn enter_async(mut ev: Evaluator) -> PrintOrder {
+    let saved = PrintOrder { has_waited: ev.has_waited, printed_after_wait: ev.printed_after_wait, printed: ev.printed }
+    ev.has_waited = false
+    ev.printed_after_wait = false
+    saved
+}
+
+/// The asynchronous function that started with `saved` has ended.
+priv fn leave_async(mut ev: Evaluator, saved: PrintOrder) {
+    if ev.printed_after_wait {
+        ev.printed_early = true
+    }
+    ev.printed_after_wait = saved.printed_after_wait || (saved.has_waited && ev.printed > saved.printed)
+    ev.has_waited = saved.has_waited
+}
+
+/// The running function waits for the value of expression `n`, which was evaluated since
+/// `was_early`: what was started there has ended, and all that a promise with a name or a
+/// `Promise.all` stands for.
+priv fn note_wait(mut ev: Evaluator, n: u32, was_early: bool) {
+    ev.has_waited = true
+    let at = unwrap(ev, n)
+    let named = kind_at(ev, at) == .Identifier || kind_at(ev, at) == .MemberExpression || (kind_at(ev, at) == .CallExpression && node_text(ev, at).starts_with("Promise."))
+    ev.printed_early = was_early && !named
+}

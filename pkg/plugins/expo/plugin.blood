@@ -1,0 +1,93 @@
+namespace fknip.plugins.expo
+
+/// knip's `getConfig`: the Expo settings of an app configuration: what the function it
+/// exports returns, or the value itself, and of that the `expo` section if it has one.
+/// The Expo Router plugin reads the same files.
+pub fn app_config(mut ctx: fknip.plugins.Ctx, config: u32) -> u32 needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let value = config
+    if ctx.is_func(value) {
+        let no_plugins = ctx.add_array([])
+        let base = ctx.add_object(["plugins"], [no_plugins])
+        let root = ctx.add_str(ctx.cwd)
+        let manifest_path = ctx.add_str(fknip.vfs.join(ctx.cwd, "package.json"))
+        let context = ctx.add_object(["projectRoot", "staticConfigPath", "packageJsonPath", "config"], [root, fknip.data.NULL, manifest_path, base])
+        value = ctx.ev.try_call(value, 0, [context]) catch {
+            fknip.eval.LoadError { message } => fail fknip.plugins.LoadFailure { message }
+        }
+    }
+    if ctx.is_nullish(value) {
+        fail fknip.plugins.LoadFailure { message: "Cannot use 'in' operator to search for 'expo' in ${ctx.string_of(value)}" }
+    }
+    if ctx.has(value, "expo") { ctx.get(value, "expo") } else { value }
+}
+
+/// knip: `resolve`: Expo's Babel configuration, and its preset that comes with `expo`.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    out.config("babel", "babel.config")
+    out.ignore("babel-preset-expo", .Unresolved)
+}
+
+priv fn production_dependency(name: str) -> fknip.model.Input {
+    fknip.plugins.in_production(fknip.model.to_dependency(name))
+}
+
+/// knip: `resolveConfig` (`getDependencies`): the config plugins, and the packages Expo
+/// needs for the settings of the app.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let app = app_config(mut ctx, config)?
+    let platforms = ctx.get(app, "platforms")
+    let has_default_platforms = ctx.is_nullish(platforms)
+    let platform_names = ctx.strs(platforms)
+    let is_android = has_default_platforms || platform_names.contains("android")
+    let is_ios = has_default_platforms || platform_names.contains("ios")
+
+    for name in ctx.specifiers(ctx.get(app, "plugins")) {
+        if fknip.vfs.is_internal(name) {
+            out.entry_path(name)
+        } else {
+            let package_name = fknip.resolve.package_name_from_specifier(name).to_owned()
+            if package_name.len() > 0 {
+                out.dependency(package_name)
+            }
+        }
+    }
+
+    out.optional_dependency("expo-atlas")
+    out.optional_dependency("expo-dev-client")
+    out.push(fknip.model.Input { optional: true, ..production_dependency("expo-insights") })
+
+    let updates = ctx.get(app, "updates")
+    let updates_enabled = ctx.get(updates, "enabled")
+    if !ctx.is_false(updates_enabled) {
+        let is_used = ctx.truthy(if ctx.is_nullish(updates_enabled) { ctx.get(updates, "url") } else { updates_enabled })
+        out.push(fknip.model.Input { optional: !is_used, ..production_dependency("expo-updates") })
+    }
+
+    if ctx.truthy(ctx.get(app, "notification")) {
+        out.push(production_dependency("expo-notifications"))
+    }
+
+    // https://docs.expo.dev/router/installation/#setup-entry-point
+    let is_expo_router = ctx.str(ctx.get(ctx.manifest, "main")) == "expo-router/entry"
+    if is_expo_router {
+        out.push(production_dependency("expo-router"))
+    }
+
+    // https://docs.expo.dev/workflow/web/#install-web-dependencies
+    if platform_names.contains("web") {
+        out.push(production_dependency("react-native-web"))
+        out.push(production_dependency("react-dom"))
+        if !is_expo_router && !ctx.is_enabled("expo-router") {
+            out.dependency("@expo/metro-runtime")
+        }
+    }
+
+    let has_interface_style = ctx.truthy(ctx.get(app, "userInterfaceStyle")) || ctx.truthy(ctx.get_path(app, ["android", "userInterfaceStyle"]))
+    let has_background = ctx.truthy(ctx.get(app, "backgroundColor")) || ctx.truthy(ctx.get_path(app, ["ios", "backgroundColor"]))
+    if (is_android && has_interface_style) || (is_ios && has_background) {
+        out.push(production_dependency("expo-system-ui"))
+    }
+    if is_android && ctx.truthy(ctx.get(app, "androidNavigationBar")) {
+        out.push(production_dependency("expo-navigation-bar"))
+    }
+}

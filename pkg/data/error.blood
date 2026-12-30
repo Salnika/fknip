@@ -1,0 +1,72 @@
+namespace fknip.data
+
+/// Why a reader refused its input, and where the problem is in the text it was given.
+@derive(Eq, Show)
+pub struct Error {
+    /// Byte offset in the text.
+    pub at: u64
+    /// Line of `at`, starting at 1.
+    pub line: u32
+    /// Column of `at`, starting at 1 and counted in UTF-16 code units, like knip's positions.
+    pub column: u32
+    /// What was wrong, in a few words. The wording is fknip's own, not the JavaScript library's.
+    pub message: str
+}
+
+/// Builds the error for byte offset `at` of `text`: the line and the column are counted here,
+/// so readers only track offsets while they work.
+priv fn error_at(text: [u8], at: u64, message: str) -> Error {
+    let end = std.num.min(at, text.len())
+    let line: u32 = 1
+    let column: u32 = 1
+    let i: u64 = 0
+    while i < end {
+        let c = text[i]
+        if c == '\n' {
+            line += 1
+            column = 1
+        } else if c == '\r' {
+            // A lone carriage return ends a line; one before a line feed is part of that ending.
+            if i + 1 >= text.len() || text[i + 1] != '\n' {
+                line += 1
+                column = 1
+            }
+        } else if c < 0x80 || c >= 0xc0 {
+            // One UTF-16 unit per character, two for the ones outside the basic plane.
+            column += (if c >= 0xf0 { 2u32 } else { 1u32 })
+        }
+        i += 1
+    }
+    Error { at: end, line, column, message: message.clone() }
+}
+
+/// The byte offset in `text` of the place that `error_at` reports as `line` and `column`.
+priv fn offset_of(text: [u8], line: u32, column: u32) -> u64 {
+    let n = text.len()
+    let at_line: u32 = 1
+    let at_column: u32 = 1
+    let i: u64 = 0
+    while i < n {
+        if at_line == line && at_column >= column {
+            break
+        }
+        let c = text[i]
+        if c == '\n' {
+            at_line += 1
+            at_column = 1
+        } else if c == '\r' {
+            if i + 1 >= n || text[i + 1] != '\n' {
+                at_line += 1
+                at_column = 1
+            }
+        } else if c < 0x80 || c >= 0xc0 {
+            at_column += (if c >= 0xf0 { 2u32 } else { 1u32 })
+        }
+        i += 1
+    }
+    // Stop at the start of a character, not inside one.
+    while i < n && text[i] >= 0x80 && text[i] < 0xc0 {
+        i += 1
+    }
+    i
+}

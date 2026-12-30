@@ -1,0 +1,75 @@
+namespace fknip.plugins.solidjs_vite_plugin
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: no server rendering, a client entry the project wrote" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@solidjs/vite-plugin":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import solid from "@solidjs/vite-plugin"; export default { root: "w", plugins: [solid({ start: true })] };"#)?
+        fknip.plugins.fixture_put("/p/w/src/entry-client.tsx", "")?
+        assert found("solidjs-vite-plugin", [])? == [
+            "entry:/p/w/src/Document.{tsx,jsx,tsrx} production",
+            "entry:/p/w/src/entry-client.{tsx,jsx,ts,js,mjs,tsrx} production",
+            "entry:/p/w/env.{ts,js} production",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: both entries named: no app and no document" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@solidjs/vite-plugin":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import solid from "@solidjs/vite-plugin"; export default { plugins: [solid({ ssr: true, start: { entryServer: "./srv.ts", entryClient: "./cli.ts", env: false, setup: "./setup.ts", middleware: "./mw.ts" } })] };"#)?
+        assert found("solidjs-vite-plugin", [])? == [
+            "deferResolveEntry:/p/srv.ts production",
+            "deferResolveEntry:/p/cli.ts production",
+            "deferResolveEntry:/p/mw.ts production",
+            "deferResolveEntry:/p/setup.ts production",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: default files next to named ones" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@solidjs/vite-plugin":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import solid from "@solidjs/vite-plugin"; export default { plugins: [solid({ ssr: true, start: { app: "./A.tsx", env: "e.ts" }, serverFunctions: { configure: "./sf.ts" } }), solid({ ssr: { a: 1 }, start: {} })] };"#)?
+        assert found("solidjs-vite-plugin", [])? == [
+            "entry:/p/src/Document.{tsx,jsx,tsrx} production",
+            "entry:/p/src/entry-server.{tsx,jsx,ts,js,mjs,tsrx} production",
+            "entry:/p/src/entry-client.{tsx,jsx,ts,js,mjs,tsrx} production",
+            "entry:/p/src/{App,app}.{tsx,jsx,ts,js,tsrx} production",
+            "entry:/p/env.{ts,js} production",
+            "deferResolveEntry:/p/sf.ts production",
+            "deferResolveEntry:/p/A.tsx production",
+            "deferResolveEntry:/p/e.ts production",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: calls without `start`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@solidjs/vite-plugin":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import solid from "@solidjs/vite-plugin"; export default { plugins: [solid(), solid({ start: false, serverFunctions: { configure: "./sf.ts" } }), solid({ ssr: false, start: { entryClient: "./c.ts" } })] };"#)?
+        assert found("solidjs-vite-plugin", [])? == [
+            "entry:/p/src/Document.{tsx,jsx,tsrx} production",
+            "entry:/p/env.{ts,js} production",
+            "deferResolveEntry:/p/sf.ts production",
+            "deferResolveEntry:/p/c.ts production",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}

@@ -1,0 +1,104 @@
+namespace fknip.extract
+
+// The lists of `fknip.model.Uses` are sets. `use_name` keeps them so with one hash lookup:
+// the key is (index of the Uses, list, name id).
+priv const USE_IMPORT: u64 = 0
+priv const USE_RE_EXPORT: u64 = 1
+priv const USE_IMPORT_NS: u64 = 2
+priv const USE_RE_EXPORT_NS: u64 = 3
+priv const USE_ENUMERATED: u64 = 4
+
+/// A copy of `s` that owns its bytes, also when `s` is a slice of another text.
+priv fn own(s: str) -> str {
+    let copy = ""
+    copy.push(s)
+    copy
+}
+
+/// The index in `facts.internal` for the imported file `path`, created when needed.
+priv fn uses_for(mut w: Walk, path: u32) -> u32 {
+    let at = w.path_uses[path]
+    if at != NONE {
+        return at
+    }
+    let created = w.facts.internal.len().to_u32()
+    let text: str = own(w.paths.keys_view()[path])
+    w.facts.internal.push(fknip.model.Uses { path: text })
+    w.path_uses[path] = created
+    created
+}
+
+/// Adds `name` to one of the name lists of `facts.internal[uses]`, once.
+priv fn use_name(mut w: Walk, uses: u32, list: u64, name: str) {
+    let id = name_id(mut w, name)
+    let key = (uses.to_u64() << 36) | (list << 32) | id.to_u64()
+    if !w.seen_uses.insert(key) {
+        return
+    }
+    let owned = own(name)
+    if list == USE_IMPORT {
+        w.facts.internal[uses].import.push(owned)
+    } else if list == USE_RE_EXPORT {
+        w.facts.internal[uses].re_export.push(owned)
+    } else if list == USE_IMPORT_NS {
+        w.facts.internal[uses].import_ns.push(owned)
+    } else if list == USE_RE_EXPORT_NS {
+        w.facts.internal[uses].re_export_ns.push(owned)
+    } else {
+        w.facts.internal[uses].enumerated.push(owned)
+    }
+}
+
+/// knip: `addValue(importMaps.import, OPAQUE)`: the imported file is used in a way that
+/// cannot be followed name by name.
+priv fn use_opaque(mut w: Walk, uses: u32) {
+    use_name(mut w, uses, USE_IMPORT, fknip.model.OPAQUE)
+}
+
+priv fn pairs_have(list: [fknip.model.Renamed], id: str, alias: str) -> bool {
+    for p in list {
+        if p.id == id && p.alias == alias {
+            return true
+        }
+    }
+    false
+}
+
+/// knip: `addNsValue(importMaps.importAs, id, alias)`.
+priv fn use_import_as(mut w: Walk, uses: u32, id: str, alias: str) {
+    if !pairs_have(w.facts.internal[uses].import_as, id, alias) {
+        w.facts.internal[uses].import_as.push(fknip.model.Renamed { id: own(id), alias: own(alias) })
+    }
+}
+
+/// knip: `addNsValue(importMaps.reExportAs, id, alias)`.
+priv fn use_re_export_as(mut w: Walk, uses: u32, id: str, alias: str) {
+    if !pairs_have(w.facts.internal[uses].re_export_as, id, alias) {
+        w.facts.internal[uses].re_export_as.push(fknip.model.Renamed { id: own(id), alias: own(alias) })
+    }
+}
+
+/// knip: `importMaps.refs.add(name)`.
+priv fn use_ref(mut w: Walk, uses: u32, name: str) {
+    if !w.facts.internal[uses].refs.contains(name) {
+        let _ = w.facts.internal[uses].refs.insert(own(name))
+    }
+}
+
+/// knip: `addNsMemberRefs(importMaps, ns, member)`: the reference `namespace.member`.
+priv fn use_member_ref(mut w: Walk, uses: u32, ns: str, member: str) {
+    let text = ""
+    text.push(ns)
+    text.push(".")
+    text.push(member)
+    if !w.facts.internal[uses].refs.contains(text) {
+        let _ = w.facts.internal[uses].refs.insert(text)
+    }
+}
+
+/// The index in `facts.internal` of the file the local import comes from, or `NONE` when
+/// nothing was recorded for that file (knip: `internal.get(_import.filePath)`).
+@inline
+priv fn uses_of_import(w: Walk, import: LocalImport) -> u32 {
+    w.path_uses[import.path]
+}

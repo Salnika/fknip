@@ -1,0 +1,47 @@
+namespace fknip.plugins.lint_staged
+
+/// knip's `resolveEntry`: the commands of one entry of the configuration: a command, a
+/// list of them, or a function that is called without files.
+priv fn entry_scripts(mut ctx: fknip.plugins.Ctx, value: u32, depth: u32, mut scripts: Vec<str>) needs { std.sys.Fs } {
+    if ctx.is_array(value) {
+        if depth < 64 {
+            for item in ctx.items(value) {
+                entry_scripts(mut ctx, item, depth + 1, mut scripts)
+            }
+        }
+    } else if ctx.is_func(value) {
+        let no_files = ctx.add_array([])
+        let result = ctx.call(value, [no_files])
+        for item in ctx.one_or_many(result) {
+            if ctx.is_str(item) {
+                scripts.push(ctx.str(item))
+            }
+        }
+    } else if ctx.is_str(value) {
+        scripts.push(ctx.str(value))
+    }
+}
+
+/// knip: `resolveConfig`: what the commands of every glob of the configuration use.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if ctx.is_production {
+        return
+    }
+    let value = config
+    if ctx.is_func(value) {
+        let no_files = ctx.add_array([])
+        value = ctx.call(value, [no_files])
+    }
+    if !ctx.truthy(value) {
+        return
+    }
+    for key in ctx.keys(value) {
+        // Keys that are not globs: comments, metadata.
+        if key.starts_with("_") {
+            continue
+        }
+        let scripts: Vec<str> = []
+        entry_scripts(mut ctx, ctx.get(value, key), 0, mut scripts)
+        out.append(ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun {}))
+    }
+}

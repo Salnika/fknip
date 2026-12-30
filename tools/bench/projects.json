@@ -1,0 +1,15 @@
+[
+  { "name": "10ten-ja-reader", "repo": "birchill/10ten-ja-reader", "commit": "bcb8d37e7741379de225ddbfa69860add779cc9d", "install": "pnpm", "runs": { "10ten-ja-reader": "" } },
+  { "name": "DefinitelyTyped-tools", "repo": "microsoft/DefinitelyTyped-tools", "commit": "b53c8e513442dbe846d4c32e2c846f06fddef204", "install": "pnpm", "runs": { "DefinitelyTyped-tools": "" } },
+  { "name": "InvokeAI", "repo": "invoke-ai/InvokeAI", "commit": "6440706e43c22b24a317cd5afde3da6ccbe50d02", "dir": "invokeai/frontend/web", "install": "pnpm", "runs": { "InvokeAI": "--tags=-knipignore", "InvokeAI-prod": "--tags=-knipignore --production" } },
+  { "name": "TypeScript", "repo": "microsoft/TypeScript", "commit": "b465fdbfe175304d9b977da137b2c178ae1091d3", "install": "npm", "runs": { "TypeScript": "" } },
+  { "name": "astro", "repo": "withastro/astro", "commit": "af072f9db32b01ba55fa051b89000285004140b2", "install": "pnpm", "runs": { "astro": "", "astro-prod": "--production" } },
+  { "name": "create-typescript-app", "repo": "JoshuaKGoldberg/create-typescript-app", "commit": "516a3fac8d18667c69ed3b0e242dcb99244076e1", "install": "pnpm", "runs": { "create-typescript-app": "" } },
+  { "name": "eslint", "repo": "eslint/eslint", "commit": "2fd4ebcd56af510419c40eb67859bc0bc4e234d4", "install": "npm", "also": ["docs"], "runs": { "eslint": "" } },
+  { "name": "mocha", "repo": "mochajs/mocha", "commit": "2276e75ae24b99718bf0ef639442d705f05cbbb2", "install": "npm", "runs": { "mocha": "" } },
+  { "name": "prettier", "repo": "prettier/prettier", "commit": "3a60c0aeb7a8cf76982be21a80daa94b735fccc7", "install": "yarn", "also": ["scripts/release", "scripts/tools/bundle-test", "scripts/tools/eslint-plugin-prettier-internal-rules", "website"], "runs": { "prettier": "" } },
+  { "name": "query", "repo": "TanStack/query", "commit": "33aba0b5269ff05d634eb13e7fbdcb4e52e7f081", "install": "pnpm", "runs": { "query": "", "query-strict": "--strict --include unlisted --no-gitignore" } },
+  { "name": "rolldown", "repo": "rolldown/rolldown", "commit": "bd6ec3258737fd0e9c6060b7c89aa37dbad3485a", "install": "pnpm", "runs": { "rolldown": "" } },
+  { "name": "sanity", "repo": "sanity-io/sanity", "commit": "e529b734b0789c8ebe6f27e66416b7a191b722ba", "install": "pnpm", "runs": { "sanity": "--exclude duplicates" } },
+  { "name": "slonik", "repo": "gajus/slonik", "commit": "98491565c0e88988e5dfdadd4570a4fd6668eca6", "install": "pnpm", "runs": { "slonik": "" } }
+]

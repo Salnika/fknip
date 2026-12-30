@@ -1,0 +1,518 @@
+namespace fknip.plugins.vitest
+
+/// The extensions of the configuration file of a project named by its directory, in the
+/// order knip tries them.
+priv const PROJECT_CONFIG_EXTENSIONS: [str; 6] = [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]
+
+/// knip's `mocks`, `testEntry`, `benchmark` and `typecheck`: the test files Vitest looks
+/// for when the configuration does not say.
+priv const MOCKS: [str; 1] = ["**/__mocks__/**/*.?(c|m)[jt]s?(x)"]
+priv const TEST_ENTRY: [str; 1] = ["**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)"]
+priv const BENCHMARK: [str; 1] = ["**/*.{bench,benchmark}.?(c|m)[jt]s?(x)"]
+priv const TYPECHECK: [str; 1] = ["**/*.{test,spec}-d.?(c|m)[jt]s?(x)"]
+
+/// A module relative to `dir`.
+priv fn module_in(id: str, dir: str) -> fknip.model.Input {
+    fknip.plugins.in_dir(fknip.model.to_module(id), dir)
+}
+
+/// knip's `/^vite(?:st)?(?:\.[\w-]+)?\.config\./` on a file name.
+priv fn is_project_config_file(name: str) -> bool {
+    let parts = name.split(".")
+    if parts[0] != "vite" && parts[0] != "vitest" {
+        return false
+    }
+    if parts.len() >= 3 && parts[1] == "config" {
+        return true
+    }
+    if parts.len() < 4 || parts[2] != "config" || parts[1].len() == 0 {
+        return false
+    }
+    let middle: [u8] = parts[1]
+    for c in middle {
+        let is_word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !is_word {
+            return false
+        }
+    }
+    true
+}
+
+/// knip's `getCoverageInputs`: the package of a coverage provider, or the module of a
+/// custom one.
+priv fn coverage_inputs(provider: str, custom_module: str, dir: str, mut out: fknip.plugins.Inputs) {
+    if fknip.plugins.is_one_of(provider, ["v8", "istanbul", "c8"]) {
+        out.dependency("@vitest/coverage-$provider")
+    } else if custom_module.len() > 0 {
+        out.push(module_in(custom_module, dir))
+    }
+}
+
+/// knip's `getCheckerInput`: the type checker of `typecheck.checker`.
+priv fn checker_input(checker: str, dir: str) -> fknip.model.Input {
+    if checker == "tsc" {
+        return fknip.model.to_dependency("typescript")
+    }
+    if checker == "vue-tsc" {
+        return fknip.model.to_dependency(checker)
+    }
+    if fknip.resolve.is_in_node_modules_bin(checker) {
+        return fknip.model.to_binary(fknip.resolve.extract_binary(checker))
+    }
+    if checker.starts_with(".") || fknip.vfs.is_absolute(checker) {
+        return module_in(checker, dir)
+    }
+    fknip.model.to_binary(checker)
+}
+
+/// knip's `findConfigDependencies`: the packages and modules the `test` section of a
+/// configuration names, and those of the configurations in its `workspace`. `root` is the
+/// directory Vitest runs in.
+priv fn test_dependencies(ctx: fknip.plugins.Ctx, config: u32, root: str, depth: u32, mut out: fknip.plugins.Inputs) {
+    let test_config = ctx.get(config, "test")
+    if !ctx.truthy(test_config) {
+        return
+    }
+    let env = ctx.str(ctx.get(test_config, "environment"))
+    if env.len() > 0 && env != "node" {
+        if fknip.vfs.is_internal(env) || fknip.vfs.is_absolute(env) {
+            out.module(env)
+        } else {
+            out.push(env_dependency(env))
+        }
+    }
+    for reporter in external_reporters(ctx, ctx.get(test_config, "reporters")) {
+        if fknip.vfs.is_internal(reporter) || fknip.vfs.is_absolute(reporter) {
+            out.push(module_in(reporter, root))
+        } else {
+            out.dependency(reporter)
+        }
+    }
+    let coverage = ctx.get(test_config, "coverage")
+    let provider = ctx.get(coverage, "provider")
+    if ctx.truthy(coverage) && (!ctx.is_false(ctx.get(coverage, "enabled")) || ctx.truthy(provider)) {
+        coverage_inputs(if ctx.is_nullish(provider) { "v8" } else { ctx.str(provider) }, ctx.str(ctx.get(coverage, "customProviderModule")), root, mut out)
+    }
+    for key in ["setupFiles", "snapshotEnvironment", "snapshotSerializers", "globalSetup", "runner"] {
+        for id in ctx.strs(ctx.get(test_config, key)) {
+            // An empty name stands for no value where knip expects one name.
+            if id.len() > 0 || (key != "snapshotEnvironment" && key != "runner") {
+                out.push(module_in(id, root))
+            }
+        }
+    }
+    let diff = ctx.get(test_config, "diff")
+    if ctx.is_str(diff) {
+        out.push(module_in(ctx.str(diff), root))
+    }
+    let checker = ctx.str(ctx.get_path(test_config, ["typecheck", "checker"]))
+    if checker.len() > 0 {
+        out.push(checker_input(checker, root))
+    }
+    if depth < 8 {
+        for nested in ctx.items(ctx.get(test_config, "workspace")) {
+            test_dependencies(ctx, nested, root, depth + 1, mut out)
+        }
+    }
+}
+
+/// The call of a configuration function; it fails when the function throws, as knip's
+/// loading of the file does.
+priv fn call_config(mut ctx: fknip.plugins.Ctx, f: u32, env: fknip.plugins.vite.ConfigEnv) -> u32 needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let arg = fknip.plugins.vite.env_value(mut ctx, env)
+    match ctx.ev.try_call(f, 0, [arg]) {
+        .Ok(value) => value,
+        .Err(e) => fail fknip.plugins.LoadFailure { message: e.message },
+    }
+}
+
+/// Adds a configuration; knip reads `config.test` of each, which throws when a function
+/// returned nothing.
+priv fn add_config(ctx: fknip.plugins.Ctx, config: u32, mut configs: Vec<u32>) fails { fknip.plugins.LoadFailure } {
+    if ctx.is_nullish(config) {
+        let kind = if ctx.is_undefined(config) { "undefined" } else { "null" }
+        fail fknip.plugins.LoadFailure { message: "Cannot read properties of $kind (reading 'test')" }
+    }
+    configs.push(config)
+}
+
+/// The items of `test.projects`. Anything but a list there makes knip fail to load the
+/// file, with JavaScript's message for a loop over it.
+priv fn projects_of(ctx: fknip.plugins.Ctx, config: u32) -> Vec<u32> fails { fknip.plugins.LoadFailure } {
+    let projects = ctx.get_path(config, ["test", "projects"])
+    if ctx.truthy(projects) && !ctx.is_array(projects) && !ctx.is_str(projects) && !ctx.ev.doc.is_opaque(projects) {
+        fail fknip.plugins.LoadFailure { message: "config.test.projects is not iterable" }
+    }
+    ctx.items(projects)
+}
+
+/// knip's `getProjectConfigs`: the projects of `test.projects` given as configurations.
+/// Vitest calls the ones that are functions once, so `call_functions` is only true the
+/// first time.
+priv fn add_project_configs(mut ctx: fknip.plugins.Ctx, config: u32, call_functions: bool, mut configs: Vec<u32>) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    for project in projects_of(ctx, config)? {
+        if ctx.is_func(project) {
+            if call_functions {
+                let env = fknip.plugins.vite.ConfigEnv { command: "serve", mode: "test", is_preview: .No, is_ssr_build: .No }
+                let result = call_config(mut ctx, project, env)?
+                add_config(ctx, result, mut configs)?
+            }
+        } else if ctx.ev.doc.is_null(project) {
+            fail fknip.plugins.LoadFailure { message: "Cannot read properties of null (reading 'extends')" }
+        } else if !ctx.is_str(project) {
+            add_config(ctx, project, mut configs)?
+        }
+    }
+}
+
+/// Whether one of the projects of a configuration is a function.
+priv fn has_project_function(ctx: fknip.plugins.Ctx, config: u32) -> bool {
+    for project in ctx.items(ctx.get_path(config, ["test", "projects"])) {
+        if ctx.is_func(project) {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `getConfigs`: every configuration a file stands for: the object, the ones a
+/// function returns for each way Vite is run, the items of a list, and their projects.
+priv fn all_configs(mut ctx: fknip.plugins.Ctx, value: u32) -> Vec<u32> needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let configs: Vec<u32> = []
+    for config in ctx.one_or_many(value) {
+        if !ctx.truthy(config) || ctx.is_str(config) {
+            continue
+        }
+        if !ctx.is_func(config) {
+            configs.push(config)
+            add_project_configs(mut ctx, config, true, mut configs)?
+            continue
+        }
+        let called_project_functions = false
+        for env in fknip.plugins.vite.config_envs(mut ctx) {
+            let variants: Vec<fknip.model.Tri> = if env.command == "build" && env.is_ssr_build == .Unset { [.Unset, .No, .Yes] } else { [env.is_ssr_build] }
+            for is_ssr_build in variants {
+                let result = call_config(mut ctx, config, fknip.plugins.vite.ConfigEnv { command: env.command.clone(), mode: env.mode.clone(), is_ssr_build, is_preview: env.is_preview })?
+                add_config(ctx, result, mut configs)?
+                add_project_configs(mut ctx, result, !called_project_functions, mut configs)?
+                if has_project_function(ctx, result) {
+                    called_project_functions = true
+                }
+            }
+        }
+    }
+    configs
+}
+
+/// The configuration files of the projects `test.projects` names: files and directories
+/// matched by patterns, and what a project given as an object extends.
+priv fn project_files_inputs(mut ctx: fknip.plugins.Ctx, configs: [u32], mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let patterns: Vec<str> = []
+    for config in configs {
+        for project in ctx.items(ctx.get_path(config, ["test", "projects"])) {
+            if ctx.is_str(project) {
+                let pattern = ctx.str(project)
+                if !patterns.contains(pattern) {
+                    patterns.push(pattern)
+                }
+            } else if ctx.is_object(project) && ctx.is_str(ctx.get(project, "extends")) {
+                out.config("vitest", ctx.str(ctx.get(project, "extends")))
+            }
+        }
+    }
+    if patterns.len() == 0 {
+        return
+    }
+    let cwd = ctx.cwd.clone()
+    for file in ctx.glob(cwd, patterns) {
+        if is_project_config_file(fknip.vfs.basename(file)) {
+            out.config("vitest", file)
+        }
+    }
+    let dirs = ctx.walker.glob(mut ctx.tree, patterns, fknip.glob.WalkOptions { cwd: cwd.clone(), only_directories: true, exclude: .NodeModules })
+    for dir in dirs {
+        let project_root = fknip.vfs.to_absolute(dir, cwd)
+        for name in ["vitest.config", "vite.config"] {
+            if fknip.plugins.vite.find_with_extensions(mut ctx, fknip.vfs.join(project_root, name), PROJECT_CONFIG_EXTENSIONS) is .Some(file) {
+                out.config("vitest", file)
+                break
+            }
+        }
+    }
+}
+
+/// Entry patterns relative to `dir`, without the negated ones.
+priv fn entry_patterns(patterns: [str], dir: str, mut out: fknip.plugins.Inputs) {
+    for pattern in patterns {
+        if !pattern.starts_with("!") {
+            out.entry(fknip.vfs.join(dir, pattern))
+        }
+    }
+}
+
+/// The patterns of an `include` option; `fallback` when the option is not there. knip
+/// loops over the value: a pattern given without its list falls apart into characters.
+priv fn patterns_or(ctx: fknip.plugins.Ctx, include: u32, fallback: [str]) -> Vec<str> {
+    if ctx.is_nullish(include) {
+        return fknip.plugins.copy_strs(fallback)
+    }
+    if !ctx.is_str(include) {
+        return ctx.strs(include)
+    }
+    let text = ctx.str(include)
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for to in 1..text.len() + 1 {
+        if text.is_char_boundary(to) {
+            out.push("${text[from..to]}")
+            from = to
+        }
+    }
+    out
+}
+
+/// The test files of one configuration, its aliases and the HTML pages of its browser
+/// tests. `dir` is the directory test files are looked for in, `vitest_root` the one
+/// Vitest runs in, `vite_root` the one Vite does.
+priv fn test_inputs(ctx: fknip.plugins.Ctx, test_config: u32, dir: str, vitest_root: str, vite_root: str, public_dir: str, mut out: fknip.plugins.Inputs) {
+    let include = ctx.get(test_config, "include")
+    let has_include = ctx.truthy(include)
+    let none: Vec<str> = []
+    if has_include {
+        entry_patterns(patterns_or(ctx, include, none), dir, mut out)
+    } else {
+        for pattern in ctx.options.entry ?? fknip.plugins.copy_strs(TEST_ENTRY) {
+            out.entry(fknip.vfs.join(dir, pattern))
+        }
+    }
+    entry_patterns(patterns_or(ctx, ctx.get_path(test_config, ["benchmark", "include"]), if has_include { BENCHMARK[0..] } else { none[0..] }), dir, mut out)
+    entry_patterns(patterns_or(ctx, ctx.get_path(test_config, ["typecheck", "include"]), if has_include { TYPECHECK[0..] } else { none[0..] }), dir, mut out)
+    if ctx.options.entry is .None {
+        for pattern in MOCKS {
+            out.entry(fknip.vfs.join(vitest_root, pattern))
+        }
+    }
+    let aliases = ctx.get(test_config, "alias")
+    if ctx.truthy(aliases) {
+        alias_inputs(ctx, aliases, ctx.cwd, mut out)
+    }
+    let browser = ctx.get(test_config, "browser")
+    if !ctx.truthy(browser) || ctx.is_false(ctx.get(browser, "enabled")) {
+        return
+    }
+    let instances = ctx.items(ctx.get(browser, "instances"))
+    if instances.len() == 0 {
+        instances.push(browser)
+    }
+    let testers: Vec<str> = []
+    for instance in instances {
+        let own = ctx.get(instance, "testerHtmlPath")
+        let path = ctx.str(if ctx.is_nullish(own) { ctx.get(browser, "testerHtmlPath") } else { own })
+        if path.len() > 0 && !testers.contains(path) {
+            testers.push(path)
+        }
+    }
+    for path in testers {
+        out.push(fknip.plugins.in_dir(fknip.model.to_entry_path(path), vitest_root))
+    }
+    if testers.len() > 0 && !ctx.is_production && vitest_root != vite_root {
+        out.push(fknip.plugins.vite.root_alias(vitest_root, public_dir))
+    }
+}
+
+/// The paths of an option that is a path, a list of paths, or an object whose values are
+/// (Rollup's `input`, Vite's `build.lib.entry`).
+priv fn input_paths(ctx: fknip.plugins.Ctx, value: u32) -> Vec<str> {
+    if !ctx.is_object(value) {
+        return ctx.strs(value)
+    }
+    let paths: Vec<str> = []
+    for item in ctx.values(value) {
+        for path in ctx.strs(item) {
+            paths.push(path.clone())
+        }
+    }
+    paths
+}
+
+/// An entry file of the application, relative to the root of the Vite project.
+priv fn build_entry(path: str, vite_root: str) -> fknip.model.Input {
+    fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.to_absolute(path, vite_root)))
+}
+
+/// What a configuration, or one of its `environments`, says about packages and entry
+/// files: `resolve`, `optimizeDeps`, `input` and `build`.
+priv fn environment_inputs(ctx: fknip.plugins.Ctx, options: u32, vite_root: str, mut out: fknip.plugins.Inputs) {
+    for name in ctx.items(ctx.get_path(options, ["resolve", "dedupe"])) {
+        out.optional_dependency(ctx.str(name))
+    }
+    for name in ctx.items(ctx.get_path(options, ["resolve", "external"])) {
+        out.optional_dependency(ctx.str(name))
+    }
+    for item in ctx.items(ctx.get_path(options, ["optimizeDeps", "include"])) {
+        // knip's `getOptimizeDepsIncludePackageName`: `a > b` is package `b` seen from `a`.
+        let specifier = ctx.str(item)
+        let id = match try specifier.find(">") {
+            .Ok(at) => "${specifier[0..at]}",
+            .Err(_) => specifier.clone(),
+        }
+        let name = fknip.resolve.package_name_from_specifier(id.trim()).to_owned()
+        if name.len() > 0 {
+            out.optional_dependency(name)
+        }
+    }
+    let build = ctx.get(options, "build")
+    let rolldown = ctx.get(build, "rolldownOptions")
+    let bundler = if ctx.is_nullish(rolldown) { ctx.get(build, "rollupOptions") } else { rolldown }
+    for paths in [ctx.get(options, "input"), ctx.get(bundler, "input"), ctx.get_path(build, ["lib", "entry"])] {
+        for path in input_paths(ctx, paths) {
+            out.push(build_entry(path, vite_root))
+        }
+    }
+    let ssr = ctx.str(ctx.get(build, "ssr"))
+    if ssr.len() > 0 {
+        out.push(build_entry(ssr, vite_root))
+    }
+}
+
+/// knip: `resolveConfig`: what a Vite or Vitest configuration uses. The vite plugin and
+/// the ladle plugin call it too.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let cwd = ctx.cwd.clone()
+    out.entry(fknip.vfs.join(cwd, "src/vite-env.d.ts"))
+    let configs = all_configs(mut ctx, config)?
+    if ctx.is_enabled("vite-plus") {
+        task_inputs(mut ctx, configs, mut out)
+        pack_inputs(mut ctx, configs, mut out)
+    }
+    project_files_inputs(mut ctx, configs, mut out)
+
+    let has_oxlint = ctx.is_enabled("oxlint")
+    let lint_inputs = fknip.plugins.Inputs.new()
+    let seen_roots: Vec<str> = []
+    // The directory a project given as an object runs in when it does not say.
+    let inherited_roots: Map<u32, str> = Map.new()
+    for cfg in configs {
+        let lint = ctx.get(cfg, "lint")
+        if has_oxlint && ctx.truthy(lint) {
+            fknip.plugins.oxlint.config_inputs(ctx, lint, ctx.config_file_dir, mut lint_inputs)
+        }
+
+        let root = ctx.get(cfg, "root")
+        let vite_root = fknip.vfs.to_absolute(ctx.str_or(root, "."), cwd)
+        let public = ctx.get(cfg, "publicDir")
+        let public_dir = if ctx.is_false(public) { "" } else { ctx.str_or(public, "public") }
+        if !seen_roots.contains(vite_root) {
+            seen_roots.push(vite_root.clone())
+            fknip.plugins.vite.index_html_inputs(vite_root, public_dir, mut out)
+        }
+
+        let test_config = ctx.get(cfg, "test")
+        let own_root = ctx.get(test_config, "root")
+        let has_own_root = ctx.truthy(own_root)
+        let test_root = if has_own_root || !ctx.is_resolved_config_file { fknip.vfs.to_absolute(ctx.str_or(own_root, "."), cwd) } else { ctx.config_file_dir.clone() }
+        // Vitest falls back to the root of the main configuration; a project with a
+        // configuration file of its own runs in the directory of that file.
+        let vitest_root = if !has_own_root && ctx.truthy(root) && !ctx.is_resolved_config_file { vite_root.clone() } else { test_root.clone() }
+        if !has_own_root && !ctx.truthy(root) {
+            if inherited_roots.lookup(cfg) is .Some(inherited) {
+                vitest_root = inherited
+            }
+        }
+        let test_dir = ctx.get(test_config, "dir")
+        let dir = if ctx.truthy(test_dir) { fknip.vfs.to_absolute(ctx.str(test_dir), test_root) } else { vitest_root.clone() }
+        for project in ctx.items(ctx.get(test_config, "projects")) {
+            if ctx.is_object_like(project) {
+                inherited_roots.insert(project, vitest_root.clone())
+            }
+        }
+
+        if ctx.truthy(test_config) || ctx.plugin_name == "vitest" {
+            test_inputs(ctx, test_config, dir, vitest_root, vite_root, public_dir, mut out)
+        }
+
+        let aliases = ctx.get_path(cfg, ["resolve", "alias"])
+        if ctx.truthy(aliases) {
+            alias_inputs(ctx, aliases, cwd, mut out)
+        }
+        scss_additional_data_inputs(ctx, cfg, cwd, mut out)
+        for name in ctx.items(ctx.get_path(cfg, ["ssr", "external"])) {
+            if ctx.is_str(name) {
+                out.optional_dependency(ctx.str(name))
+            }
+        }
+        for ext in ctx.strs(ctx.get_path(cfg, ["resolve", "extensions"])) {
+            if ext.starts_with(".") && !fknip.plugins.is_one_of(ext, [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"]) {
+                out.entry("src/**/*$ext")
+            }
+        }
+        test_dependencies(ctx, cfg, vitest_root, 0, mut out)
+
+        environment_inputs(ctx, cfg, vite_root, mut out)
+        for environment in ctx.values(ctx.get(cfg, "environments")) {
+            environment_inputs(ctx, environment, vite_root, mut out)
+        }
+    }
+
+    if lint_inputs.len() > 0 {
+        fknip.plugins.filter_transitive_dependencies(mut lint_inputs.items, ctx.config_file_path)
+        out.append(lint_inputs.items)
+    }
+}
+
+/// `parsed[object][name]` as text for an option written with a dot (`--coverage.provider
+/// v8`); empty when it is not there.
+priv fn nested_text(parsed: fknip.shell.ParsedArgs, object: str, name: str) -> str {
+    for i in 0..parsed.entries.len() {
+        if parsed.entries[i].parent != 0 || parsed.entries[i].name != object {
+            continue
+        }
+        for entry in parsed.entries {
+            if entry.parent.to_u64() == i + 1 && entry.name == name && entry.values.len() == 1 && fknip.plugins.arg_truthy(entry.values[0]) {
+                return entry.values[0].text.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// knip: `args.resolveInputs`: the packages and modules the options of `vitest` name.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out = fknip.plugins.Inputs.new()
+    let root_option = parsed.texts("root")
+    let root = fknip.vfs.to_absolute(if root_option.len() > 0 { root_option[0].clone() } else { "." }, cwd)
+    if parsed.truthy("ui") {
+        out.optional_dependency("@vitest/ui")
+    }
+    let provider = nested_text(parsed, "coverage", "provider")
+    if provider.len() > 0 {
+        coverage_inputs(provider, nested_text(parsed, "coverage", "customProviderModule"), root, mut out)
+    } else if parsed.truthy("coverage") {
+        out.optional_dependency("@vitest/coverage-v8")
+    }
+    for reporter in fknip.plugins.arg_texts(parsed, "reporter") {
+        if reporter.len() == 0 && !fknip.plugins.arg_is_list(parsed, "reporter") {
+            continue
+        }
+        if is_external_reporter(reporter) {
+            if fknip.vfs.is_internal(reporter) {
+                out.push(module_in(reporter, root))
+            } else {
+                out.dependency(reporter)
+            }
+        }
+    }
+    let env = if parsed.truthy("environment") { parsed.texts("environment") } else { [] }
+    if env.len() == 1 && env[0] != "node" {
+        if fknip.vfs.is_internal(env[0]) {
+            out.push(module_in(env[0], root))
+        } else {
+            out.push(env_dependency(env[0]))
+        }
+    }
+    let checker = nested_text(parsed, "typecheck", "checker")
+    if checker.len() > 0 {
+        out.push(checker_input(checker, root))
+    }
+    out.items
+}

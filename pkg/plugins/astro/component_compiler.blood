@@ -1,0 +1,136 @@
+namespace fknip.plugins.astro
+
+// knip's `astro/compiler.ts` and `astro/compiler-mdx.ts`: the JavaScript inside `.astro`
+// components and Astro's `.mdx` pages.
+
+/// Appends `part` on a line of its own; nothing for an empty part.
+priv fn add_part(mut out: str, part: str) {
+    if part.len() == 0 {
+        return
+    }
+    if out.len() > 0 {
+        out.push("\n")
+    }
+    out.push(part)
+}
+
+/// The front matter of a component (knip's `/^---\r?\n([\s\S]*?)\r?\n---/`): where its
+/// text starts and ends, and where the template starts.
+priv struct FrontMatter {
+    start: u64
+    end: u64
+    template: u64
+}
+
+/// The front matter at the very start of `text`; `.None` when it has none.
+priv fn front_matter(text: str) -> Option<FrontMatter> {
+    let b: [u8] = text
+    let start: u64 = if text.starts_with("---\n") { 4 } else if text.starts_with("---\r\n") { 5 } else { 0 }
+    if start == 0 {
+        return .None
+    }
+    let i = start
+    while i + 4 <= b.len() {
+        if b[i] == '\n' && b[i + 1] == '-' && b[i + 2] == '-' && b[i + 3] == '-' {
+            let end = if i > start && b[i - 1] == '\r' { i - 1 } else { i }
+            return .Some(FrontMatter { start, end, template: i + 4 })
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether the front matter declares the `Props` of the component (knip's
+/// `propsDeclMatcher`).
+priv fn declares_props(code: str) -> bool {
+    if !code.contains("Props") {
+        return false
+    }
+    let .Ok(declaration) = try fknip.text.JsRegex.compile("(?:^|[\\s;])(?:interface|type)\\s+Props\\b", "") else {
+        return false
+    }
+    declaration.test(code)
+}
+
+/// The files of `<script src="...">` tags, as imports. Astro only bundles a script whose
+/// tag has no other attribute (knip's `bundledScriptSrcMatcher`).
+priv fn script_sources(template: str, mut out: str) {
+    if !template.contains("<script") {
+        return
+    }
+    let .Ok(blocks) = try fknip.text.JsRegex.compile("<!--[\\s\\S]*?-->|<(script|style)(?=[\\s/>])((?:[^>\"']|\"[^\"]*\"|'[^']*')*?)(?:\\/>|>[\\s\\S]*?<\\/\\1\\s*>)", "g") else {
+        return
+    }
+    let .Ok(source) = try fknip.text.JsRegex.compile("^\\s+src\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|((?![{`])[^\\s\"'>]+))\\s*$$", "") else {
+        return
+    }
+    let at: u64 = 0
+    while blocks.captures(template, at) is .Some(caps) {
+        let .Some(whole) = caps[0] else {
+            break
+        }
+        at = if whole.end > whole.start { whole.end } else { whole.end + 1 }
+        let .Some(tag) = caps[1] else {
+            continue
+        }
+        let .Some(attributes) = caps[2] else {
+            continue
+        }
+        if template[tag.start..tag.end] != "script" {
+            continue
+        }
+        let text = "${template[attributes.start..attributes.end]}"
+        let .Some(found) = source.captures(text, 0) else {
+            continue
+        }
+        let src = ""
+        for k in 1..4 {
+            if found[k] is .Some(m) {
+                src = "${text[m.start..m.end]}"
+                break
+            }
+        }
+        if src.len() == 0 || src.starts_with("//") {
+            continue
+        }
+        let quoted = std.bytes.Bytes.new()
+        fknip.data.write_json_string(mut quoted, src)
+        add_part(mut out, "import ${quoted.to_str() ?? ""};")
+    }
+}
+
+/// knip's compiler of `.astro` files: the front matter, the scripts, the script files
+/// and what the style sheets import.
+pub fn compile_astro(text: str) -> str {
+    let out = ""
+    let template = text.clone()
+    if front_matter(text) is .Some(found) {
+        template = "${text[found.template..]}"
+        out.push(text[found.start..found.end])
+        if declares_props(out) && text.contains("Astro.props") {
+            out.push("\ntype __knip_astro_props = Props;")
+        }
+    }
+    add_part(mut out, fknip.extract.script_bodies(template))
+    script_sources(template, mut out)
+    add_part(mut out, fknip.extract.style_preprocessor_imports(template))
+    out
+}
+
+/// knip's compiler of Astro's `.mdx` files: the imports outside code, then the `layout`
+/// of the front matter.
+pub fn compile_astro_mdx(text: str) -> str {
+    let layout = fknip.extract.imports_within_frontmatter(text, ["layout"])
+    if !text.contains("import") {
+        return layout
+    }
+    let .Ok(fenced) = try fknip.text.JsRegex.compile("^[^`~\\n]*(`{3,}|~{3,})[^`\\n]*\\n[\\s\\S]*?(?:^[ \\t>]*\\1[`~]*[ \\t]*$$|(?![\\s\\S]))", "gm") else {
+        return layout
+    }
+    let .Ok(inline) = try fknip.text.JsRegex.compile("(`+)[^`]+\\1", "g") else {
+        return layout
+    }
+    let out = fknip.extract.collect_imports(inline.replace(fenced.replace(text, ""), ""))
+    add_part(mut out, layout)
+    out
+}

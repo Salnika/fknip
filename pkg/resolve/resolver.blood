@@ -1,0 +1,648 @@
+namespace fknip.resolve
+
+/// One `package.json` that was read.
+priv struct PackageJson {
+    /// The directory the file was found in, as it was reached.
+    priv dir: u32
+    /// The same directory with symbolic links resolved.
+    priv real_dir: u32
+    priv doc: fknip.data.Doc
+    priv name: str
+    priv has_name: bool
+    /// The `exports` value; `fknip.data.UNDEFINED` when the key is absent.
+    priv exports: u32
+    /// The `imports` value when it is an object, else `fknip.data.UNDEFINED`.
+    priv imports: u32
+}
+
+/// The low-level resolver: answers what oxc-resolver answers for the options knip uses.
+/// It holds everything it learned from the disk (what exists, where links lead, parsed
+/// `package.json` and tsconfig files), so a second question about the same place costs no
+/// system call. The options are given with each question: several kinds of resolver
+/// (module, declaration, directory, ...) share one `Resolver` and its knowledge.
+///
+/// Threads: a `Resolver` belongs to one worker, which reads what it needs on demand.
+/// Nothing in it is shared. To hand workers a warm start, resolve (or `warm`) before the
+/// workers are started and give each worker its own `.clone()`.
+///
+/// It is a snapshot: files created or removed after they were looked at go unnoticed.
+pub struct Resolver {
+    pub paths: PathTable
+    priv packages: Vec<PackageJson>
+    priv tsconfigs: Vec<Tsconfig>
+    /// Tsconfig file path to its `SLOT_*` value: the built state, and the state as read.
+    priv tsconfig_slots: Map<u32, u32>
+    priv tsconfig_raw: Map<u32, u32>
+    /// The tsconfig file the `owner_manual` slots of `paths` were computed for.
+    priv manual_file: u32
+    /// The tsconfig files being loaded, to cut `extends` and `references` circles.
+    priv tsconfig_loading: Vec<u32>
+    /// State of the question being answered.
+    priv query: str
+    priv fragment: str
+    priv depth: u32
+    priv fully_specified: bool
+    priv postfix: bool
+    /// `SLOT_NONE` or the tsconfig that governs the importing file.
+    priv tsconfig: u32
+    priv custom_conditions: Vec<str>
+    priv module_suffixes: Vec<str>
+    /// `SLOT_NONE` or the package of the last answer.
+    priv answer_package: u32
+}
+
+pub fn Resolver.new() -> Resolver {
+    Resolver {
+        paths: PathTable.new(),
+        packages: [],
+        tsconfigs: [],
+        tsconfig_slots: Map.new(),
+        tsconfig_raw: Map.new(),
+        manual_file: NO_PATH,
+        tsconfig_loading: [],
+        query: "",
+        fragment: "",
+        depth: 0,
+        fully_specified: false,
+        postfix: false,
+        tsconfig: SLOT_NONE,
+        custom_conditions: [],
+        module_suffixes: [],
+        answer_package: SLOT_NONE,
+    }
+}
+
+/// Resolves `specifier` as written in a file of the directory `dir` (oxc-resolver's
+/// `sync(directory, specifier)`). No tsconfig is consulted.
+/// Returns the id of the file found, links resolved: `r.paths.text(id)` is its path,
+/// `r.query()` and `r.fragment()` what the specifier carried after it.
+pub fn Resolver.resolve_from_dir(mut r: Resolver, o: Options, dir: str, specifier: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let from = r.paths.intern(dir)
+    r.tsconfig = SLOT_NONE
+    answer(mut r, o, from, specifier)?
+}
+
+/// Resolves `specifier` as written in the file `file` (oxc-resolver's
+/// `resolveFileSync(file, specifier)`): like `resolve_from_dir` for its directory, after
+/// the `paths` and `baseUrl` of the tsconfig that `o.tsconfig` selects for the file.
+pub fn Resolver.resolve_from_file(mut r: Resolver, o: Options, file: str, specifier: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let file_id = r.paths.intern(file)
+    r.resolve_from_file_id(o, file_id, specifier)?
+}
+
+/// `resolve_from_file` for a file that is already in `r.paths`.
+pub fn Resolver.resolve_from_file_id(mut r: Resolver, o: Options, file: u32, specifier: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let from = r.paths.parent(file)
+    if from == NO_PATH {
+        fail .NotFound
+    }
+    r.tsconfig = governing_tsconfig(mut r, o, file)?
+    answer(mut r, o, from, specifier)?
+}
+
+priv fn answer(mut r: Resolver, o: Options, from: u32, specifier: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    if r.query.len() > 0 {
+        r.query = ""
+    }
+    if r.fragment.len() > 0 {
+        r.fragment = ""
+    }
+    r.depth = 0
+    r.fully_specified = false
+    r.postfix = false
+    r.answer_package = SLOT_NONE
+    use_module_options(mut r)
+    let found = require(mut r, o, from, specifier)?
+    let real = r.paths.canonical(found)?
+    r.answer_package = package_of_answer(mut r, found)?
+    real
+}
+
+/// The query of the last answer (`?raw`), empty when there was none.
+pub fn Resolver.query(r: Resolver) -> view str from { r } {
+    r.query
+}
+
+/// The fragment of the last answer (`#x`), empty when there was none.
+pub fn Resolver.fragment(r: Resolver) -> view str from { r } {
+    r.fragment
+}
+
+/// The last answer the way oxc-resolver prints it: path, query, fragment.
+pub fn Resolver.full_path(r: Resolver, id: u32) -> str {
+    let out: str = ""
+    out.push(r.paths.text(id))
+    out.push(r.query)
+    out.push(r.fragment)
+    out
+}
+
+/// The `package.json` of the package the last answer belongs to (oxc-resolver's
+/// `packageJsonPath`); empty when there is none.
+pub fn Resolver.answer_manifest(r: Resolver) -> str {
+    if r.answer_package < SLOT_FIRST {
+        return ""
+    }
+    let out: str = ""
+    out.push(r.paths.text(r.packages[(r.answer_package - SLOT_FIRST).to_u64()].dir))
+    if out.len() > 1 {
+        out.push("/")
+    }
+    out.push("package.json")
+    out
+}
+
+// --- package.json
+
+/// The nearest `package.json` at or above `dir`: `SLOT_NONE` or `SLOT_FIRST` + its index.
+priv fn find_package(mut r: Resolver, dir: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let known = r.paths.package_slot(dir)
+    if known >= SLOT_FIRST || known == SLOT_NONE {
+        return known
+    }
+    if known == SLOT_BROKEN {
+        fail .BadManifest
+    }
+    let found = SLOT_NONE
+    let at = dir
+    while at != NO_PATH {
+        let slot = r.paths.package_slot(at)
+        if slot != SLOT_UNKNOWN {
+            found = slot
+            break
+        }
+        let file = r.paths.child(at, "package.json")
+        if r.paths.is_file(file) {
+            if fknip.vfs.read_text(r.paths.text(file)) is .Some(text) {
+                found = load_package(mut r, at, text)
+                break
+            }
+        }
+        at = r.paths.parent(at)
+    }
+    let stop = at
+    at = dir
+    while at != NO_PATH {
+        r.paths.set_package_slot(at, found)
+        if at == stop {
+            break
+        }
+        at = r.paths.parent(at)
+    }
+    if found == SLOT_BROKEN {
+        fail .BadManifest
+    }
+    found
+}
+
+priv fn load_package(mut r: Resolver, dir: u32, text: str) -> u32 needs { std.sys.Fs } {
+    let .Ok(real_dir) = try r.paths.canonical(dir) else {
+        return SLOT_BROKEN
+    }
+    let .Ok(doc) = try fknip.data.parse_json(text) else {
+        return SLOT_BROKEN
+    }
+    let root = doc.root
+    let name_value = doc.get(root, "name")
+    let has_name = doc.is_str(name_value)
+    let name: str = if has_name { doc.as_str(name_value).to_owned() } else { "" }
+    let exports = doc.get(root, "exports")
+    let imports = doc.get(root, "imports")
+    if !doc.is_object(imports) {
+        imports = fknip.data.UNDEFINED
+    }
+    r.packages.push(PackageJson { dir, real_dir, doc, name, has_name, exports, imports })
+    (r.packages.len() - 1).to_u32() + SLOT_FIRST
+}
+
+/// The `package.json` of `dir` itself.
+priv fn own_package(mut r: Resolver, dir: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let slot = find_package(mut r, dir)?
+    if slot >= SLOT_FIRST && r.packages[(slot - SLOT_FIRST).to_u64()].dir != dir {
+        return SLOT_NONE
+    }
+    slot
+}
+
+/// The package an answer belongs to: inside `node_modules` the first `package.json` below
+/// `node_modules` on the way to the file, elsewhere the nearest one above it.
+priv fn package_of_answer(mut r: Resolver, found: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    if !r.paths.in_node_modules(found) {
+        return find_package(mut r, found)?
+    }
+    let dir = found
+    if !r.paths.is_dir(dir) && r.paths.parent(dir) != NO_PATH {
+        dir = r.paths.parent(dir)
+    }
+    let chain: Vec<u32> = []
+    let at = dir
+    while at != NO_PATH && !r.paths.is_node_modules(at) {
+        chain.push(at)
+        at = r.paths.parent(at)
+    }
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let level = chain[i]
+        if i + 1 == chain.len() && r.paths.name(level).starts_with("@") {
+            continue
+        }
+        let slot = own_package(mut r, level)?
+        if slot != SLOT_NONE {
+            return slot
+        }
+    }
+    SLOT_NONE
+}
+
+/// Reads the manifests and directories that questions from `dir` start with, so that
+/// clones of this resolver need not.
+pub fn Resolver.warm(mut r: Resolver, dir: str) needs { std.sys.Fs } {
+    let id = r.paths.intern(dir)
+    // A manifest that cannot be read is found again, and reported, by the question that needs it.
+    let _ = find_package(mut r, id) ?? SLOT_NONE
+    let at = id
+    while at != NO_PATH {
+        let _ = node_modules_of(mut r, at)
+        at = r.paths.parent(at)
+    }
+}
+
+/// The name in the nearest `package.json` at or above `dir`; empty when there is none.
+pub fn Resolver.package_name_at(mut r: Resolver, dir: str) -> str needs { std.sys.Fs } {
+    let id = r.paths.intern(dir)
+    let .Ok(slot) = try find_package(mut r, id) else {
+        return ""
+    }
+    if slot < SLOT_FIRST {
+        return ""
+    }
+    r.packages[(slot - SLOT_FIRST).to_u64()].name.clone()
+}
+
+// --- the algorithm
+
+/// Node's `require(X)` from a module in `dir`, with the additions of enhanced-resolve.
+priv fn require(mut r: Resolver, o: Options, dir: u32, spec: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    r.depth += 1
+    if r.depth > 64 {
+        fail .Recursion
+    }
+    let parts = split_specifier(spec)?
+    if parts.path_end == spec.len() && r.fragment.len() == 0 {
+        return require_path(mut r, o, dir, spec, spec)?
+    }
+    if parts.path_end < parts.query_end {
+        r.query = copy_range(spec, parts.path_end, parts.query_end)
+    }
+    if parts.query_end < spec.len() {
+        r.fragment = copy_range(spec, parts.query_end, spec.len())
+    }
+    let path = copy_range(spec, 0, parts.path_end)
+    if r.fragment.len() > 0 && r.query.len() == 0 {
+        // `./a#b` may be a file named `a#b`.
+        let fragment = std.mem.take(mut r.fragment)
+        let whole = path.clone()
+        whole.push(fragment)
+        match try require_path(mut r, o, dir, whole, whole) {
+            .Ok(found) => {
+                return found
+            },
+            .Err(_) => {},
+        }
+        r.fragment = fragment
+    }
+    require_path(mut r, o, dir, path, spec)?
+}
+
+/// `spec` has no query or fragment; `request` is the specifier as written, which `#`
+/// specifiers are matched with.
+priv fn require_path(mut r: Resolver, o: Options, dir: u32, spec: str, request: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let mapped = tsconfig_resolve(mut r, o, dir, spec)?
+    if mapped != NO_PATH {
+        return mapped
+    }
+    let b: [u8] = spec
+    let found = NO_PATH
+    if b.len() == 0 {
+        fail .NotFound
+    }
+    if b[0] == '/' {
+        let path = r.paths.intern(spec)
+        found = load_as_file_or_directory(mut r, o, path, spec.ends_with("/"))?
+    } else if is_relative_specifier(spec) {
+        let path = r.paths.join(dir, spec)
+        found = load_as_file_or_directory(mut r, o, path, spec == "." || spec.ends_with("/"))?
+    } else if b[0] == '#' {
+        found = require_hash(mut r, o, dir, spec, request)?
+    } else {
+        return load_bare_package(mut r, o, dir, spec)?
+    }
+    if found == NO_PATH {
+        fail .NotFound
+    }
+    found
+}
+
+priv fn has_postfix(request: str) -> bool {
+    let b: [u8] = request
+    if b.len() == 0 || b[0] != '#' {
+        return false
+    }
+    for i in 1..b.len() {
+        if b[i] == '?' || b[i] == '#' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn require_hash(mut r: Resolver, o: Options, dir: u32, spec: str, request: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let slot = find_package(mut r, dir)?
+    if slot == SLOT_NONE {
+        return NO_PATH
+    }
+    if !has_postfix(request) {
+        let target = imports_path(mut r, o, slot, spec, false)?
+        if target == NO_PATH {
+            return NO_PATH
+        }
+        return esm_match(mut r, o, target)?
+    }
+    // `#a?x` may be an `imports` key as a whole, or the key `#a` with the query `?x`:
+    // the longest key that is defined wins.
+    let saved_query = r.query.clone()
+    let saved_fragment = r.fragment.clone()
+    let parts = split_specifier(request)?
+    let base_query: str = if parts.path_end < parts.query_end { "" } else { saved_query.clone() }
+    let base_fragment: str = if parts.query_end < request.len() { "" } else { saved_fragment.clone() }
+    let b: [u8] = request
+    let end = b.len()
+    let found = NO_PATH
+    let failed = false
+    let why = Failure.PackageImportNotDefined
+    loop {
+        let key = copy_range(request, 0, end)
+        let hash = end
+        while hash < b.len() && b[hash] != '#' {
+            hash += 1
+        }
+        r.query = if hash > end { copy_range(request, end, hash) } else { base_query.clone() }
+        r.fragment = if hash < b.len() { copy_range(request, hash, b.len()) } else { base_fragment.clone() }
+        match try imports_path(mut r, o, slot, key, true) {
+            .Ok(target) => {
+                if target != NO_PATH {
+                    match try esm_match(mut r, o, target) {
+                        .Ok(hit) => {
+                            found = hit
+                        },
+                        .Err(e) => {
+                            failed = true
+                            why = e
+                        },
+                    }
+                }
+                break
+            },
+            .Err(e) => {
+                let pkg = (slot - SLOT_FIRST).to_u64()
+                if e != Failure.PackageImportNotDefined || imports_has_key(r.packages[pkg].doc, r.packages[pkg].imports, key) {
+                    failed = true
+                    why = e
+                    break
+                }
+            },
+        }
+        let cut = end
+        while cut > 2 && b[cut - 1] != '?' && b[cut - 1] != '#' {
+            cut -= 1
+        }
+        if cut <= 2 {
+            failed = true
+            why = Failure.PackageImportNotDefined
+            break
+        }
+        end = cut - 1
+    }
+    if found == NO_PATH {
+        r.query = saved_query
+        r.fragment = saved_fragment
+    }
+    if failed {
+        fail why
+    }
+    found
+}
+
+/// Where `imports` of the package sends `request`: a path that is yet to be looked up.
+/// `NO_PATH` when the package has no `imports`.
+priv fn imports_path(mut r: Resolver, o: Options, slot: u32, request: str, postfix: bool) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let pkg = (slot - SLOT_FIRST).to_u64()
+    let imports = r.packages[pkg].imports
+    if imports == fknip.data.UNDEFINED {
+        return NO_PATH
+    }
+    let target = imports_target(r.packages[pkg].doc, imports, request, o.conditions, r.custom_conditions, postfix)?
+    let base = r.packages[pkg].real_dir
+    follow_target(mut r, o, base, move target)?
+}
+
+/// Where `exports` of the package sends `subpath`. `NO_PATH` when the package has no
+/// `exports` or the resolver ignores them.
+priv fn exports_path(mut r: Resolver, o: Options, slot: u32, base: u32, subpath: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    if !o.use_exports {
+        return NO_PATH
+    }
+    let pkg = (slot - SLOT_FIRST).to_u64()
+    let exports = r.packages[pkg].exports
+    if exports == fknip.data.UNDEFINED {
+        return NO_PATH
+    }
+    let target = exports_target(r.packages[pkg].doc, exports, subpath, o.conditions, r.custom_conditions)?
+    follow_target(mut r, o, base, move target)?
+}
+
+priv fn follow_target(mut r: Resolver, o: Options, base: u32, move target: Target) -> u32 needs { std.sys.Fs } fails { Failure } {
+    if target.query.len() > 0 {
+        r.query = target.query.clone()
+    }
+    if target.fragment.len() > 0 {
+        r.fragment = target.fragment.clone()
+    }
+    if target.kind == TARGET_FILE {
+        return r.paths.join(base, target.path)
+    }
+    package_resolve(mut r, o, base, target.path)?
+}
+
+priv fn esm_match(mut r: Resolver, o: Options, path: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let found = load_as_file_or_directory(mut r, o, path, false)?
+    if found == NO_PATH {
+        fail .NotFound
+    }
+    found
+}
+
+/// `./sub` for the part of a bare specifier after the package name; `.` when it is empty.
+priv fn dot_subpath(spec: str, name_len: u64) -> str {
+    let out: str = "."
+    let rest: view str = spec[name_len..]
+    out.push(rest)
+    out
+}
+
+priv fn load_bare_package(mut r: Resolver, o: Options, dir: u32, spec: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let name_len = package_name_len(spec)
+    if name_len == spec.len() {
+        r.fully_specified = false
+    }
+    let own = load_package_self(mut r, o, dir, spec)?
+    if own != NO_PATH {
+        return own
+    }
+    let found = load_node_modules(mut r, o, dir, spec, name_len)?
+    if found == NO_PATH {
+        fail .NotFound
+    }
+    found
+}
+
+/// A package may import itself by name, through its `exports`.
+priv fn load_package_self(mut r: Resolver, o: Options, dir: u32, spec: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let slot = find_package(mut r, dir)?
+    if slot == SLOT_NONE || !o.use_exports {
+        return NO_PATH
+    }
+    let pkg = (slot - SLOT_FIRST).to_u64()
+    if !r.packages[pkg].has_name || r.packages[pkg].exports == fknip.data.UNDEFINED {
+        return NO_PATH
+    }
+    let name_len = r.packages[pkg].name.len()
+    if !spec.starts_with(r.packages[pkg].name) {
+        return NO_PATH
+    }
+    let sb: [u8] = spec
+    if sb.len() > name_len && sb[name_len] != '/' && sb[name_len] != '\\' {
+        return NO_PATH
+    }
+    let base = r.packages[pkg].dir
+    let target = exports_path(mut r, o, slot, base, dot_subpath(spec, name_len))?
+    if target == NO_PATH {
+        return NO_PATH
+    }
+    esm_match(mut r, o, target)?
+}
+
+/// `dir/node_modules` when it is a directory, else `NO_PATH`.
+priv fn node_modules_of(mut r: Resolver, dir: u32) -> u32 needs { std.sys.Fs } {
+    let slot = r.paths.node_modules_slot(dir)
+    if slot == SLOT_NONE {
+        return NO_PATH
+    }
+    if slot != SLOT_UNKNOWN {
+        return slot
+    }
+    let found = r.paths.child(dir, "node_modules")
+    if !r.paths.is_dir(found) {
+        r.paths.set_node_modules_slot(dir, SLOT_NONE)
+        return NO_PATH
+    }
+    r.paths.set_node_modules_slot(dir, found)
+    found
+}
+
+priv fn load_node_modules(mut r: Resolver, o: Options, dir: u32, spec: str, name_len: u64) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let sb: [u8] = spec
+    let has_subpath = name_len < sb.len()
+    let at = dir
+    while at != NO_PATH {
+        let here = at
+        at = r.paths.parent(at)
+        if !r.paths.is_dir(here) {
+            continue
+        }
+        let modules = node_modules_of(mut r, here)
+        if modules == NO_PATH {
+            continue
+        }
+        if name_len > 0 {
+            let name: view str = spec[..name_len]
+            let package_dir = r.paths.join(modules, name)
+            if r.paths.is_dir(package_dir) {
+                let slot = own_package(mut r, package_dir)?
+                if slot != SLOT_NONE {
+                    let target = exports_path(mut r, o, slot, package_dir, dot_subpath(spec, name_len))?
+                    if target != NO_PATH {
+                        return esm_match(mut r, o, target)?
+                    }
+                }
+            } else {
+                if has_subpath {
+                    continue
+                }
+                if sb[0] == '@' && !r.paths.is_dir(r.paths.parent(package_dir)) {
+                    continue
+                }
+            }
+        }
+        let path = r.paths.join(modules, spec)
+        if path == NO_PATH {
+            continue
+        }
+        if has_subpath && sb[sb.len() - 1] != '/' {
+            let found = load_as_file(mut r, o, path)?
+            if found != NO_PATH {
+                return found
+            }
+        }
+        let found = if r.paths.is_dir(path) { load_as_directory(mut r, o, path)? } else { load_as_file(mut r, o, path)? }
+        if found != NO_PATH {
+            return found
+        }
+    }
+    NO_PATH
+}
+
+/// Node's PACKAGE_RESOLVE for a bare target of `imports`: the package is looked for in
+/// the `node_modules` directories from `base` upwards.
+priv fn package_resolve(mut r: Resolver, o: Options, base: u32, spec: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let name_len = package_name_len(spec)
+    let at = base
+    while at != NO_PATH {
+        let here = at
+        at = r.paths.parent(at)
+        let modules = node_modules_of(mut r, here)
+        if modules == NO_PATH {
+            continue
+        }
+        let name: view str = spec[..name_len]
+        let package_dir = r.paths.join(modules, name)
+        if !r.paths.is_dir(package_dir) {
+            continue
+        }
+        let slot = own_package(mut r, package_dir)?
+        if slot != SLOT_NONE {
+            let target = exports_path(mut r, o, slot, package_dir, dot_subpath(spec, name_len))?
+            if target != NO_PATH {
+                return target
+            }
+            if name_len == spec.len() {
+                let pkg = (slot - SLOT_FIRST).to_u64()
+                for i in 0..o.main_fields.len() {
+                    let value = r.packages[pkg].doc.get(r.packages[pkg].doc.root, o.main_fields[i])
+                    if !r.packages[pkg].doc.is_str(value) {
+                        continue
+                    }
+                    let main: str = r.packages[pkg].doc.as_str(value).to_owned()
+                    let found = load_file(mut r, r.paths.join(package_dir, main))
+                    if found != NO_PATH {
+                        return found
+                    }
+                }
+            }
+        }
+        r.fully_specified = false
+        return require(mut r, o, package_dir, dot_subpath(spec, name_len))?
+    }
+    fail .NotFound
+}

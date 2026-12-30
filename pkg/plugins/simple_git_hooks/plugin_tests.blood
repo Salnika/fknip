@@ -1,0 +1,39 @@
+namespace fknip.plugins.simple_git_hooks
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("simple-git-hooks ") {
+            out.push(line[17..].clone())
+        }
+    }
+    out
+}
+
+test "simple-git-hooks: hooks of package.json and of a function" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"simple-git-hooks":"1"},"simple-git-hooks":{"pre-commit":"tool-a --x && tool-b","preserveUnused":true}}"#)?
+        fknip.plugins.fixture_put("/p/.simple-git-hooks.cjs", "module.exports = () => ({ 'pre-push': 'tool-c' })")?
+        assert inputs_found([])? == [
+            "dependency:simple-git-hooks",
+            "binary:tool-c",
+            "entry:/p/.simple-git-hooks.cjs",
+            "dependency:simple-git-hooks",
+            "binary:tool-a",
+            "binary:tool-b",
+        ]
+    }
+}
+
+test "simple-git-hooks: nothing in production" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"simple-git-hooks":"1"},"simple-git-hooks":{"pre-commit":"tool-a --x && tool-b","preserveUnused":true}}"#)?
+        fknip.plugins.fixture_put("/p/.simple-git-hooks.cjs", "module.exports = () => ({ 'pre-push': 'tool-c' })")?
+        assert inputs_found(["--production"])? == [
+            "entry:/p/.simple-git-hooks.cjs",
+        ]
+    }
+}

@@ -1,0 +1,73 @@
+namespace fknip.report
+
+// The small results the reporter tests share. `tools/layers/report/oracle.cjs` compares the
+// reporters with knip's on every recorded run; these tests pin the same behaviour on data
+// small enough to read.
+
+priv fn issue_at(kind: fknip.model.IssueType, file: str, symbol: str, line: u32, col: u32, pos: u32) -> fknip.model.Issue {
+    fknip.model.Issue {
+        kind,
+        file_path: "/p/${file}",
+        workspace: ".",
+        symbol: symbol.clone(),
+        at: fknip.model.Pos { pos, line, col },
+    }
+}
+
+/// Options for a run in `/p` that reports every kind but cycles, all as errors.
+priv fn sample_options() -> fknip.model.Options {
+    let options = fknip.model.Options { cwd: "/p", config_file_path: "/p/knip.json" }
+    for i in 0..fknip.model.ISSUE_TYPE_COUNT {
+        options.included.push(std.arena.Ordinal.of<fknip.model.IssueType>(i) != fknip.model.IssueType.Cycles)
+        options.rules.push(fknip.model.Severity.Error)
+    }
+    options
+}
+
+/// An unused file, an unused dependency, an unlisted one, two unused exports (the second
+/// a warning), an enum member, a duplicate export, a configuration hint and a tag hint.
+priv fn sample_results() -> Results {
+    let r = Results.new()
+    r.issues.put(.Files, "src/unused.ts", "src/unused.ts", fknip.model.Issue { kind: .Files, file_path: "/p/src/unused.ts", workspace: ".", symbol: "src/unused.ts" })
+    r.issues.put(.Dependencies, "package.json", "lodash", issue_at(.Dependencies, "package.json", "lodash", 5, 6, 60))
+    let unlisted = issue_at(.Unlisted, "src/a.ts", "react", 1, 20, 19)
+    unlisted.specifier = "react/jsx-runtime"
+    r.issues.put(.Unlisted, "src/a.ts", "react", move unlisted)
+    let foo = issue_at(.Exports, "src/a.ts", "foo", 3, 14, 40)
+    foo.symbol_type = .Some(fknip.model.SymbolType.Function)
+    r.issues.put(.Exports, "src/a.ts", "foo", move foo)
+    let bar = issue_at(.Exports, "src/a.ts", "bar", 7, 14, 90)
+    bar.symbol_type = .Some(fknip.model.SymbolType.Variable)
+    bar.severity = fknip.model.Severity.Warn
+    r.issues.put(.Exports, "src/a.ts", "bar", move bar)
+    let member = issue_at(.EnumMembers, "src/e.ts", "A", 2, 3, 12)
+    member.parent_symbol = "E"
+    r.issues.put(.EnumMembers, "src/e.ts", "E.A", move member)
+    let duplicate = fknip.model.Issue { kind: .Duplicates, file_path: "/p/src/a.ts", workspace: ".", symbol: "x|y" }
+    duplicate.symbols.push(fknip.model.IssueSymbol { symbol: "x", at: fknip.model.Pos { pos: 0, line: 1, col: 1 } })
+    duplicate.symbols.push(fknip.model.IssueSymbol { symbol: "y", at: fknip.model.Pos { pos: 10, line: 2, col: 1 } })
+    r.issues.put(.Duplicates, "src/a.ts", "x|y", move duplicate)
+    r.issues.count_into(mut r.counters)
+    r.counters.processed = 10
+    r.counters.total = 11
+    r.configuration_hints.push(fknip.model.ConfigurationHint { kind: fknip.model.HintType.IgnoreDependencies, identifier: "left-pad", workspace_name: "." })
+    r.tag_hints.push(fknip.model.TagHint { file_path: "/p/src/a.ts", identifier: "foo", tag_name: "@internal" })
+    r.included_workspace_dirs.push("/p")
+    r
+}
+
+/// What reporter `name` writes for the sample.
+priv fn report_sample(name: str, color: bool, max_show: Option<u64>) -> Sink needs { std.sys.Fs } {
+    let results = sample_results()
+    let options = sample_options()
+    options.max_show_issues = max_show
+    let env = Env { style: Style { on: color }, process_cwd: "/p" }
+    let sink = Sink {}
+    match try run_reporter(name, mut results, options, env, mut sink) {
+        .Ok(_) => {},
+        .Err(e) => {
+            sink.warn("FAILED: ${e.message}")
+        },
+    }
+    sink
+}

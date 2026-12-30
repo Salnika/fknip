@@ -1,0 +1,30 @@
+namespace fknip.plugins.laravel_vite_plugin
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("laravel-vite-plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: the entry files of each call, each once" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"laravel-vite-plugin":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.js", "import laravel from 'laravel-vite-plugin'\nimport { defineConfig } from 'vite'\nexport default defineConfig({ plugins: [laravel({ input: ['resources/a.js', 'resources/b.css', 'resources/a.js'], ssr: 'resources/ssr.js' }), laravel('resources/c.js'), laravel(['resources/d.js', x]), laravel({ input: 'resources/e.js', ssr: ['resources/e.js'] })] })\n")?
+        assert found()? == [
+            "laravel-vite-plugin deferResolveEntry:/p/resources/a.js production",
+            "laravel-vite-plugin deferResolveEntry:/p/resources/b.css production",
+            "laravel-vite-plugin deferResolveEntry:/p/resources/ssr.js production",
+            "laravel-vite-plugin deferResolveEntry:/p/resources/c.js production",
+            "laravel-vite-plugin deferResolveEntry:/p/resources/d.js production",
+            "laravel-vite-plugin deferResolveEntry:/p/resources/e.js production",
+            "laravel-vite-plugin entry:/p/vite.config.js",
+        ]
+    }
+}

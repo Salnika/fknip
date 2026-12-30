@@ -1,0 +1,31 @@
+namespace fknip.plugins.preconstruct
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("preconstruct ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: entry points" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@preconstruct/cli":"1"},"preconstruct":{"entrypoints":["index.ts","./other.tsx"]}}"#)?
+        assert found()? == [
+            "preconstruct entry:src/index.ts production",
+            "preconstruct entry:src/other.tsx production",
+        ]
+    }
+}
+
+test "resolve_config: none" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@preconstruct/cli":"1"},"preconstruct":{"packages":["packages/*"]}}"#)?
+        assert found()? == []
+    }
+}

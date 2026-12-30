@@ -1,0 +1,96 @@
+namespace fknip.resolve
+
+priv fn manifest_of(text: str) -> fknip.data.Doc {
+    match try fknip.data.parse_json(text) {
+        .Ok(doc) => doc,
+        .Err(_) => fknip.data.Doc.new(),
+    }
+}
+
+test "a root conditional exports map serves `.`" {
+    let d = manifest_of("{\"source\":\"./src/index.ts\",\"default\":\"./dist/index.js\"}")
+    let found = package_map_target(d, d.root, ".")
+    assert found.found
+    assert found.target == d.root
+    assert found.subpath == "."
+    assert !found.has_pattern
+}
+
+test "exact and more specific package subpath matches win" {
+    let d = manifest_of("{\"./formats/*\":{\"source\":\"./src/*.ts\"},\"./formats/special/*\":{\"source\":\"./src/special/*.ts\"},\"./formats/json\":{\"source\":\"./src/json.ts\"}}")
+    let exact = package_map_target(d, d.root, "./formats/json")
+    assert exact.found && exact.subpath == "./formats/json" && !exact.has_pattern
+    assert exact.target == d.get(d.root, "./formats/json")
+    let special = package_map_target(d, d.root, "./formats/special/json")
+    assert special.found && special.subpath == "./formats/special/*"
+    assert special.has_pattern && special.pattern == "json"
+    assert special.target == d.get(d.root, "./formats/special/*")
+    assert !package_map_target(d, d.root, "./missing").found
+}
+
+test "only the published declaration variants are collected" {
+    let d = manifest_of("{\"main\":\"./dist/index.js\",\"types\":\"./dist/index.d.ts\",\"typings\":\"./legacy/index.d.ts\",\"exports\":{\".\":{\"types@>=5.0\":\"./types-v5/index.d.ts\",\"types\":\"./dist/index.d.ts\",\"import\":\"./dist/index.mjs\",\"require\":\"./dist/index.cjs\"},\"./feature/*\":{\"types\":\"./dist/feature/*.d.ts\",\"default\":\"./dist/feature/*.js\"},\"./plain\":\"./dist/plain.js\"},\"typesVersions\":{\"<5.0\":{\"*\":[\"types-v4/*\"]}}}")
+    let entries = published_type_entries(d, d.root)
+    assert entries.candidates == ["./dist/index.d.ts", "./legacy/index.d.ts", "index.d.ts"]
+    assert entries.versioned == ["types-v4/*"]
+    let targets: Vec<str> = []
+    published_type_targets(d, d.get(d.root, "exports"), mut targets)
+    assert targets == ["./types-v5/index.d.ts", "./dist/index.d.ts", "./dist/feature/*.d.ts", "./dist/plain.d.ts"]
+}
+
+test "publishConfig overrides the published type fields" {
+    let d = manifest_of("{\"private\":true,\"main\":\"./src/index.ts\",\"types\":\"./src/index.d.ts\",\"typings\":\"./src/legacy.d.ts\",\"exports\":{\".\":\"./src/index.ts\"},\"typesVersions\":{\"<5.0\":{\"*\":[\"src/*\"]}},\"publishConfig\":{\"main\":\"./dist/index.js\",\"types\":\"./dist/index.d.ts\",\"typings\":\"./dist/legacy.d.ts\",\"exports\":{\".\":{\"types\":\"./dist/index.d.ts\",\"default\":\"./dist/index.js\"}},\"typesVersions\":{\"<5.0\":{\"*\":[\"types-v4/*\"]}},\"private\":false}}")
+    let publish = d.get(d.root, "publishConfig")
+    assert published_field(d, d.root, "main") == d.get(publish, "main")
+    assert published_field(d, d.root, "types") == d.get(publish, "types")
+    assert published_field(d, d.root, "typings") == d.get(publish, "typings")
+    assert published_field(d, d.root, "exports") == d.get(publish, "exports")
+    assert published_field(d, d.root, "typesVersions") == d.get(publish, "typesVersions")
+    assert published_field(d, d.root, "private") == d.get(d.root, "private")
+    let entries = published_type_entries(d, d.root)
+    assert entries.candidates == ["./dist/index.d.ts", "./dist/legacy.d.ts", "index.d.ts"]
+    assert entries.versioned == ["types-v4/*"]
+}
+
+test "an index declaration is the fallback after package fields" {
+    let d = manifest_of("{}")
+    let entries = published_type_entries(d, d.root)
+    assert entries.candidates == ["index.d.ts"]
+    assert entries.versioned.len() == 0
+}
+
+test "declaration files behind a more specific null export are not published" {
+    let d = manifest_of("{\"./features/*\":{\"types\":\"./dist/features/*.d.ts\",\"default\":\"./dist/features/*.js\"},\"./features/private\":null}")
+    let published = PublishedTypes.of(d, d.root)
+    assert published.matches(d, d.root, "./dist/features/public.d.ts")
+    assert !published.matches(d, d.root, "./dist/features/private.d.ts")
+}
+
+test "one export pattern match fills every target wildcard" {
+    let d = manifest_of("{\"./themes/*\":{\"types\":\"./dist/*/theme-*.d.ts\"}}")
+    let published = PublishedTypes.of(d, d.root)
+    assert published.matches(d, d.root, "./dist/dark/theme-dark.d.ts")
+    assert !published.matches(d, d.root, "./dist/dark/theme-light.d.ts")
+}
+
+test "entries_from_exports lists every string target" {
+    let d = manifest_of("{\".\":{\"import\":\"./a.mjs\",\"require\":[\"./a.cjs\",{\"default\":\"./b.cjs\"}]},\"./x\":null,\"./y\":\"./y.js\"}")
+    let out: Vec<str> = []
+    entries_from_exports(d, d.root, mut out)
+    assert out == ["./a.mjs", "./a.cjs", "./b.cjs", "./y.js"]
+}
+
+test "exports_target follows conditions, arrays and patterns" {
+    let d = manifest_of("{\".\":{\"types\":\"./t.d.ts\",\"import\":{\"node\":\"./n.mjs\",\"default\":\"./i.mjs\"},\"default\":\"./d.js\"},\"./dir/*\":\"./dist/*.js\",\"./dir/private/*\":null,\"./arr\":[{\"browser\":\"./b.js\"},\"./a.js\"]}")
+    let conditions: Vec<str> = ["require", "import", "node", "default"]
+    let .Ok(root) = try exports_target(d, d.root, ".", conditions, []) else { assert false; return }
+    assert root.kind == TARGET_FILE && root.path == "./n.mjs"
+    let .Ok(types) = try exports_target(d, d.root, ".", ["types", "default"], []) else { assert false; return }
+    assert types.path == "./t.d.ts"
+    let .Ok(star) = try exports_target(d, d.root, "./dir/x/y", conditions, []) else { assert false; return }
+    assert star.path == "./dist/x/y.js"
+    let .Ok(arr) = try exports_target(d, d.root, "./arr", conditions, []) else { assert false; return }
+    assert arr.path == "./a.js"
+    assert (try exports_target(d, d.root, "./dir/private/x", conditions, [])) is .Err(_)
+    assert (try exports_target(d, d.root, "./missing", conditions, [])) is .Err(_)
+}

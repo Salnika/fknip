@@ -1,0 +1,456 @@
+namespace fknip.resolve
+
+/// Path mappings that apply to the files of one directory tree (knip: one entry of
+/// `scopedPaths`): `keys[i]` (`@/*`, `lib`) leads to each of `values[i]`, absolute
+/// paths that may hold a `*`.
+pub struct ScopedPaths {
+    pub scope: str
+    pub keys: Vec<str>
+    pub values: Vec<Vec<str>>
+}
+
+/// Adds the mappings `keys` → `values` for the files under `scope` (knip:
+/// `ProjectPrincipal.addPaths`): values are made absolute from `base_path`; a key that
+/// the scope already has gets the new values after the old ones, without duplicates.
+pub fn add_scoped_paths(mut all: Vec<ScopedPaths>, keys: [str], values: [Vec<str>], base_path: str, scope: str) {
+    let at = all.len()
+    for i in 0..all.len() {
+        if all[i].scope == scope {
+            at = i
+            break
+        }
+    }
+    if at == all.len() {
+        all.push(ScopedPaths { scope: scope.clone(), keys: [], values: [] })
+    }
+    for k in 0..keys.len() {
+        let slot = all[at].keys.len()
+        for i in 0..all[at].keys.len() {
+            if all[at].keys[i] == keys[k] {
+                slot = i
+                break
+            }
+        }
+        if slot == all[at].keys.len() {
+            all[at].keys.push(keys[k].clone())
+            all[at].values.push([])
+            for v in 0..values[k].len() {
+                all[at].values[slot].push(fknip.vfs.to_absolute(values[k][v], base_path))
+            }
+            continue
+        }
+        let merged: Vec<str> = []
+        for v in 0..all[at].values[slot].len() {
+            if all[at].values[slot][v].len() > 0 {
+                push_unique(mut merged, all[at].values[slot][v].clone())
+            }
+        }
+        for v in 0..values[k].len() {
+            let absolute = fknip.vfs.to_absolute(values[k][v], base_path)
+            if absolute.len() > 0 {
+                push_unique(mut merged, move absolute)
+            }
+        }
+        all[at].values[slot] = merged
+    }
+}
+
+/// One path mapping, ready to be matched.
+priv struct PathMapping {
+    /// The key up to its `*`, or the whole key.
+    priv prefix: str
+    priv wildcard: bool
+    priv values: Vec<str>
+    priv scope: str
+}
+
+/// Longest scope first; mappings of equally long scopes stay in their order.
+priv fn compile_path_mappings(scoped_paths: [ScopedPaths]) -> Vec<PathMapping> {
+    let out: Vec<PathMapping> = []
+    for s in 0..scoped_paths.len() {
+        for k in 0..scoped_paths[s].keys.len() {
+            let key: view str = scoped_paths[s].keys[k]
+            let kb: [u8] = key
+            let star = index_of_byte(kb, '*')
+            let mapping = PathMapping {
+                prefix: copy_range(key, 0, star),
+                wildcard: star < kb.len(),
+                values: scoped_paths[s].values[k].clone(),
+                scope: scoped_paths[s].scope.clone(),
+            }
+            let at = out.len()
+            while at > 0 && out[at - 1].scope.len() < mapping.scope.len() {
+                at -= 1
+            }
+            out.insert(at, mapping) ?? ()
+        }
+    }
+    out
+}
+
+/// What knip's module resolver is made of, for one run: the workspaces, the path
+/// mappings, the compiler extensions and the configured tsconfig. Built once, then only
+/// read: workers share one `ModuleSetup` by reference.
+pub struct ModuleSetup {
+    pub workspaces: WorkspaceTable
+    /// False to leave out the lookup of workspace packages through their `exports`.
+    pub use_workspace_targets: bool
+    priv compiler_extensions: Vec<str>
+    /// The extensions of files that are modules: knip's defaults, the compilers', JSON.
+    priv module_extensions: Vec<str>
+    /// The extensions a source file can have: knip's defaults and the compilers'.
+    priv source_extensions: Vec<str>
+    priv primary: Options
+    priv fallback: Options
+    priv package_file: Options
+    priv mappings: Vec<PathMapping>
+}
+
+/// `compiler_extensions` are the extensions of the compilers in use (`.vue`, `.mdx`);
+/// `tsconfig_file` is the `--tsConfig` file, empty for automatic discovery;
+/// `scoped_paths` are the `paths` of knip's configuration, of the tsconfig files and of
+/// the plugins, per workspace directory.
+pub fn ModuleSetup.new(move workspaces: WorkspaceTable, compiler_extensions: [str], tsconfig_file: str, scoped_paths: [ScopedPaths]) -> ModuleSetup {
+    let source_extensions: Vec<str> = []
+    for i in 0..fknip.model.DEFAULT_EXTENSIONS.len() {
+        source_extensions.push(fknip.model.DEFAULT_EXTENSIONS[i].clone())
+    }
+    let compilers: Vec<str> = []
+    for i in 0..compiler_extensions.len() {
+        source_extensions.push(compiler_extensions[i].clone())
+        compilers.push(compiler_extensions[i].clone())
+    }
+    let modules = source_extensions.clone()
+    modules.push(".json")
+    modules.push(".jsonc")
+    ModuleSetup {
+        workspaces,
+        use_workspace_targets: true,
+        compiler_extensions: compilers,
+        module_extensions: modules,
+        source_extensions,
+        primary: module_options(module_extensions(compiler_extensions), tsconfig_file),
+        fallback: module_fallback_options(module_extensions(compiler_extensions)),
+        package_file: package_file_options(),
+        mappings: compile_path_mappings(scoped_paths),
+    }
+}
+
+/// knip's module resolver for one worker: the low-level resolver with everything it
+/// learned from the disk, and the answers given so far, per directory of the importing
+/// file and specifier as written.
+///
+/// Threads: each worker owns one. To start workers warm, resolve on one `ModuleResolver`
+/// first and hand each worker a `.clone()`.
+pub struct ModuleResolver {
+    pub resolver: Resolver
+    /// Directory of the importing file to its place in `answers`.
+    priv dirs: Map<str, u32>
+    /// Per directory: specifier as written to its place in `results`.
+    priv answers: Vec<Map<str, u32>>
+    priv results: Vec<fknip.model.Resolved>
+}
+
+pub fn ModuleResolver.new() -> ModuleResolver {
+    ModuleResolver { resolver: Resolver.new(), dirs: Map.new(), answers: [], results: [] }
+}
+
+/// Forgets everything, also what is known about the disk (knip: `clearResolverCache`
+/// with `clearModuleResolutionCaches`, between two runs of watch mode).
+pub fn ModuleResolver.clear_files(mut m: ModuleResolver) {
+    m.clear()
+    m.resolver = Resolver.new()
+}
+
+/// Forgets the answers (not what is known about the disk).
+pub fn ModuleResolver.clear(mut m: ModuleResolver) {
+    m.dirs = Map.new()
+    m.answers = []
+    m.results = []
+}
+
+/// Resolves the import `name` written in `containing_file` (knip: `resolveModuleName`).
+/// `found` is false in the answer for a Node.js builtin and for what leads nowhere.
+/// The answer is remembered for the directory of the file: asking again costs two map
+/// lookups and no allocation. The view is valid until the next call.
+pub fn ModuleResolver.resolve(mut m: ModuleResolver, setup: ModuleSetup, name: str, containing_file: str) -> view fknip.model.Resolved from { m } needs { std.sys.Fs } {
+    let dir: view str = fknip.vfs.dirname(containing_file)
+    let slot: u64 = 0
+    match m.dirs.lookup_str(dir) {
+        .Some(known) => {
+            slot = known.to_u64()
+            if m.answers[slot].lookup_str(name) is .Some(at) {
+                return m.results[at.to_u64()]
+            }
+        },
+        .None => {
+            slot = m.answers.len()
+            m.dirs.insert(dir.to_owned(), slot.to_u32())
+            m.answers.push(Map.new())
+        },
+    }
+    let answer = resolve_uncached(mut m.resolver, setup, name, containing_file)
+    let at = m.results.len()
+    m.results.push(answer)
+    m.answers[slot].insert(name.clone(), at.to_u32())
+    m.results[at]
+}
+
+/// knip's `resolveSync` of the module resolver: with the tsconfig, then without it and
+/// with the `browser` condition. Empty when both fail.
+priv fn module_sync(mut r: Resolver, setup: ModuleSetup, specifier: str, containing_file: str) -> str needs { std.sys.Fs } {
+    match try r.resolve_from_file(setup.primary, containing_file, specifier) {
+        .Ok(id) => r.full_path(id),
+        .Err(_) => {
+            match try r.resolve_from_file(setup.fallback, containing_file, specifier) {
+                .Ok(id) => r.full_path(id),
+                .Err(_) => "",
+            }
+        },
+    }
+}
+
+/// The package a file in `node_modules` is credited to: the one the specifier names when
+/// the file is inside it (a package re-exported from a nested `node_modules` counts for
+/// the package that was asked for), else the one the path says.
+priv fn attributed_package_name(mut r: Resolver, setup: ModuleSetup, specifier: str, containing_file: str, resolved: str) -> str needs { std.sys.Fs } {
+    let by_path = package_name_from_file_path(resolved)
+    let asked: view str = package_name_from_specifier(specifier)
+    if asked.len() == 0 || asked == by_path {
+        return by_path
+    }
+    let manifest: str = asked.to_owned()
+    manifest.push("/package.json")
+    let .Ok(id) = try r.resolve_from_dir(setup.package_file, fknip.vfs.dirname(containing_file), manifest) else {
+        return by_path
+    }
+    let root: str = fknip.vfs.dirname(r.full_path(id)).to_owned()
+    root.push("/")
+    if resolved.starts_with(root) { asked.to_owned() } else { by_path }
+}
+
+priv fn has_extension_in(list: [str], path: str) -> bool {
+    let ext: view str = fknip.vfs.extname(path)
+    for i in 0..list.len() {
+        if list[i] == ext {
+            return true
+        }
+    }
+    false
+}
+
+/// Turns a resolved file into knip's answer: mapped back to its source when it is build
+/// output of a workspace; external when it is in `node_modules` and was not mapped.
+priv fn to_result(mut r: Resolver, setup: ModuleSetup, specifier: str, containing_file: str, resolved: str) -> fknip.model.Resolved needs { std.sys.Fs } {
+    let mapped: str = ""
+    if setup.compiler_extensions.len() == 0 || !has_extension_in(setup.compiler_extensions, resolved) {
+        mapped = to_source_path(mut r, setup.workspaces, resolved, setup.source_extensions)
+    }
+    if mapped.len() > 0 && mapped != resolved {
+        return fknip.model.Resolved { found: true, path: mapped }
+    }
+    if !has_text(resolved, "node_modules") {
+        return fknip.model.Resolved { found: true, path: resolved.clone() }
+    }
+    fknip.model.Resolved {
+        found: true,
+        path: resolved.clone(),
+        is_external: true,
+        package_name: attributed_package_name(mut r, setup, specifier, containing_file, resolved),
+    }
+}
+
+/// What a workspace package exports for a specifier.
+priv struct WorkspaceTarget {
+    priv found: bool
+    priv workspace: u32
+    priv map: MapTarget
+}
+
+/// knip's `getWorkspacePackageTargetHandler`: `#name` is looked up in the `imports` of the
+/// file's own workspace, `pkg/sub` in the `exports` of the workspace named `pkg`.
+pub fn workspace_package_target(workspaces: WorkspaceTable, specifier: str, file_path: str) -> Option<u32> {
+    let target = find_workspace_target(workspaces, specifier, file_path)
+    if target.found { .Some(target.workspace) } else { .None }
+}
+
+priv fn find_workspace_target(workspaces: WorkspaceTable, specifier: str, file_path: str) -> WorkspaceTarget {
+    let none = WorkspaceTarget { found: false, workspace: 0, map: MapTarget {} }
+    let imports = specifier.starts_with("#")
+    let key: str = specifier.clone()
+    let found: Option<u32> = .None
+    if imports {
+        found = workspaces.find_by_file(file_path)
+    } else {
+        let package_name: view str = package_name_from_specifier(specifier)
+        if package_name.len() == 0 {
+            return none
+        }
+        found = workspaces.find_by_package_name(package_name, file_path)
+        key = "."
+        if package_name.len() != specifier.len() {
+            let rest: view str = specifier[package_name.len()..]
+            key.push(rest)
+        }
+    }
+    let .Some(index) = found else {
+        return none
+    }
+    let entry: view WorkspaceEntry = workspaces.entries[index.to_u64()]
+    if !entry.has_manifest {
+        return none
+    }
+    let map = entry.manifest.get(entry.manifest.root, if imports { "imports" } else { "exports" })
+    if !entry.manifest.truthy(map) {
+        return none
+    }
+    let hit = package_map_target(entry.manifest, map, key)
+    if !hit.found {
+        return none
+    }
+    WorkspaceTarget { found: true, workspace: index, map: hit }
+}
+
+priv fn resolve_uncached(mut r: Resolver, setup: ModuleSetup, name: str, containing_file: str) -> fknip.model.Resolved needs { std.sys.Fs } {
+    let specifier: str = sanitize_specifier(name).to_owned()
+    if is_builtin(specifier) {
+        return fknip.model.Resolved {}
+    }
+    let resolved = module_sync(mut r, setup, specifier, containing_file)
+    if resolved.len() > 0 {
+        return to_result(mut r, setup, specifier, containing_file, resolved)
+    }
+    let dir: view str = fknip.vfs.dirname(containing_file)
+    // The path mappings of knip's configuration that no tsconfig has.
+    for i in 0..setup.mappings.len() {
+        let mapping: view PathMapping = setup.mappings[i]
+        if !is_under(dir, mapping.scope) {
+            continue
+        }
+        let matches = if mapping.wildcard { specifier.starts_with(mapping.prefix) } else { specifier == mapping.prefix }
+        if !matches {
+            continue
+        }
+        for v in 0..mapping.values.len() {
+            let value: view str = mapping.values[v]
+            let vb: [u8] = value
+            let star = index_of_byte(vb, '*')
+            let mapped: str = ""
+            if star < vb.len() {
+                let head: view str = value[..star]
+                let tail: view str = value[star + 1..]
+                mapped.push(head)
+                if mapping.wildcard {
+                    let captured: view str = specifier[mapping.prefix.len()..]
+                    mapped.push(captured)
+                }
+                mapped.push(tail)
+            } else {
+                mapped.push(value)
+            }
+            let hit = module_sync(mut r, setup, mapped, containing_file)
+            if hit.len() > 0 {
+                return to_result(mut r, setup, specifier, containing_file, hit)
+            }
+        }
+    }
+    if setup.use_workspace_targets {
+        let target = find_workspace_target(setup.workspaces, specifier, containing_file)
+        if target.found {
+            let entry: view WorkspaceEntry = setup.workspaces.entries[target.workspace.to_u64()]
+            let picked = pick_string_target(entry.manifest, target.map.target)
+            let expanded = expand_package_target(picked, target.map.has_pattern, target.map.pattern)
+            let target_path: str = if expanded.len() > 0 { to_package_path(entry.dir, expanded) } else { "" }
+            if target_path.len() > 0 {
+                let source = to_source_path(mut r, setup.workspaces, target_path, setup.source_extensions)
+                if source.len() > 0 {
+                    return to_result(mut r, setup, specifier, containing_file, source)
+                }
+            }
+            let paths: Vec<str> = []
+            package_target_paths(entry.manifest, target.map.target, entry.dir, target.map.has_pattern, target.map.pattern, false, mut paths)
+            for i in 0..paths.len() {
+                if !fknip.model.is_dts(paths[i]) && has_extension_in(setup.module_extensions, paths[i]) && r.paths.is_file(r.paths.intern(paths[i])) {
+                    return to_result(mut r, setup, specifier, containing_file, paths[i])
+                }
+            }
+            if target_path.len() > 0 && fknip.model.is_dts(target_path) && r.paths.is_file(r.paths.intern(target_path)) {
+                return fknip.model.Resolved { found: true, path: target_path, is_declaration_only: true }
+            }
+        }
+    }
+    let candidate: str = if specifier.starts_with("/") { specifier.clone() } else { fknip.vfs.join(dir, specifier) }
+    if path_exists(mut r, candidate) {
+        return fknip.model.Resolved { found: true, path: candidate }
+    }
+    fknip.model.Resolved {}
+}
+
+/// Rewrites a glob pattern that starts with a path alias (knip: `createGlobAliasResolver`),
+/// for patterns written in files under `dir`: `@/pages/*.tsx` gives one pattern per
+/// target of `@/*`. The longest scope wins, then the longest key. A pattern that no
+/// alias serves is returned alone. A leading `!` is kept.
+pub fn resolve_glob_alias(setup: ModuleSetup, pattern: str, dir: str) -> Vec<str> {
+    let negated = pattern.starts_with("!")
+    let specifier: view str = if negated { pattern[1..] } else { pattern }
+    let best = setup.mappings.len()
+    for i in 0..setup.mappings.len() {
+        let mapping: view PathMapping = setup.mappings[i]
+        if !is_under(dir, mapping.scope) {
+            continue
+        }
+        let matches = specifier.starts_with(mapping.prefix)
+        if matches && !mapping.wildcard && specifier.len() != mapping.prefix.len() {
+            let sb: [u8] = specifier
+            matches = sb[mapping.prefix.len()] == '/'
+        }
+        if !matches {
+            continue
+        }
+        if best == setup.mappings.len() || mapping.scope.len() > setup.mappings[best].scope.len() || (mapping.scope.len() == setup.mappings[best].scope.len() && mapping.prefix.len() > setup.mappings[best].prefix.len()) {
+            best = i
+        }
+    }
+    let out: Vec<str> = []
+    if best == setup.mappings.len() {
+        out.push(pattern.clone())
+        return out
+    }
+    let mapping: view PathMapping = setup.mappings[best]
+    let captured: view str = specifier[mapping.prefix.len()..]
+    for v in 0..mapping.values.len() {
+        let value: view str = mapping.values[v]
+        let vb: [u8] = value
+        let star = index_of_byte(vb, '*')
+        let mapped: str = if negated { "!" } else { "" }
+        if star < vb.len() {
+            let head: view str = value[..star]
+            let tail: view str = value[star + 1..]
+            mapped.push(head)
+            mapped.push(captured)
+            mapped.push(tail)
+        } else {
+            mapped.push(value)
+            mapped.push(captured)
+        }
+        out.push(mapped)
+    }
+    out
+}
+
+/// What a workspace package serves for a specifier: the workspace (its index in the
+/// table) and the entry of its `exports` or `imports` that matched.
+pub struct WorkspacePackageTarget {
+    pub workspace: u32
+    pub map: MapTarget
+}
+
+/// Like `workspace_package_target`, with the matched entry of the package map (knip: the
+/// whole answer of `getWorkspacePackageTargetHandler`).
+pub fn workspace_package_map_target(workspaces: WorkspaceTable, specifier: str, file_path: str) -> Option<WorkspacePackageTarget> {
+    let target = find_workspace_target(workspaces, specifier, file_path)
+    if !target.found {
+        return .None
+    }
+    .Some(WorkspacePackageTarget { workspace: target.workspace, map: target.map })
+}

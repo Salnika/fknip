@@ -1,0 +1,73 @@
+namespace fknip.plugins.quasar
+
+/// How many of the patterns of `meta().production` stand for each key of `sourceFiles`,
+/// in the order they are listed there; the ones after them cannot be set.
+priv const SOURCE_FILES: [(str, u64); 6] = [("rootComponent", 1), ("router", 1), ("store", 2), ("pwaRegisterServiceWorker", 2), ("pwaServiceWorker", 2), ("electronMain", 1)]
+
+/// The object a call or an expression gives (knip: `resolveObjectArg` of the first
+/// argument of a call such as `defineConfig(...)`, or of the expression itself).
+priv fn exported_object(file: fknip.plugins.ConfigSource, node: u32) -> u32 {
+    fknip.plugins.resolve_object_arg(file, if file.ast.kind(node) == .CallExpression { fknip.plugins.argument(file, node, 0) } else { node })
+}
+
+/// knip's `getConfigObject`: what the file exports, by `export default` or
+/// `module.exports`, whichever comes first.
+priv fn config_object(file: fknip.plugins.ConfigSource) -> u32 {
+    let a = file.ast
+    for node in a.list(a.root, .Body) {
+        if a.kind(node) == .ExportDefaultDeclaration {
+            return exported_object(file, a.child(node, .Declaration))
+        }
+        let expression = if a.kind(node) == .ExpressionStatement { a.child(node, .Expression) } else { 0 }
+        let left = a.child(expression, .Left)
+        if a.kind(expression) == .AssignmentExpression && a.kind(left) == .MemberExpression && a.is_ident(file.src, a.child(left, .Object), "module") && a.is_ident(file.src, a.child(left, .Property), "exports") {
+            return exported_object(file, a.child(expression, .Right))
+        }
+    }
+    0
+}
+
+/// A boot file or a style sheet: below `dir`, or in a package when it starts with `~`.
+priv fn add_resource(id: str, dir: str, mut out: fknip.plugins.Inputs) {
+    let input = if id.starts_with("~") { fknip.model.to_dependency("${id[1..]}") } else { fknip.model.to_entry_path(fknip.vfs.join(dir, id)) }
+    out.push(fknip.plugins.in_production(input))
+}
+
+/// knip: `resolveFromAST`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let dir = ctx.config_file_dir.clone()
+    let config = config_object(file)
+    let source_files = fknip.plugins.find_property(file, config, "sourceFiles")
+    let defaults = meta().production
+    let at: u64 = 0
+    for item in SOURCE_FILES {
+        let path = fknip.plugins.first_property_value(file, source_files, item.0) ?? ""
+        if path.len() > 0 {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.join(dir, path))))
+        } else {
+            for i in at..at + item.1 {
+                out.production_entry(fknip.vfs.join(dir, defaults[i]))
+            }
+        }
+        at += item.1
+    }
+    for i in at..defaults.len() {
+        out.production_entry(fknip.vfs.join(dir, defaults[i]))
+    }
+
+    let boot_dir = fknip.vfs.join(dir, "src/boot")
+    for element in fknip.plugins.elements(file, fknip.plugins.find_property(file, config, "boot")) {
+        // `"name"` or `{ path: "name", ... }`.
+        let id = fknip.plugins.string_value(file, element) ?? (fknip.plugins.first_property_value(file, element, "path") ?? "")
+        if id.len() > 0 {
+            add_resource(id, boot_dir, mut out)
+        }
+    }
+    let css_dir = fknip.vfs.join(dir, "src/css")
+    for id in fknip.plugins.string_values(file, fknip.plugins.find_property(file, config, "css")) {
+        add_resource(id, css_dir, mut out)
+    }
+    if fknip.plugins.string_values(file, fknip.plugins.find_property(file, config, "extras")).len() > 0 {
+        out.push(fknip.plugins.in_production(fknip.model.to_dependency("@quasar/extras")))
+    }
+}

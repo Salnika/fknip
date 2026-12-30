@@ -1,0 +1,112 @@
+namespace fknip.resolve
+
+/// Which tsconfig a resolver consults for `paths` and `baseUrl`.
+@derive(Copy, Eq)
+pub enum TsconfigMode {
+    /// None.
+    Off
+    /// The one that governs the importing file: the nearest `tsconfig.json`, or the
+    /// project it references whose `include`/`files` list the file.
+    Auto
+    /// `Options.tsconfig_file`, or the project it references that lists the file.
+    Manual
+}
+
+/// How one resolver answers: the options of oxc-resolver's `ResolverFactory` that knip sets.
+/// Everything else has oxc-resolver's default (`node_modules`, symbolic links resolved,
+/// no aliases, no restrictions).
+pub struct Options {
+    /// Tried in order after the path as written: `[".ts", ".js"]`.
+    pub extensions: Vec<str> = []
+    /// `alias_from[i]` (`".js"`) at the end of a path stands for each of `alias_to[i]`
+    /// (`[".js", ".ts"]`), tried in order in its place.
+    pub alias_from: Vec<str> = []
+    pub alias_to: Vec<Vec<str>> = []
+    /// The conditions of `exports`/`imports` that apply, besides `default`.
+    pub conditions: Vec<str> = []
+    /// False to ignore `exports` in every `package.json` (knip's manifest lookup).
+    pub use_exports: bool = true
+    /// The `package.json` fields that name the entry of a directory.
+    pub main_fields: Vec<str> = ["main"]
+    /// The file names tried in a directory, without extension.
+    pub main_files: Vec<str> = ["index"]
+    pub tsconfig: TsconfigMode = TsconfigMode.Off
+    /// The tsconfig for `TsconfigMode.Manual`: a file, or a directory holding `tsconfig.json`.
+    pub tsconfig_file: str = ""
+}
+
+priv fn strs(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+/// The extensions of knip's module resolver: the ones knip knows, those of the compilers
+/// in use (`.vue`, `.astro`), declaration files and JSON.
+pub fn module_extensions(compiler_extensions: [str]) -> Vec<str> {
+    let extensions = strs(fknip.model.DEFAULT_EXTENSIONS)
+    for i in 0..compiler_extensions.len() {
+        extensions.push(compiler_extensions[i].clone())
+    }
+    for i in 0..fknip.model.DTS_EXTENSIONS.len() {
+        extensions.push(fknip.model.DTS_EXTENSIONS[i].clone())
+    }
+    extensions.push(".json")
+    extensions.push(".jsonc")
+    extensions
+}
+
+/// The options of knip's module resolver (`createSyncModuleResolver`): `extensions` (see
+/// `module_extensions`), `./a.js` standing for `./a.ts`, and the tsconfig of the
+/// importing file. `tsconfig_file` is empty for automatic discovery.
+pub fn module_options(move extensions: Vec<str>, tsconfig_file: str) -> Options {
+    Options {
+        extensions,
+        alias_from: [".js", ".jsx", ".mjs", ".cjs"],
+        alias_to: [[".js", ".ts", ".tsx", ".d.ts"], [".jsx", ".tsx"], [".mjs", ".mts", ".d.mts"], [".cjs", ".cts", ".d.cts"]],
+        conditions: ["require", "import", "node", "default"],
+        tsconfig: if tsconfig_file.len() > 0 { TsconfigMode.Manual } else { TsconfigMode.Auto },
+        tsconfig_file: tsconfig_file.clone(),
+    }
+}
+
+/// The second try of knip's module resolver: no tsconfig, and the `browser` condition
+/// in place of `node`.
+pub fn module_fallback_options(move extensions: Vec<str>) -> Options {
+    let o = module_options(move extensions, "")
+    o.tsconfig = TsconfigMode.Off
+    o.conditions = ["require", "import", "browser", "default"]
+    o
+}
+
+/// The options of knip's declaration resolver (`resolveModuleSyncWithTypes`): type
+/// declarations first.
+pub fn declaration_options() -> Options {
+    let extensions = strs(fknip.model.DTS_EXTENSIONS)
+    for i in 0..fknip.model.DEFAULT_EXTENSIONS.len() {
+        extensions.push(fknip.model.DEFAULT_EXTENSIONS[i].clone())
+    }
+    Options {
+        extensions,
+        alias_from: [".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"],
+        alias_to: [[".d.ts", ".ts"], [".d.mts", ".mts"], [".d.cts", ".cts"], [".d.ts", ".js"], [".d.mts", ".mjs"], [".d.cts", ".cjs"]],
+        conditions: ["types", "import", "require", "node", "default"],
+    }
+}
+
+/// The options of knip's `package.json` lookup (`resolvePackageManifestPath`):
+/// `exports` is ignored so that `name/package.json` is found when it is not exported.
+pub fn package_file_options() -> Options {
+    Options { extensions: [".json"], use_exports: false }
+}
+
+/// The options of knip's resolver from a directory (`_resolveSync`), used for what
+/// configuration files and scripts name.
+pub fn directory_options() -> Options {
+    let extensions = strs(fknip.model.DEFAULT_EXTENSIONS)
+    extensions.push(".json")
+    extensions.push(".jsonc")
+    Options { extensions, conditions: ["require", "import", "node", "default"] }
+}

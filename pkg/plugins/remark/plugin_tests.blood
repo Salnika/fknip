@@ -1,0 +1,73 @@
+namespace fknip.plugins.remark
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: the package each plugin name stands for" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"remark-cli":"1.0.0","remark-both":"1.0.0","both":"1.0.0","raw":"1.0.0","@s/remark-x":"1.0.0","@t/y":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/.remarkrc.json", r#"{"plugins":["both","raw","none","remark-direct","./local.js",["raw",false],["none",false],["both",{}],"@s/x","@t/y","@u","@u/z",4,[5,6],["./l2.js",false]]}"#)?
+        assert found("remark", [])? == [
+            "remark dependency:remark-both",
+            "remark dependency:raw",
+            "remark dependency:remark-none",
+            "remark dependency:remark-direct",
+            "remark deferResolve:./local.js",
+            "remark dependency:raw optional",
+            "remark dependency:remark-none optional",
+            "remark dependency:remark-both",
+            "remark dependency:@s/remark-x",
+            "remark dependency:@t/y",
+            "remark dependency:@u/remark-",
+            "remark dependency:@u/remark-z",
+            "remark deferResolve:./l2.js",
+            "remark entry:/p/.remarkrc.json",
+        ]
+    }
+}
+
+test "resolve_config: plugins as an object, turned off with `false`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"remark-cli":"1.0.0","remark-both":"1.0.0","both":"1.0.0","raw":"1.0.0","@s/remark-x":"1.0.0","@t/y":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/.remarkrc.yml", "plugins:\n  both: true\n  raw: false\n  none:\n  ./x.js: false\n")?
+        assert found("remark", [])? == [
+            "remark dependency:remark-both",
+            "remark dependency:raw optional",
+            "remark dependency:remark-none",
+            "remark deferResolve:./x.js",
+            "remark entry:/p/.remarkrc.yml",
+        ]
+    }
+}
+
+test "resolve_config: the section of `package.json`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"remark-cli":"1.0.0","remark-both":"1.0.0","both":"1.0.0","raw":"1.0.0","@s/remark-x":"1.0.0","@t/y":"1.0.0"},"remarkConfig":{"plugins":["preset"]}}"#)?
+        assert found("remark", [])? == [
+            "remark dependency:remark-preset",
+        ]
+    }
+}
+
+test "resolve_inputs: plugins of `--use`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0","remark-cli":"1.0.0","remark-both":"1.0.0","both":"1.0.0","raw":"1.0.0"},"gitHooks":{"h0":"remark . -r r.json -u both=a:1 --use none --use ./z.js","h1":"remark --use= x"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:remark",
+            "yorkie dependency:remark-both",
+            "yorkie dependency:remark-none",
+            "yorkie deferResolve:./z.js",
+            "yorkie binary:remark",
+        ]
+    }
+}

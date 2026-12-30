@@ -1,0 +1,133 @@
+namespace fknip.plugins.cypress
+
+/// The reporter that runs the reporters a file lists.
+priv const MULTI_REPORTERS: str = "cypress-multi-reporters"
+
+/// knip's `isMochaReporter`: a reporter of the Mocha 7 that Cypress bundles, which has
+/// none for GitHub Actions.
+priv fn is_mocha_reporter(name: str) -> bool {
+    name != "github-actions" && name != "GithubActions" && fknip.plugins.is_one_of(name, fknip.plugins.mocha.BUILT_IN_REPORTERS)
+}
+
+/// knip's `getScopes`: where a reporter can be set: at the top and for each kind of test.
+priv fn scopes(ctx: fknip.plugins.Ctx, config: u32) -> Vec<u32> {
+    [config, ctx.get(config, "e2e"), ctx.get(config, "component")]
+}
+
+/// Adds `name` to `names` when it is new (JavaScript: `Set.add`).
+priv fn add_name(mut names: Vec<str>, name: str) {
+    if !names.contains(name) {
+        names.push(name.clone())
+    }
+}
+
+/// knip's `getReporters`: the reporters that are packages or files of the project. Cypress
+/// finds `junit` and `teamcity` itself.
+priv fn reporters(ctx: fknip.plugins.Ctx, config: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for scope in scopes(ctx, config) {
+        let name = ctx.str(ctx.get(scope, "reporter"))
+        if name.len() > 0 && name != "junit" && name != "teamcity" && !is_mocha_reporter(name) {
+            add_name(mut out, name)
+        }
+    }
+    out
+}
+
+/// The reporters listed in the files `cypress-multi-reporters` is given (the rest of
+/// knip's `resolveDependencies`), added to `names`.
+priv fn add_listed_reporters(mut ctx: fknip.plugins.Ctx, config: u32, mut names: Vec<str>) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    for scope in scopes(ctx, config) {
+        let file = ctx.str(ctx.get_path(scope, ["reporterOptions", "configFile"]))
+        if file.len() == 0 || ctx.str(ctx.get(scope, "reporter")) != MULTI_REPORTERS {
+            continue
+        }
+        let path = fknip.vfs.to_absolute(file, ctx.config_file_dir)
+        if !fknip.vfs.is_internal(path) {
+            continue
+        }
+        let listed = fknip.plugins.load_file(mut ctx, path)?
+        let enabled = ctx.str(ctx.get(listed, "reporterEnabled"))
+        if enabled.len() == 0 {
+            continue
+        }
+        for part in enabled.split(",") {
+            let name = "${fknip.text.trim(part)}"
+            if !is_mocha_reporter(name) {
+                add_name(mut names, name)
+            }
+        }
+    }
+}
+
+/// knip's `getInputs`: the reporters, the test files and the support files.
+priv fn config_inputs(ctx: fknip.plugins.Ctx, config: u32, reporter_names: [str], mut out: fknip.plugins.Inputs) {
+    for name in reporter_names {
+        out.module(name)
+    }
+    let e2e = ctx.get(config, "e2e")
+    let component = ctx.get(config, "component")
+    let e2e_specs = ctx.get(e2e, "specPattern")
+    if ctx.is_nullish(e2e_specs) {
+        out.entry("cypress/e2e/**/*.cy.{js,jsx,ts,tsx}")
+    } else {
+        out.entries(ctx.strs(e2e_specs))
+    }
+    if ctx.truthy(component) {
+        let component_specs = ctx.get(component, "specPattern")
+        if ctx.is_nullish(component_specs) {
+            out.entry("**/*.cy.{js,jsx,ts,tsx}")
+        } else {
+            out.entries(ctx.strs(component_specs))
+        }
+    }
+    let support_files: Vec<str> = []
+    for section in [e2e, component] {
+        let file = ctx.get(section, "supportFile")
+        if ctx.truthy(file) {
+            for path in ctx.strs(file) {
+                support_files.push(path.clone())
+            }
+        }
+    }
+    let e2e_support = "cypress/support/e2e.{js,jsx,ts,tsx}"
+    let component_support = "cypress/support/component.{js,jsx,ts,tsx}"
+    if support_files.len() == 0 {
+        // `cypress/plugins/index.js` is what Cypress before version 10 loaded.
+        out.entries([e2e_support, "cypress/support/commands.{js,ts}", component_support, "cypress/plugins/index.js"])
+    } else {
+        if ctx.truthy(e2e) && ctx.is_undefined(ctx.get(e2e, "supportFile")) {
+            out.entry(e2e_support)
+        }
+        if ctx.truthy(component) && ctx.is_undefined(ctx.get(component, "supportFile")) {
+            out.entry(component_support)
+        }
+    }
+    for path in support_files {
+        out.push(fknip.plugins.in_dir(fknip.model.to_entry_path(path), ctx.cwd))
+    }
+}
+
+/// knip: `resolveConfig`: for a configuration that `resolve_from_ast` cannot read.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let names = reporters(ctx, config)
+    add_listed_reporters(mut ctx, config, mut names)?
+    config_inputs(ctx, config, names, mut out)
+}
+
+/// knip: `resolveFromAST`: a configuration written as a literal is read from its text.
+/// Answers whether the file has to be loaded after all: when it is anything else, or
+/// when it uses `cypress-multi-reporters`, whose reporters are in another file.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) -> bool {
+    let kind = "{\"specPattern\":true,\"supportFile\":true,\"reporter\":true}"
+    let shape = ctx.json("{\"reporter\":true,\"e2e\":$kind,\"component\":$kind}")
+    let .Some(config) = fknip.plugins.static_config(mut ctx, file, shape, "cypress", "defineConfig") else {
+        return true
+    }
+    let names = reporters(ctx, config)
+    if names.contains(MULTI_REPORTERS) {
+        return true
+    }
+    config_inputs(ctx, config, names, mut out)
+    false
+}

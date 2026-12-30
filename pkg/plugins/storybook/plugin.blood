@@ -1,0 +1,116 @@
+namespace fknip.plugins.storybook
+
+/// knip's `stories`: the default pattern of story files.
+priv const STORIES: str = "**/*.@(mdx|stories.@(mdx|js|jsx|mjs|ts|tsx))"
+
+/// knip's `configDirEntry`: the files next to `main` that Storybook loads.
+priv const CONFIG_DIR_ENTRY: str = "{manager,preview}.{js,jsx,ts,tsx,mjs,mts,cjs,cts}"
+
+/// The `stories` option, which may be a function of the default patterns.
+priv fn story_patterns(mut ctx: fknip.plugins.Ctx, config: u32) -> Vec<str> needs { std.sys.Fs } {
+    let stories = ctx.get(config, "stories")
+    if ctx.is_func(stories) {
+        let pattern = ctx.add_str(STORIES)
+        let defaults = ctx.add_array([pattern])
+        stories = ctx.call(stories, [defaults])
+    }
+    let patterns: Vec<str> = []
+    for story in ctx.items(stories) {
+        if ctx.is_str(story) {
+            patterns.push(fknip.vfs.to_absolute(ctx.str(story), ctx.config_file_dir))
+        } else if ctx.is_object(story) {
+            let dir = fknip.vfs.to_absolute(ctx.str(ctx.get(story, "directory")), ctx.config_file_dir)
+            patterns.push(fknip.vfs.join(dir, ctx.str_or(ctx.get(story, "files"), STORIES)))
+        }
+    }
+    patterns
+}
+
+/// A name given as a string or as `{ name }`; empty when there is none.
+priv fn name_of(ctx: fknip.plugins.Ctx, v: u32) -> str {
+    if ctx.is_str(v) { ctx.str(v) } else { ctx.str(ctx.get(v, "name")) }
+}
+
+/// The path of the Vite configuration in the options of the framework or of the builder;
+/// empty when they name none.
+priv fn vite_config_path(ctx: fknip.plugins.Ctx, config: u32) -> str {
+    let options = ctx.get_path(config, ["framework", "options", "builder"])
+    if !ctx.truthy(options) {
+        options = ctx.get_path(config, ["core", "builder", "options"])
+    }
+    ctx.str(ctx.get(options, "viteConfigPath"))
+}
+
+/// knip: `resolveConfig`: the stories, the add-ons, the builder and the framework of
+/// `main`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    match ctx.options.entry {
+        .Some(patterns) => out.entries(patterns),
+        .None => {
+            out.entry(".{storybook,rnstorybook}/$CONFIG_DIR_ENTRY")
+            out.entry(".{storybook,rnstorybook}/{index,vitest.setup}.{js,jsx,ts,tsx}")
+            out.entry(fknip.vfs.join(ctx.config_file_dir, CONFIG_DIR_ENTRY))
+        },
+    }
+    let stories = story_patterns(mut ctx, config)
+    if stories.len() > 0 {
+        out.entries(stories)
+    } else {
+        out.entry(STORIES)
+    }
+    let has_vitest_addon = false
+    for addon in ctx.items(ctx.get(config, "addons")) {
+        let name = name_of(ctx, addon)
+        if name.len() > 0 {
+            out.module(name)
+        }
+        if name == "@storybook/addon-vitest" {
+            has_vitest_addon = true
+        }
+    }
+    let builder = name_of(ctx, ctx.get_path(config, ["core", "builder"]))
+    if builder.starts_with("webpack") {
+        out.dependency("@storybook/builder-$builder")
+        out.dependency("@storybook/manager-$builder")
+    } else if builder.len() > 0 {
+        out.dependency(builder)
+    }
+    let framework = name_of(ctx, ctx.get(config, "framework"))
+    if framework.len() > 0 {
+        out.dependency(framework)
+    }
+    if has_vitest_addon {
+        out.optional_dependency("@vitest/coverage-v8")
+        out.optional_dependency("@vitest/coverage-istanbul")
+    }
+    let vite_config = vite_config_path(ctx, config)
+    if vite_config.len() > 0 {
+        out.push(fknip.plugins.in_dir(fknip.model.to_config("vite", vite_config), ctx.cwd))
+    }
+}
+
+/// knip: `resolveFromAST`: the Babel plugins in the options of Vite plugins.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    fknip.plugins.vite.babel_inputs(file, mut out)
+}
+
+/// knip: `registerCompilers`: documentation pages are MDX.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    if setup.has_dependency("@storybook/addon-docs") || setup.has_dependency("@storybook/addon-essentials") {
+        setup.register(".mdx", 0)
+    }
+}
+
+/// The MDX compiler.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_mdx(source)
+}
+
+/// knip: `args.resolveInputs`: `--config-dir` names the directory of `main`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let dirs = fknip.plugins.arg_texts(parsed, "config-dir")
+    if dirs.len() == 0 || dirs[dirs.len() - 1].len() == 0 {
+        return []
+    }
+    [fknip.model.to_config("storybook", fknip.vfs.join(fknip.vfs.to_absolute(dirs[dirs.len() - 1], cwd), "main"))]
+}

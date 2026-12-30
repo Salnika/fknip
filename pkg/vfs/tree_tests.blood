@@ -1,0 +1,403 @@
+namespace fknip.vfs
+
+test "tree: a listing is sorted by name in byte order and carries kinds" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        assert show_entries(t.list("/repo")) == ".gitignore:f B.ts:f a.ts:f b.ts:f empty:d link-dangling:l link-dir:l link-file:l src:d é.ts:f"
+        assert show_entries(t.list("/repo/src")) == "deep:d index.ts:f"
+        assert show_entries(t.list("/repo/empty")) == ""
+        assert t.listed_count() == 3
+    }
+}
+
+test "tree: a directory is read once and again after forget" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        assert !t.is_listed("/repo/src")
+        assert t.peek("/repo/src").is_none()
+        assert t.list("/repo/src").len() == 2
+        std.sys.write_text("/repo/src/new.ts", "n")?
+        assert t.list("/repo/src").len() == 2
+        assert t.is_listed("/repo/src")
+        assert t.lookup("/repo/src", "new.ts") == Lookup.Missing
+        t.forget("/repo/src")
+        assert !t.is_listed("/repo/src")
+        assert t.lookup("/repo/src", "new.ts") == Lookup.Unlisted
+        assert show_entries(t.list("/repo/src")) == "deep:d index.ts:f new.ts:f"
+        t.clear()
+        assert t.listed_count() == 0
+    }
+}
+
+test "tree: a trailing slash names the same directory" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        assert t.list("/repo/src/").len() == 2
+        assert t.is_listed("/repo/src")
+        assert t.is_listed("/repo/src//")
+        assert t.listed_count() == 1
+        assert t.lookup("/repo/src/", "index.ts") == Lookup.Found(.File)
+        assert t.list("/").len() == 1
+        assert t.is_listed("/")
+    }
+}
+
+test "tree: a missing directory or a file has an empty listing" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        assert t.list("/repo/missing").len() == 0
+        assert t.list("/repo/a.ts").len() == 0
+        assert t.is_listed("/repo/missing")
+        assert t.lookup("/repo/missing", "x") == Lookup.Missing
+        let seen = t.peek("/repo/missing")
+        assert seen.is_some()
+    }
+}
+
+test "tree: peek and lookup never read the disk" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        assert t.peek("/repo").is_none()
+        assert t.lookup("/repo", "a.ts") == Lookup.Unlisted
+        assert !t.is_listed("/repo")
+        assert t.listed_count() == 0
+        let _ = t.list("/repo")
+        if t.peek("/repo") is .Some(entries) {
+            assert entries.len() == 10
+            assert entries[0].name == ".gitignore"
+        } else {
+            assert false
+        }
+        assert t.lookup("/repo", ".gitignore") == Lookup.Found(.File)
+        assert t.lookup("/repo", "a.ts") == Lookup.Found(.File)
+        assert t.lookup("/repo", "B.ts") == Lookup.Found(.File)
+        assert t.lookup("/repo", "é.ts") == Lookup.Found(.File)
+        assert t.lookup("/repo", "src") == Lookup.Found(.Dir)
+        assert t.lookup("/repo", "link-dir") == Lookup.Found(.Symlink)
+        assert t.lookup("/repo", "link-dangling") == Lookup.Found(.Symlink)
+        assert t.lookup("/repo", "A.ts") == Lookup.Missing
+        assert t.lookup("/repo", "") == Lookup.Missing
+        assert t.lookup("/repo", "a.t") == Lookup.Missing
+        assert t.lookup("/repo", "a.tsx") == Lookup.Missing
+        assert t.lookup("/repo", "zzz") == Lookup.Missing
+        assert t.lookup("/repo", "-") == Lookup.Missing
+    }
+}
+
+test "tree: is_file, is_dir and exists answer from the parent listing" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        assert t.is_file("/repo/a.ts")
+        assert !t.is_dir("/repo/a.ts")
+        assert t.exists("/repo/a.ts")
+        assert t.is_dir("/repo/src")
+        assert !t.is_file("/repo/src")
+        assert t.exists("/repo/src")
+        assert !t.is_file("/repo/nope.ts")
+        assert !t.is_dir("/repo/nope.ts")
+        assert !t.exists("/repo/nope.ts")
+        assert !t.exists("/repo/missing/x.ts")
+        assert !t.exists("/repo/a.ts/x")
+        assert t.is_listed("/repo")
+        assert t.is_listed("/repo/missing")
+        assert !t.is_listed("/repo/src")
+        // The answers come from the listing: a file made later is not seen until forget.
+        std.sys.write_text("/repo/late.ts", "l")?
+        assert !t.exists("/repo/late.ts")
+        t.forget("/repo")
+        assert t.is_file("/repo/late.ts")
+    }
+}
+
+test "tree: the root, trailing slashes and paths that are not normalized" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        assert t.is_dir("/")
+        assert t.exists("/")
+        assert !t.is_file("/")
+        assert t.is_dir("/repo")
+        assert t.is_dir("/repo/")
+        assert t.is_dir("/repo/src/")
+        assert t.exists("/repo/src/")
+        assert !t.is_file("/repo/a.ts/")
+        assert !t.is_dir("/repo/a.ts/")
+        assert !t.exists("/repo/a.ts/")
+        assert !t.exists("")
+        assert !t.is_file("")
+        assert t.is_dir("/repo/src/..")
+        assert t.is_dir("/repo/src/.")
+        assert !t.is_file("/repo/src/..")
+    }
+}
+
+test "tree: a symbolic link answers for its target" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        assert t.is_file("/repo/link-file")
+        assert !t.is_dir("/repo/link-file")
+        assert t.exists("/repo/link-file")
+        assert t.is_dir("/repo/link-dir")
+        assert !t.is_file("/repo/link-dir")
+        assert t.exists("/repo/link-dir")
+        assert t.is_dir("/repo/link-dir/")
+        assert !t.is_dir("/repo/link-file/")
+        assert !t.is_file("/repo/link-dangling")
+        assert !t.is_dir("/repo/link-dangling")
+        assert !t.exists("/repo/link-dangling")
+        // Through a linked directory: the listing of the link is the target's.
+        assert t.is_file("/repo/link-dir/index.ts")
+        assert t.is_dir("/repo/link-dir/deep")
+        assert show_entries(t.list("/repo/link-dir")) == "deep:d index.ts:f"
+    }
+}
+
+test "tree: what a link leads to is remembered until its directory is forgotten" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        assert !t.exists("/repo/link-dangling")
+        assert t.is_file("/repo/link-file")
+        // The target appears, and the other target goes: the tree keeps its answers.
+        std.sys.write_text("/repo/nowhere", "now here")?
+        std.sys.Fs.remove("/repo/src/index.ts")?
+        assert !t.exists("/repo/link-dangling")
+        assert t.is_file("/repo/link-file")
+        // Forgetting another directory changes nothing.
+        t.forget("/repo/src")
+        assert !t.exists("/repo/link-dangling")
+        assert t.is_file("/repo/link-file")
+        t.forget("/repo")
+        assert t.is_file("/repo/link-dangling")
+        assert !t.exists("/repo/link-file")
+    }
+}
+
+test "tree: lookup_path answers for a whole path without reading the disk" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        assert t.lookup_path("/repo/a.ts") == Lookup.Unlisted
+        assert t.listed_count() == 0
+        let _ = t.list("/repo")
+        assert t.lookup_path("/repo/a.ts") == Lookup.Found(.File)
+        assert t.lookup_path("/repo/src") == Lookup.Found(.Dir)
+        assert t.lookup_path("/repo/src/") == Lookup.Found(.Dir)
+        assert t.lookup_path("/repo/a.ts/") == Lookup.Missing
+        assert t.lookup_path("/repo/nope") == Lookup.Missing
+        assert t.lookup_path("/repo/src/index.ts") == Lookup.Unlisted
+        assert t.lookup_path("/") == Lookup.Unlisted
+        assert t.lookup_path("/repo/src/..") == Lookup.Unlisted
+        assert t.lookup_path("") == Lookup.Missing
+        // What a link leads to is not known until someone asks the tree.
+        assert t.lookup_path("/repo/link-file") == Lookup.Found(.Symlink)
+        assert t.lookup_path("/repo/link-dir/") == Lookup.Found(.Symlink)
+        assert t.lookup_path("/repo/link-dangling") == Lookup.Found(.Symlink)
+        assert t.is_file("/repo/link-file")
+        assert t.is_dir("/repo/link-dir")
+        assert !t.exists("/repo/link-dangling")
+        assert t.lookup_path("/repo/link-file") == Lookup.Found(.File)
+        assert t.lookup_path("/repo/link-file/") == Lookup.Missing
+        assert t.lookup_path("/repo/link-dir") == Lookup.Found(.Dir)
+        assert t.lookup_path("/repo/link-dir/") == Lookup.Found(.Dir)
+        assert t.lookup_path("/repo/link-dangling") == Lookup.Missing
+        // `lookup` keeps saying what the listing saw.
+        assert t.lookup("/repo", "link-file") == Lookup.Found(.Symlink)
+        assert t.listed_count() == 1
+    }
+}
+
+test "tree: adopt stores a listing that was read elsewhere" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        t.adopt("/repo/src/", read_dir("/repo/src"))
+        assert t.is_listed("/repo/src")
+        assert t.lookup("/repo/src", "index.ts") == Lookup.Found(.File)
+        // Entries in any order are put in name order.
+        let loose: Vec<Entry> = [
+            Entry { name: "b", kind: .File },
+            Entry { name: "a", kind: .Dir },
+            Entry { name: "B", kind: .File },
+        ]
+        t.adopt("/made/up", move loose)
+        assert show_entries(t.list("/made/up")) == "B:f a:d b:f"
+        assert t.is_dir("/made/up/a")
+        // The first listing of a directory stays.
+        let other: Vec<Entry> = [Entry { name: "zzz", kind: .File }]
+        t.adopt("/repo/src", move other)
+        assert t.lookup("/repo/src", "zzz") == Lookup.Missing
+        assert t.lookup("/repo/src", "deep") == Lookup.Found(.Dir)
+        assert t.listed_count() == 2
+    }
+}
+
+// 5,000 files in one directory of the real disk: the listing is complete and sorted, and
+// looking names up neither reads the disk nor allocates.
+test "tree: a large directory lists sorted and lookups do not allocate" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("fknip-vfs-big")?
+        let root = real_path(tmp.path())
+        defer std.test.TempDir.close_quiet(move tmp)
+        let names: Vec<str> = []
+        let i: u64 = 0
+        while i < 5000 {
+            // 7919 is prime: the names are made out of order.
+            let name = "module-${i * 7919 % 5000}.test.ts"
+            std.sys.write_text(join(root, name), "")?
+            names.push(name)
+            i += 1
+        }
+        let t = Tree.new()
+        let entries: [Entry] = t.list(root)
+        assert entries.len() == 5000
+        let at: u64 = 1
+        while at < entries.len() {
+            assert std.bytes.cmp(entries[at - 1].name, entries[at].name) is .Less
+            at += 1
+        }
+        // The files go away; every answer below comes from the listing.
+        let paths: Vec<str> = []
+        for name in names {
+            let path = entry_path(root, name)
+            std.sys.Fs.remove(path)?
+            paths.push(path)
+        }
+        let before = std.perf.heap_allocs()
+        let found: u64 = 0
+        let missing: u64 = 0
+        let by_slice: u64 = 0
+        let round: u64 = 0
+        while round < 10 {
+            for name in names {
+                if t.lookup(root, name) is .Found(_) {
+                    found += 1
+                }
+                if t.lookup(root, name[0..name.len() - 1]) is .Missing {
+                    missing += 1
+                }
+                if find_entry(entries, name).is_some() {
+                    by_slice += 1
+                }
+            }
+            round += 1
+        }
+        let by_path: u64 = 0
+        for path in paths {
+            if t.lookup_path(path) is .Found(_) && t.is_file(path) && t.exists(path) && !t.is_dir(path) {
+                by_path += 1
+            }
+        }
+        assert t.is_listed(root)
+        assert t.peek(root).is_some()
+        assert std.perf.heap_allocs() == before
+        assert found == 50000
+        assert missing == 50000
+        assert by_slice == 50000
+        assert by_path == 5000
+        assert t.listed_count() == 1
+    }
+}
+
+// What worker threads do during a parallel walk: several of them read one borrowed tree.
+test "tree: worker threads share the read-only queries" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let t = Tree.new()
+        let _ = t.list("/repo")
+        let _ = t.list("/repo/src")
+        let counts: Vec<u64> = provide { std.tasks.PoolTasks } {
+            std.tasks.run_workers<u64>(4, { _worker =>
+                let seen: u64 = 0
+                let round: u64 = 0
+                while round < 200 {
+                    if t.lookup("/repo", "a.ts") is .Found(_) {
+                        seen += 1
+                    }
+                    if t.lookup("/repo/src", "index.ts") is .Found(_) {
+                        seen += 1
+                    }
+                    if t.lookup("/repo", "nope") is .Missing {
+                        seen += 1
+                    }
+                    if t.lookup("/repo/empty", "x") is .Unlisted {
+                        seen += 1
+                    }
+                    if t.is_listed("/repo") && !t.is_listed("/repo/empty") {
+                        seen += 1
+                    }
+                    if t.peek("/repo") is .Some(entries) {
+                        seen += entries.len()
+                    }
+                    round += 1
+                }
+                seen
+            })
+        }
+        assert counts.len() == 4
+        for c in counts {
+            assert c == 200 * 15
+        }
+    }
+}
+
+// A parallel walk: each worker reads directories nobody listed, the owner of the tree
+// stores the listings when the workers are done.
+test "tree: workers read directories and the owner adopts the listings" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let dirs: Vec<str> = ["/repo", "/repo/src", "/repo/src/deep", "/repo/empty", "/repo/missing"]
+        let t = Tree.new()
+        let _ = t.list("/repo")
+        let read: Vec<Vec<Entry>> = provide { std.tasks.PoolTasks } {
+            std.tasks.run_workers<Vec<Entry>>(dirs.len(), { worker =>
+                if t.is_listed(dirs[worker]) {
+                    return []
+                }
+                read_dir(dirs[worker])
+            })
+        }
+        let at: u64 = 0
+        for entries in move read {
+            t.adopt(dirs[at], move entries)
+            at += 1
+        }
+        assert t.listed_count() == 5
+        assert show_entries(t.list("/repo/src")) == "deep:d index.ts:f"
+        assert t.lookup("/repo", "a.ts") == Lookup.Found(.File)
+        assert t.lookup("/repo/src/deep", "x.ts") == Lookup.Found(.File)
+        assert t.lookup("/repo/missing", "x.ts") == Lookup.Missing
+    }
+}
+
+// The same questions on the real disk, where the system layer answers through libc.
+test "tree: links and kinds on the real disk" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("fknip-vfs-tree")?
+        let root = real_path(tmp.path())
+        defer std.test.TempDir.close_quiet(move tmp)
+        seed_repo_at(root)?
+        let t = Tree.new()
+        assert show_entries(t.list(root)) == ".gitignore:f B.ts:f a.ts:f b.ts:f empty:d link-dangling:l link-dir:l link-file:l src:d é.ts:f"
+        assert t.lookup(root, "link-dir") == Lookup.Found(.Symlink)
+        assert t.is_dir(join(root, "link-dir")) && !t.is_file(join(root, "link-dir"))
+        assert t.is_file(join(root, "link-file")) && !t.is_dir(join(root, "link-file"))
+        assert !t.exists(join(root, "link-dangling"))
+        assert t.lookup_path(join(root, "link-dir")) == Lookup.Found(.Dir)
+        assert t.lookup_path(join(root, "link-dangling")) == Lookup.Missing
+        assert t.is_file(join(root, "link-dir/index.ts"))
+        assert t.is_dir(join(root, "link-dir/deep"))
+        assert t.is_dir(join(root, "src/")) && !t.is_file(join(root, "a.ts/")) && !t.exists(join(root, "a.ts/"))
+        assert t.is_dir("/") && t.is_dir(root)
+        // A device is neither a file nor a directory, but it is there.
+        assert t.exists("/dev/null") && !t.is_file("/dev/null") && !t.is_dir("/dev/null")
+        assert t.lookup("/dev", "null") == Lookup.Found(.Other)
+    }
+}

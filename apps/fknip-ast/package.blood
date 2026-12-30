@@ -1,0 +1,8 @@
+/// Dev tool: prints the tree `fknip.syntax` builds for a file in the line format of
+/// `tools/layers/syntax/oxc-ast.cjs`, to compare with oxc's tree (`tools/layers/syntax/diff.cjs`).
+Package {
+    name: "fknip-ast"
+    version: "0.1.0"
+    entry: "fknip_ast.main"
+    deps: [Dep { name: "fknip.syntax" }]
+}

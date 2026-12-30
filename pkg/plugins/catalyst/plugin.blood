@@ -1,0 +1,12 @@
+namespace fknip.plugins.catalyst
+
+priv const LIBRARY: fknip.plugins.custom_elements.ElementLibrary = fknip.plugins.custom_elements.ElementLibrary { key: "catalyst", decorator: "controller" }
+
+/// knip: `registerVisitors`: classes registered with `@controller`.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    fknip.plugins.custom_elements.registration_kinds(LIBRARY)
+}
+
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    fknip.plugins.custom_elements.visit_element_registration(ast, src, n, LIBRARY, { module => module == "@github/catalyst" }, mut vc)
+}

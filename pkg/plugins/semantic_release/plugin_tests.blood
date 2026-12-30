@@ -1,0 +1,123 @@
+namespace fknip.plugins.semantic_release
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("semantic-release ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let manifests = fknip.shell.ManifestTable.new()
+    let text = fknip.vfs.read_text("/p/package.json") ?? ""
+    manifests.add("/p", fknip.model.Manifest.of(fknip.data.parse_json_or_jsonc(text) ?? fknip.data.Doc.new(), "/p/package.json"))
+    let ctx = fknip.plugins.Ctx.new(move manifests)
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: shared configurations and the default plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"semantic-release":"24"}}"#)?
+        fknip.plugins.fixture_put("/p/.releaserc.json", r#"{"extends":["@s/release-config","./base.json"],"preset":"ConventionalCommits"}"#)?
+        fknip.plugins.fixture_put("/p/base.json", r#"{"extends":"x"}"#)?
+        assert found()? == [
+            "semantic-release dependency:@s/release-config",
+            "semantic-release dependency:conventional-changelog-conventionalcommits",
+            "semantic-release dependency:conventional-changelog-conventionalcommits",
+            "semantic-release entry:/p/.releaserc.json",
+            "semantic-release dependency:x",
+            "semantic-release entry:/p/base.json",
+        ]
+    }
+}
+
+test "resolve_config: plugins in every form, and those of the steps" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"semantic-release":"24"}}"#)?
+        fknip.plugins.fixture_put("/p/release.config.cjs", "module.exports = {\"plugins\":[\"@semantic-release/git\",[\"@semantic-release/changelog\",{}],{\"path\":\"./my.js\"},\"@semantic-release/npm\",{},\"@semantic-release/release-notes-generator\"],\"analyzeCommits\":{\"preset\":\"atom\"},\"generateNotes\":{\"path\":\"./notes.js\",\"preset\":\"no\"},\"publish\":[\"./publish.js\",{\"path\":\"@semantic-release/npm\"}],\"fail\":\"z\"}\n")?
+        assert found()? == [
+            "semantic-release deferResolve:@semantic-release/git",
+            "semantic-release deferResolve:@semantic-release/changelog",
+            "semantic-release deferResolve:./my.js",
+            "semantic-release deferResolve:./notes.js",
+            "semantic-release deferResolve:./publish.js",
+            "semantic-release deferResolve:z",
+            "semantic-release dependency:conventional-changelog-atom",
+            "semantic-release entry:/p/release.config.cjs",
+        ]
+    }
+}
+
+test "resolve_config: the changelog configuration, from the most specific options" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"semantic-release":"24"}}"#)?
+        fknip.plugins.fixture_put("/p/release.config.cjs", "module.exports = {\"preset\":\"angular\",\"plugins\":[[\"@semantic-release/commit-analyzer\",{\"preset\":\"\",\"config\":\"./cc.js\"}],[\"@semantic-release/release-notes-generator\",{\"config\":\"x\",\"preset\":\"eslint\"}]],\"generateNotes\":{\"preset\":null,\"config\":\"conventional-changelog-y\"}}\n")?
+        assert found()? == [
+            "semantic-release deferResolve:./cc.js dir=/p",
+            "semantic-release deferResolve:conventional-changelog-y dir=/p",
+            "semantic-release entry:/p/release.config.cjs",
+        ]
+    }
+}
+
+test "resolve_config: the commands of @semantic-release/exec" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"semantic-release":"24"}}"#)?
+        fknip.plugins.fixture_put("/p/release.config.cjs", "module.exports = {\"plugins\":[[\"@semantic-release/exec\",{\"execCwd\":\"sub\",\"cmd\":\"node all.js\",\"publishCmd\":\"node pub.js $${nextRelease.version}\",\"failCmd\":\"\"}]],\"verifyConditionsCmd\":\"tsc\"}\n")?
+        fknip.plugins.fixture_put("/p/sub/all.js", "")?
+        fknip.plugins.fixture_put("/p/sub/pub.js", "")?
+        assert found()? == [
+            "semantic-release deferResolve:@semantic-release/exec",
+            "semantic-release binary:tsc optional dir=/p/sub",
+            "semantic-release binary:node optional dir=/p/sub",
+            "semantic-release deferResolveEntry:pub.js optional dir=/p/sub",
+            "semantic-release binary:node optional dir=/p/sub",
+            "semantic-release deferResolveEntry:all.js optional dir=/p/sub",
+            "semantic-release entry:/p/release.config.cjs",
+        ]
+    }
+}
+
+test "resolve_config: the release section of package.json" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"semantic-release":"24"},"release":{"branches":["main"],"plugins":[]}}"#)?
+        assert found()? == []
+    }
+}
+
+test "args: --extends" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"semantic-release":"24"},"scripts":{"a":"semantic-release -e ./x.json,@s/y","b":"semantic-release --extends false"}}"#)?
+        fknip.plugins.fixture_put("/p/x.json", r#"{"plugins":["q"]}"#)?
+        assert found()? == [
+            "semantic-release deferResolve:q",
+            "semantic-release entry:/p/x.json",
+        ]
+    }
+}
+
+test "resolve_inputs: --extends" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"semantic-release":"24"}}"#)?
+        assert used_by("semantic-release -e ./x.json,@s/y -e ' z , ./w.cjs'") == [
+            "binary:semantic-release",
+            "config:./x.json dir=/p plugin=semantic-release",
+            "dependency:@s/y",
+            "dependency:z",
+            "config:./w.cjs dir=/p plugin=semantic-release",
+        ]
+        assert used_by("semantic-release --extends false") == [
+            "binary:semantic-release",
+        ]
+    }
+}

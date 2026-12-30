@@ -1,0 +1,29 @@
+namespace fknip.plugins.mdxlint
+
+/// knip's `toPluginName`: the package of a plugin name: `remark-` is put before a name
+/// that has neither that prefix nor `mdxlint-`.
+priv fn plugin_package(plugin: str) -> str {
+    let at: u64 = 0
+    if plugin.starts_with("@") {
+        at = match try plugin.find("/") {
+            .Ok(slash) => slash + 1,
+            .Err(_) => 0,
+        }
+    }
+    let name = "${plugin[at..]}"
+    if name.starts_with("remark-") || name.starts_with("mdxlint-") {
+        return plugin.clone()
+    }
+    "${plugin[0..at]}remark-$name"
+}
+
+/// knip: `resolveConfig`: the plugins, each a name or `[name, options]`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for name in ctx.specifiers(ctx.get(config, "plugins")) {
+        if fknip.vfs.is_internal(name) {
+            out.module(name)
+        } else {
+            out.dependency(plugin_package(name))
+        }
+    }
+}

@@ -1,0 +1,163 @@
+namespace fknip.config
+
+/// The sections of a manifest whose entries can be aliases of workspace packages, in the
+/// order knip reads them.
+priv const ALIAS_SECTIONS: [str; 4] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+
+/// The manifests found for the workspace patterns of a project (knip's `mapWorkspaces`).
+pub struct MappedWorkspaces {
+    /// One package per `package.json` found, in the order of the paths of those files.
+    pub packages: Vec<WorkspacePackage> = []
+    /// The package name of every one of them.
+    pub pkg_names: Set<str> = Set.new()
+    /// What knip warns about, each without the `WARNING: ` prefix.
+    pub warnings: Vec<str> = []
+}
+
+/// The `package.json` of the root when it was read already, so it is not read again.
+pub struct RootManifest {
+    pub path: str
+    /// The text of the file, without a byte order mark.
+    pub text: str
+    pub manifest: fknip.model.Manifest
+    /// False when the text is not strict JSON: knip then skips the root as a package.
+    pub is_json: bool
+}
+
+/// knip's `getPackageName`: the `name` of a manifest, or a name made from its directory:
+/// the last segment, with the segment before it when that one starts with `@`.
+pub fn package_name(manifest: fknip.model.Manifest, dir: str) -> str {
+    let name = manifest.name()
+    if name.len() > 0 {
+        return "$name"
+    }
+    let base = fknip.vfs.basename(dir)
+    let parent = fknip.vfs.basename(fknip.vfs.dirname(dir))
+    if parent.starts_with("@") {
+        return "$parent/$base"
+    }
+    "$base"
+}
+
+priv fn is_name_start(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+/// knip's `isStartsLikePackageName`.
+priv fn starts_like_package_name(specifier: str) -> bool {
+    let b: [u8] = specifier
+    if b.len() == 0 {
+        return false
+    }
+    if b[0] == '@' {
+        if b.len() < 2 {
+            return false
+        }
+        let c = b[1]
+        return is_name_start(c) || c == '.' || c == '_' || c == '~'
+    }
+    is_name_start(b[0]) && !(b.len() > 1 && b[1] == ':')
+}
+
+/// The package name in a `workspace:NAME@RANGE` version range; `.None` for any other range.
+priv fn aliased_package_name(range: str) -> Option<str> {
+    if !range.starts_with("workspace:") {
+        return .None
+    }
+    let spec: view str = range[10..]
+    let .Ok(at) = try spec.rfind("@") else {
+        return .None
+    }
+    if at > 0 && starts_like_package_name(spec) {
+        return .Some("${spec[0..at]}")
+    }
+    .None
+}
+
+/// Finds the `package.json` of every workspace of the project at `cwd` and reads it.
+///
+/// `patterns` are the workspace patterns (directories or globs, `!` to leave some out);
+/// the root itself (`.`) is always looked at. Directories called `node_modules` are not
+/// searched. `root` is the root manifest when the caller has read it. A manifest that
+/// cannot be read is left out silently, one that is not valid JSON with a warning.
+pub fn map_workspaces(mut tree: fknip.vfs.Tree, mut walker: fknip.glob.Walker, cwd: str, patterns: [str], root: Option<RootManifest>) -> MappedWorkspaces needs { std.sys.Fs } {
+    let out = MappedWorkspaces {}
+    let globs: Vec<str> = ["!**/node_modules/**"]
+    for pattern in patterns {
+        if pattern.starts_with("!") {
+            globs.push("!${fknip.vfs.join(pattern[1..], "package.json")}")
+        } else {
+            globs.push(fknip.vfs.join(pattern, "package.json"))
+        }
+    }
+    globs.push("package.json")
+    let matches = walker.glob(mut tree, globs, fknip.glob.WalkOptions { cwd: "$cwd" })
+    js_sort(mut matches, { a, b => by_code_units(a, b) })
+    for found in matches {
+        let name = if found == "package.json" {
+            "."
+        } else if found.ends_with("/package.json") {
+            "${found[0..found.len() - 13]}"
+        } else {
+            "$found"
+        }
+        let dir = fknip.vfs.join(cwd, name)
+        let manifest_path = fknip.vfs.join(cwd, found)
+        if root is .Some(r) && r.path == manifest_path {
+            if !r.is_json {
+                let why = json_parse_error(r.text) ?? "not valid JSON"
+                out.warnings.push("Skipping workspace $name: invalid JSON in $manifest_path ($why)")
+                continue
+            }
+            let pkg_name = package_name(r.manifest, dir)
+            out.pkg_names.insert(pkg_name.clone())
+            out.packages.push(WorkspacePackage { name: name, dir: dir, pkg_name: pkg_name, manifest_path: manifest_path, manifest_text: r.text.clone(), manifest: r.manifest.clone() })
+            continue
+        }
+        let .Some(raw) = fknip.vfs.read_text(manifest_path) else {
+            continue
+        }
+        let text = "${fknip.vfs.strip_bom(raw)}"
+        let doc = fknip.data.parse_json(text) catch {
+            fknip.data.Error { message, .. } => {
+                let why = json_parse_error(text) ?? message
+                out.warnings.push("Skipping workspace $name: invalid JSON in $manifest_path ($why)")
+                continue
+            }
+        }
+        if !doc.is_object(doc.root) {
+            out.warnings.push("Skipping workspace $name: invalid JSON in $manifest_path (not an object)")
+            continue
+        }
+        let manifest = fknip.model.Manifest.of(move doc, manifest_path)
+        let pkg_name = package_name(manifest, dir)
+        out.pkg_names.insert(pkg_name.clone())
+        out.packages.push(WorkspacePackage { name: name, dir: dir, pkg_name: pkg_name, manifest_path: manifest_path, manifest_text: text, manifest: manifest })
+    }
+    for p in mut out.packages {
+        for section in ALIAS_SECTIONS {
+            let deps = p.manifest.get(section)
+            for i in 0..p.manifest.doc.len(deps) {
+                let alias = "${p.manifest.doc.key(deps, i)}"
+                let found = aliased_package_name(p.manifest.doc.as_str(p.manifest.doc.value(deps, i)))
+                if found is .Some(pkg_name) {
+                    if pkg_name != alias && out.pkg_names.contains(pkg_name) {
+                        set_alias(mut p.aliases, alias, pkg_name)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `aliases.set(alias, pkg_name)` of a JavaScript `Map`: a known alias keeps its place.
+priv fn set_alias(mut aliases: Vec<Alias>, alias: str, pkg_name: str) {
+    for a in mut aliases {
+        if a.alias == alias {
+            a.pkg_name = "$pkg_name"
+            return
+        }
+    }
+    aliases.push(Alias { alias: "$alias", pkg_name: "$pkg_name" })
+}

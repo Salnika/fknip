@@ -1,0 +1,86 @@
+namespace fknip.plugins.eleventy
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("eleventy ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: an object" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@11ty/eleventy":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.eleventy.js", "module.exports = { dir: { input: 'site', data: '_d' }, templateFormats: ['njk', 'md'] }")?
+        assert found()? == [
+            "eleventy entry:site/_d/**/*.{js,cjs,mjs} production",
+            "eleventy entry:site/**/*.{njk,md} production",
+            "eleventy entry:site/**/*.11tydata.{js,cjs,mjs} production",
+            "eleventy entry:/p/.eleventy.js",
+        ]
+    }
+}
+
+test "resolve_config: what the function sets" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@11ty/eleventy":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/eleventy.config.js", "module.exports = function (c) { c.addPassthroughCopy('assets'); c.addPassthroughCopy({ 'node_modules/@a/b/dist/x.css': 'x.css', 'img/*.png': 'i', 'node_modules/pk': 'p' }); c.addPassthroughCopy('node_modules/f/*.js'); c.setInputDirectory('src'); c.setDataDirectory('../data'); c.addPlugin(() => {}); c.ignores.add('x'); c.addFilter('y', v => v) }")?
+        fknip.plugins.fixture_put("/p/assets/a.js", "")?
+        fknip.plugins.fixture_put("/p/node_modules/pk/i.js", "")?
+        fknip.plugins.fixture_put("/p/img/a.png", "")?
+        assert found()? == [
+            "eleventy dependency:@a/b",
+            "eleventy dependency:pk",
+            "eleventy dependency:f",
+            "eleventy entry:data/**/*.{js,cjs,mjs} production",
+            "eleventy entry:src/**/*.{11ty.js} production",
+            "eleventy entry:src/**/*.11tydata.{js,cjs,mjs} production",
+            "eleventy entry:assets/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts} production",
+            "eleventy entry:img/*.png production",
+            "eleventy entry:node_modules/pk/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts} production",
+            "eleventy entry:/p/eleventy.config.js",
+        ]
+    }
+}
+
+test "resolve_config: a config export and a result" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@11ty/eleventy":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/eleventy.config.mjs", "export default async function (c) { c.setInputDirectory('one'); return { dir: { data: 'd2' }, templateFormats: 'html,md' } }\nexport const config = { dir: { input: 'zero', data: 'd0', output: 'o' }, templateFormats: ['x'] }")?
+        assert found()? == [
+            "eleventy entry:one/d2/**/*.{js,cjs,mjs} production",
+            "eleventy entry:one/**/*.{html,md} production",
+            "eleventy entry:one/**/*.11tydata.{js,cjs,mjs} production",
+            "eleventy entry:/p/eleventy.config.mjs",
+        ]
+    }
+}
+
+test "resolve_config: a function that throws" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@11ty/eleventy":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/eleventy.config.cjs", "module.exports = c => { throw new Error('boom') }")?
+        assert found()? == [
+            "eleventy entry:/p/eleventy.config.cjs",
+            "error Error loading eleventy.config.cjs (boom)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: preprocessors" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@11ty/eleventy":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/eleventy.config.js", "export default function (eleventyConfig) { eleventyConfig.addPreprocessor('drafts', '*', () => false) }")?
+        assert found()? == [
+            "eleventy entry:/p/eleventy.config.js",
+            "error Error loading eleventy.config.js (eleventyConfig.addPreprocessor is not a function)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}

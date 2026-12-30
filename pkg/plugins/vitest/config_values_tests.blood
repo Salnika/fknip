@@ -1,0 +1,24 @@
+namespace fknip.plugins.vitest
+
+/// The alias inputs of an alias option given as JSON, as `<name> <targets>`.
+priv fn aliases(json: str) -> Vec<str> {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    let options = ctx.json(json)
+    let found = fknip.plugins.Inputs.new()
+    alias_inputs(ctx, options, "/p", mut found)
+    let out: Vec<str> = []
+    for input in found.items {
+        out.push("${input.specifier} ${fknip.plugins.join_strs(input.prefixes, ",")}")
+    }
+    out
+}
+
+// The expected values are the real knip's for the same option in a configuration.
+
+test "alias_inputs: an object: a name, a name with a slash, a name with a star" {
+    assert aliases(r#"{"@":"./src","~":"/abs/lib","@x/":"./x/","a*":"./b/*","none":""}"#) == ["@/* src/*", "~/* /abs/lib/*", "@x/ ./x/", "@x/* x/*", "a* ./b/*", "a* ./b/*"]
+}
+
+test "alias_inputs: a list; expressions have no name to look for" {
+    assert aliases(r#"[{"find":"@","replacement":"./src"},{"find":{},"replacement":"./y"},{"find":"lib","replacement":"./lib"}]"#) == ["@/* src/*", "lib ./lib", "lib/* lib/*"]
+}

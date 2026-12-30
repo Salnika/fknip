@@ -1,0 +1,1086 @@
+namespace fknip.text
+
+// Reads the source of a JavaScript regular expression and writes the same expression in
+// the PCRE dialect of the `regex` package. The reader follows the ECMAScript grammar: the
+// strict one with the `u` flag, the tolerant one of Annex B without it, so that a source
+// is refused exactly when `new RegExp(source, flags)` throws.
+//
+// What is written uses a small part of the dialect only. Every literal character becomes
+// `\x{HEX}`, so nothing of the source can be taken for syntax; the escapes whose meaning
+// differs (`\d`, `\w`, `\s`, `\b`, `.`, `^`, `$`) are written out as the sets JavaScript
+// defines; groups are plain numbered groups, the names are kept on our side.
+
+/// What `translate` gives back.
+priv struct Translation {
+    /// The expression in the PCRE dialect.
+    priv pattern: str
+    /// The number of capture groups.
+    priv groups: u32
+    /// The names of the named groups, and for each the number of its group.
+    priv names: Vec<str>
+    priv name_groups: Vec<u32>
+    /// False when a group sits in a repeated part it can be left out of: see `JsRegex`.
+    priv exact_captures: bool
+}
+
+/// The state of one translation.
+priv struct Translator {
+    /// The JavaScript source, and the offset of the next byte to read.
+    priv src: str
+    priv at: u64 = 0
+    /// The PCRE text written so far.
+    priv out: std.text.Builder
+    /// The `u` flag, and the `m` and `s` flags as they are at this point of the pattern.
+    priv unicode: bool = false
+    priv multiline: bool = false
+    priv dot_all: bool = false
+    /// From the first pass over the source: the number of groups and their names.
+    priv total: u32 = 0
+    priv names: Vec<str> = []
+    priv name_groups: Vec<u32> = []
+    /// The number of groups opened so far; per group (index 0 unused) whether it is
+    /// being read right now, and whether a match can pass it by.
+    priv opened: u32 = 0
+    priv open: Vec<bool> = []
+    priv maybe: Vec<bool> = []
+    /// How many lookbehinds enclose the current point.
+    priv lookbehind: u32 = 0
+    priv exact_captures: bool = true
+}
+
+/// One escape sequence, read.
+priv struct Escape {
+    /// `ESC_CHAR`: the character `value`. `ESC_SET`: `\d` (0), `\w` (1) or `\s` (2), or
+    /// their complement when `negated`. `ESC_PROPERTY`: `\p{text}`. `ESC_GROUP`: a reference
+    /// to group `value`. `ESC_BOUNDARY`: `\b` or `\B`.
+    priv kind: u8
+    priv value: u64 = 0
+    priv negated: bool = false
+    priv text: str = ""
+}
+
+priv const ESC_CHAR: u8 = 0
+priv const ESC_SET: u8 = 1
+priv const ESC_PROPERTY: u8 = 2
+priv const ESC_GROUP: u8 = 3
+priv const ESC_BOUNDARY: u8 = 4
+
+/// A quantifier, read: `min` to `max` times (`REPEAT_MANY` for no limit), written with
+/// `len` bytes. `len` 0 means there is no quantifier here.
+@derive(Copy)
+priv struct Repeat {
+    priv min: u64 = 0
+    priv max: u64 = 0
+    priv len: u64 = 0
+}
+
+priv const REPEAT_MANY: u64 = 0xFFFF_FFFF
+
+/// The most repetitions the engine accepts in `{n,m}`.
+priv const REPEAT_LIMIT: u64 = 65535
+
+/// A character that is not a line terminator, and its opposite, in the dialect.
+priv const NOT_TERMINATOR: str = "[^\\x{A}\\x{D}\\x{2028}\\x{2029}]"
+
+/// The names JavaScript accepts in `\p{Name}` without a `=`: general categories and
+/// binary properties, each between two bars.
+priv const PROPERTY_NAMES: str = "|L|Letter|LC|Cased_Letter|Lu|Uppercase_Letter|Ll|Lowercase_Letter|Lt|Titlecase_Letter|Lm|Modifier_Letter|Lo|Other_Letter|M|Mark|Combining_Mark|Mn|Nonspacing_Mark|Mc|Spacing_Mark|Me|Enclosing_Mark|N|Number|Nd|Decimal_Number|digit|Nl|Letter_Number|No|Other_Number|P|Punctuation|punct|Pc|Connector_Punctuation|Pd|Dash_Punctuation|Ps|Open_Punctuation|Pe|Close_Punctuation|Pi|Initial_Punctuation|Pf|Final_Punctuation|Po|Other_Punctuation|S|Symbol|Sm|Math_Symbol|Sc|Currency_Symbol|Sk|Modifier_Symbol|So|Other_Symbol|Z|Separator|Zs|Space_Separator|Zl|Line_Separator|Zp|Paragraph_Separator|C|Other|Cc|Control|cntrl|Cf|Format|Cs|Surrogate|Co|Private_Use|Cn|Unassigned|ASCII|ASCII_Hex_Digit|AHex|Alphabetic|Alpha|Any|Assigned|Bidi_Control|Bidi_C|Bidi_Mirrored|Bidi_M|Case_Ignorable|CI|Cased|Changes_When_Case_Mapped|CWCM|Changes_When_Casefolded|CWCF|Changes_When_Lowercased|CWL|Changes_When_NFKC_Casefolded|CWKCF|Changes_When_Titlecased|CWT|Changes_When_Uppercased|CWU|Dash|Default_Ignorable_Code_Point|DI|Deprecated|Dep|Diacritic|Dia|Emoji|Emoji_Component|EComp|Emoji_Modifier|EMod|Emoji_Modifier_Base|EBase|Emoji_Presentation|EPres|Extended_Pictographic|ExtPict|Extender|Ext|Grapheme_Base|Gr_Base|Grapheme_Extend|Gr_Ext|Hex_Digit|Hex|IDS_Binary_Operator|IDSB|IDS_Trinary_Operator|IDST|ID_Continue|IDC|ID_Start|IDS|Ideographic|Ideo|Join_Control|Join_C|Logical_Order_Exception|LOE|Lowercase|Lower|Math|Noncharacter_Code_Point|NChar|Pattern_Syntax|Pat_Syn|Pattern_White_Space|Pat_WS|Quotation_Mark|QMark|Radical|Regional_Indicator|RI|Sentence_Terminal|STerm|Soft_Dotted|SD|Terminal_Punctuation|Term|Unified_Ideograph|UIdeo|Uppercase|Upper|Variation_Selector|VS|White_Space|space|XID_Continue|XIDC|XID_Start|XIDS|"
+
+/// Translates the JavaScript pattern `source`. `unicode`, `multiline`, `dot_all` and
+/// `sticky` are the flags `u`, `m`, `s` and `y`; `i` is given to the engine by the caller.
+/// Fails with kind `.Syntax` when JavaScript refuses the pattern, with `.Unsupported`
+/// when the pattern is fine but cannot be written for the engine.
+priv fn translate(source: str, unicode: bool, multiline: bool, dot_all: bool, sticky: bool) -> Translation fails { RegexError } {
+    let t = Translator {
+        src: owned_text(source),
+        out: std.text.Builder.with_capacity(source.len() * 4 + 16),
+        unicode: unicode,
+        multiline: multiline,
+        dot_all: dot_all,
+    }
+    count_groups(mut t)?
+    t.open.push(false)
+    t.maybe.push(false)
+    for g in 0..t.total {
+        t.open.push(false)
+        t.maybe.push(false)
+    }
+    if sticky {
+        t.out.push_str("\\G")
+    }
+    t.out.push_str("(?:")
+    disjunction(mut t)?
+    if t.at < t.src.len() {
+        fail syntax("Unmatched ')'")
+    }
+    t.out.push_str(")")
+    let pattern = std.text.Builder.finish(move t.out)
+    Translation { pattern: pattern, groups: t.total, names: t.names, name_groups: t.name_groups, exact_captures: t.exact_captures }
+}
+
+/// A syntax error, as `new RegExp` would throw it.
+priv fn syntax(message: str) -> RegexError {
+    RegexError { kind: .Syntax, message: message.clone() }
+}
+
+/// A pattern JavaScript accepts and the engine cannot express.
+priv fn unsupported(message: str) -> RegexError {
+    RegexError { kind: .Unsupported, message: message.clone() }
+}
+
+/// The byte `k` places after the reading point, 0 past the end.
+priv fn peek(t: Translator, k: u64) -> u8 {
+    let b: [u8] = t.src
+    if t.at + k < b.len() { b[t.at + k] } else { 0 }
+}
+
+/// True while there is something left to read.
+priv fn more(t: Translator) -> bool {
+    t.at < t.src.len()
+}
+
+/// First pass: counts the capture groups and collects the names of the named ones. The
+/// meaning of `\1` and `\k` depends on them, also before the group itself.
+priv fn count_groups(mut t: Translator) fails { RegexError } {
+    let b: [u8] = t.src
+    let n = b.len()
+    let i: u64 = 0
+    let in_class = false
+    while i < n {
+        let c = b[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if in_class {
+            if c == ']' {
+                in_class = false
+            }
+            i += 1
+            continue
+        }
+        if c == '[' {
+            in_class = true
+        } else if c == '(' {
+            if i + 1 < n && b[i + 1] == '?' {
+                if i + 3 < n && b[i + 2] == '<' && b[i + 3] != '=' && b[i + 3] != '!' {
+                    let end = std.bytes.find_byte(b, i + 3, n, '>')
+                    if end == n || !is_group_name(t.src[i + 3..end]) {
+                        fail syntax("Invalid capture group name")
+                    }
+                    let name: view str = t.src[i + 3..end]
+                    for k in 0..t.names.len() {
+                        if t.names[k] == name {
+                            // Allowed by JavaScript when the two are in different alternatives.
+                            fail unsupported("two groups with one name")
+                        }
+                    }
+                    t.total += 1
+                    t.names.push(name.to_owned())
+                    t.name_groups.push(t.total)
+                    i = end
+                }
+            } else {
+                t.total += 1
+            }
+        }
+        i += 1
+    }
+}
+
+/// True when `name` can be the name of a group: an identifier.
+priv fn is_group_name(name: str) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    let first = true
+    for c in std.text.chars(name) {
+        let ok = c == '$' || c == '_' || (c < 0x80 && ((c | 0x20) >= 'a' && (c | 0x20) <= 'z'))
+            || (c >= 0x80 && std.text.is_alphabetic(c))
+            || (!first && ((c >= '0' && c <= '9') || c == 0x200C || c == 0x200D || (c >= 0x80 && std.text.is_alphanumeric(c))))
+        if !ok {
+            return false
+        }
+        first = false
+    }
+    true
+}
+
+/// Marks the groups numbered above `from` up to the last one opened as groups a match
+/// can pass by.
+priv fn mark_maybe(mut t: Translator, from: u32) {
+    let g = from + 1
+    while g <= t.opened {
+        t.maybe[g.to_u64()] = true
+        g += 1
+    }
+}
+
+/// Reads alternatives separated by `|`, up to a `)` or the end. Returns true when what
+/// was read can match the empty text.
+priv fn disjunction(mut t: Translator) -> bool fails { RegexError } {
+    let several = false
+    let first_group = t.opened
+    let nullable = false
+    loop {
+        if alternative(mut t)? {
+            nullable = true
+        }
+        if peek(t, 0) != '|' || !more(t) {
+            break
+        }
+        // A group in one alternative is not set when another alternative matches.
+        mark_maybe(mut t, first_group)
+        first_group = t.opened
+        several = true
+        t.at += 1
+        t.out.push_str("|")
+    }
+    if several {
+        mark_maybe(mut t, first_group)
+    }
+    nullable
+}
+
+/// Reads terms up to a `|`, a `)` or the end. Returns true when they can match the
+/// empty text.
+priv fn alternative(mut t: Translator) -> bool fails { RegexError } {
+    let nullable = true
+    while more(t) {
+        let c = peek(t, 0)
+        if c == '|' || c == ')' {
+            break
+        }
+        if !term(mut t)? {
+            nullable = false
+        }
+    }
+    nullable
+}
+
+/// Fails when a quantifier follows something that cannot be repeated. Returns true, as
+/// what cannot be repeated matches the empty text.
+priv fn nothing_to_repeat(mut t: Translator) -> bool fails { RegexError } {
+    if repeat_at(t)?.len > 0 {
+        fail syntax("Nothing to repeat")
+    }
+    true
+}
+
+/// Reads one term: an assertion, or an atom with its quantifier. Returns true when the
+/// term can match the empty text.
+priv fn term(mut t: Translator) -> bool fails { RegexError } {
+    let c = peek(t, 0)
+    let groups_before = t.opened
+    let nullable = false
+    if c == '^' {
+        t.at += 1
+        if t.multiline {
+            t.out.push_str("(?<!")
+            t.out.push_str(NOT_TERMINATOR)
+            t.out.push_str(")")
+        } else {
+            t.out.push_str("\\A")
+        }
+        return nothing_to_repeat(mut t)?
+    }
+    if c == '$' {
+        t.at += 1
+        if t.multiline {
+            t.out.push_str("(?!")
+            t.out.push_str(NOT_TERMINATOR)
+            t.out.push_str(")")
+        } else {
+            t.out.push_str("\\z")
+        }
+        return nothing_to_repeat(mut t)?
+    }
+    if c == '*' || c == '+' || c == '?' {
+        fail syntax("Nothing to repeat")
+    }
+    if c == '(' {
+        let g = group(mut t)?
+        if !g.quantifiable {
+            return nothing_to_repeat(mut t)?
+        }
+        nullable = g.nullable
+    } else if c == '[' {
+        class(mut t)?
+    } else if c == '.' {
+        t.at += 1
+        if t.dot_all {
+            t.out.push_str("(?s:.)")
+        } else {
+            t.out.push_str(NOT_TERMINATOR)
+        }
+    } else if c == '\\' {
+        t.at += 1
+        let e = escape(mut t, false)?
+        if e.kind == ESC_BOUNDARY {
+            push_boundary(mut t.out, e.negated)
+            return nothing_to_repeat(mut t)?
+        }
+        push_escape(mut t, e)?
+        nullable = e.kind == ESC_GROUP
+    } else if c == '{' {
+        if t.unicode {
+            fail syntax("Lone quantifier brackets")
+        }
+        nothing_to_repeat(mut t)?
+        t.at += 1
+        push_literal(mut t.out, '{')
+    } else if (c == '}' || c == ']') && t.unicode {
+        fail syntax("Lone quantifier brackets")
+    } else {
+        let cp = std.text.scalar_at(t.src, t.at)
+        t.at += std.text.scalar_len(c)
+        push_literal(mut t.out, cp.to_u64())
+    }
+    let r = repeat_at(t)?
+    if r.len == 0 {
+        return nullable
+    }
+    t.at += r.len
+    if r.max != REPEAT_MANY && r.max > REPEAT_LIMIT || r.min > REPEAT_LIMIT {
+        fail unsupported("a repetition count above 65535")
+    }
+    if r.min == 0 {
+        mark_maybe(mut t, groups_before)
+    }
+    if r.max > 1 {
+        // The engine keeps what a group took in an earlier round; JavaScript forgets it
+        // at the start of each round.
+        let g = groups_before + 1
+        while g <= t.opened {
+            if t.maybe[g.to_u64()] {
+                t.exact_captures = false
+            }
+            g += 1
+        }
+    }
+    // A round that takes nothing: the engine lets it happen and sets the groups in it
+    // anew; JavaScript drops such a round once the minimum is reached.
+    if r.max > r.min && nullable && t.opened > groups_before {
+        t.exact_captures = false
+    }
+    if r.min == 0 && r.max == REPEAT_MANY {
+        t.out.push_str("*")
+    } else if r.min == 1 && r.max == REPEAT_MANY {
+        t.out.push_str("+")
+    } else if r.min == 0 && r.max == 1 {
+        t.out.push_str("?")
+    } else {
+        t.out.push_str("{${r.min}")
+        if r.max == REPEAT_MANY {
+            t.out.push_str(",")
+        } else if r.max != r.min {
+            t.out.push_str(",${r.max}")
+        }
+        t.out.push_str("}")
+    }
+    if peek(t, 0) == '?' && more(t) {
+        t.at += 1
+        t.out.push_str("?")
+    }
+    nothing_to_repeat(mut t)?
+    nullable || r.min == 0
+}
+
+/// The quantifier at the reading point, not consumed. A `{` that does not start a
+/// well-formed `{n}`, `{n,}` or `{n,m}` is no quantifier (it is a literal without the `u`
+/// flag, and `term` refuses it with it).
+priv fn repeat_at(t: Translator) -> Repeat fails { RegexError } {
+    if !more(t) {
+        return Repeat {}
+    }
+    let c = peek(t, 0)
+    if c == '*' {
+        return Repeat { min: 0, max: REPEAT_MANY, len: 1 }
+    }
+    if c == '+' {
+        return Repeat { min: 1, max: REPEAT_MANY, len: 1 }
+    }
+    if c == '?' {
+        return Repeat { min: 0, max: 1, len: 1 }
+    }
+    if c != '{' {
+        return Repeat {}
+    }
+    let k: u64 = 1
+    let min: u64 = 0
+    let digits: u64 = 0
+    while peek(t, k) >= '0' && peek(t, k) <= '9' {
+        min = clamp_count(min * 10 + (peek(t, k) - '0').to_u64())
+        k += 1
+        digits += 1
+    }
+    if digits == 0 {
+        return Repeat {}
+    }
+    if peek(t, k) == '}' {
+        return Repeat { min: min, max: min, len: k + 1 }
+    }
+    if peek(t, k) != ',' {
+        return Repeat {}
+    }
+    k += 1
+    if peek(t, k) == '}' {
+        return Repeat { min: min, max: REPEAT_MANY, len: k + 1 }
+    }
+    let max: u64 = 0
+    digits = 0
+    while peek(t, k) >= '0' && peek(t, k) <= '9' {
+        max = clamp_count(max * 10 + (peek(t, k) - '0').to_u64())
+        k += 1
+        digits += 1
+    }
+    if digits == 0 || peek(t, k) != '}' {
+        return Repeat {}
+    }
+    if max < min {
+        fail syntax("numbers out of order in {} quantifier")
+    }
+    Repeat { min: min, max: max, len: k + 1 }
+}
+
+/// Keeps a count that is being read below `REPEAT_MANY`, however many digits it has.
+priv fn clamp_count(n: u64) -> u64 {
+    if n >= REPEAT_MANY { REPEAT_MANY - 1 } else { n }
+}
+
+/// What `group` learned about the group it read.
+@derive(Copy)
+priv struct GroupRead {
+    /// False for a group that takes no quantifier: a lookbehind, and with the `u` flag a
+    /// lookahead.
+    priv quantifiable: bool
+    /// True when the group can match the empty text.
+    priv nullable: bool
+}
+
+/// Reads a group, the reading point on its `(`.
+priv fn group(mut t: Translator) -> GroupRead fails { RegexError } {
+    t.at += 1
+    let quantifiable = true
+    let capture: u32 = 0
+    let negative = false
+    let behind = false
+    let look = false
+    let multiline = t.multiline
+    let dot_all = t.dot_all
+    let groups_before = t.opened
+    if peek(t, 0) == '?' && more(t) {
+        let c = peek(t, 1)
+        if c == ':' {
+            t.at += 2
+            t.out.push_str("(?:")
+        } else if c == '=' || c == '!' {
+            t.at += 2
+            negative = c == '!'
+            look = true
+            quantifiable = !t.unicode
+            t.out.push_str(if negative { "(?!" } else { "(?=" })
+        } else if c == '<' && (peek(t, 2) == '=' || peek(t, 2) == '!') {
+            t.at += 3
+            negative = t.src.byte(t.at - 1) == '!'
+            behind = true
+            look = true
+            quantifiable = false
+            t.out.push_str(if negative { "(?<!" } else { "(?<=" })
+        } else if c == '<' {
+            // The name was checked in the first pass.
+            let b: [u8] = t.src
+            t.at = std.bytes.find_byte(b, t.at, b.len(), '>') + 1
+            t.opened += 1
+            capture = t.opened
+            t.out.push_str("(")
+        } else {
+            modifiers(mut t)?
+        }
+    } else {
+        t.opened += 1
+        capture = t.opened
+        t.out.push_str("(")
+    }
+    if capture != 0 {
+        t.open[capture.to_u64()] = true
+    }
+    if behind {
+        t.lookbehind += 1
+    }
+    let nullable = disjunction(mut t)?
+    if peek(t, 0) != ')' || !more(t) {
+        fail syntax("Unterminated group")
+    }
+    t.at += 1
+    t.out.push_str(")")
+    if capture != 0 {
+        t.open[capture.to_u64()] = false
+    }
+    if behind {
+        t.lookbehind -= 1
+    }
+    if negative {
+        // What a group takes inside a negative lookaround is gone when it is left.
+        mark_maybe(mut t, groups_before)
+    }
+    t.multiline = multiline
+    t.dot_all = dot_all
+    GroupRead { quantifiable: quantifiable, nullable: nullable || look }
+}
+
+/// Reads the flags of a modifier group `(?ims-ims:`, the reading point on its `?`.
+priv fn modifiers(mut t: Translator) fails { RegexError } {
+    t.at += 1
+    let add_i = false
+    let remove_i = false
+    let seen: u8 = 0
+    let removing = false
+    let any = false
+    loop {
+        if !more(t) {
+            fail syntax("Invalid group")
+        }
+        let c = peek(t, 0)
+        t.at += 1
+        if c == ':' {
+            break
+        }
+        if c == '-' {
+            if removing {
+                fail syntax("Multiple dashes in flag group")
+            }
+            removing = true
+            continue
+        }
+        let bit: u8 = if c == 'i' { 1 } else if c == 'm' { 2 } else if c == 's' { 4 } else { 0 }
+        if bit == 0 {
+            fail syntax("Invalid group")
+        }
+        if (seen & bit) != 0 {
+            fail syntax("Repeated flag in flag group")
+        }
+        seen = seen | bit
+        any = true
+        if c == 'i' {
+            add_i = !removing
+            remove_i = removing
+        } else if c == 'm' {
+            t.multiline = !removing
+        } else {
+            t.dot_all = !removing
+        }
+    }
+    if !any {
+        fail syntax("Invalid flag group")
+    }
+    t.out.push_str(if add_i { "(?i:" } else if remove_i { "(?-i:" } else { "(?:" })
+}
+
+/// Reads the escape after a backslash; the reading point is past the backslash.
+priv fn escape(mut t: Translator, in_class: bool) -> Escape fails { RegexError } {
+    if !more(t) {
+        fail syntax("\\ at end of pattern")
+    }
+    let c = peek(t, 0)
+    if c >= 0x80 {
+        if t.unicode {
+            fail syntax("Invalid escape")
+        }
+        let cp = std.text.scalar_at(t.src, t.at)
+        t.at += std.text.scalar_len(c)
+        return Escape { kind: ESC_CHAR, value: cp.to_u64() }
+    }
+    t.at += 1
+    if c == 'd' || c == 'D' {
+        return Escape { kind: ESC_SET, value: 0, negated: c == 'D' }
+    }
+    if c == 'w' || c == 'W' {
+        return Escape { kind: ESC_SET, value: 1, negated: c == 'W' }
+    }
+    if c == 's' || c == 'S' {
+        return Escape { kind: ESC_SET, value: 2, negated: c == 'S' }
+    }
+    if c == 'b' {
+        return if in_class { Escape { kind: ESC_CHAR, value: 8 } } else { Escape { kind: ESC_BOUNDARY } }
+    }
+    if c == 'B' && !in_class {
+        return Escape { kind: ESC_BOUNDARY, negated: true }
+    }
+    if c == 't' {
+        return Escape { kind: ESC_CHAR, value: 9 }
+    }
+    if c == 'n' {
+        return Escape { kind: ESC_CHAR, value: 10 }
+    }
+    if c == 'v' {
+        return Escape { kind: ESC_CHAR, value: 11 }
+    }
+    if c == 'f' {
+        return Escape { kind: ESC_CHAR, value: 12 }
+    }
+    if c == 'r' {
+        return Escape { kind: ESC_CHAR, value: 13 }
+    }
+    if c == 'c' {
+        let x = peek(t, 0)
+        let letter = (x | 0x20) >= 'a' && (x | 0x20) <= 'z'
+        if letter || (in_class && !t.unicode && ((x >= '0' && x <= '9') || x == '_')) {
+            t.at += 1
+            return Escape { kind: ESC_CHAR, value: (x & 0x1F).to_u64() }
+        }
+        if t.unicode {
+            fail syntax("Invalid unicode escape")
+        }
+        // Annex B: the backslash stands for itself and `c` is read again as a character.
+        t.at -= 1
+        return Escape { kind: ESC_CHAR, value: 0x5C }
+    }
+    if c == 'x' {
+        let hi = hex_value(peek(t, 0))
+        let lo = hex_value(peek(t, 1))
+        if hi < 16 && lo < 16 {
+            t.at += 2
+            return Escape { kind: ESC_CHAR, value: hi * 16 + lo }
+        }
+        if t.unicode {
+            fail syntax("Invalid escape")
+        }
+        return Escape { kind: ESC_CHAR, value: 0x78 }
+    }
+    if c == 'u' {
+        return unicode_escape(mut t)?
+    }
+    if c >= '0' && c <= '9' {
+        return decimal_escape(mut t, c, in_class)?
+    }
+    if c == 'k' && (t.unicode || t.names.len() > 0) {
+        if in_class {
+            fail syntax("Invalid escape")
+        }
+        let b: [u8] = t.src
+        let end = std.bytes.find_byte(b, t.at, b.len(), '>')
+        if peek(t, 0) != '<' || end == b.len() {
+            fail syntax("Invalid named reference")
+        }
+        let name: view str = t.src[t.at + 1..end]
+        for k in 0..t.names.len() {
+            if t.names[k] == name {
+                t.at = end + 1
+                return Escape { kind: ESC_GROUP, value: t.name_groups[k].to_u64() }
+            }
+        }
+        fail syntax("Invalid named capture referenced")
+    }
+    if (c == 'p' || c == 'P') && t.unicode {
+        let b: [u8] = t.src
+        let end = std.bytes.find_byte(b, t.at, b.len(), '}')
+        if peek(t, 0) != '{' || end == b.len() {
+            fail syntax("Invalid property name")
+        }
+        let name: view str = t.src[t.at + 1..end]
+        let text = property_text(name)?
+        t.at = end + 1
+        return Escape { kind: ESC_PROPERTY, negated: c == 'P', text: text }
+    }
+    if t.unicode {
+        // Only the characters with a meaning in a pattern may be escaped.
+        let ok = c == '^' || c == '$' || c == '\\' || c == '.' || c == '*' || c == '+' || c == '?' || c == '(' || c == ')'
+            || c == '[' || c == ']' || c == '{' || c == '}' || c == '|' || c == '/' || (c == '-' && in_class)
+        if !ok {
+            fail syntax("Invalid escape")
+        }
+    }
+    Escape { kind: ESC_CHAR, value: c.to_u64() }
+}
+
+/// The value of a hexadecimal digit, 16 for another byte.
+priv fn hex_value(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        return (c - '0').to_u64()
+    }
+    let l = c | 0x20
+    if l >= 'a' && l <= 'f' {
+        return (l - 'a').to_u64() + 10
+    }
+    16
+}
+
+/// The value of the four hexadecimal digits `k` bytes after the reading point, or
+/// `0xFFFF_FFFF` when they are not four.
+priv fn four_hex(t: Translator, k: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..4 {
+        let d = hex_value(peek(t, k + i))
+        if d == 16 {
+            return 0xFFFF_FFFF
+        }
+        v = v * 16 + d
+    }
+    v
+}
+
+/// Reads `\uHHHH`, `\uHHHH\uHHHH` (a surrogate pair) or, with the `u` flag, `\u{H...}`.
+/// The reading point is past the `u`.
+priv fn unicode_escape(mut t: Translator) -> Escape fails { RegexError } {
+    if t.unicode && peek(t, 0) == '{' {
+        let k: u64 = 1
+        let v: u64 = 0
+        while hex_value(peek(t, k)) < 16 {
+            v = v * 16 + hex_value(peek(t, k))
+            if v > 0x10FFFF {
+                fail syntax("Invalid Unicode escape")
+            }
+            k += 1
+        }
+        if k == 1 || peek(t, k) != '}' {
+            fail syntax("Invalid Unicode escape")
+        }
+        t.at += k + 1
+        return Escape { kind: ESC_CHAR, value: v }
+    }
+    let v = four_hex(t, 0)
+    if v == 0xFFFF_FFFF {
+        if t.unicode {
+            fail syntax("Invalid Unicode escape")
+        }
+        return Escape { kind: ESC_CHAR, value: 0x75 }
+    }
+    t.at += 4
+    if v >= 0xD800 && v <= 0xDBFF && peek(t, 0) == '\\' && peek(t, 1) == 'u' {
+        let low = four_hex(t, 2)
+        if low >= 0xDC00 && low <= 0xDFFF {
+            t.at += 6
+            return Escape { kind: ESC_CHAR, value: 0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00) }
+        }
+    }
+    Escape { kind: ESC_CHAR, value: v }
+}
+
+/// Reads an escape that starts with the digit `first`: a reference to a group, `\0`, or
+/// without the `u` flag an octal escape. The reading point is past that digit.
+priv fn decimal_escape(mut t: Translator, first: u8, in_class: bool) -> Escape fails { RegexError } {
+    if first != '0' && !in_class {
+        let k: u64 = 0
+        let n = (first - '0').to_u64()
+        while peek(t, k) >= '0' && peek(t, k) <= '9' {
+            n = clamp_count(n * 10 + (peek(t, k) - '0').to_u64())
+            k += 1
+        }
+        if n <= t.total.to_u64() {
+            t.at += k
+            return Escape { kind: ESC_GROUP, value: n }
+        }
+        if t.unicode {
+            fail syntax("Invalid escape")
+        }
+    }
+    if t.unicode {
+        if first != '0' || (peek(t, 0) >= '0' && peek(t, 0) <= '9') {
+            fail syntax("Invalid class escape")
+        }
+        return Escape { kind: ESC_CHAR, value: 0 }
+    }
+    if first >= '8' {
+        return Escape { kind: ESC_CHAR, value: first.to_u64() }
+    }
+    // Annex B: up to three octal digits, at most \377.
+    let v = (first - '0').to_u64()
+    let limit: u64 = if first <= '3' { 2 } else { 1 }
+    let k: u64 = 0
+    while k < limit && peek(t, 0) >= '0' && peek(t, 0) <= '7' {
+        v = v * 8 + (peek(t, 0) - '0').to_u64()
+        t.at += 1
+        k += 1
+    }
+    Escape { kind: ESC_CHAR, value: v }
+}
+
+/// The long names of the general categories with the short ones the engine knows:
+/// `|Long=Short|`.
+priv const CATEGORY_NAMES: str = "|Letter=L|Cased_Letter=LC|Uppercase_Letter=Lu|Lowercase_Letter=Ll|Titlecase_Letter=Lt|Modifier_Letter=Lm|Other_Letter=Lo|Mark=M|Combining_Mark=M|Nonspacing_Mark=Mn|Spacing_Mark=Mc|Enclosing_Mark=Me|Number=N|Decimal_Number=Nd|digit=Nd|Letter_Number=Nl|Other_Number=No|Punctuation=P|punct=P|Connector_Punctuation=Pc|Dash_Punctuation=Pd|Open_Punctuation=Ps|Close_Punctuation=Pe|Initial_Punctuation=Pi|Final_Punctuation=Pf|Other_Punctuation=Po|Symbol=S|Math_Symbol=Sm|Currency_Symbol=Sc|Modifier_Symbol=Sk|Other_Symbol=So|Separator=Z|Space_Separator=Zs|Line_Separator=Zl|Paragraph_Separator=Zp|Other=C|Control=Cc|cntrl=Cc|Format=Cf|Surrogate=Cs|Private_Use=Co|Unassigned=Cn|"
+
+/// What to write between the braces of `\p{..}` for the JavaScript property `name`.
+/// Fails with a syntax error unless JavaScript knows the property.
+priv fn property_text(name: str) -> str fails { RegexError } {
+    let b: [u8] = name
+    let eq = std.bytes.find_byte(b, 0, b.len(), '=')
+    let value: view str = name
+    if eq < b.len() {
+        let key: view str = name[0..eq]
+        if eq + 1 == b.len() {
+            fail syntax("Invalid property name")
+        }
+        if key == "Script" || key == "sc" || key == "Script_Extensions" || key == "scx" {
+            // The engine knows the scripts: ask it.
+            let probe: Option<regex.PcreMatcher> = try regex.compile_pcre("\\p{${name}}")
+            if probe is .None {
+                fail syntax("Invalid property name")
+            }
+            return owned_text(name)
+        }
+        if key != "General_Category" && key != "gc" {
+            fail syntax("Invalid property name")
+        }
+        value = name[eq + 1..]
+    }
+    if value.len() == 0 || value.contains("|") || value.contains("=") || !PROPERTY_NAMES.contains("|${value}|") {
+        fail syntax("Invalid property name")
+    }
+    // The engine takes a general category by its short name only.
+    let cb: [u8] = CATEGORY_NAMES
+    let at = std.text.find(CATEGORY_NAMES, "|${value}=") ?? cb.len()
+    if at < cb.len() {
+        let from = at + value.len() + 2
+        let to = std.bytes.find_byte(cb, from, cb.len(), '|')
+        return owned_text(CATEGORY_NAMES[from..to])
+    }
+    owned_text(value)
+}
+
+/// Writes what an escape outside a class stands for.
+priv fn push_escape(mut t: Translator, e: Escape) fails { RegexError } {
+    if e.kind == ESC_CHAR {
+        push_literal(mut t.out, e.value)
+    } else if e.kind == ESC_SET {
+        // `\W` is written as "not `\w`", not as the set of all other characters: with
+        // the `i` flag the engine would find `s` in that set, through `ſ`.
+        let ranges: Vec<u64> = []
+        add_set(mut ranges, e.value, false)
+        push_class(mut t.out, mut ranges, "", e.negated)
+    } else if e.kind == ESC_PROPERTY {
+        t.out.push_str(if e.negated { "\\P{" } else { "\\p{" })
+        t.out.push_str(e.text)
+        t.out.push_str("}")
+    } else {
+        let g = e.value
+        if t.lookbehind > 0 {
+            // JavaScript matches a lookbehind from right to left; the engine does not.
+            fail unsupported("a group reference inside a lookbehind")
+        }
+        if g > t.opened.to_u64() || t.open[g] {
+            // The group has not taken anything yet: in JavaScript that matches nothing.
+            t.out.push_str("(?:)")
+        } else if t.maybe[g] {
+            fail unsupported("a reference to a group that may not have matched")
+        } else {
+            t.out.push_str("\\g{${g}}")
+        }
+    }
+}
+
+/// Writes one literal character. A lone surrogate cannot occur in UTF-8 text: it becomes
+/// something that never matches.
+priv fn push_literal(mut out: std.text.Builder, cp: u64) {
+    if cp >= 0xD800 && cp <= 0xDFFF {
+        out.push_str("(?!)")
+        return
+    }
+    push_scalar(mut out, cp)
+}
+
+/// Writes `\x{HEX}`.
+priv fn push_scalar(mut out: std.text.Builder, cp: u64) {
+    out.push_str("\\x{")
+    let started = false
+    for k in 0..6 {
+        let d = (cp >> ((5 - k) * 4)) & 0xF
+        if d != 0 || started || k == 5 {
+            out.push_byte(if d < 10 { '0' + d.to_u8() } else { 'A' + (d - 10).to_u8() })
+            started = true
+        }
+    }
+    out.push_str("}")
+}
+
+/// Writes `\b` (or `\B`) with JavaScript's word characters.
+priv fn push_boundary(mut out: std.text.Builder, negated: bool) {
+    if negated {
+        out.push_str("(?:(?<=[0-9A-Za-z_])(?=[0-9A-Za-z_])|(?<![0-9A-Za-z_])(?![0-9A-Za-z_]))")
+    } else {
+        out.push_str("(?:(?<=[0-9A-Za-z_])(?![0-9A-Za-z_])|(?<![0-9A-Za-z_])(?=[0-9A-Za-z_]))")
+    }
+}
+
+/// Adds a range of code points to a class under construction: `lo << 32 | hi`.
+priv fn add_range(mut ranges: Vec<u64>, lo: u64, hi: u64) {
+    ranges.push((lo << 32) | hi)
+}
+
+/// Adds `\d` (0), `\w` (1) or `\s` (2) to a class under construction, or its complement.
+priv fn add_set(mut ranges: Vec<u64>, which: u64, negated: bool) {
+    let set: Vec<u64> = []
+    if which == 0 {
+        add_range(mut set, '0', '9')
+    } else if which == 1 {
+        add_range(mut set, '0', '9')
+        add_range(mut set, 'A', 'Z')
+        add_range(mut set, '_', '_')
+        add_range(mut set, 'a', 'z')
+    } else {
+        add_range(mut set, 9, 13)
+        add_range(mut set, 0x20, 0x20)
+        add_range(mut set, 0xA0, 0xA0)
+        add_range(mut set, 0x1680, 0x1680)
+        add_range(mut set, 0x2000, 0x200A)
+        add_range(mut set, 0x2028, 0x2029)
+        add_range(mut set, 0x202F, 0x202F)
+        add_range(mut set, 0x205F, 0x205F)
+        add_range(mut set, 0x3000, 0x3000)
+        add_range(mut set, 0xFEFF, 0xFEFF)
+    }
+    // The sets above are sorted and do not touch, so the complement is the gaps.
+    let next: u64 = 0
+    for k in 0..set.len() {
+        let lo = set[k] >> 32
+        let hi = set[k] & 0xFFFF_FFFF
+        if !negated {
+            add_range(mut ranges, lo, hi)
+        } else if lo > next {
+            add_range(mut ranges, next, lo - 1)
+        }
+        next = hi + 1
+    }
+    if negated {
+        add_range(mut ranges, next, 0x10FFFF)
+    }
+}
+
+/// Writes a class with the given ranges and property escapes (`properties` is PCRE text
+/// such as `\p{L}\P{Nd}`).
+priv fn push_class(mut out: std.text.Builder, mut ranges: Vec<u64>, properties: str, negated: bool) {
+    ranges.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let body = std.text.Builder.with_capacity(ranges.len() * 16 + properties.len())
+    let k: u64 = 0
+    while k < ranges.len() {
+        let lo = ranges[k] >> 32
+        let hi = ranges[k] & 0xFFFF_FFFF
+        k += 1
+        while k < ranges.len() && (ranges[k] >> 32) <= hi + 1 {
+            if (ranges[k] & 0xFFFF_FFFF) > hi {
+                hi = ranges[k] & 0xFFFF_FFFF
+            }
+            k += 1
+        }
+        // Surrogates cannot occur in UTF-8 text and the engine refuses them: leave them out.
+        if lo < 0xD800 {
+            push_range(mut body, lo, if hi >= 0xD800 { 0xD7FF } else { hi })
+        }
+        if hi > 0xDFFF {
+            push_range(mut body, if lo <= 0xDFFF { 0xE000 } else { lo }, hi)
+        }
+    }
+    body.push_str(properties)
+    let text = std.text.Builder.finish(move body)
+    if text.len() == 0 {
+        // `[]` matches nothing, `[^]` any character.
+        out.push_str(if negated { "(?s:.)" } else { "(?!)" })
+        return
+    }
+    out.push_str(if negated { "[^" } else { "[" })
+    out.push_str(text)
+    out.push_str("]")
+}
+
+/// Writes one range of a class.
+priv fn push_range(mut out: std.text.Builder, lo: u64, hi: u64) {
+    push_scalar(mut out, lo)
+    if hi > lo {
+        out.push_str("-")
+        push_scalar(mut out, hi)
+    }
+}
+
+/// Reads a class, the reading point on its `[`.
+priv fn class(mut t: Translator) fails { RegexError } {
+    t.at += 1
+    let negated = false
+    if peek(t, 0) == '^' && more(t) {
+        negated = true
+        t.at += 1
+    }
+    let ranges: Vec<u64> = []
+    let properties = ""
+    // `[\W]` and `[^\W]` are written through `\w`, as `\W` alone is: see `push_escape`.
+    let b: [u8] = t.src
+    if t.at + 2 < b.len() && b[t.at] == '\\' && b[t.at + 2] == ']' && (b[t.at + 1] == 'D' || b[t.at + 1] == 'W' || b[t.at + 1] == 'S') {
+        add_set(mut ranges, if b[t.at + 1] == 'D' { 0 } else if b[t.at + 1] == 'W' { 1 } else { 2 }, false)
+        t.at += 3
+        push_class(mut t.out, mut ranges, properties, !negated)
+        return
+    }
+    loop {
+        if !more(t) {
+            fail syntax("Unterminated character class")
+        }
+        if peek(t, 0) == ']' {
+            t.at += 1
+            break
+        }
+        // `lo` is the character read, or `NOT_A_CHAR` after a set such as `\d`.
+        let lo = class_atom(mut t, mut ranges, mut properties)?
+        if peek(t, 0) != '-' || peek(t, 1) == ']' || t.at + 1 >= t.src.len() {
+            if lo != NOT_A_CHAR {
+                add_range(mut ranges, lo, lo)
+            }
+            continue
+        }
+        t.at += 1
+        let hi = class_atom(mut t, mut ranges, mut properties)?
+        if lo == NOT_A_CHAR || hi == NOT_A_CHAR {
+            if t.unicode {
+                fail syntax("Invalid character class")
+            }
+            // Annex B: the `-` between a set and something else is a plain `-`.
+            add_range(mut ranges, '-', '-')
+            if lo != NOT_A_CHAR {
+                add_range(mut ranges, lo, lo)
+            }
+            if hi != NOT_A_CHAR {
+                add_range(mut ranges, hi, hi)
+            }
+            continue
+        }
+        if !t.unicode && lo >= 0x10000 {
+            // Without the `u` flag the range starts at the second code unit of `lo`.
+            let from = 0xDC00 + ((lo - 0x10000) & 0x3FF)
+            let to = if hi >= 0x10000 { 0xD800 + ((hi - 0x10000) >> 10) } else { hi }
+            if to < from {
+                fail syntax("Range out of order in character class")
+            }
+            fail unsupported("a range between halves of characters")
+        }
+        if hi < lo {
+            fail syntax("Range out of order in character class")
+        }
+        add_range(mut ranges, lo, hi)
+    }
+    push_class(mut t.out, mut ranges, properties, negated)
+}
+
+/// What `class_atom` returns after an element that is a set, not one character.
+priv const NOT_A_CHAR: u64 = 0xFFFF_FFFF
+
+/// Reads one element of a class. A character is returned; a set (`\d`, `\p{..}`) is added
+/// to `ranges` or `properties` and `NOT_A_CHAR` is returned.
+priv fn class_atom(mut t: Translator, mut ranges: Vec<u64>, mut properties: str) -> u64 fails { RegexError } {
+    let c = peek(t, 0)
+    if c != '\\' {
+        let cp = std.text.scalar_at(t.src, t.at)
+        t.at += std.text.scalar_len(c)
+        return cp.to_u64()
+    }
+    t.at += 1
+    let e = escape(mut t, true)?
+    if e.kind == ESC_CHAR {
+        return e.value
+    }
+    if e.kind == ESC_SET {
+        add_set(mut ranges, e.value, e.negated)
+    } else {
+        properties.push(if e.negated { "\\P{" } else { "\\p{" })
+        properties.push(e.text)
+        properties.push("}")
+    }
+    NOT_A_CHAR
+}

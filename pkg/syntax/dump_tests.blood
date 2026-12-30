@@ -1,0 +1,32 @@
+namespace fknip.syntax
+
+/// The dump of the tree of `src` parsed as `lang`: what the tree tests compare.
+priv fn dump_of(src: str, lang: Lang) -> str {
+    let a = Ast.new()
+    parse(src, lang, mut a)
+    let out = ""
+    dump(a, src, mut out)
+    out
+}
+
+/// The node lines of the tree of `src`, with byte offsets.
+priv fn nodes_of(src: str, lang: Lang) -> str {
+    let a = Ast.new()
+    parse(src, lang, mut a)
+    let out = ""
+    dump_nodes(a, src, mut out)
+    out
+}
+
+test "dump: offsets are utf-16 in dump and bytes in dump_nodes" {
+    assert dump_of("\"é\"; a", .Js) == "0 Program 0 6\n1 ExpressionStatement 0 4 directive=\"é\"\n2 Literal 0 3 str=\"é\"\n1 ExpressionStatement 5 6\n2 Identifier 5 6 name=\"a\"\ncomments\nmodule false\nerrors 0\n"
+    assert nodes_of("\"é\"; a", .Js) == "0 Program 0 7\n1 ExpressionStatement 0 5 directive=\"é\"\n2 Literal 0 4 str=\"é\"\n1 ExpressionStatement 6 7\n2 Identifier 6 7 name=\"a\"\n"
+}
+
+test "dump: holes print as null" {
+    assert nodes_of("[, a]", .Js) == "0 Program 0 5\n1 ExpressionStatement 0 5\n2 ArrayExpression 0 5\n3 null\n3 Identifier 3 4 name=\"a\"\n"
+}
+
+test "dump: comments, module flag and error count" {
+    assert dump_of("// a\nexport {} /* b */", .Js) == "0 Program 0 22\n1 ExportNamedDeclaration 5 14\ncomments Line:0:4 Block:15:22\nmodule true\nerrors 0\n"
+}

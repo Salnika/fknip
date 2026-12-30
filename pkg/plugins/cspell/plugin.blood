@@ -1,0 +1,8 @@
+namespace fknip.plugins.cspell
+
+/// knip: `resolveConfig`: the dictionaries and configurations of `import`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for id in ctx.strs(ctx.get(config, "import")) {
+        out.module(id)
+    }
+}

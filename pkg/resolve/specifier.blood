@@ -1,0 +1,69 @@
+namespace fknip.resolve
+
+/// Where the query (`?raw`) and the fragment (`#x`) of a specifier start.
+/// The path is `text[..path_end]`, the query `text[path_end..query_end]`, the fragment
+/// `text[query_end..]`; a part that is absent is empty.
+@derive(Copy)
+pub struct SpecifierParts {
+    pub path_end: u64
+    pub query_end: u64
+}
+
+/// Splits a specifier the way oxc-resolver does: the first `?` starts the query, the first
+/// `#` the fragment, and a leading `/`, `.` or `#` is never one of them.
+pub fn split_specifier(text: str) -> SpecifierParts fails { Failure } {
+    let b: [u8] = text
+    let n = b.len()
+    if n == 0 {
+        fail .EmptySpecifier
+    }
+    let i: u64 = if b[0] == '/' || b[0] == '.' || b[0] == '#' { 1 } else { 0 }
+    let query = n
+    let fragment = n
+    while i < n {
+        if b[i] == '?' && query == n {
+            query = i
+        }
+        if b[i] == '#' {
+            fragment = i
+            break
+        }
+        i += 1
+    }
+    let path_end = if query < fragment { query } else { fragment }
+    if path_end == 0 {
+        fail .EmptySpecifier
+    }
+    SpecifierParts { path_end, query_end: fragment }
+}
+
+/// The package name at the start of a bare specifier: `@scope/name` or `name`, as far as
+/// its byte length. The rest (`/sub/path`) is the subpath.
+pub fn package_name_len(spec: str) -> u64 {
+    let b: [u8] = spec
+    let n = b.len()
+    let i: u64 = 0
+    while i < n && b[i] != '/' {
+        i += 1
+    }
+    if i < n && n > 0 && b[0] == '@' {
+        i += 1
+        while i < n && b[i] != '/' {
+            i += 1
+        }
+    }
+    i
+}
+
+/// True for `.`, `..` and what starts with `./` or `../`.
+pub fn is_relative_specifier(spec: str) -> bool {
+    let b: [u8] = spec
+    let n = b.len()
+    if n == 0 || b[0] != '.' {
+        return false
+    }
+    if n == 1 || b[1] == '/' {
+        return true
+    }
+    b[1] == '.' && (n == 2 || b[2] == '/')
+}

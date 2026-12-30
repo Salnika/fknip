@@ -1,0 +1,89 @@
+namespace fknip.plugins.serverless_framework
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("serverless-framework ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: handlers of functions, groups of functions and `$${file()}` texts" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"serverless":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/serverless.js", r#"module.exports={functions:['${file(fns.json)}','${file( fns.json ):a.b}',{x:{handler:'src/x.y.main'},y:'${file(one.json):fn}',z:{handler:5},n:{handler:'nodot'},e:{handler:''},p:{handler:'.x'}},'text',null,'${file(missing.json)}','${file(fns.json):list.0}']}"#)?
+        fknip.plugins.fixture_put("/p/fns.json", r#"{"q":{"handler":"q.h"},"a":{"b":{"r":{"handler":"dir/r.h"}}},"list":[{"l":{"handler":"l.h"}}]}"#)?
+        fknip.plugins.fixture_put("/p/one.json", r#"{"fn":{"handler":"one.h"}}"#)?
+        assert found([])? == [
+            "serverless-framework deferResolveEntry:q production dir=/p",
+            "serverless-framework deferResolveEntry:dir/r production dir=/p",
+            "serverless-framework deferResolveEntry:src/x.y production dir=/p",
+            "serverless-framework deferResolveEntry:one production dir=/p",
+            "serverless-framework deferResolveEntry:nodo production dir=/p",
+            "serverless-framework deferResolveEntry: production dir=/p",
+            "serverless-framework deferResolveEntry: production dir=/p",
+            "serverless-framework deferResolveEntry:l production dir=/p",
+            "serverless-framework entry:/p/serverless.js",
+        ]
+    }
+}
+
+test "resolve_config: functions as an object, plugins as a list" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"serverless":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/serverless.yml", "functions:\n  a:\n    handler: src/a.handler\n  b: $${file(b.yml)}\nplugins:\n  - sls-one\n  - ./local.js\n  - 5\n  - \"@s/two\"\ncustom:\n  esbuild:\n    inject: [./shim.js, a/b.js]\nbuild:\n  esbuild: true\n")?
+        fknip.plugins.fixture_put("/p/b.yml", "handler: src/b.handler\n")?
+        assert found([])? == [
+            "serverless-framework deferResolveEntry:src/a production dir=/p",
+            "serverless-framework deferResolveEntry:src/b production dir=/p",
+            "serverless-framework dependency:sls-one",
+            "serverless-framework deferResolveEntry:/p/local.js production",
+            "serverless-framework dependency:@s/two",
+            "serverless-framework dependency:esbuild optional",
+            "serverless-framework deferResolveEntry:/p/shim.js production",
+            "serverless-framework deferResolveEntry:/p/a/b.js production",
+            "serverless-framework entry:/p/serverless.yml",
+        ]
+    }
+}
+
+test "resolve_config: plugins in `localPath`, esbuild turned off" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"serverless":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/serverless.js", "module.exports={plugins:{localPath:'./pl',modules:['one','./two.js',{}]},custom:{esbuild:false},build:{esbuild:{inject:'i.js'}}}")?
+        assert found([])? == [
+            "serverless-framework deferResolveEntry:one production dir=/p/pl",
+            "serverless-framework deferResolveEntry:/p/two.js production",
+            "serverless-framework dependency:esbuild optional",
+            "serverless-framework deferResolveEntry:/p/i.js production",
+            "serverless-framework entry:/p/serverless.js",
+        ]
+    }
+}
+
+test "resolve_config: plugins from another file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"serverless":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/serverless.js", r#"module.exports={plugins:'${file(p.json):plugins}, x',custom:{esbuild:{inject:null}}}"#)?
+        fknip.plugins.fixture_put("/p/p.json", r#"{"plugins":["from-file"]}"#)?
+        assert found([])? == [
+            "serverless-framework dependency:from-file",
+            "serverless-framework dependency:esbuild optional",
+            "serverless-framework entry:/p/serverless.js",
+        ]
+    }
+}
+
+test "resolve_config: a configuration without functions or plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"serverless":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/serverless.js", r#"module.exports={plugins:'text',functions:'${file(a(b)}'}"#)?
+        assert found([])? == [
+            "serverless-framework entry:/p/serverless.js",
+        ]
+    }
+}

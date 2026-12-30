@@ -1,0 +1,54 @@
+namespace fknip.shell
+
+// The commands a script ends up running, wrappers unwrapped (knip: `getScriptCommands`):
+// plugins ask it whether a package script runs their tool (`node --test`, `bun test`).
+
+/// One command of a script: the name of its binary and its arguments, quotes removed.
+pub struct ScriptCommand {
+    pub binary: str
+    pub args: Vec<str>
+}
+
+/// The commands of `script`, in order. A wrapper (`cross-env`, `dotenv --`,
+/// `concurrently "..."`) is replaced by the commands it runs. `cwd` is the directory
+/// the script runs in. Nothing for a script that cannot be read.
+pub fn script_commands<P: PluginArgs>(plugins: P, script: str, cwd: str) -> Vec<ScriptCommand> needs { std.sys.Fs } {
+    let out: Vec<ScriptCommand> = []
+    collect_script_commands(plugins, script, cwd, 0, mut out)
+    out
+}
+
+priv fn collect_script_commands<P: PluginArgs>(p: P, script: str, cwd: str, depth: u32, mut out: Vec<ScriptCommand>) needs { std.sys.Fs } {
+    if script.len() == 0 || depth >= MAX_SCRIPT_DEPTH {
+        return
+    }
+    let s = parse_script(script)
+    if s.failed {
+        return
+    }
+    for statement in s.commands(s.root) {
+        for node in s.collect_commands(s.command(statement)) {
+            let name = s.name(node)
+            if name == 0 || s.value(name).len() == 0 {
+                continue
+            }
+            let binary = fknip.resolve.extract_binary(owned_text(s.value(name)))
+            let words = s.script_args(s.command_words(node))
+            let commands: Vec<Vec<ScriptArg>> = match wrapped_command(p, binary, words, cwd) {
+                .Some(command) => [command],
+                .None => fallback_wrapped_scripts(binary, words),
+            }
+            let any = false
+            for command in commands {
+                if command.len() == 0 {
+                    continue
+                }
+                any = true
+                collect_script_commands(p, to_forwarded_script(command), cwd, depth + 1, mut out)
+            }
+            if !any {
+                out.push(ScriptCommand { binary, args: arg_values(words) })
+            }
+        }
+    }
+}

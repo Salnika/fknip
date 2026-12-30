@@ -1,0 +1,35 @@
+namespace fknip.graph
+
+// The expected texts are what knip 6.59.0 prints for the same project.
+
+/// What `flags` print for a small project: a renamed import through a barrel, a namespace
+/// import, a package, and exports nobody takes.
+priv fn trace_text(flags: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fknip.config.Error } {
+    pipeline_put("/p/package.json", "{\"name\":\"p\",\"dependencies\":{\"lodash\":\"1\"}}")?
+    pipeline_put("/p/index.ts", "import { a as b } from './barrel'\nimport * as ns from './shapes'\nimport 'lodash'\nexport const main = [b, ns.circle]\n")?
+    pipeline_put("/p/barrel.ts", "export * from './a'\n")?
+    pipeline_put("/p/a.ts", "export const a = 1\nexport const unused = 2\n")?
+    pipeline_put("/p/shapes.ts", "export const circle = 1\nexport const square = 2\n")?
+    let a = pipeline_analyzed(flags)?
+    let sink = fknip.report.Sink {}
+    a.report_trace(fknip.report.Env {}, mut sink)
+    sink.out.clone()
+}
+
+test "trace: every export with the files that take it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert trace_text(["--trace"])? == "a.ts:a\n└── barrel.ts:reExportStar[a]\n    └── index.ts:importAs[a → b] ⎆ ✓\na.ts:unused\n└── (no imports found) ✗\nindex.ts:main ⎆\n└── (no imports found) ✓\nshapes.ts:circle\n└── index.ts:importNS[ns.circle] ⎆ ✓\n      refs: [ns.circle]\nshapes.ts:square\n└── (no imports found) ✗\n"
+    }
+}
+
+test "trace: one export" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert trace_text(["--trace-export", "a"])? == "a.ts:a\n└── barrel.ts:reExportStar[a]\n    └── index.ts:importAs[a → b] ⎆ ✓\n"
+    }
+}
+
+test "trace: the imports of a package" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert trace_text(["--trace-dependency", "lodash"])? == "index.ts:3:8  lodash\n"
+    }
+}

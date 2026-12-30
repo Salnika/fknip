@@ -1,0 +1,46 @@
+namespace fknip.config
+
+/// The names of the issue types that are on in `included`, in knip's order.
+priv fn names_of(included: Vec<bool>) -> str {
+    let out: Vec<str> = []
+    for name in ISSUE_TYPES {
+        if fknip.model.IssueType.of_key(name) is .Some(kind) {
+            if included[std.arena.Ordinal.index(kind)] {
+                out.push("$name")
+            }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+test "issue types: the defaults leave out the namespace types and cycles" {
+    let all = included_issue_types(false, [], [], [], [])?
+    assert names_of(all) == "files subpaths dependencies devDependencies optionalPeerDependencies unlisted binaries unresolved exports types enumMembers namespaceMembers duplicates catalog catalogReferences"
+}
+
+test "issue types: include narrows, exclude removes, the command line wins" {
+    assert names_of(included_issue_types(false, ["files", "exports"], [], [], [])?) == "files exports"
+    assert names_of(included_issue_types(false, [], ["files", "dependencies"], [], [])?) == "subpaths unlisted binaries unresolved exports types enumMembers namespaceMembers duplicates catalog catalogReferences"
+    // What the command line includes is added to what the configuration includes.
+    assert names_of(included_issue_types(false, ["files"], [], ["nsExports,nsTypes"], [])?) == "files nsExports nsTypes"
+    assert names_of(included_issue_types(false, ["files", "types"], [], [], ["types"])?) == "files"
+}
+
+test "issue types: production mode drops what only development needs" {
+    let on = names_of(included_issue_types(true, ["dependencies"], [], [], [])?)
+    assert on == "dependencies"
+    assert names_of(included_issue_types(true, [], [], [], [])?) == "files dependencies optionalPeerDependencies unlisted binaries unresolved exports types enumMembers namespaceMembers duplicates"
+}
+
+test "issue types: an unknown name on the command line is an error" {
+    let result = try included_issue_types(false, [], [], ["file"], [])
+    assert result is .Err(_)
+    if result is .Err(e) {
+        assert e.message() == "Invalid issue type: file"
+        assert e.stderr_text() == "ERROR: Invalid issue type: file\n"
+        assert e.stdout_text() == "\nRun `knip --help` or visit https://knip.dev for help\n"
+        assert e.status == 2
+    }
+    assert is_issue_type("nsTypes")
+    assert !is_issue_type("deps")
+}

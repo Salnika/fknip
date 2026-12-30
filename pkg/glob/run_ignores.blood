@@ -1,0 +1,120 @@
+namespace fknip.glob
+
+/// The gitignore rules of one run (knip: `getGitignore` and `isGitIgnored` in
+/// `util/glob.ts`): one engine for everything below the directory of the run, one for each
+/// other git repository the run touches.
+pub struct RunIgnores {
+    /// The directory of the run.
+    priv cwd: str
+    /// False with `--no-gitignore`: nothing is ever ignored.
+    pub is_on: bool
+    /// The engines; `engine` says which one answers for a directory.
+    pub engines: Vec<Gitignore> = []
+    /// Directory (or git root) to the engine that answers for it.
+    priv engine_of: Map<str, u32> = Map.new()
+    /// The git root of the run's directory, once it was needed.
+    priv run_root: Option<str> = Option.None
+    /// The directories that `list_ahead` went through, down to the bottom.
+    priv listed_deep: Vec<str> = []
+}
+
+/// The rules for a run in `cwd`; with `is_on` false nothing is ignored.
+pub fn RunIgnores.new(cwd: str, is_on: bool) -> RunIgnores {
+    RunIgnores { cwd: cwd.clone(), is_on }
+}
+
+/// The place in `engines` of the engine for files of the directory `query_dir`. Not to be
+/// asked when `is_on` is false.
+pub fn RunIgnores.engine(mut r: RunIgnores, query_dir: str) -> u64 needs { std.sys.Fs } {
+    let dir: str = if fknip.vfs.is_same_or_ancestor(r.cwd, query_dir) { r.cwd.clone() } else { query_dir.clone() }
+    if r.engine_of.get_view(dir) is .Some(found) {
+        return found.to_u64()
+    }
+    let root = git_root(dir)
+    let index: u32 = 0
+    if r.engine_of.get_view(root) is .Some(found) {
+        index = found
+    } else {
+        if r.run_root is .None {
+            r.run_root = .Some(if dir == r.cwd { root.clone() } else { git_root(r.cwd) })
+        }
+        let run_root: str = r.run_root ?? ""
+        let scope: str = if root == run_root { r.cwd.clone() } else { root.clone() }
+        index = r.engines.len().to_u32()
+        r.engines.push(Gitignore.create(scope, Exclude.NodeModulesAndGit))
+        r.engine_of.insert(root.clone(), index)
+    }
+    let parent = dir
+    while !r.engine_of.contains(parent) {
+        r.engine_of.insert(parent.clone(), index)
+        let up: str = fknip.vfs.dirname(parent).to_owned()
+        if up == parent {
+            break
+        }
+        parent = up
+    }
+    index.to_u64()
+}
+
+/// The place in `engines` of the engine that answers for the path `point`.
+priv fn RunIgnores.engine_for_path(mut r: RunIgnores, point: str) -> u64 needs { std.sys.Fs } {
+    let dir = r.cwd.clone()
+    if fknip.vfs.is_absolute(point) && !fknip.vfs.is_same_or_ancestor(point, r.cwd) {
+        dir = fknip.vfs.dirname(point).to_owned()
+    }
+    r.engine(dir)
+}
+
+/// knip's `isGitIgnored(path)`: true when a `.gitignore` rule covers the path. Whether
+/// the path is a directory is found out when a rule depends on it.
+pub fn RunIgnores.covers(mut r: RunIgnores, path: str) -> bool needs { std.sys.Fs } {
+    if !r.is_on {
+        return false
+    }
+    let point: str = if fknip.vfs.is_absolute(path) && path.ends_with("/") { fknip.vfs.normalize(path) } else { path.clone() }
+    let e = r.engine_for_path(point)
+    r.engines[e].is_ignored_path(point)
+}
+
+/// knip's `isGitIgnored(path, false)`: like `covers`, for the path of a file.
+pub fn RunIgnores.covers_file(mut r: RunIgnores, path: str) -> bool needs { std.sys.Fs } {
+    if !r.is_on {
+        return false
+    }
+    let e = r.engine_for_path(path)
+    r.engines[e].is_ignored(path, false)
+}
+
+/// True when `dir` and everything below it that git does not ignore was read ahead.
+priv fn RunIgnores.is_listed_deep(r: RunIgnores, dir: str) -> bool {
+    for listed in r.listed_deep {
+        if fknip.vfs.is_same_or_ancestor(listed, dir) {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads into `tree`, on several threads, the directories that searches with `patterns`
+/// below `dirs` will need: `patterns[i]` are the ones for `dirs[i]`. Only patterns that
+/// search at any depth count, and only below the directory of the run.
+pub fn RunIgnores.list_ahead(mut r: RunIgnores, mut tree: fknip.vfs.Tree, dirs: [str], patterns: [Vec<str>]) needs { std.sys.Fs, std.tasks.Tasks } {
+    if !r.is_on {
+        return
+    }
+    let roots: Vec<str> = []
+    for i in 0..dirs.len() {
+        for pattern in patterns[i] {
+            if deep_base(pattern, dirs[i]) is .Some(base) {
+                if fknip.vfs.is_same_or_ancestor(r.cwd, base) && !r.is_listed_deep(base) {
+                    r.listed_deep.push(base.clone())
+                    roots.push(base)
+                }
+            }
+        }
+    }
+    if roots.len() > 0 {
+        let e = r.engine(r.cwd)
+        list_ahead(mut tree, mut r.engines[e], roots)
+    }
+}

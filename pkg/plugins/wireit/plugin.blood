@@ -1,0 +1,13 @@
+namespace fknip.plugins.wireit
+
+/// knip: `resolveConfig`: the command of each script of the `wireit` section.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let scripts: Vec<str> = []
+    for script in ctx.values(config) {
+        let command = ctx.str(ctx.get(script, "command"))
+        if command.len() > 0 {
+            scripts.push(command)
+        }
+    }
+    out.append(ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun {}))
+}

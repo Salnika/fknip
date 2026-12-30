@@ -1,0 +1,281 @@
+namespace fknip.plugins.nx
+
+/// `substringBefore(value, separator)`: `value` up to the first `separator`.
+priv fn before(value: str, separator: str) -> str {
+    match try value.find(separator) {
+        .Ok(at) => "${value[0..at]}",
+        .Err(_) => value.clone(),
+    }
+}
+
+priv fn push_unique(mut list: Vec<str>, value: str) {
+    if value.len() > 0 && !list.contains(value) {
+        list.push(value.clone())
+    }
+}
+
+/// knip's `findNxDependenciesInNxJson`: the packages `nx.json` names: the executors of
+/// its scoped target defaults, its generators and its plugins.
+priv fn nx_json_inputs(ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let packages: Vec<str> = []
+    let target_defaults = ctx.get(config, "targetDefaults")
+    if ctx.truthy(target_defaults) {
+        // Only executors of scoped packages: other keys are target names.
+        for key in ctx.keys(target_defaults) {
+            if key.contains(":") && key.starts_with("@") {
+                push_unique(mut packages, before(key, ":"))
+            }
+        }
+    }
+    let generators = ctx.get(config, "generators")
+    if ctx.truthy(generators) {
+        for key in ctx.keys(generators) {
+            push_unique(mut packages, before(key, ":"))
+        }
+    }
+    for name in packages {
+        out.dependency(name)
+    }
+    let plugins: Vec<str> = []
+    let listed = ctx.get(config, "plugins")
+    if ctx.is_array(listed) {
+        for item in ctx.items(listed) {
+            push_unique(mut plugins, ctx.str(if ctx.is_str(item) { item } else { ctx.get(item, "plugin") }))
+        }
+    }
+    for name in plugins {
+        if fknip.vfs.is_internal(name) {
+            out.module(name)
+        } else {
+            out.dependency(name)
+        }
+    }
+}
+
+/// What a target option that names a configuration file is called, and the plugin
+/// that reads that file.
+priv const TARGET_CONFIGS: [(str, str); 6] = [("eslintConfig", "eslint"), ("jestConfig", "jest"), ("karmaConfig", "karma"), ("tsConfig", "typescript"), ("vitestConfig", "vitest"), ("webpackConfig", "webpack")]
+
+/// The packages whose executors are Angular builders.
+priv const ANGULAR_BUILDER_PACKAGES: [str; 4] = ["@angular-devkit/build-angular", "@angular/build", "@nrwl/angular", "@nx/angular"]
+
+/// knip's `expand`: Nx's `{projectRoot}` and `{workspaceRoot}` tokens as paths.
+priv fn expand(value: str, project_root: str, workspace_root: str) -> str {
+    value.replace("{projectRoot}", project_root).replace("{workspaceRoot}", workspace_root)
+}
+
+/// The shell commands of a `nx:run-commands` target, or of a target with a `command`.
+priv fn target_commands(ctx: fknip.plugins.Ctx, target: u32) -> Vec<str> {
+    let options = ctx.get(target, "options")
+    let command = ctx.get(target, "command")
+    if ctx.truthy(command) {
+        return [ctx.string_of(command)]
+    }
+    if ctx.truthy(ctx.get(options, "command")) {
+        return [ctx.string_of(ctx.get(options, "command"))]
+    }
+    let out: Vec<str> = []
+    let commands = ctx.get(options, "commands")
+    if ctx.truthy(commands) {
+        for item in ctx.items(commands) {
+            let text = ctx.str(if ctx.is_str(item) { item } else { ctx.get(item, "command") })
+            if text.len() > 0 {
+                out.push(text)
+            }
+        }
+    }
+    out
+}
+
+/// knip: `resolveConfig`. `nx.json` names plugins and generators; a `project.json` (or
+/// the `nx` section of `package.json`) names, per target, an executor package, shell
+/// commands, the configuration files of other tools and the files of Angular builders.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if ctx.config_file_name == "nx.json" {
+        nx_json_inputs(ctx, config, mut out)
+        return
+    }
+    let targets_value = ctx.get(config, "targets")
+    let target_names: Vec<str> = if ctx.truthy(targets_value) { ctx.keys(targets_value) } else { [] }
+    let targets: Vec<u32> = []
+    for name in target_names {
+        targets.push(ctx.get(targets_value, name))
+    }
+    let project_root = ctx.config_file_dir.clone()
+    let workspace_root = ctx.root_cwd.clone()
+
+    let executors: Vec<str> = []
+    for target in targets {
+        let executor = ctx.str(ctx.get(target, "executor"))
+        if executor.len() > 0 && !executor.starts_with(".") {
+            push_unique(mut executors, before(executor, ":"))
+        }
+    }
+    for name in executors {
+        out.dependency(name)
+    }
+
+    for target in targets {
+        if ctx.str(ctx.get(target, "executor")) != "nx:run-commands" && !ctx.truthy(ctx.get(target, "command")) {
+            continue
+        }
+        let target_cwd = ctx.str(ctx.get_path(target, ["options", "cwd"]))
+        let cwd = if target_cwd.len() > 0 { fknip.vfs.to_absolute(expand(target_cwd, project_root, workspace_root), workspace_root) } else { ctx.cwd.clone() }
+        // Relative roots keep a directory with spaces or parentheses out of the command.
+        let scripts: Vec<str> = []
+        for command in target_commands(ctx, target) {
+            scripts.push(expand(command, fknip.vfs.relative(cwd, project_root), fknip.vfs.relative(cwd, workspace_root)))
+        }
+        let found = ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun { cwd: cwd.clone() })
+        for input in move found {
+            if input.dir.len() == 0 {
+                out.push(fknip.plugins.in_dir(move input, cwd))
+            } else {
+                out.push(move input)
+            }
+        }
+    }
+
+    for target in targets {
+        let options = ctx.get(target, "options")
+        if !ctx.truthy(options) {
+            continue
+        }
+        for (option, plugin) in TARGET_CONFIGS {
+            let value = ctx.get(options, option)
+            if ctx.is_str(value) {
+                out.push(fknip.plugins.in_dir(fknip.model.to_config(plugin, expand(ctx.str(value), project_root, workspace_root)), workspace_root))
+            }
+        }
+    }
+
+    for i in 0..targets.len() {
+        let executor = ctx.str(ctx.get(targets[i], "executor"))
+        if executor.len() == 0 || !fknip.plugins.is_one_of(before(executor, ":"), ANGULAR_BUILDER_PACKAGES) {
+            continue
+        }
+        for input in fknip.plugins.angular.builder_entries(ctx, target_names[i], targets[i], workspace_root) {
+            out.push(fknip.model.Input { specifier: expand(input.specifier, project_root, workspace_root), ..input.clone() })
+        }
+    }
+}
+
+/// knip's `loadJSON`: the value of a JSON file (comments tolerated); `undefined` when it
+/// cannot be read or parsed.
+priv fn load_json(mut ctx: fknip.plugins.Ctx, path: str) -> u32 needs { std.sys.Fs } {
+    let .Some(text) = fknip.vfs.read_text(path) else {
+        return fknip.data.UNDEFINED
+    }
+    let clean = fknip.vfs.strip_bom(text).to_owned()
+    fknip.data.parse_json_or_jsonc_into(mut ctx.ev.doc, clean) ?? fknip.data.UNDEFINED
+}
+
+/// A manifest value that names a file: the value at the first of the dotted `paths`
+/// that is set (knip: `get(manifest, a) ?? get(manifest, b)`).
+priv fn manifest_value(ctx: fknip.plugins.Ctx, paths: [str]) -> u32 {
+    for path in paths {
+        let value = fknip.plugins.get_dotted(ctx.ev.doc, ctx.manifest, path)
+        if !ctx.is_nullish(value) {
+            return value
+        }
+    }
+    fknip.data.UNDEFINED
+}
+
+/// The implementation files of the entries of one section of a collection file
+/// (`generators`, `executors`...): `implementation` or `factory`, and when
+/// `with_batch` also `batchImplementation`, when `with_hasher` also `hasher`. What
+/// follows `#` names an export, not a file.
+priv fn collection_entries(ctx: fknip.plugins.Ctx, entries: u32, dir: str, with_batch: bool, with_hasher: bool, mut out: fknip.plugins.Inputs) {
+    for entry in ctx.values(entries) {
+        if !ctx.is_object_like(entry) {
+            continue
+        }
+        let implementation = ctx.get(entry, "implementation")
+        let ids: Vec<u32> = [if ctx.truthy(implementation) { implementation } else { ctx.get(entry, "factory") }]
+        if with_batch {
+            ids.push(ctx.get(entry, "batchImplementation"))
+        }
+        if with_hasher {
+            ids.push(ctx.get(entry, "hasher"))
+        }
+        for id in ids {
+            let text = ctx.str(id)
+            if text.len() > 0 {
+                out.push(fknip.model.Input { dir: dir.clone(), production: true, ..fknip.model.to_entry_path(before(text, "#")) })
+            }
+        }
+    }
+}
+
+/// knip's `getMigrationsFile`: the migrations file a package's manifest names.
+priv fn migrations_file(ctx: fknip.plugins.Ctx) -> str {
+    for value in [manifest_value(ctx, ["migrations"]), manifest_value(ctx, ["nx-migrations.migrations", "nx-migrations"]), manifest_value(ctx, ["ng-update.migrations", "ng-update"])] {
+        let file = ctx.str(value)
+        if file.len() > 0 {
+            return file
+        }
+    }
+    ""
+}
+
+/// The inputs of one kind of collection file of an Nx plugin package: the file the
+/// manifest names under `key` (or its Angular name `alias`), read as JSON.
+priv fn collection_inputs(mut ctx: fknip.plugins.Ctx, key: str, alias: str, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let file = manifest_value(ctx, [key.clone(), alias.clone()])
+    if !ctx.is_str(file) {
+        return
+    }
+    let file_path = fknip.vfs.join(ctx.cwd, ctx.str(file))
+    if !ctx.is_file(file_path) {
+        return
+    }
+    let collection = load_json(mut ctx, file_path)
+    let extends = ctx.get(collection, "extends")
+    if key == "generators" && ctx.is_array(extends) {
+        for id in ctx.strs(extends) {
+            if !id.ends_with(".json") {
+                out.push(fknip.plugins.in_production(fknip.model.to_dependency(id)))
+            }
+        }
+    }
+    let dir = fknip.vfs.dirname(file_path).to_owned()
+    collection_entries(ctx, ctx.get(collection, key), dir, true, key == "executors", mut out)
+    collection_entries(ctx, ctx.get(collection, alias), dir, true, key == "executors", mut out)
+}
+
+/// knip: `resolve`: a package that is an Nx plugin names its generators, executors
+/// and migrations in collection files: their implementations are entry files.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    collection_inputs(mut ctx, "generators", "schematics", mut out)
+    collection_inputs(mut ctx, "executors", "builders", mut out)
+
+    let migrations = migrations_file(ctx)
+    if migrations.len() == 0 {
+        return
+    }
+    let migrations_path = fknip.vfs.join(ctx.cwd, migrations)
+    if !ctx.is_file(migrations_path) {
+        return
+    }
+    let dir = fknip.vfs.dirname(migrations_path).to_owned()
+    let collection = load_json(mut ctx, migrations_path)
+    for section in ["generators", "schematics"] {
+        collection_entries(ctx, ctx.get(collection, section), dir, false, false, mut out)
+    }
+}
+
+/// knip: `args.fromArgs`: `nx exec -- command` runs the command.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    if !fknip.plugins.positional_is(parsed, 0, "exec") {
+        return .Words([])
+    }
+    let out: Vec<str> = []
+    for i in 1..parsed.positionals.len() {
+        out.push(parsed.positionals[i].text.clone())
+    }
+    for arg in parsed.rest {
+        out.push(arg.clone())
+    }
+    .Words(out)
+}

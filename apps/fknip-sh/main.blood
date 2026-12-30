@@ -1,0 +1,149 @@
+namespace fknip_sh
+
+priv const USAGE: str = "usage: fknip-sh [--bench N] [--args | --inputs] FILE\nFILE holds scripts as records: a decimal byte length, a line break, that many bytes, a line break.\nPrints `=== <index>` and the tree of each script, one node per line.\n--bench N parses every script N times and prints the time per byte instead.\n--args reads argument parsing cases instead (see tools/layers/shell/args.mjs) and prints one JSON result per line.\n--inputs reads jobs as JSON lines instead (see tools/layers/shell/inputs-diff.cjs) and prints the inputs of each job's scripts as one JSON line; with --bench N it runs them N times and prints the time.\n"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    let rounds: u64 = 0
+    let args_mode = false
+    let inputs_mode = false
+    let path = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--bench" && i + 1 < args.len() {
+            rounds = std.num.parse_u64(args[i + 1]) ?? 1
+            i += 1
+        } else if args[i] == "--args" {
+            args_mode = true
+        } else if args[i] == "--inputs" {
+            inputs_mode = true
+        } else {
+            path = args[i].clone()
+        }
+        i += 1
+    }
+    if path.len() == 0 {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 2
+    }
+    if inputs_mode {
+        return run_jobs(path, rounds)
+    }
+    let data: Vec<u8> = []
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => { data = bytes },
+        .Err(_) => {
+            std.sys.Stdio.write_out("fknip-sh: cannot read the file\n") ?? ()
+            return 1
+        },
+    }
+    let scripts: Vec<str> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let length: u64 = 0
+        while pos < data.len() && data[pos] != '\n' {
+            length = length * 10 + (data[pos] - '0').to_u64()
+            pos += 1
+        }
+        pos += 1
+        if pos + length > data.len() {
+            break
+        }
+        scripts.push(std.text.from_utf8_lossy(data[pos..pos + length]))
+        pos += length + 1
+    }
+    if args_mode {
+        let out: Vec<u8> = []
+        for case in scripts {
+            args_case(case, mut out)
+            out.push('\n')
+        }
+        std.sys.Stdio.write_out(out) ?? ()
+        return 0
+    }
+    let tree = fknip.shell.Script.new()
+    if rounds > 0 {
+        return bench(scripts, rounds, mut tree)
+    }
+    let out: Vec<u8> = []
+    let index: u64 = 0
+    for script in scripts {
+        out.push_bytes("=== ${index}\n")
+        fknip.shell.parse(script, mut tree)
+        tree.dump(mut out)
+        index += 1
+        if out.len() > 65536 {
+            std.sys.Stdio.write_out(out) ?? ()
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
+
+/// Parses every script `rounds` times and prints the average cost.
+priv fn bench(scripts: Vec<str>, rounds: u64, mut tree: fknip.shell.Script) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let bytes: u64 = 0
+    let nodes: u64 = 0
+    let timer = std.time.Timer.start()
+    for round in 0..rounds {
+        for script in scripts {
+            fknip.shell.parse(script, mut tree)
+            bytes += script.len()
+            nodes += tree.nodes.len()
+        }
+    }
+    let nanos = timer.elapsed_ns()
+    let per_byte = if bytes > 0 { nanos / bytes } else { 0 }
+    std.sys.Stdio.write_out("${scripts.len()} scripts, ${bytes} bytes parsed, ${nodes} nodes, ${nanos / 1000000} ms, ${per_byte} ns/byte\n") ?? ()
+    0
+}
+
+/// The items of a list field: each item ends with the byte 0x1E.
+priv fn items(field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in field.split("\x1e") {
+        out.push(item.clone())
+    }
+    if out.len() > 0 {
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+/// Runs one argument parsing case: eight fields separated by the byte 0x1F (string
+/// options, boolean options, all-boolean, aliases, `--`, stop early, positions, the
+/// argument vector) and appends the result as JSON.
+priv fn args_case(case: str, mut out: Vec<u8>) {
+    let fields: Vec<str> = []
+    for field in case.split("\x1f") {
+        fields.push(field.clone())
+    }
+    if fields.len() != 8 {
+        out.push_bytes("bad case")
+        return
+    }
+    let aliases: Vec<fknip.shell.ArgAlias> = []
+    for alias in items(fields[3]) {
+        let names: Vec<str> = []
+        for name in alias.split("\x1d") {
+            names.push(name.clone())
+        }
+        let others: Vec<str> = []
+        for i in 1..names.len() {
+            others.push(names[i].clone())
+        }
+        aliases.push(fknip.shell.ArgAlias { name: names[0].clone(), others })
+    }
+    let options = fknip.shell.ArgOptions {
+        strings: items(fields[0]),
+        booleans: items(fields[1]),
+        all_boolean: fields[2] == "1",
+        aliases,
+        rest: fields[4] == "1",
+        stop_early: fields[5] == "1",
+        store_positions: fields[6] == "1",
+    }
+    let parsed = fknip.shell.parse_args(items(fields[7]), options)
+    parsed.dump(mut out)
+}

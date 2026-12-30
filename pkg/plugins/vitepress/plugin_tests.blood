@@ -1,0 +1,39 @@
+namespace fknip.plugins.vitepress
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","vitepress":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "vitepress: command lines" {
+    provide { std.sys.MemFs } {
+        assert script_uses("vitepress dev docs")? == [
+            "binary:vitepress",
+            "entry:docs/.vitepress/config.{js,ts,mjs,mts,cjs,cts}",
+            "entry:docs/.vitepress/config/index.{js,ts,mjs,mts,cjs,cts}",
+            "entry:docs/.vitepress/theme/index.{js,ts,mjs,mts}",
+        ]
+        assert script_uses("vitepress build ./docs/")? == [
+            "binary:vitepress",
+            "entry:docs/.vitepress/config.{js,ts,mjs,mts,cjs,cts}",
+            "entry:docs/.vitepress/config/index.{js,ts,mjs,mts,cjs,cts}",
+            "entry:docs/.vitepress/theme/index.{js,ts,mjs,mts}",
+        ]
+        assert script_uses("vitepress docs")? == [
+            "binary:vitepress",
+        ]
+        assert script_uses("vitepress dev")? == [
+            "binary:vitepress",
+        ]
+        assert script_uses("vitepress init docs")? == [
+            "binary:vitepress",
+        ]
+    }
+}

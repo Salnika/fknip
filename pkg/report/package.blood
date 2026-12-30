@@ -1,0 +1,16 @@
+/// What happens to the issues once they are found: the collector that stores, counts and
+/// ignores them, configuration and tag hints, the reporters, the suppressions file, `--fix`
+/// and the exit status.
+Package {
+    name: "fknip.report"
+    version: "0.1.0"
+    caps: [.Fs, .Process]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "fknip.text" },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.glob", caps: [.Fs] },
+        Dep { name: "fknip.model" },
+    ]
+}

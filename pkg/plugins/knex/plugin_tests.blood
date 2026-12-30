@@ -1,0 +1,105 @@
+namespace fknip.plugins.knex
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("knex ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: one configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"knex":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/knexfile.ts", "export default { client: 'PostgreSQL', migrations: { directory: ['./a', './b'], loadExtensions: ['.mjs'] }, seeds: { directory: './seeds' } }")?
+        assert found()? == [
+            "knex dependency:pg optional production",
+            "knex entry:./a/*.mjs dir=/p",
+            "knex entry:./b/*.mjs dir=/p",
+            "knex entry:./seeds/*.js dir=/p",
+            "knex entry:./seeds/*.cjs dir=/p",
+            "knex entry:./seeds/*.ts dir=/p",
+            "knex entry:/p/knexfile.ts",
+        ]
+    }
+}
+
+test "resolve_config: environments" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"knex":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/knexfile.js", "module.exports = { development: { client: 'mysql' }, x: { client: class {} , migrations: { directory: '' } }, y: { client: 'mssql', migrations: { directory: 'db/m' } }, z: { client: 'oracle' }, w: { client: 'nope' }, v: { client: 'better-sqlite3' } }")?
+        assert found()? == [
+            "knex entry:/p/knexfile.js",
+            "error Error loading knexfile.js (client.toLowerCase is not a function)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: a file in a folder from a script" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"knex":"1"},"scripts":{"a":"knex --knexfile ./db/kf.js migrate:latest"}}"#)?
+        fknip.plugins.fixture_put("/p/db/kf.js", "module.exports = { client: 'cockroachdb', seeds: { directory: './s' } }")?
+        assert found()? == [
+            "knex dependency:pg optional production",
+            "knex entry:./s/*.js dir=/p/db",
+            "knex entry:./s/*.cjs dir=/p/db",
+            "knex entry:./s/*.ts dir=/p/db",
+            "knex entry:/p/db/kf.js",
+        ]
+    }
+}
+
+test "resolve_config: a client class" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"knex":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/knexfile.js", "class C {}\nmodule.exports = { client: C, migrations: { directory: 'x' } }")?
+        assert found()? == [
+            "knex entry:/p/knexfile.js",
+            "error Error loading knexfile.js (client.toLowerCase is not a function)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: client in an environment" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"knex":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/knexfile.js", "module.exports = { a: { client: 5 }, b: 'x' }")?
+        assert found()? == [
+            "knex entry:/p/knexfile.js",
+            "error Error loading knexfile.js (client.toLowerCase is not a function)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "args: what the command line names" {
+    provide { std.sys.MemFs } {
+        assert used_by("knex --knexfile config/a.js --cwd packages/db seed:run") == [
+            "binary:knex",
+            "config:config/a.js dir=/p/packages/db plugin=knex",
+        ]
+        assert used_by("knex --knexfile knexfile.ci.js migrate:latest") == [
+            "binary:knex",
+            "config:knexfile.ci.js dir=/p plugin=knex",
+        ]
+        assert used_by("knex migrate:latest") == [
+            "binary:knex",
+        ]
+    }
+}

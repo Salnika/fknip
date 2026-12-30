@@ -1,0 +1,51 @@
+namespace fknip.plugins.next_mdx
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: plugins and provider" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@next/mdx":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/next.config.mjs", "import createMDX from '@next/mdx';\nconst withMDX = createMDX({ extension: /x/, options: { remarkPlugins: ['remark-gfm', ['remark-toc', {}], x], rehypePlugins: ['rehype-slug', 'remark-gfm'], recmaPlugins: [['recma-z']], providerImportSource: '@mdx-js/react' } });\nexport default withMDX({});")?
+        assert found("next-mdx", [])? == [
+            "next-mdx entry:{src/,}mdx-components.{js,jsx,ts,tsx} production",
+            "next-mdx deferResolve:@mdx-js/react production dir=/p",
+            "next-mdx dependency:remark-gfm",
+            "next-mdx dependency:remark-toc",
+            "next-mdx dependency:rehype-slug",
+            "next-mdx dependency:recma-z",
+            "next-mdx entry:/p/next.config.mjs",
+        ]
+    }
+}
+
+test "resolve_from_ast: a provider of the project is not a dependency" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@next/mdx":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/next.config.js", "const mdx = require('@next/mdx');\nmodule.exports = mdx({ options: { providerImportSource: './comp', remarkPlugins: [] } })(mdx()({}));")?
+        assert found("next-mdx", [])? == [
+            "next-mdx entry:{src/,}mdx-components.{js,jsx,ts,tsx} production",
+            "next-mdx entry:/p/next.config.js",
+        ]
+    }
+}
+
+test "resolve_from_ast: options that are not a literal" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@next/mdx":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/next.config.ts", "import m from '@next/mdx';\nconst options = { remarkPlugins: ['a'] };\nexport default m({ options });")?
+        assert found("next-mdx", [])? == [
+            "next-mdx entry:{src/,}mdx-components.{js,jsx,ts,tsx} production",
+            "next-mdx entry:/p/next.config.ts",
+        ]
+    }
+}

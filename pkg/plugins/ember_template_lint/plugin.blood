@@ -1,0 +1,8 @@
+namespace fknip.plugins.ember_template_lint
+
+/// knip: `resolveFromAST`: the plugins.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    for id in fknip.plugins.collect_property_values(file, "plugins") {
+        out.module(id)
+    }
+}

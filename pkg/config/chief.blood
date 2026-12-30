@@ -1,0 +1,896 @@
+namespace fknip.config
+
+/// What the walk up from a file path finds for a directory.
+@derive(Copy)
+priv struct DirInfo {
+    /// Position of the workspace in `Chief.workspaces` plus one; 0 when the directory is
+    /// an available workspace that takes no part in the run.
+    workspace: u32
+    /// The workspace is selected by `--workspace`.
+    is_selected: bool
+    /// The directory is the root of the run.
+    is_root: bool
+}
+
+/// The workspaces of a run and their configuration (knip's `ConfigurationChief`). Built
+/// once by `Chief.build`, read-only afterwards.
+pub struct Chief {
+    /// Absolute path of the root of the run.
+    pub cwd: str
+    pub is_production: bool
+    pub is_strict: bool
+    /// The configuration after validation: the object `raw.root`.
+    pub raw: fknip.data.Doc
+    /// The run-wide settings of the configuration.
+    pub config: RootConfig
+    /// The workspaces left out: the negated patterns of the project (without their `!`),
+    /// then `ignoreWorkspaces`.
+    pub ignored_workspace_patterns: Vec<str>
+    /// Every manifest found, sorted by workspace name, also those of ignored workspaces.
+    pub packages: Vec<WorkspacePackage>
+    /// The keys of `workspaces` in the configuration that add a workspace the project
+    /// does not list.
+    pub additional_workspace_names: Vec<str>
+    /// The names of the workspaces that are not ignored, deepest first.
+    pub available: Vec<str>
+    /// The package names of all workspaces.
+    pub available_pkg_names: Set<str>
+    /// Every alias a manifest gives a workspace package.
+    pub alias_names: Set<str>
+    pub graph: WorkspaceGraph
+    /// The workspaces `--workspace` selects, in the order selected; `.None` without the flag.
+    pub selected: Option<Vec<str>>
+    /// The workspaces of the run, in the order they are worked on: the root first, then
+    /// each workspace before the ones it depends on.
+    pub workspaces: Vec<Workspace>
+    /// The positions in `workspaces` from the root to the deepest path (knip's
+    /// `workspacesByDir` order).
+    pub by_depth: Vec<u64>
+    /// `ignoreWorkspaces` entries that match no workspace: a configuration hint each.
+    pub unused_ignored_workspaces: Vec<str>
+    /// What knip warns about while it reads the workspaces, each without the `WARNING: ` prefix.
+    pub warnings: Vec<str>
+    priv package_by_name: Map<str, u64>
+    priv workspace_by_pkg_name: Map<str, u64>
+    priv dirs: Map<str, DirInfo>
+    /// The shortest directory in `dirs`: shorter prefixes of a path are not looked up.
+    priv min_dir_len: u64
+    /// The keys of `workspaces` in the configuration that are not ignored, deepest first,
+    /// each with its compiled glob.
+    priv config_keys: Vec<str>
+    priv config_key_globs: Vec<fknip.glob.Pattern>
+}
+
+/// The pattern without a `!` at its end (the mark of a production pattern).
+priv fn without_production_suffix(pattern: str) -> str {
+    if pattern.ends_with("!") {
+        return "${pattern[0..pattern.len() - 1]}"
+    }
+    "$pattern"
+}
+
+/// knip's `prependDirToPattern`: the pattern moved below `dir`, a leading `!` kept in front.
+priv fn prepend_dir(dir: str, pattern: str) -> str {
+    if pattern.starts_with("!") {
+        return "!${fknip.vfs.join(dir, pattern[1..])}"
+    }
+    fknip.vfs.join(dir, pattern)
+}
+
+/// The workspace patterns of the project as knip reads them: the first `./` of each is
+/// dropped.
+priv fn listed_workspaces(patterns: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pattern in patterns {
+        if (try pattern.find("./")) is .Ok(at) {
+            out.push("${pattern[0..at]}${pattern[at + 2..]}")
+        } else {
+            out.push("$pattern")
+        }
+    }
+    out
+}
+
+/// knip's `getIgnoredWorkspaces`: `ignoreWorkspaces`, where an entry ending in `!` only
+/// counts in production mode.
+priv fn ignored_workspaces(config: RootConfig, is_production: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for pattern in config.ignore_workspaces {
+        if is_production {
+            out.push(without_production_suffix(pattern))
+        } else if !pattern.ends_with("!") {
+            out.push("$pattern")
+        }
+    }
+    out
+}
+
+/// knip's `getConfiguredWorkspaceKeys`: the keys of `workspaces` in the configuration
+/// (`.` alone when there is no such setting) that `ignoreWorkspaces` does not name.
+priv fn configured_workspace_keys(raw: fknip.data.Doc, ignored: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let workspaces = raw.get(raw.root, "workspaces")
+    if raw.truthy(workspaces) {
+        for i in 0..raw.len(workspaces) {
+            let key = raw.key(workspaces, i)
+            if !ignored.contains(key) {
+                out.push("$key")
+            }
+        }
+    } else if !ignored.contains(".") {
+        out.push(".")
+    }
+    out
+}
+
+/// Appends `name` unless it is empty or already there (knip's `compact`).
+priv fn push_unique(mut list: Vec<str>, name: str) {
+    if name.len() > 0 && !list.contains(name) {
+        list.push("$name")
+    }
+}
+
+/// True when the workspace `ancestor` holds the workspace `name`.
+priv fn is_ancestor(name: str, ancestor: str) -> bool {
+    if ancestor == name {
+        return false
+    }
+    if ancestor == "." {
+        return true
+    }
+    name.len() > ancestor.len() && name.starts_with(ancestor) && name.byte(ancestor.len()) == '/'
+}
+
+/// Builds the chief of a run (knip's `new ConfigurationChief(options)` followed by
+/// `getWorkspaces()`): finds the manifests of the workspaces the project lists and the
+/// configuration adds, drops the ignored ones, applies the `--workspace` selectors with
+/// the workspaces they pull in, and works out the configuration of every workspace left.
+///
+/// `tree` and `walker` are the listing cache and the glob walker of the run. Fails with
+/// knip's message when a selector matches nothing.
+pub fn Chief.build(project: Project, mut tree: fknip.vfs.Tree, mut walker: fknip.glob.Walker) -> Chief needs { std.sys.Fs } fails { Error } {
+    let options = project.options
+    let cwd = options.cwd.clone()
+    let raw = project.config.clone()
+    let config = RootConfig.of(raw, raw.root, options.is_include_entry_exports, options.is_include_subpath_exports)
+
+    // --- which workspaces there are
+    let listed = listed_workspaces(options.workspaces)
+    let ignored = ignored_workspaces(config, options.is_production)
+    let ignored_patterns: Vec<str> = []
+    for name in listed {
+        if name.starts_with("!") {
+            ignored_patterns.push("${name[1..]}")
+        }
+    }
+    for name in ignored {
+        ignored_patterns.push("$name")
+    }
+    let keys = configured_workspace_keys(raw, ignored)
+    let is_ignored = fknip.glob.Matcher.compile(ignored_patterns, fknip.glob.Options.new())
+    let additional: Vec<str> = []
+    for key in keys {
+        // A key with `*` is left to the search for manifests, like a pattern of the project.
+        if key != "." && (key.contains("*") || !is_ignored.matches(key)) && !additional.contains(key) {
+            additional.push("$key")
+        }
+    }
+    let patterns: Vec<str> = []
+    for name in listed {
+        push_unique(mut patterns, name)
+    }
+    for name in additional {
+        push_unique(mut patterns, name)
+    }
+    let root = RootManifest { path: project.manifest.path.clone(), text: project.manifest_text.clone(), manifest: project.manifest.clone(), is_json: project.manifest_is_json }
+    let mapped = map_workspaces(mut tree, mut walker, cwd, patterns, .Some(root))
+    let packages = mapped.packages
+    let package_by_name: Map<str, u64> = Map.new()
+    let alias_names: Set<str> = Set.new()
+    for i in 0..packages.len() {
+        package_by_name.insert(packages[i].name.clone(), i)
+        for a in packages[i].aliases {
+            alias_names.insert(a.alias.clone())
+        }
+    }
+
+    // --- which of them are available
+    let negated: Vec<str> = []
+    let plain: Vec<str> = []
+    for pattern in ignored_patterns {
+        if pattern.starts_with("!") {
+            negated.push("${pattern[1..]}")
+        } else {
+            plain.push("$pattern")
+        }
+    }
+    let is_unavailable = fknip.glob.Matcher.compile_with_ignore(plain, negated, fknip.glob.Options.new())
+    let available: Vec<str> = []
+    for p in packages {
+        if !is_unavailable.matches(p.name) {
+            available.push(p.name.clone())
+        }
+    }
+    js_sort(mut available, { a, b => by_path_depth(a, b) })
+    available.reverse()
+    let graph = WorkspaceGraph.of(packages, package_by_name, available, mapped.pkg_names)
+
+    // --- the selection
+    let selected: Option<Vec<str>> = if options.workspace.len() > 0 {
+        match try select_workspaces(mut tree, options.workspace, cwd, packages, available) {
+            .Ok(names) => .Some(names),
+            .Err(e) => {
+                e.warnings = mapped.warnings
+                fail e
+            },
+        }
+    } else {
+        .None
+    }
+
+    // --- the configuration keys, deepest first
+    let config_keys = keys.clone()
+    js_sort(mut config_keys, { a, b => by_path_depth(a, b) })
+    config_keys.reverse()
+    let config_key_globs: Vec<fknip.glob.Pattern> = []
+    for key in config_keys {
+        config_key_globs.push(fknip.glob.Pattern.compile(key, fknip.glob.Options.new()))
+    }
+
+    let chief = Chief {
+        cwd: cwd,
+        is_production: options.is_production,
+        is_strict: options.is_strict,
+        raw: raw,
+        config: config,
+        ignored_workspace_patterns: ignored_patterns,
+        packages: packages,
+        additional_workspace_names: additional,
+        available: available,
+        available_pkg_names: mapped.pkg_names,
+        alias_names: alias_names,
+        graph: graph,
+        selected: selected,
+        workspaces: [],
+        by_depth: [],
+        unused_ignored_workspaces: [],
+        warnings: mapped.warnings,
+        package_by_name: package_by_name,
+        workspace_by_pkg_name: Map.new(),
+        dirs: Map.new(),
+        min_dir_len: 0,
+        config_keys: config_keys,
+        config_key_globs: config_key_globs,
+    }
+    include_workspaces(mut chief)
+    find_unused_ignored_workspaces(mut chief, mut tree)
+    chief
+}
+
+/// knip's `getIncludedWorkspaces` and the ordering of `getWorkspaces`: fills
+/// `workspaces`, `by_depth` and the lookup tables.
+priv fn include_workspaces(mut chief: Chief) {
+    let has_selection = chief.selected is .Some(_)
+    let selection: Vec<str> = chief.selected.clone() ?? []
+    let names: Vec<str> = []
+    if has_selection {
+        for name in selection {
+            for a in chief.available {
+                if is_ancestor(name, a) {
+                    names.push(a.clone())
+                }
+            }
+            names.push(name.clone())
+        }
+    } else {
+        names = chief.available.clone()
+    }
+    let included: Vec<str> = []
+    if has_selection && chief.is_strict {
+        for name in selection {
+            push_included(mut included, name)
+        }
+    } else {
+        for name in names {
+            push_included(mut included, name)
+        }
+    }
+    if has_selection && !chief.is_strict {
+        // The workspaces the selected ones depend on, and those that depend on them.
+        let size = chief.packages.len()
+        let is_initial: Vec<bool> = Vec.filled(size, false)
+        let is_included: Vec<bool> = Vec.filled(size, false)
+        let pending: Vec<u64> = []
+        // Names without a package take part by name only.
+        for name in names {
+            if chief.package_by_name.lookup(name) is .Some(at) {
+                if !is_initial[at] {
+                    is_initial[at] = true
+                    is_included[at] = true
+                    pending.push(at)
+                }
+            }
+        }
+        let extra: Vec<u64> = pending.clone()
+        let index: u64 = 0
+        while index < pending.len() {
+            let at = pending[index]
+            index += 1
+            if !chief.graph.is_node[at] {
+                continue
+            }
+            for dependency in chief.graph.edges[at] {
+                if !chief.graph.is_node[dependency] || is_included[dependency] {
+                    continue
+                }
+                is_included[dependency] = true
+                pending.push(dependency)
+                extra.push(dependency)
+            }
+        }
+        for from in chief.graph.nodes {
+            for dependency in chief.graph.edges[from] {
+                if !is_initial[dependency] {
+                    continue
+                }
+                if !is_included[from] {
+                    is_included[from] = true
+                    extra.push(from)
+                }
+                break
+            }
+        }
+        for at in extra {
+            push_included(mut included, chief.packages[at].name)
+        }
+    }
+    js_sort(mut included, { a, b => by_path_depth(a, b) })
+
+    let built: Vec<Workspace> = []
+    for name in included {
+        built.push(chief.make_workspace(name))
+    }
+    // Later workspaces with the same package name or directory win, as in knip's maps.
+    let by_dir: Map<str, u64> = Map.new()
+    for i in 0..built.len() {
+        by_dir.insert(built[i].dir.clone(), i)
+    }
+    let in_graph: Vec<u64> = []
+    for i in 0..built.len() {
+        if built[i].package is .Some(at) {
+            if chief.graph.is_node[at] && by_dir.lookup(built[i].dir) == .Some(i) {
+                in_graph.push(at)
+            }
+        }
+    }
+    let sequence = chief.graph.sequence(in_graph)
+    // The root first, then the rest from the last round to the first.
+    let order: Vec<u64> = []
+    for at in sequence {
+        if chief.packages[at].dir == chief.cwd {
+            order.push(at)
+        }
+    }
+    let k = sequence.len()
+    while k > 0 {
+        k -= 1
+        if chief.packages[sequence[k]].dir != chief.cwd {
+            order.push(sequence[k])
+        }
+    }
+    // Move the built workspaces into their final order.
+    let slot_of_package: Vec<u64> = Vec.filled(chief.packages.len(), std.u64.MAX)
+    for i in 0..order.len() {
+        slot_of_package[order[i]] = i
+    }
+    let final_slot: Vec<u64> = Vec.filled(built.len(), std.u64.MAX)
+    for i in 0..built.len() {
+        if built[i].package is .Some(at) {
+            if by_dir.lookup(built[i].dir) == .Some(i) {
+                final_slot[i] = slot_of_package[at]
+            }
+        }
+    }
+    let placed: Vec<Option<Workspace>> = []
+    for _ in 0..order.len() {
+        placed.push(.None)
+    }
+    let depth_slots: Vec<u64> = []
+    let i: u64 = 0
+    for w in move built {
+        let slot = final_slot[i]
+        i += 1
+        if slot == std.u64.MAX {
+            continue
+        }
+        depth_slots.push(slot)
+        placed[slot] = .Some(w)
+    }
+    for slot in move placed {
+        if slot is .Some(w) {
+            chief.workspaces.push(w)
+        }
+    }
+    chief.by_depth = depth_slots
+
+    // --- lookup tables
+    let min_len: u64 = std.u64.MAX
+    for name in chief.available {
+        if chief.package_by_name.lookup(name) is .Some(at) {
+            let dir = chief.packages[at].dir.clone()
+            let is_selected = has_selection && selection.contains(name)
+            min_len = std.num.min(min_len, dir.len())
+            chief.dirs.insert(dir, DirInfo { workspace: 0, is_selected: is_selected, is_root: name == "." })
+        }
+    }
+    for i in 0..chief.workspaces.len() {
+        let w = chief.workspaces[i]
+        chief.workspace_by_pkg_name.insert(w.pkg_name.clone(), i)
+        // A workspace without a package is no node of knip's graph: a walk up from a
+        // file does not stop at it.
+        if chief.dirs.lookup(w.dir) is .Some(info) {
+            chief.dirs.insert(w.dir.clone(), DirInfo { workspace: (i + 1).to_u32(), is_selected: info.is_selected, is_root: info.is_root })
+        }
+    }
+    chief.min_dir_len = if min_len == std.u64.MAX { 0 } else { min_len }
+}
+
+priv fn push_included(mut included: Vec<str>, name: str) {
+    if !included.contains(name) {
+        included.push("$name")
+    }
+}
+
+/// The `Workspace` for the workspace called `name`.
+priv fn Chief.make_workspace(chief: Chief, name: str) -> Workspace {
+    let package = chief.package_by_name.lookup(name)
+    let dir = fknip.vfs.join(chief.cwd, name)
+    let ancestors: Vec<str> = []
+    for a in chief.available {
+        if is_ancestor(name, a) {
+            ancestors.push(a.clone())
+        }
+    }
+    // Aliases: those of the ancestors from the root down, then its own.
+    let chain = ancestors.clone()
+    js_sort(mut chain, { a, b => by_path_depth(a, b) })
+    chain.push("$name")
+    let aliases: Vec<Alias> = []
+    for workspace_name in chain {
+        if chief.package_by_name.lookup(workspace_name) is .Some(at) {
+            for a in chief.packages[at].aliases {
+                set_alias(mut aliases, a.alias, a.pkg_name)
+            }
+        }
+    }
+    let raw_config = chief.raw_workspace_config(name)
+    let ignore_members: Vec<IgnorePattern> = []
+    for item in chief.raw.items(chief.raw.get(raw_config, "ignoreMembers")) {
+        if IgnorePattern.of_value(chief.raw, item) is .Some(p) {
+            ignore_members.push(p)
+        }
+    }
+    let pkg_name = if package is .Some(at) { chief.packages[at].pkg_name.clone() } else { "KNIP_ADDED_$name" }
+    let manifest_path = if package is .Some(at) { chief.packages[at].manifest_path.clone() } else { fknip.vfs.join(dir, "package.json") }
+    Workspace {
+        name: "$name",
+        pkg_name: pkg_name,
+        dir: dir,
+        ancestors: ancestors,
+        aliases: aliases,
+        config: chief.config_for_workspace(name, []),
+        manifest_path: manifest_path,
+        package: package,
+        ignore_members: ignore_members,
+        config_key: chief.config_key(name),
+    }
+}
+
+/// knip's `getUnusedIgnoredWorkspaces`: the `ignoreWorkspaces` entries that match no
+/// workspace and are not a plain directory without a manifest.
+priv fn find_unused_ignored_workspaces(mut chief: Chief, mut tree: fknip.vfs.Tree) needs { std.sys.Fs } {
+    let unused: Vec<str> = []
+    for entry in chief.config.ignore_workspaces {
+        let pattern = without_production_suffix(entry)
+        let glob = fknip.glob.Pattern.compile(pattern, fknip.glob.Options.new())
+        let matched = false
+        for p in chief.packages {
+            if glob.matches(p.name) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            for name in chief.additional_workspace_names {
+                if glob.matches(name) {
+                    matched = true
+                    break
+                }
+            }
+        }
+        if matched {
+            continue
+        }
+        let dir = fknip.vfs.join(chief.cwd, pattern)
+        if !tree.is_dir(dir) || tree.is_file(fknip.vfs.join(dir, "package.json")) {
+            unused.push(pattern)
+        }
+    }
+    chief.unused_ignored_workspaces = unused
+}
+
+// --- Configuration per workspace.
+
+/// knip's `getConfigKeyForWorkspace`: the key of `workspaces` in the configuration whose
+/// glob matches the workspace name, the deepest key first.
+pub fn Chief.config_key_for(chief: Chief, workspace_name: str) -> Option<str> {
+    for i in 0..chief.config_keys.len() {
+        if chief.config_key_globs[i].matches(workspace_name) {
+            return .Some(chief.config_keys[i].clone())
+        }
+    }
+    .None
+}
+
+/// knip's `getConfigKey`: the key to show for the configuration of a workspace: `.None`
+/// when the key is the workspace's own name; for the root, `.` when `workspaces` has it.
+pub fn Chief.config_key(chief: Chief, workspace_name: str) -> Option<str> {
+    if workspace_name == "." {
+        let workspaces = chief.raw.get(chief.raw.root, "workspaces")
+        if chief.raw.truthy(workspaces) && chief.raw.has(workspaces, ".") {
+            return .Some(".")
+        }
+        return .None
+    }
+    let key = chief.config_key_for(workspace_name)
+    if key is .Some(k) {
+        if k != workspace_name {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// knip's `getWorkspaceConfig`: the raw configuration object of a workspace as a value of
+/// `chief.raw`; 0 when it has none. The root without a `.` key under `workspaces` is
+/// configured by the top level of the configuration.
+pub fn Chief.raw_workspace_config(chief: Chief, workspace_name: str) -> u32 {
+    let .Some(key) = chief.config_key_for(workspace_name) else {
+        return 0
+    }
+    let workspaces = chief.raw.get(chief.raw.root, "workspaces")
+    let has_workspaces = chief.raw.truthy(workspaces)
+    if key == "." && !(has_workspaces && chief.raw.has(workspaces, ".")) {
+        return chief.raw.root
+    }
+    let found = chief.raw.get(workspaces, key)
+    if chief.raw.is_nullish(found) { 0 } else { found }
+}
+
+/// knip's `getConfigForWorkspace`: the configuration of a workspace with the defaults
+/// filled in. `extensions` are extensions of compilers (each with its dot) to add to the
+/// default entry and project patterns.
+pub fn Chief.config_for_workspace(chief: Chief, workspace_name: str, extensions: [str]) -> WorkspaceConfig {
+    let raw = chief.raw
+    let ws = chief.raw_workspace_config(workspace_name)
+    let exts = ""
+    for e in fknip.model.DEFAULT_EXTENSIONS {
+        if exts.len() > 0 {
+            exts.push(",")
+        }
+        exts.push(e[1..])
+    }
+    for e in extensions {
+        exts.push(",")
+        exts.push(e[1..])
+    }
+    let raw_entry = raw.get(ws, "entry")
+    let raw_project = raw.get(ws, "project")
+    let entry: Vec<str> = if raw.truthy(raw_entry) { raw.str_items(raw_entry) } else { ["{index,cli,main}.{$exts}!", "src/{index,cli,main}.{$exts}!"] }
+    let project: Vec<str> = if raw.truthy(raw_project) { raw.str_items(raw_project) } else { ["**/*.{$exts}!"] }
+    let paths: Vec<PathMapping> = []
+    let raw_paths = raw.get(ws, "paths")
+    for i in 0..raw.len(raw_paths) {
+        if raw.is_object(raw_paths) {
+            paths.push(PathMapping { key: "${raw.key(raw_paths, i)}", targets: raw.str_items(raw.value(raw_paths, i)) })
+        }
+    }
+    let global_binaries = raw.get(ws, "ignoreGlobalBinaries")
+    let entry_exports = raw.get(ws, "includeEntryExports")
+    let subpath_exports = raw.get(ws, "includeSubpathExports")
+    let include_subpath = if raw.is_nullish(subpath_exports) { chief.config.is_include_subpath_exports } else { raw.as_bool(subpath_exports) }
+    let plugins: Vec<PluginConfig> = chief.config.plugins.clone()
+    for i in 0..raw.len(ws) {
+        if !raw.is_object(ws) {
+            break
+        }
+        let key = raw.key(ws, i)
+        let value = raw.value(ws, i)
+        if is_plugin_name(key) && !raw.is_undefined(value) {
+            let setting = plugin_config_of(raw, key, value)
+            if plugin_position(plugins, key) is .Some(k) {
+                plugins[k] = setting
+            } else {
+                plugins.push(setting)
+            }
+        }
+    }
+    WorkspaceConfig {
+        entry: entry,
+        project: project,
+        paths: paths,
+        ignore: raw.str_items(raw.get(ws, "ignore")),
+        ignore_files: raw.str_items(raw.get(ws, "ignoreFiles")),
+        ignore_global_binaries: if raw.is_nullish(global_binaries) { chief.config.ignore_global_binaries } else { raw.as_bool(global_binaries) },
+        ignore_exports_used_in_file: ignore_exports_of(raw, raw.get(ws, "ignoreExportsUsedInFile")) ?? chief.config.ignore_exports_used_in_file.clone(),
+        is_include_entry_exports: if raw.is_nullish(entry_exports) { chief.config.is_include_entry_exports } else { raw.as_bool(entry_exports) },
+        is_include_subpath_exports: !(chief.is_strict && chief.selected is .Some(_)) && include_subpath,
+        plugins: plugins,
+    }
+}
+
+/// The position of the settings of the plugin called `name`.
+priv fn plugin_position(plugins: Vec<PluginConfig>, name: str) -> Option<u64> {
+    for k in 0..plugins.len() {
+        if plugins[k].name == name {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// The position of the `ignoreIssues` entry for the glob `pattern`.
+priv fn issues_position(entries: Vec<IgnoreIssuesEntry>, pattern: str) -> Option<u64> {
+    for k in 0..entries.len() {
+        if entries[k].pattern == pattern {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// The items of one ignore list of the raw configuration object `ws`, marked with
+/// `config_key`. Empty strings are skipped.
+priv fn ignore_items(raw: fknip.data.Doc, ws: u32, list: str, config_key: Option<str>, mut out: Vec<IgnoreItem>) {
+    for item in raw.items(raw.get(ws, list)) {
+        if !raw.truthy(item) {
+            continue
+        }
+        if IgnorePattern.of_value(raw, item) is .Some(p) {
+            out.push(IgnoreItem { pattern: p, config_key: config_key.clone() })
+        }
+    }
+}
+
+/// knip's `getIgnores`: the `ignoreBinaries`, `ignoreDependencies` and `ignoreUnresolved`
+/// of a workspace. The root also gets the top-level lists when its own configuration is
+/// the `.` key under `workspaces`.
+pub fn Chief.ignores(chief: Chief, workspace_name: str) -> Ignores {
+    let ws = chief.raw_workspace_config(workspace_name)
+    let key = chief.config_key(workspace_name)
+    let out = Ignores {}
+    ignore_items(chief.raw, ws, "ignoreBinaries", key, mut out.binaries)
+    ignore_items(chief.raw, ws, "ignoreDependencies", key, mut out.dependencies)
+    ignore_items(chief.raw, ws, "ignoreUnresolved", key, mut out.unresolved)
+    if workspace_name == "." && ws != chief.raw.root {
+        ignore_items(chief.raw, chief.raw.root, "ignoreBinaries", .None, mut out.binaries)
+        ignore_items(chief.raw, chief.raw.root, "ignoreDependencies", .None, mut out.dependencies)
+        ignore_items(chief.raw, chief.raw.root, "ignoreUnresolved", .None, mut out.unresolved)
+    }
+    out
+}
+
+/// knip's `getIgnoreIssues`: the top-level `ignoreIssues`, then those of every available
+/// workspace with their patterns moved below the workspace directory. Entries for the
+/// same pattern are joined.
+pub fn Chief.ignore_issues(chief: Chief) -> Vec<IgnoreIssuesEntry> {
+    let out: Vec<IgnoreIssuesEntry> = []
+    for e in chief.config.ignore_issues {
+        out.push(IgnoreIssuesEntry { pattern: e.pattern.clone(), types: e.types.clone() })
+    }
+    for name in chief.available {
+        if name == "." {
+            continue
+        }
+        let ws = chief.raw_workspace_config(name)
+        let issues = chief.raw.get(ws, "ignoreIssues")
+        if !chief.raw.is_object(issues) {
+            continue
+        }
+        for i in 0..chief.raw.len(issues) {
+            let id = prepend_dir(name, chief.raw.key(issues, i))
+            let types = issue_types_of(chief.raw, chief.raw.value(issues, i))
+            if issues_position(out, id) is .Some(k) {
+                for t in types {
+                    out[k].types.push(t)
+                }
+            } else {
+                out.push(IgnoreIssuesEntry { pattern: id, types: types })
+            }
+        }
+    }
+    out
+}
+
+// --- Questions about workspaces.
+
+/// The manifest of the workspace called `name` (knip's `getManifestForWorkspace`), as its
+/// position in `chief.packages`.
+pub fn Chief.package_of(chief: Chief, workspace_name: str) -> Option<u64> {
+    chief.package_by_name.lookup(workspace_name)
+}
+
+/// knip's `isWorkspacePackageName`: true for the package name of a workspace and for an
+/// alias of one.
+pub fn Chief.is_workspace_package_name(chief: Chief, package_name: str) -> bool {
+    chief.available_pkg_names.contains(package_name) || chief.alias_names.contains(package_name)
+}
+
+/// knip's `findWorkspaceByFilePath`: the workspace of the run that owns `file_path` (an
+/// absolute path), as its position in `chief.workspaces`. It is the nearest directory
+/// above the file that is an available workspace; `.None` when that workspace takes no
+/// part in the run or there is none. A directory is named with a slash at its end.
+pub fn Chief.find_workspace_by_file_path(chief: Chief, file_path: str) -> Option<u64> {
+    let b: [u8] = file_path
+    let end = b.len()
+    while end > chief.min_dir_len && end > 0 {
+        end -= 1
+        if b[end] != '/' {
+            continue
+        }
+        if end == 0 {
+            break
+        }
+        if chief.dirs.lookup_bytes(b[0..end]) is .Some(info) {
+            if info.workspace == 0 {
+                return .None
+            }
+            return .Some(info.workspace.to_u64() - 1)
+        }
+    }
+    .None
+}
+
+/// knip's `findWorkspaceByPackageName`: the workspace of the run whose package is called
+/// `package_name`, or which the workspace that owns `file_path` knows under that alias.
+pub fn Chief.find_workspace_by_package_name(chief: Chief, package_name: str, file_path: str) -> Option<u64> {
+    let direct = chief.workspace_by_pkg_name.lookup(package_name)
+    if direct is .Some(_) || !chief.alias_names.contains(package_name) {
+        return direct
+    }
+    let .Some(owner) = chief.find_workspace_by_file_path(file_path) else {
+        return .None
+    }
+    let .Some(pkg_name) = chief.workspaces[owner].alias(package_name) else {
+        return .None
+    }
+    chief.workspace_by_pkg_name.lookup(pkg_name)
+}
+
+/// knip's `workspaceFilePathFilter`: with `--workspace`, true when the file belongs to a
+/// selected workspace (the nearest available workspace above it; the root for a file in
+/// none); always true without the flag.
+pub fn Chief.selects_file(chief: Chief, file_path: str) -> bool {
+    let .Some(selection) = chief.selected else {
+        return true
+    }
+    let b: [u8] = file_path
+    let end = b.len()
+    while end > chief.min_dir_len && end > 0 {
+        end -= 1
+        if b[end] != '/' || end == 0 {
+            continue
+        }
+        if chief.dirs.lookup_bytes(b[0..end]) is .Some(info) {
+            if !info.is_root {
+                return info.is_selected
+            }
+        }
+    }
+    selection.contains(".")
+}
+
+/// knip's `getIgnoredWorkspacesFor`: the ignored workspace patterns that lie below the
+/// workspace `name` (all of them for the root).
+pub fn Chief.ignored_workspaces_for(chief: Chief, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pattern in chief.ignored_workspace_patterns {
+        if pattern != name && (name == "." || pattern.starts_with(name)) {
+            out.push(pattern.clone())
+        }
+    }
+    out
+}
+
+/// knip's `getNegatedWorkspacePatterns`: globs that keep the files of other workspaces
+/// out of the workspace `name`: its ignored and its nested workspaces, each relative to
+/// the workspace and with a `!` in front.
+pub fn Chief.negated_workspace_patterns(chief: Chief, name: str) -> Vec<str> {
+    let prefix = "$name/"
+    let out: Vec<str> = []
+    for pattern in chief.ignored_workspaces_for(name) {
+        out.push(negated_below(pattern, prefix))
+    }
+    for other in chief.available {
+        if other != name && (name == "." || other.starts_with(prefix)) {
+            out.push(negated_below(other, prefix))
+        }
+    }
+    out
+}
+
+priv fn negated_below(workspace_name: str, prefix: str) -> str {
+    if workspace_name.starts_with(prefix) {
+        return "!${workspace_name[prefix.len()..]}"
+    }
+    "!$workspace_name"
+}
+
+/// knip's `countWorkspacesForConfigKey`: how many workspaces of the run are configured
+/// by the key `config_key`.
+pub fn Chief.count_workspaces_for_config_key(chief: Chief, config_key: str) -> u64 {
+    let count: u64 = 0
+    for w in chief.workspaces {
+        if w.config_key is .Some(k) {
+            if k == config_key {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// knip's `getUnusedConfiguredWorkspaces`: the keys of `workspaces` in the configuration
+/// that stand for no workspace: a hint each.
+pub fn Chief.unused_configured_workspaces(chief: Chief) -> Vec<str> {
+    let unused: Vec<str> = []
+    let workspaces = chief.raw.get(chief.raw.root, "workspaces")
+    if !chief.raw.truthy(workspaces) {
+        return unused
+    }
+    for i in 0..chief.raw.len(workspaces) {
+        let key = "${chief.raw.key(workspaces, i)}"
+        if key.contains("*") {
+            let glob = fknip.glob.Pattern.compile(key, fknip.glob.Options.new())
+            let used = for p in chief.packages {
+                if glob.matches(p.name) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !used {
+                unused.push(key)
+            }
+        } else if !chief.package_by_name.contains_str(key) {
+            unused.push(key)
+        }
+    }
+    unused
+}
+
+/// The patterns of a glob setting shown the way knip shows them in a hint: the first one,
+/// and an ellipsis when there are more.
+priv fn first_of(patterns: Vec<str>) -> str {
+    if patterns.len() > 1 {
+        return "[${patterns[0]}, …]"
+    }
+    "[${patterns[0]}]"
+}
+
+/// knip's `getConfigurationHints`: in a project with several workspaces, top-level
+/// `entry` and `project` settings only reach the root: a hint for each.
+pub fn Chief.top_level_hints(chief: Chief) -> Vec<fknip.model.ConfigurationHint> {
+    let hints: Vec<fknip.model.ConfigurationHint> = []
+    if chief.packages.len() > 1 {
+        let entry = chief.raw.str_items(chief.raw.get(chief.raw.root, "entry"))
+        if entry.len() > 0 {
+            hints.push(fknip.model.ConfigurationHint { kind: .EntryTopLevel, identifier: first_of(entry) })
+        }
+        let project = chief.raw.str_items(chief.raw.get(chief.raw.root, "project"))
+        if project.len() > 0 {
+            hints.push(fknip.model.ConfigurationHint { kind: .ProjectTopLevel, identifier: first_of(project) })
+        }
+    }
+    hints
+}

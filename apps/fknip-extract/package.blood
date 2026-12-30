@@ -1,0 +1,16 @@
+/// Dev tool: runs the per-file analysis (`fknip.extract`) on jobs read from a file and
+/// prints the facts as JSON, to compare them with knip's probe recordings
+/// (`tools/layers/extract/diff.cjs`). Not part of the fknip tool.
+Package {
+    name: "fknip-extract"
+    version: "0.1.0"
+    entry: "fknip_extract.main"
+    deps: [
+        Dep { name: "fknip.text" },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.syntax" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.extract", caps: [.Fs] },
+    ]
+}

@@ -1,0 +1,93 @@
+namespace fknip.plugins.webdriver_io
+
+/// knip's `getNames`: the packages of a list of plugins: a name, or a name with options.
+/// Paths and URLs of files are left out.
+priv fn plugin_names(ctx: fknip.plugins.Ctx, plugins: [u32]) -> Vec<str> {
+    let out: Vec<str> = []
+    for plugin in plugins {
+        let name = if ctx.is_array(plugin) { ctx.item(plugin, 0) } else { plugin }
+        if ctx.is_str(name) && !ctx.str(name).starts_with("file://") && !fknip.vfs.is_absolute(ctx.str(name)) {
+            out.push(ctx.str(name))
+        }
+    }
+    out
+}
+
+/// Whether the package `name` is installed, seen from the configuration file.
+priv fn is_installed(mut ctx: fknip.plugins.Ctx, name: str) -> bool needs { std.sys.Fs } {
+    (try ctx.resolver.resolve_from_dir(fknip.resolve.package_file_options(), ctx.config_file_dir, "$name/package.json")) is .Ok(_)
+}
+
+/// Whether the `package.json` of the workspace lists the package `name`.
+priv fn is_listed(ctx: fknip.plugins.Ctx, name: str) -> bool {
+    match ctx.manifests.find(ctx.cwd) {
+        .Some(i) => ctx.manifests.manifests[i.to_u64()].has_dependency(name),
+        .None => false,
+    }
+}
+
+/// knip's `toPluginDependency`: the package WebdriverIO loads for the short name of a
+/// plugin: `@wdio/<name>-<type>`, or `wdio-<name>-<type>` of the community.
+priv fn add_plugins(mut ctx: fknip.plugins.Ctx, plugins: [u32], type_name: str, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for name in plugin_names(ctx, plugins) {
+        if name.starts_with("@") {
+            out.dependency(name)
+            continue
+        }
+        let scoped = "@wdio/${name.lower()}-$type_name"
+        let community = "wdio-${name.lower()}-$type_name"
+        if is_listed(ctx, scoped) {
+            out.dependency(scoped)
+        } else if is_listed(ctx, community) || (!is_installed(mut ctx, scoped) && is_installed(mut ctx, community)) {
+            out.dependency(community)
+        } else {
+            out.dependency(scoped)
+        }
+    }
+}
+
+/// knip: `resolveConfig`: the test files, what Cucumber loads, and the plugins.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let options = ctx.get(config, "config")
+    if !ctx.truthy(options) {
+        return
+    }
+    let lists: Vec<u32> = [ctx.get(options, "specs")]
+    lists.append_cloned(ctx.values(ctx.get(options, "suites")))
+    for list in lists {
+        // A list in a list is a group of files that run together.
+        for group in ctx.one_or_many(list) {
+            for spec in ctx.one_or_many(group) {
+                if ctx.is_str(spec) {
+                    out.push(fknip.plugins.in_dir(fknip.model.to_entry(ctx.str(spec)), ctx.config_file_dir))
+                }
+            }
+        }
+    }
+    let cucumber = ctx.get(options, "cucumberOpts")
+    for key in ["require", "import"] {
+        for id in ctx.strs(ctx.get(cucumber, key)) {
+            out.push(fknip.plugins.in_dir(fknip.model.to_entry(id), ctx.cwd))
+        }
+    }
+    for id in plugin_names(ctx, ctx.items(ctx.get(cucumber, "requireModule"))) {
+        out.push(fknip.plugins.in_dir(fknip.model.to_module(id), ctx.cwd))
+    }
+    add_plugins(mut ctx, [ctx.get(options, "framework")], "framework", mut out)
+    let runner = ctx.get(options, "runner")
+    if ctx.is_nullish(runner) {
+        runner = ctx.add_str("local")
+    }
+    add_plugins(mut ctx, [runner], "runner", mut out)
+    add_plugins(mut ctx, ctx.items(ctx.get(options, "reporters")), "reporter", mut out)
+    add_plugins(mut ctx, ctx.items(ctx.get(options, "services")), "service", mut out)
+}
+
+/// knip: `args.resolveInputs`: the configuration file of `wdio run FILE` or `wdio FILE`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let path = fknip.plugins.positional_text(parsed, if fknip.plugins.positional_is(parsed, 0, "run") { 1 } else { 0 })
+    if path.len() == 0 || fknip.plugins.is_one_of(path, ["config", "install", "repl", "session"]) {
+        return []
+    }
+    [fknip.model.to_config("webdriver-io", path)]
+}

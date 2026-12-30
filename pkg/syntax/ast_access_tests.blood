@@ -1,0 +1,189 @@
+namespace fknip.syntax
+
+// The accessors a consumer of the tree reads values with.
+
+/// First node of kind `kind` in `a`, 0 when there is none.
+priv fn first_of(a: Ast, kind: Kind) -> u32 {
+    nth_of(a, kind, 0)
+}
+
+/// The node of kind `kind` that was created after `skip` others of that kind, 0 when
+/// there are not that many.
+priv fn nth_of(a: Ast, kind: Kind, skip: u32) -> u32 {
+    let i: u32 = 1
+    let left = skip
+    while i.to_u64() < a.nodes.len() {
+        if a.kind(i) == kind {
+            if left == 0 {
+                return i
+            }
+            left -= 1
+        }
+        i += 1
+    }
+    0
+}
+
+test "ast: string values with and without escapes" {
+    let src = "a = 'plain'; b = \"x\\n\\u0041\\x42\\u{1F600}\""
+    let a = Ast.new()
+    parse(src, .Js, mut a)
+    let first = first_of(a, .Literal)
+    assert a.is_string(first)
+    assert a.string_value(src, first) == "plain"
+    let second = nth_of(a, .Literal, 1)
+    assert a.kind(second) == Kind.Literal
+    assert a.string_value(src, second) == "x\nAB😀"
+    assert a.text(src, second) == "\"x\\n\\u0041\\x42\\u{1F600}\""
+    assert a.verify() == 0
+}
+
+test "ast: identifier names, also when escaped or annotated" {
+    let src = "let \\u0061b: T = cd"
+    let a = Ast.new()
+    parse(src, .Ts, mut a)
+    let id = first_of(a, .Identifier)
+    assert a.name(src, id) == "ab"
+    assert a.is_ident(src, id, "ab")
+    assert !a.is_ident(src, id, "a")
+    assert a.child(id, .TypeAnnotation) != 0
+    assert a.kind(a.child(id, .TypeAnnotation)) == Kind.TSTypeAnnotation
+}
+
+test "ast: directive, operators and flags" {
+    let src = "'use strict'; a += b; c = d ?? e; async function* f() {}; x?.y"
+    let a = Ast.new()
+    parse(src, .Js, mut a)
+    let statement = first_of(a, .ExpressionStatement)
+    assert a.directive(src, statement) == "use strict"
+    let assign = first_of(a, .AssignmentExpression)
+    assert a.op_text(assign) == "+="
+    assert a.op_text(first_of(a, .LogicalExpression)) == "??"
+    let f = first_of(a, .FunctionDeclaration)
+    assert a.has_flag(f, FLAG_ASYNC) && a.has_flag(f, FLAG_GENERATOR)
+    let member = first_of(a, .MemberExpression)
+    assert a.has_flag(member, FLAG_OPTIONAL) && !a.has_flag(member, FLAG_COMPUTED)
+    assert a.kind(first_of(a, .ChainExpression)) == Kind.ChainExpression
+    assert !a.has_module_syntax
+}
+
+test "ast: numeric values" {
+    let src = "x = [1, 2.5, 0x10, 0b11, 0o17, 1e3, 1_000, .5, 017]"
+    let a = Ast.new()
+    parse(src, .Js, mut a)
+    let list = a.list(first_of(a, .ArrayExpression), .Elements)
+    assert list.len() == 9
+    assert a.number_value(src, list[0]) == 1.0
+    assert a.number_value(src, list[1]) == 2.5
+    assert a.number_value(src, list[2]) == 16.0
+    assert a.number_value(src, list[3]) == 3.0
+    assert a.number_value(src, list[4]) == 15.0
+    assert a.number_value(src, list[5]) == 1000.0
+    assert a.number_value(src, list[6]) == 1000.0
+    assert a.number_value(src, list[7]) == 0.5
+    assert a.number_value(src, list[8]) == 15.0
+}
+
+test "ast: template text, cooked and raw" {
+    let src = "x = `a\\n$${b}c`"
+    let a = Ast.new()
+    parse(src, .Js, mut a)
+    let quasis = a.list(first_of(a, .TemplateLiteral), .Quasis)
+    assert quasis.len() == 2
+    assert a.template_raw(src, quasis[0]) == "a\\n"
+    assert a.template_cooked(src, quasis[0]) == "a\n"
+    assert a.template_cooked(src, quasis[1]) == "c"
+    assert a.has_flag(quasis[1], FLAG_TAIL) && !a.has_flag(quasis[0], FLAG_TAIL)
+}
+
+test "ast: regular expressions, jsx text and accessibility" {
+    let src = "class A { private x = /a\\/b/gi; m() { return <b>hi &amp; bye</b> } }"
+    let a = Ast.new()
+    parse(src, .Tsx, mut a)
+    let property = first_of(a, .PropertyDefinition)
+    assert a.accessibility(property) == ACCESS_PRIVATE
+    let regex = a.child(property, .Value)
+    assert a.is_literal(regex, LIT_REGEXP)
+    assert a.regex_pattern(src, regex) == "a\\/b"
+    assert a.regex_flags(src, regex) == "gi"
+    assert a.jsx_text(src, first_of(a, .JSXText)) == "hi &amp; bye"
+    assert a.name(src, first_of(a, .JSXIdentifier)) == "b"
+}
+
+test "ast: each_child visits the children in source order" {
+    let src = "f(a, b)(c)"
+    let a = Ast.new()
+    parse(src, .Js, mut a)
+    let outer = first_of(a, .ExpressionStatement)
+    let call = a.child(outer, .Expression)
+    let seen: Vec<u32> = []
+    a.each_child(call, { c => seen.push(c) })
+    assert seen.len() == 2
+    assert a.kind(seen[0]) == Kind.CallExpression
+    assert a.name(src, seen[1]) == "c"
+}
+
+test "parse: an Ast is reused across files" {
+    let a = Ast.new()
+    parse("let a = 1; import 'x'", .Js, mut a)
+    assert a.has_module_syntax
+    let first = a.nodes.len()
+    parse("b", .Js, mut a)
+    assert !a.has_module_syntax
+    assert a.nodes.len() < first
+    assert a.errors.len() == 0
+    assert a.kind(a.root) == Kind.Program
+    parse("let = ;", .Js, mut a)
+    assert a.errors.len() == 1
+    assert a.start(a.root) == 0 && a.end(a.root) == 0
+    assert a.list(a.root, .Body).len() == 0
+}
+
+test "parse: nesting too deep is a syntax error, not a crash" {
+    let src = ""
+    for _ in 0..100000 {
+        src.push("(")
+    }
+    let a = Ast.new()
+    parse(src, .Js, mut a)
+    assert a.errors.len() >= 1
+    assert a.end(a.root) == 0
+    let blocks = ""
+    for _ in 0..100000 {
+        blocks.push("{")
+    }
+    parse(blocks, .Ts, mut a)
+    assert a.errors.len() >= 1
+    let arrays = ""
+    for _ in 0..100000 {
+        arrays.push("[")
+    }
+    parse(arrays, .Ts, mut a)
+    assert a.errors.len() >= 1
+    let types = "let a: "
+    for _ in 0..100000 {
+        types.push("A<")
+    }
+    parse(types, .Ts, mut a)
+    assert a.errors.len() >= 1
+    let jsx = ""
+    for _ in 0..100000 {
+        jsx.push("<a>")
+    }
+    parse(jsx, .Tsx, mut a)
+    assert a.errors.len() >= 1
+}
+
+test "parse: truncated inputs never trap" {
+    let src = "class A<T> extends B { @d m(a = `x$${y}`, ...r): T { return <T>a?.b![c] ?? (x => x)(/re/g) } } type Q = { [K in keyof T]?: `a$${K}` | (() => void)[] }; import { a as b } from 'c'; label: for (const [k, v] of m) { if (k) continue label; else throw 0x1Fn }"
+    let a = Ast.new()
+    let bytes: [u8] = src
+    for end in 0..bytes.len() {
+        let part = ""
+        part.push(src[0..end])
+        parse(part, .Ts, mut a)
+        assert a.verify() == 0
+        parse(part, .Tsx, mut a)
+        parse(part, .Js, mut a)
+    }
+}

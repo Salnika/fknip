@@ -1,0 +1,38 @@
+namespace fknip.plugins.eslint
+
+test "resolve_plugin_specifier: ESLint's short names" {
+    assert resolve_plugin_specifier("react") == "eslint-plugin-react"
+    assert resolve_plugin_specifier("@scope") == "@scope/eslint-plugin"
+    assert resolve_plugin_specifier("@scope/name") == "@scope/eslint-plugin-name"
+    assert resolve_plugin_specifier("eslint-plugin-import") == "eslint-plugin-import"
+    assert resolve_plugin_specifier("@typescript-eslint/eslint-plugin") == "@typescript-eslint/eslint-plugin"
+}
+
+test "resolve_config: an eslintrc names configurations, plugins and parsers" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", "{\"name\":\"p\",\"devDependencies\":{\"eslint\":\"8\"}}")?
+        fknip.plugins.fixture_put("/p/.eslintrc.json", "{\"extends\":[\"airbnb\",\"plugin:react/recommended\",\"./base.js\"],\"plugins\":[\"import\"],\"parser\":\"@typescript-eslint/parser\"}")?
+        let lines = fknip.plugins.fixture_run([])?
+        assert lines.contains("eslint dependency:eslint-config-airbnb")
+        assert lines.contains("eslint dependency:eslint-plugin-react")
+        assert lines.contains("eslint dependency:eslint-plugin-import")
+        assert lines.contains("eslint deferResolve:@typescript-eslint/parser")
+    }
+}
+
+test "resolve_from_ast: a flat configuration is read from its text" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", "{\"name\":\"p\",\"devDependencies\":{\"eslint\":\"9\"}}")?
+        fknip.plugins.fixture_put("/p/eslint.config.js", "import { FlatCompat } from '@eslint/eslintrc'\nconst compat = new FlatCompat()\nexport default [...compat.extends('airbnb'), { settings: { 'import/resolver': { typescript: true, node: true } } }]\n")?
+        let lines = fknip.plugins.fixture_run([])?
+        assert lines.contains("eslint dependency:eslint-config-airbnb")
+        assert lines.contains("eslint deferResolve:eslint-import-resolver-typescript optional")
+        assert lines.contains("eslint dependency:eslint-import-resolver-typescript optional")
+    }
+}
+
+test "formatter_inputs: built-in formatters may be missing, a path is a module" {
+    let out: Vec<fknip.model.Input> = []
+    formatter_inputs(["json", "junit", "@scope/x", "./my.js", "dir/f.js"], .Some(9), mut out)
+    assert fknip.plugins.describe_inputs(out) == ["dependency:eslint-formatter-json optional", "dependency:eslint-formatter-junit", "dependency:@scope/eslint-formatter-x", "deferResolve:./my.js", "deferResolve:./dir/f.js"]
+}

@@ -1,0 +1,69 @@
+namespace fknip.plugins.xo
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: XO 1 has a flat configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"xo":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/xo.config.js", "import foo from 'eslint-plugin-foo';\nexport default [{ plugins: { foo }, settings: { 'import/resolver': { typescript: true } }, rules: {} }, { extends: ['plugin:react/recommended'] }];")?
+        fknip.plugins.fixture_put("/p/.eslintrc.json", "{}")?
+        assert found("xo", [])? == [
+            "xo deferResolve:eslint-import-resolver-typescript optional",
+            "xo dependency:eslint-import-resolver-typescript optional",
+            "xo entry:/p/xo.config.js",
+        ]
+    }
+}
+
+test "resolve_config: XO 0 has eslintrc options" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"xo":"^0.60.0"},"xo":{"extends":"xo-react","plugins":["unicorn"],"parser":"@x/parser","overrides":[{"files":"a","extends":["prettier"]}],"settings":{"import/resolver":"node"}}}"#)?
+        fknip.plugins.fixture_put("/p/xo.config.js", "import foo from 'eslint-plugin-foo'; export default { plugins: ['bar'] };")?
+        assert found("xo", [])? == [
+            "xo dependency:eslint-config-xo-react",
+            "xo dependency:eslint-plugin-unicorn",
+            "xo deferResolve:@x/parser",
+            "xo dependency:eslint-config-prettier",
+            "xo entry:/p/xo.config.js",
+            "error Error loading xo.config.js (Cannot find module 'eslint-plugin-foo')",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: the configuration files of XO 0" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"xo":"0.54.2"}}"#)?
+        fknip.plugins.fixture_put("/p/.xo-config.json", r#"{"extends":["airbnb","./x.js"],"plugins":["@s","@s/eslint-plugin-t"]}"#)?
+        fknip.plugins.fixture_put("/p/.xo-config.cjs", "module.exports = { extends: ['eslint:recommended', 'plugin:jest/recommended'] }")?
+        assert found("xo", [])? == [
+            "xo dependency:eslint",
+            "xo dependency:eslint-plugin-jest",
+            "xo entry:/p/.xo-config.cjs",
+            "xo dependency:eslint-config-airbnb",
+            "xo dependency:@s/eslint-plugin",
+            "xo dependency:@s/eslint-plugin-t",
+            "xo entry:/p/.xo-config.json",
+        ]
+    }
+}
+
+test "is_load_config: XO 1 does not evaluate `package.json`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"xo":"^1.2.0"},"xo":{"plugins":["unicorn"]}}"#)?
+        assert found("xo", [])? == [
+            "xo entry:.xo-config.{js,cjs}",
+            "xo entry:xo.config.{js,cjs,mjs,ts,cts,mts}",
+        ]
+    }
+}

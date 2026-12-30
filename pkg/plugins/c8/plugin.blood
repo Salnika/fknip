@@ -1,0 +1,9 @@
+namespace fknip.plugins.c8
+
+/// knip: `args.fromArgs`: the command c8 measures.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    if fknip.plugins.is_one_of(fknip.plugins.positional_text(parsed, 0), ["check-coverage", "report"]) {
+        return .Words([])
+    }
+    .Words(fknip.plugins.spawning_args(parsed, args))
+}

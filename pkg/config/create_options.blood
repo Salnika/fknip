@@ -1,0 +1,480 @@
+namespace fknip.config
+
+/// What the process knows that the command line does not say.
+pub struct Host {
+    /// The working directory of the process: `--directory` is resolved against it.
+    pub cwd: str
+    /// Standard output is a terminal that can move its cursor (progress can be shown).
+    pub is_tty: bool = false
+    /// The environment variables, for a configuration that reads `process.env`.
+    pub env: Map<str, str> = Map.new()
+    /// The value of a JavaScript or TypeScript configuration file as JSON in the notation
+    /// of the probe events: a tool that knows it (from a recorded run of knip) has it used
+    /// in place of evaluating the file.
+    pub evaluated_config: Option<str> = Option.None
+}
+
+/// What a run starts from: the options and what knip keeps beside them in `MainOptions`.
+pub struct Project {
+    pub options: fknip.model.Options
+    /// The configuration after validation (knip's `parsedConfig`): `config.root` is the
+    /// object made of `package.json#knip` and the configuration file, the file winning
+    /// key by key. An empty object when the project has no configuration.
+    pub config: fknip.data.Doc
+    /// The `package.json` of the root.
+    pub manifest: fknip.model.Manifest
+    /// The text of that file, without a byte order mark.
+    pub manifest_text: str
+    /// False when that text is only readable with comments or trailing commas removed:
+    /// knip then runs, but does not count the root as a workspace package.
+    pub manifest_is_json: bool
+    /// The catalogs of the root, then those of the files the pnpm workspace file includes.
+    pub catalogs: Vec<CatalogContainer>
+    /// What knip warns about and goes on, each without the `WARNING: ` prefix.
+    pub warnings: Vec<str> = []
+    /// What a JavaScript or TypeScript configuration file printed while it was evaluated.
+    pub printed: Vec<fknip.eval.ConsoleLine> = []
+    /// That file, evaluated: it may hold compiler functions to call. One item or none.
+    pub modules: Vec<JsConfig> = []
+}
+
+/// knip's `parseNumericOption`: the value of `--NAME` as a number. Only digits will do.
+priv fn numeric_option(value: Option<str>, name: str) -> Option<u64> fails { Error } {
+    let .Some(text) = value else {
+        return .None
+    }
+    let b: [u8] = text
+    let all_digits = b.len() > 0
+    for c in b {
+        if c < '0' || c > '9' {
+            all_digits = false
+        }
+    }
+    if !all_digits {
+        fail Error.configuration("Option --$name expects a non-negative integer, got: $text")
+    }
+    .Some(std.num.parse_u64(text) ?? std.u64.MAX)
+}
+
+/// An owned copy of the text in `value`, or of `fallback` when there is none.
+priv fn text_or(value: Option<str>, fallback: str) -> str {
+    if value is .Some(text) {
+        return "$text"
+    }
+    "$fallback"
+}
+
+/// True when the list holds `name`.
+priv fn has_text(list: Vec<str>, name: str) -> bool {
+    for item in list {
+        if item == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Removes the names that are no issue types from the `rules`, `include` and `exclude`
+/// settings of the configuration `root` of `doc`, with a warning for each, as knip does
+/// before it validates.
+priv fn drop_unknown_issue_types(mut doc: fknip.data.Doc, root: u32, mut warnings: Vec<str>) {
+    for key in ["rules", "include", "exclude"] {
+        let value = doc.get(root, key)
+        if !doc.truthy(value) {
+            continue
+        }
+        if doc.is_array(value) {
+            let kept: Vec<u32> = []
+            let dropped = false
+            for item in doc.items(value) {
+                if doc.is_str(item) && is_issue_type(doc.as_str(item)) {
+                    kept.push(item)
+                } else {
+                    dropped = true
+                    let name = if doc.is_str(item) { "${doc.as_str(item)}" } else { fknip.data.to_json(doc, item) }
+                    warnings.push("Ignored unknown issue type \"$name\" in $key")
+                }
+            }
+            if dropped {
+                let filtered = doc.add_array(kept)
+                doc.set(root, key, filtered)
+            }
+        } else if doc.is_object(value) {
+            let unknown: Vec<str> = []
+            for i in 0..doc.len(value) {
+                let name = doc.key(value, i)
+                if !is_issue_type(name) {
+                    unknown.push("$name")
+                }
+            }
+            for name in unknown {
+                doc.remove(value, name)
+                warnings.push("Ignored unknown issue type \"$name\" in $key")
+            }
+        }
+    }
+}
+
+/// True when the issue type `kind` is reported, `included` being indexed by issue type.
+priv fn in_kind(included: Vec<bool>, kind: fknip.model.IssueType) -> bool {
+    included[std.arena.Ordinal.index(kind)]
+}
+
+/// knip's `toPreprocessor`: a relative or absolute specifier becomes an absolute path
+/// below `cwd`, a package name stays.
+priv fn to_preprocessor(specifier: str, cwd: str) -> str {
+    if fknip.vfs.is_internal(specifier) {
+        return fknip.vfs.to_absolute(specifier, cwd)
+    }
+    "$specifier"
+}
+
+/// `create_options` without the care for the warnings of a failed call: they are left in
+/// `warnings`.
+priv fn project_of(args: Args, host: Host, mut tree: fknip.vfs.Tree, mut warnings: Vec<str>) -> Project needs { std.sys.Fs } fails { Error } {
+    let cwd = fknip.vfs.resolve(host.cwd, text_or(args.directory, "."))
+    let fix_types: Vec<str> = []
+    for value in args.fix_type {
+        for part in value.split(",") {
+            fix_types.push("$part")
+        }
+    }
+    let no_fix_types = fix_types.len() == 0
+    // `undefined` in knip when `--allow-remove-files` is absent: then the fix types decide.
+    let is_fix_files = args.allow_remove_files && (no_fix_types || has_text(fix_types, "files"))
+    let is_fix = if args.fix { true } else if args.allow_remove_files { is_fix_files } else { !no_fix_types }
+    if is_fix && (args.suppress_all || args.prune_suppressions) {
+        let fix_flag = if args.fix { "--fix" } else if !no_fix_types { "--fix-type" } else { "--allow-remove-files" }
+        let write_flag = if args.suppress_all { "--suppress-all" } else { "--prune-suppressions" }
+        fail Error.configuration("Cannot combine $fix_flag with $write_flag. Run fixes first, then run Knip with $write_flag.")
+    }
+
+    // --- package.json
+    let manifest_path = fknip.vfs.join(cwd, "package.json")
+    if !tree.is_file(manifest_path) {
+        fail Error.configuration("Unable to find package.json")
+    }
+    let .Some(raw_text) = fknip.vfs.read_text(manifest_path) else {
+        fail Error.loader("Error loading $manifest_path", "The file cannot be read")
+    }
+    let manifest_text = "${fknip.vfs.strip_bom(raw_text)}"
+    let manifest_is_json = true
+    let strict = try fknip.data.parse_json(manifest_text)
+    let manifest_doc = match strict {
+        .Ok(doc) => doc,
+        .Err(_) => {
+            manifest_is_json = false
+            fknip.data.parse_jsonc(manifest_text) catch {
+                fknip.data.Error { message, .. } => {
+                    // knip shows what JSON.parse says about the text without its comments.
+                    let stripped = fknip.data.strip_json_comments_compact(manifest_text, true)
+                    fail Error.loader("Error parsing $manifest_path ", json_parse_error(stripped) ?? message)
+                }
+            }
+        },
+    }
+    if !manifest_doc.truthy(manifest_doc.root) {
+        fail Error.configuration("Unable to find package.json")
+    }
+    let manifest_knip = manifest_doc.get(manifest_doc.root, "knip")
+
+    // --- the configuration file
+    let config_file_path: Option<str> = .None
+    let printed: Vec<fknip.eval.ConsoleLine> = []
+    let modules: Vec<JsConfig> = []
+    let typed_config = text_or(args.config, "")
+    if typed_config.len() > 0 {
+        if fknip.vfs.is_absolute(typed_config) {
+            config_file_path = .Some("$typed_config")
+        } else {
+            let candidate = fknip.vfs.join(cwd, typed_config)
+            if tree.is_file(candidate) {
+                config_file_path = .Some(candidate)
+            }
+        }
+        if config_file_path is .None && !manifest_doc.truthy(manifest_knip) {
+            fail Error.configuration("Unable to find $typed_config or package.json#knip")
+        }
+    } else {
+        for name in CONFIG_LOCATIONS {
+            let candidate = fknip.vfs.join(cwd, name)
+            if tree.is_file(candidate) {
+                config_file_path = .Some(candidate)
+                break
+            }
+        }
+    }
+    let config = fknip.data.Doc.new()
+    config.begin_object()
+    config.root = config.end_object()
+    if manifest_doc.is_object(manifest_knip) {
+        let copied = config.copy_from(manifest_doc, manifest_knip)
+        config.root = config.merged(config.root, copied)
+    }
+    if config_file_path is .Some(path) {
+        let file = load_config_file(path, args, host)?
+        let copied = config.copy_from(file.doc, file.doc.root)
+        printed = file.printed
+        modules = file.modules
+        config.root = config.merged(config.root, copied)
+    }
+    drop_unknown_issue_types(mut config, config.root, mut warnings)
+    let problems = configuration_problems(config, config.root)
+    if problems.len() > 0 {
+        fail Error { kind: .Validation, messages: problems }
+    }
+    if config_file_path is .None && manifest_doc.truthy(manifest_knip) {
+        config_file_path = .Some("$manifest_path")
+    }
+
+    // --- workspace patterns and catalogs
+    let pnpm_path: Option<str> = .None
+    let pnpm: Option<fknip.data.Doc> = .None
+    let pnpm_candidate = fknip.vfs.join(cwd, "pnpm-workspace.yaml")
+    if tree.is_file(pnpm_candidate) {
+        let loaded = load_data_file(pnpm_candidate)?
+        if loaded.doc.truthy(loaded.doc.root) {
+            pnpm = .Some(loaded.doc)
+        }
+        pnpm_path = .Some(pnpm_candidate)
+    }
+    let catalogs: Vec<CatalogContainer> = []
+    catalogs.push(root_catalog_container(mut tree, cwd, manifest_doc, manifest_path, pnpm_path, pnpm)?)
+    let workspaces: Vec<str> = []
+    let pnpm_has_packages = false
+    if pnpm is .Some(d) {
+        let include = d.get(d.root, "include")
+        if d.is_object(include) {
+            for i in 0..d.len(include) {
+                let source = d.key(include, i)
+                if !source.starts_with(".") {
+                    continue
+                }
+                let file_path = fknip.vfs.join(cwd, source)
+                let included = load_data_file(file_path)?
+                if !included.doc.truthy(included.doc.root) {
+                    continue
+                }
+                catalogs.push(included_catalog_container(file_path, included.doc))
+            }
+        }
+        let packages = d.get(d.root, "packages")
+        if !d.is_nullish(packages) {
+            pnpm_has_packages = true
+            workspaces = d.str_items(packages)
+        }
+    }
+    if !pnpm_has_packages {
+        let listed = manifest_doc.get(manifest_doc.root, "workspaces")
+        if manifest_doc.is_array(listed) {
+            workspaces = manifest_doc.str_items(listed)
+        } else if manifest_doc.truthy(listed) {
+            workspaces = manifest_doc.str_items(manifest_doc.get(listed, "packages"))
+        }
+    }
+
+    // --- what to report
+    let is_strict = args.strict
+    let is_production = args.production || is_strict
+    let suffix = if is_strict { ".strict" } else if is_production { ".production" } else { "" }
+    let is_debug = args.debug
+    let is_trace = if args.trace {
+        true
+    } else if args.trace_file is .Some(v) {
+        v.len() > 0
+    } else if args.trace_export is .Some(v) {
+        v.len() > 0
+    } else if args.trace_dependency is .Some(v) {
+        v.len() > 0
+    } else {
+        false
+    }
+    let rules: Vec<fknip.model.Severity> = Vec.filled(fknip.model.ISSUE_TYPE_COUNT, fknip.model.Severity.Error)
+    rules[std.arena.Ordinal.index(fknip.model.IssueType.Cycles)] = .Warn
+    let configured_rules = config.get(config.root, "rules")
+    for i in 0..config.len(configured_rules) {
+        if fknip.model.IssueType.of_key(config.key(configured_rules, i)) is .Some(kind) {
+            let severity = config.as_str(config.value(configured_rules, i))
+            rules[std.arena.Ordinal.index(kind)] = if severity == "off" { .Off } else if severity == "warn" { .Warn } else { .Error }
+        }
+    }
+    let exclude: Vec<str> = []
+    for name in ISSUE_TYPES {
+        if fknip.model.IssueType.of_key(name) is .Some(kind) {
+            if rules[std.arena.Ordinal.index(kind)] == .Off {
+                exclude.push("$name")
+            }
+        }
+    }
+    for name in config.str_items(config.get(config.root, "exclude")) {
+        exclude.push("$name")
+    }
+    let include = config.str_items(config.get(config.root, "include"))
+    let include_overrides = args.include.clone()
+    if args.dependencies {
+        for name in SHORTHAND_DEPENDENCIES {
+            include_overrides.push("$name")
+        }
+    }
+    if args.exports {
+        for name in SHORTHAND_EXPORTS {
+            include_overrides.push("$name")
+        }
+    }
+    if args.files {
+        for name in SHORTHAND_FILES {
+            include_overrides.push("$name")
+        }
+    }
+    if args.cycles {
+        for name in SHORTHAND_CYCLES {
+            include_overrides.push("$name")
+        }
+    }
+    let included = included_issue_types(is_production, include, exclude, include_overrides, args.exclude)?
+    for i in 0..fknip.model.ISSUE_TYPE_COUNT {
+        if !included[i] {
+            rules[i] = .Off
+        }
+    }
+    let raw_tags = if args.tags.len() > 0 { args.tags.clone() } else { config.str_items(config.get(config.root, "tags")) }
+    let tags = split_tags(raw_tags)
+
+    // --- preprocessors
+    let configured_preprocessor: Vec<str> = []
+    for specifier in config.str_items(config.get(config.root, "preprocessor")) {
+        configured_preprocessor.push(to_preprocessor(specifier, cwd))
+    }
+    let preprocessor: Vec<str> = []
+    let preprocessor_inputs: Vec<str> = []
+    if args.preprocessor.len() > 0 {
+        for specifier in args.preprocessor {
+            preprocessor.push(to_preprocessor(specifier, cwd))
+        }
+        for p in configured_preprocessor {
+            if !has_text(preprocessor_inputs, p) {
+                preprocessor_inputs.push("$p")
+            }
+        }
+        for p in preprocessor {
+            if !has_text(preprocessor_inputs, p) {
+                preprocessor_inputs.push("$p")
+            }
+        }
+    } else {
+        preprocessor = configured_preprocessor
+        preprocessor_inputs = preprocessor.clone()
+    }
+    let configured_options = config.get(config.root, "preprocessorOptions")
+    let preprocessor_options = if args.preprocessor_options is .Some(text) {
+        "$text"
+    } else if config.truthy(configured_options) {
+        fknip.data.to_json(config, configured_options)
+    } else {
+        ""
+    }
+
+    let max_issues = numeric_option(args.max_issues, "max-issues")? ?? 0
+    let max_show_issues = numeric_option(args.max_show_issues, "max-show-issues")?
+    let configured_config_hints = config.as_bool(config.get(config.root, "treatConfigHintsAsErrors"))
+    let configured_tag_hints = config.as_bool(config.get(config.root, "treatTagHintsAsErrors"))
+    let trace_file: Option<str> = if args.trace_file is .Some(file) {
+        if file.len() > 0 { .Some(fknip.vfs.to_absolute(file, cwd)) } else { .None }
+    } else {
+        .None
+    }
+    let options = fknip.model.Options {
+        cwd: "$cwd",
+        cache_location: text_or(args.cache_location, fknip.vfs.join_all([cwd, "node_modules", ".cache", "knip"])),
+        config: text_or(args.config, ""),
+        config_file_path: text_or(config_file_path, ""),
+        cycles: args.cycles,
+        dependencies: args.dependencies,
+        exports: args.exports,
+        files: args.files,
+        fix_types: fix_types.clone(),
+        gitignore: !args.no_gitignore,
+        included: included.clone(),
+        rules: rules,
+        is_cache: args.cache,
+        is_debug: is_debug,
+        is_disable_config_hints: args.no_config_hints || is_production,
+        is_disable_tag_hints: args.no_tag_hints,
+        is_fix: is_fix,
+        is_fix_catalog: no_fix_types || has_text(fix_types, "catalog"),
+        is_fix_dependencies: no_fix_types || has_text(fix_types, "dependencies"),
+        is_fix_files: is_fix_files,
+        is_fix_unused_exports: no_fix_types || has_text(fix_types, "exports"),
+        is_fix_unused_types: no_fix_types || has_text(fix_types, "types"),
+        is_format: args.format,
+        is_include_entry_exports: args.include_entry_exports,
+        is_include_subpath_exports: args.include_subpath_exports,
+        is_production: is_production,
+        is_report_dependencies: in_kind(included, .Dependencies) || in_kind(included, .Unlisted) || in_kind(included, .Unresolved) || in_kind(included, .Binaries),
+        is_report_exports: in_kind(included, .Exports) || in_kind(included, .Types) || in_kind(included, .NsExports) || in_kind(included, .NsTypes) || in_kind(included, .EnumMembers) || in_kind(included, .NamespaceMembers) || in_kind(included, .Duplicates),
+        is_report_cycles: in_kind(included, .Cycles),
+        is_report_files: in_kind(included, .Files),
+        is_report_types: in_kind(included, .Types) || in_kind(included, .NsTypes) || in_kind(included, .EnumMembers) || in_kind(included, .NamespaceMembers),
+        is_report_values: in_kind(included, .Exports) || in_kind(included, .NsExports),
+        is_session: args.watch,
+        is_show_progress: !is_debug && !is_trace && !args.no_progress && host.is_tty,
+        is_strict: is_strict,
+        is_prune_suppressions: args.prune_suppressions,
+        is_suppress_all: args.suppress_all,
+        is_trace: is_trace,
+        is_treat_config_hints_as_errors: args.treat_config_hints_as_errors || configured_config_hints,
+        is_treat_tag_hints_as_errors: args.treat_tag_hints_as_errors || configured_tag_hints,
+        is_use_tsc_files: args.use_tsconfig_files,
+        is_watch: args.watch,
+        check_suppressions: args.check_suppressions,
+        no_suppressions: args.no_suppressions,
+        max_issues: max_issues,
+        max_show_issues: max_show_issues,
+        preprocessor: preprocessor,
+        preprocessor_inputs: preprocessor_inputs,
+        preprocessor_options: preprocessor_options,
+        tags_include: tags.include,
+        tags_exclude: tags.exclude,
+        suppressions_location: text_or(args.suppressions_location, ".knip-suppressions$suffix.json"),
+        trace_dependency: args.trace_dependency.clone(),
+        trace_export: args.trace_export.clone(),
+        trace_file: trace_file,
+        ts_config_file: text_or(args.ts_config, ""),
+        workspace: args.workspace.clone(),
+        workspaces: workspaces,
+        reporter: args.reporter.clone(),
+        reporter_options: text_or(args.reporter_options, ""),
+        output_file: args.output_file.clone(),
+        no_exit_code: args.no_exit_code,
+    }
+    Project {
+        options: options,
+        config: config,
+        manifest: fknip.model.Manifest.of(move manifest_doc, manifest_path),
+        manifest_text: manifest_text,
+        manifest_is_json: manifest_is_json,
+        catalogs: catalogs,
+        warnings: warnings.clone(),
+        printed,
+        modules,
+    }
+}
+
+/// Works out what a run was asked to do (knip's `createOptions`): finds the directory of
+/// the run and its `package.json`, loads and validates the configuration (a file of
+/// `CONFIG_LOCATIONS`, the one `--config` names, or `package.json#knip`), reads the
+/// workspace patterns and the catalogs, and merges all of it with the command line.
+///
+/// `tree` is the cache of directory listings of the run. Fails with knip's message and
+/// exit status when the command line contradicts itself, a file is missing or unreadable,
+/// the configuration is invalid or names an unknown issue type.
+pub fn create_options(args: Args, host: Host, mut tree: fknip.vfs.Tree) -> Project needs { std.sys.Fs } fails { Error } {
+    let warnings: Vec<str> = []
+    match try project_of(args, host, mut tree, mut warnings) {
+        .Ok(project) => project,
+        .Err(e) => {
+            e.warnings = warnings
+            fail e
+        },
+    }
+}

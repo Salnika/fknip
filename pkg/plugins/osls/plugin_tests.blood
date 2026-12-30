@@ -1,0 +1,32 @@
+namespace fknip.plugins.osls
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("osls ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: functions as an object, plugins as a list" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"osls":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/serverless.yml", "functions:\n  a:\n    handler: src/a.handler\n  b: $${file(b.yml)}\nplugins:\n  - sls-one\n  - ./local.js\n  - 5\n  - \"@s/two\"\ncustom:\n  esbuild:\n    inject: [./shim.js, a/b.js]\nbuild:\n  esbuild: true\n")?
+        fknip.plugins.fixture_put("/p/b.yml", "handler: src/b.handler\n")?
+        assert found([])? == [
+            "osls deferResolveEntry:src/a production dir=/p",
+            "osls deferResolveEntry:src/b production dir=/p",
+            "osls dependency:sls-one",
+            "osls deferResolveEntry:/p/local.js production",
+            "osls dependency:@s/two",
+            "osls dependency:esbuild optional",
+            "osls deferResolveEntry:/p/shim.js production",
+            "osls deferResolveEntry:/p/a/b.js production",
+            "osls entry:/p/serverless.yml",
+        ]
+    }
+}

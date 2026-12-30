@@ -1,0 +1,87 @@
+namespace fknip.cli
+
+/// Runs `report_with_scripts` in `/p` over two unused exports and an unused file. `/p/a.mjs`
+/// and `/p/b.mjs` hold the scripts. The answer is the exit status, standard output and
+/// standard error; a refusal has the status 2 and its message.
+priv fn ran(a: str, b: str, options: fknip.model.Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    std.sys.Fs.make_dir_all("/p") ?? ()
+    std.sys.write_text("/p/a.mjs", a) ?? ()
+    std.sys.write_text("/p/b.mjs", b) ?? ()
+    let results = fknip.report.Results.new()
+    put_issue(mut results, .Exports, "one.ts", "first")
+    put_issue(mut results, .Exports, "two.ts", "second")
+    put_issue(mut results, .Files, "old.ts", "old.ts")
+    results.counters.set(.Exports, 2)
+    results.counters.set(.Files, 1)
+    let process = Process { cwd: "/p", env: Map.new(), style: fknip.report.Style.detect(.Some("1"), .None, false) }
+    process.env.insert("TZ", "UTC")
+    let sink = fknip.report.Sink {}
+    match try report_with_scripts(results, RunFacts {}, options, process, 0, [], mut sink) {
+        .Ok(status) => "$status|${sink.out}|${sink.err}",
+        .Err(e) => "2|${sink.out}|${e.message}: ${e.cause}",
+    }
+}
+
+priv fn scripted(preprocessor: [str], reporter: [str]) -> fknip.model.Options {
+    let options = options_for([fknip.model.IssueType.Files, fknip.model.IssueType.Exports])
+    for name in preprocessor {
+        options.preprocessor.push(name.clone())
+    }
+    for name in reporter {
+        options.reporter.push(name.clone())
+    }
+    options
+}
+
+test "script report: a reporter gets the issues and prints" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let script = "export default ({ issues, counters, cwd, write, isProduction, isFix }) => {\n  for (const [file, records] of Object.entries(issues.exports)) console.log(file, Object.keys(records), records[Object.keys(records)[0]].filePath);\n  write(`$${counters.exports} exports in $${cwd}`);\n  console.error(isProduction, isFix);\n};"
+        assert ran(script, "", scripted([], ["/p/a.mjs"])) == "1|one.ts [ 'first' ] /p/one.ts\ntwo.ts [ 'second' ] /p/two.ts\n2 exports in /p\n|false undefined\n"
+    }
+}
+
+test "script report: preprocessors run in order and decide the exit status" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let drop_exports = "export default async data => ({ ...data, extra: 'kept', issues: { ...data.issues, exports: {} }, counters: { ...data.counters, exports: 0 } });"
+        let drop_files = "export default data => { console.log(data.extra, data.counters.exports); data.issues.files = {}; data.counters.files = 0; return data; };"
+        assert ran(drop_exports, drop_files, scripted(["/p/a.mjs", "/p/b.mjs"], ["symbols"])) == "0|kept 0\n|"
+        assert ran(drop_exports, drop_files, scripted(["/p/a.mjs"], ["symbols"])) == "1|Unused files (1)\nold.ts\n|"
+    }
+}
+
+test "script report: built-in and scripted reporters share the results, in the order given" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let script = "export default ({ issues }) => { console.log('script'); issues.files = {}; };"
+        let printed = ran(script, "", scripted([], ["/p/a.mjs", "symbols"]))
+        assert printed.starts_with("1|script\nUnused exports (2)\n")
+        assert ran(script, "", scripted([], ["symbols", "/p/a.mjs"])).starts_with("1|Unused files (1)\nold.ts\nUnused exports (2)\n")
+    }
+}
+
+test "script report: what a reporter writes goes to its file" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let options = scripted([], ["/p/a.mjs"])
+        options.output_file.push("out/report.txt")
+        assert ran("export default ({ write }) => { console.log('shown'); write('kept'); };", "", options) == "1|shown\n|"
+        assert (std.sys.Fs.read_text("/p/out/report.txt") ?? "") == "kept\n"
+    }
+}
+
+test "script report: scripts that fail" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let good = "export default data => data;"
+        assert ran("export default () => { throw new TypeError('no'); };", "", scripted([], ["/p/a.mjs"])) == "1||TypeError: no\n"
+        assert ran("export const x = 1;", "", scripted(["/p/a.mjs"], ["symbols"])) == "1||TypeError: preprocessor is not a function\n"
+        assert ran("export const x = 1;", "", scripted([], ["/p/a.mjs"])) == "1||TypeError: reporters[i] is not a function\n"
+        assert ran("export default () => {};", good, scripted(["/p/a.mjs"], ["symbols"])) == "1||TypeError: Cannot read properties of undefined (reading 'cwd')\n"
+        assert ran("export default () => { console.log('bye'); process.exit(7); };", "", scripted([], ["/p/a.mjs"])) == "7|bye\n|"
+        assert ran(good, "", scripted([], ["/p/gone.mjs"])).starts_with("2||Error loading /p/gone.mjs: Cannot find module '/p/gone.mjs'")
+    }
+}
+
+test "script report: a script that needs Node is refused" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let script = "import { execSync } from 'node:child_process';\nexport default () => console.log(String(execSync('git log')));"
+        assert ran(script, "", scripted([], ["/p/a.mjs"])) == "2||fknip cannot run the reporter /p/a.mjs: fknip evaluates scripts without Node.js, and this one depends on something it does not know: \"execSync\" of a module of Node.js"
+    }
+}

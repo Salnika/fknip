@@ -1,0 +1,277 @@
+namespace fknip.plugins.vue_auto_import
+
+/// What the auto imports of a project stand for (knip: `AutoImportMaps`).
+pub struct AutoImportMaps {
+    /// The functions and values, and the file each comes from: `useCart`,
+    /// `/p/composables/useCart.ts`.
+    priv names: Vec<str> = []
+    priv paths: Vec<str> = []
+    priv name_index: Map<str, u64> = Map.new()
+    /// The components and the files each may come from: `AppHeader`,
+    /// `[/p/components/AppHeader.vue]`.
+    priv components: Vec<str> = []
+    priv component_paths: Vec<Vec<str>> = []
+    priv component_index: Map<str, u64> = Map.new()
+}
+
+/// Maps with nothing in them.
+pub fn AutoImportMaps.new() -> AutoImportMaps {
+    AutoImportMaps {}
+}
+
+/// True when there is nothing to import.
+pub fn AutoImportMaps.is_empty(m: AutoImportMaps) -> bool {
+    m.names.len() == 0 && m.components.len() == 0
+}
+
+/// `name` comes from the file `path`; a later call for the same name wins.
+pub fn AutoImportMaps.set_import(mut m: AutoImportMaps, name: str, path: str) {
+    if m.name_index.lookup(name) is .Some(at) {
+        m.paths[at] = path.clone()
+        return
+    }
+    m.name_index.insert(name.clone(), m.names.len())
+    m.names.push(name.clone())
+    m.paths.push(path.clone())
+}
+
+/// The component `name` may come from the file `path`.
+pub fn AutoImportMaps.add_component(mut m: AutoImportMaps, name: str, path: str) {
+    if m.component_index.lookup(name) is .Some(at) {
+        if !m.component_paths[at].contains(path) {
+            m.component_paths[at].push(path.clone())
+        }
+        return
+    }
+    m.component_index.insert(name.clone(), m.components.len())
+    m.components.push(name.clone())
+    m.component_paths.push([path.clone()])
+}
+
+/// The maps as text, for a compiler to read back with `import_lines` and
+/// `component_lines`: a line per name, in order, starting with `I` (a value) or `C` (a
+/// component), then the name and its files with tabs between them.
+pub fn AutoImportMaps.push_lines(m: AutoImportMaps, mut out: str) {
+    for i in 0..m.names.len() {
+        out.push("I\t")
+        out.push(m.names[i])
+        out.push("\t")
+        out.push(m.paths[i])
+        out.push("\n")
+    }
+    for i in 0..m.components.len() {
+        out.push("C\t")
+        out.push(m.components[i])
+        for path in m.component_paths[i] {
+            out.push("\t")
+            out.push(path)
+        }
+        out.push("\n")
+    }
+}
+
+/// True for a specifier of a project file (knip: `isLocalSpecifier`).
+priv fn is_local_specifier(specifier: str) -> bool {
+    specifier.starts_with(".") && !fknip.vfs.is_in_node_modules(specifier)
+}
+
+/// An `import("./x").Name` type of a definition file.
+priv struct ImportType {
+    start: u32
+    end: u32
+    specifier: str
+    /// `Name`; empty when it is not one plain name.
+    qualifier: str
+}
+
+/// Reads the `.d.ts` files that list auto imports.
+pub struct DefinitionReader {
+    priv ast: fknip.syntax.Ast
+    priv resolver: fknip.resolve.Resolver
+    priv options: fknip.resolve.Options
+    priv fallback: fknip.resolve.Options
+}
+
+/// The extensions a definition may leave out: knip's own and `.vue`.
+priv fn definition_extensions() -> Vec<str> {
+    let out: Vec<str> = []
+    for ext in fknip.model.DEFAULT_EXTENSIONS {
+        out.push(ext.clone())
+    }
+    out.push(".vue")
+    out
+}
+
+/// A reader that has read nothing yet.
+pub fn DefinitionReader.new() -> DefinitionReader {
+    DefinitionReader {
+        ast: fknip.syntax.Ast.new(),
+        resolver: fknip.resolve.Resolver.new(),
+        options: fknip.resolve.module_options(definition_extensions(), ""),
+        fallback: fknip.resolve.module_fallback_options(definition_extensions()),
+    }
+}
+
+/// The file `specifier` means in `file`; the joined path when there is no such file.
+priv fn resolve_definition(mut r: DefinitionReader, specifier: str, file: str) -> str needs { std.sys.Fs } {
+    if (try r.resolver.resolve_from_file(r.options, file, specifier)) is .Ok(id) {
+        return r.resolver.full_path(id)
+    }
+    if (try r.resolver.resolve_from_file(r.fallback, file, specifier)) is .Ok(id) {
+        return r.resolver.full_path(id)
+    }
+    fknip.vfs.join(fknip.vfs.dirname(file).to_owned(), specifier)
+}
+
+/// The nodes under `root` in visit order.
+priv fn visit_order(a: fknip.syntax.Ast) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let stack: Vec<u32> = [a.root]
+    let children: Vec<u32> = []
+    while stack.len() > 0 {
+        let n = stack.pop() ?? 0
+        out.push(n)
+        children.clear()
+        a.each_child(n, { c => children.push(c) })
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            stack.push(children[i])
+        }
+    }
+    out
+}
+
+/// One name of a definition file, before its file is looked for.
+priv struct Definition {
+    name: str
+    specifier: str
+    is_component: bool
+}
+
+/// Adds to `maps` what the definition file `file`, whose text is `source`, declares
+/// (knip: `buildAutoImportMap`):
+///
+/// - `const useCart: typeof import('../composables/useCart')['useCart']`, the value or,
+///   with `is_components`, the component `useCart`; names in `Lazy` do not count;
+/// - with `is_components`, `AppHeader: typeof import('...')['default']` in an interface;
+/// - `export { useCart } from '../composables/useCart'`, always a value.
+///
+/// Only project files count.
+pub fn DefinitionReader.read(mut r: DefinitionReader, file: str, source: str, is_components: bool, mut maps: AutoImportMaps) needs { std.sys.Fs } {
+    fknip.syntax.parse(source, fknip.syntax.Lang.of_path(file), mut r.ast)
+    for d in definitions(r.ast, source, is_components) {
+        let path = resolve_definition(mut r, d.specifier, file)
+        if d.is_component {
+            maps.add_component(d.name, path)
+        } else {
+            maps.set_import(d.name, path)
+        }
+    }
+}
+
+/// The names the tree `a` of a definition file declares, in order.
+priv fn definitions(a: fknip.syntax.Ast, source: str, is_components: bool) -> Vec<Definition> {
+    let nodes = visit_order(a)
+    let imports: Vec<ImportType> = []
+    for n in nodes {
+        if a.kind(n) == .TSImportType {
+            let qualifier = a.child(n, .Qualifier)
+            imports.push(ImportType {
+                start: a.start(n),
+                end: a.end(n),
+                specifier: a.string_value(source, a.child(n, .Source)).to_owned(),
+                qualifier: if a.kind(qualifier) == .Identifier { a.name(source, qualifier).to_owned() } else { "" },
+            })
+        }
+    }
+    let out: Vec<Definition> = []
+    for n in nodes {
+        let kind = a.kind(n)
+        let name = ""
+        if kind == .VariableDeclarator {
+            let id = a.child(n, .Id)
+            if a.kind(id) != .Identifier || a.name(source, id).starts_with("Lazy") {
+                continue
+            }
+            name = a.name(source, id).to_owned()
+        } else if kind == .TSPropertySignature && is_components {
+            name = property_name(a, source, a.child(n, .Key))
+            if name.len() == 0 {
+                continue
+            }
+        } else if kind == .ExportNamedDeclaration && a.child(n, .Source) != 0 {
+            let specifier = a.string_value(source, a.child(n, .Source))
+            if is_local_specifier(specifier) {
+                for spec in a.list(n, .Specifiers) {
+                    let exported = imported_name(a, source, a.child(spec, .Exported))
+                    if exported.len() > 0 {
+                        out.push(Definition { name: exported, specifier: specifier.to_owned(), is_component: false })
+                    }
+                }
+            }
+            continue
+        } else {
+            continue
+        }
+        let .Some(at) = first_import_within(imports, a.start(n), a.end(n)) else {
+            continue
+        }
+        if !is_local_specifier(imports[at].specifier) || (is_components && name.starts_with("Lazy") && imports[at].qualifier == name) {
+            continue
+        }
+        out.push(Definition { name: move name, specifier: imports[at].specifier.clone(), is_component: is_components })
+    }
+    out
+}
+
+/// The name of a property: `a` or `"a"`; empty for a computed one that is no literal.
+priv fn property_name(a: fknip.syntax.Ast, source: str, key: u32) -> str {
+    if a.kind(key) == .Identifier {
+        return a.name(source, key).to_owned()
+    }
+    if a.kind(key) != .Literal {
+        return ""
+    }
+    if a.is_string(key) {
+        return a.string_value(source, key).to_owned()
+    }
+    source[a.start(key).to_u64()..a.end(key).to_u64()].clone()
+}
+
+/// The index of the first of `imports`, which are in source order, between `start` and
+/// `end`.
+priv fn first_import_within(imports: [ImportType], start: u32, end: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = imports.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if imports[middle].start < start {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < imports.len() && imports[low].end <= end { .Some(low) } else { .None }
+}
+
+/// The project files that `import("./x")` types of the definition file `file` name, as
+/// paths, each once (knip: `collectLocalImportPaths`).
+pub fn local_import_types(mut ast: fknip.syntax.Ast, file: str, source: str) -> Vec<str> {
+    fknip.syntax.parse(source, fknip.syntax.Lang.of_path(file), mut ast)
+    let out: Vec<str> = []
+    let a: view fknip.syntax.Ast = ast
+    let dir = fknip.vfs.dirname(file).to_owned()
+    for n in visit_order(a) {
+        if a.kind(n) == .TSImportType {
+            let specifier = a.string_value(source, a.child(n, .Source))
+            if is_local_specifier(specifier) {
+                let path = fknip.vfs.join(dir, specifier)
+                if !out.contains(path) {
+                    out.push(path)
+                }
+            }
+        }
+    }
+    out
+}

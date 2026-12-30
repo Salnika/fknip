@@ -1,0 +1,393 @@
+namespace fknip.report
+
+/// A catalog with a name (`catalogs.NAME` in `pnpm-workspace.yaml` or `.yarnrc.yml`) and
+/// how many entries it has.
+pub struct NamedCatalog {
+    pub name: str
+    pub entries: u64
+}
+
+/// What `--fix` needs to know about a YAML file that holds catalogs (knip: an entry of
+/// `options.catalog`). `fknip.config` reads these files; the fixer only needs the counts,
+/// to leave `{}` behind when it removes the last entry of a catalog.
+pub struct CatalogSource {
+    /// Absolute path of the file.
+    pub file_path: str
+    /// The number of entries in the default catalog when it is written as
+    /// `catalog: { entries: { ... } }`; `.None` for the usual `catalog: { name: version }`.
+    pub default_entries: Option<u64> = Option.None
+    pub named: Vec<NamedCatalog> = []
+}
+
+priv const DEFAULT_CATALOG: str = "default"
+
+priv fn node_error(code: str, call: str, path: str) -> Error {
+    Error { message: "${code}, ${call} '${path}'" }
+}
+
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let .Some(text) = fknip.vfs.read_text(path) else {
+        fail node_error("ENOENT: no such file or directory", "open", path)
+    }
+    text
+}
+
+priv fn write_source(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    match try std.sys.write_text(path, text) {
+        .Ok(_) => {},
+        .Err(e) => fail Error { message: io_message(e, path) },
+    }
+}
+
+priv fn add_once(mut list: Vec<str>, item: str) {
+    for have in list {
+        if have == item {
+            return
+        }
+    }
+    list.push(item.clone())
+}
+
+/// `--allow-remove-files`: deletes every unused file.
+priv fn remove_unused_files(mut issues: Issues, options: fknip.model.Options) needs { std.sys.Fs } fails { Error } {
+    if !options.is_fix_files {
+        return
+    }
+    let k = std.arena.Ordinal.index(fknip.model.IssueType.Files)
+    for f in 0..issues.kinds[k].files.len() {
+        for i in 0..issues.kinds[k].files[f].issues.len() {
+            let path = issues.kinds[k].files[f].issues[i].file_path.clone()
+            match try std.sys.Fs.remove(path) {
+                .Ok(_) => {},
+                .Err(_) => fail node_error("ENOENT: no such file or directory", "lstat", path),
+            }
+            issues.kinds[k].files[f].issues[i].is_fixed = true
+        }
+    }
+}
+
+/// The kinds of issue whose fixes are removals in source files, in the order knip
+/// collects them.
+priv fn export_kinds(options: fknip.model.Options) -> Vec<fknip.model.IssueType> {
+    let kinds: Vec<fknip.model.IssueType> = []
+    if options.is_fix_unused_types {
+        kinds.push(fknip.model.IssueType.Types)
+        kinds.push(fknip.model.IssueType.NsTypes)
+        kinds.push(fknip.model.IssueType.EnumMembers)
+        kinds.push(fknip.model.IssueType.NamespaceMembers)
+    }
+    if options.is_fix_unused_exports {
+        kinds.push(fknip.model.IssueType.Exports)
+        kinds.push(fknip.model.IssueType.NsExports)
+    }
+    kinds
+}
+
+/// Removes unused exports, types and members from the source files.
+priv fn remove_unused_exports(mut issues: Issues, options: fknip.model.Options, mut touched: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let kinds = export_kinds(options)
+    // Every file with such issues, in the order JavaScript's Map would hold them.
+    let files: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for kind in kinds {
+        for record in issues.of(kind).files {
+            if seen.insert(record.file.clone()) {
+                files.push(record.file.clone())
+            }
+        }
+    }
+    for file in files {
+        let fixes: Vec<fknip.model.Fix> = []
+        for kind in kinds {
+            if issues.file(kind, file) is .Some(record) {
+                for issue in record.issues {
+                    for fix in issue.fixes {
+                        fixes.push(fix)
+                    }
+                }
+            }
+        }
+        if fixes.len() == 0 {
+            continue
+        }
+        let path = fknip.vfs.join(options.cwd, file)
+        let source = read_source(path)?
+        write_source(path, apply_export_fixes(source, fixes))?
+        add_once(mut touched, path)
+        for kind in kinds {
+            let k = std.arena.Ordinal.index(kind)
+            let .Some(at) = issues.kinds[k].file_at(file) else {
+                continue
+            }
+            for i in 0..issues.kinds[k].files[at].issues.len() {
+                if issues.kinds[k].files[at].issues[i].fixes.len() > 0 {
+                    issues.kinds[k].files[at].issues[i].is_fixed = true
+                }
+            }
+        }
+    }
+}
+
+/// A JSON file that is being changed: its value and how it was laid out.
+priv struct JsonFile {
+    priv doc: fknip.data.Doc
+    priv layout: JsonLayout
+}
+
+priv fn load_json(path: str) -> JsonFile needs { std.sys.Fs } fails { Error } {
+    let raw = read_source(path)?
+    let text = fknip.vfs.strip_bom(raw)
+    match try fknip.data.parse_json(text) {
+        .Ok(doc) => JsonFile { doc, layout: json_layout(text) },
+        .Err(e) => fail Error { message: "Error parsing ${path}", cause: e.message.clone() },
+    }
+}
+
+priv fn save_json(path: str, file: JsonFile) needs { std.sys.Fs } fails { Error } {
+    write_source(path, json_text(file.doc, file.doc.root, file.layout))?
+}
+
+/// Takes the unused dependencies of `kind` out of the manifest. True when an issue was
+/// handled.
+priv fn remove_dependencies(mut issues: Issues, kind: fknip.model.IssueType, file: str, mut manifest: JsonFile) -> bool {
+    let deps = manifest.doc.get(manifest.doc.root, kind.key())
+    let k = std.arena.Ordinal.index(kind)
+    let .Some(at) = issues.kinds[k].file_at(file) else {
+        return false
+    }
+    if !manifest.doc.truthy(deps) {
+        return false
+    }
+    let changed = false
+    for i in 0..issues.kinds[k].files[at].issues.len() {
+        if !issues.kinds[k].files[at].issues[i].is_fixable {
+            continue
+        }
+        if manifest.doc.is_object(deps) {
+            manifest.doc.remove(deps, issues.kinds[k].files[at].names[i])
+        }
+        issues.kinds[k].files[at].issues[i].is_fixed = true
+        changed = true
+    }
+    changed
+}
+
+/// Removes unused `dependencies` and `devDependencies` from the `package.json` files.
+priv fn remove_unused_dependencies(mut issues: Issues, options: fknip.model.Options, mut touched: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    if !options.is_fix_dependencies {
+        return
+    }
+    let files: Vec<str> = []
+    for record in issues.of(fknip.model.IssueType.Dependencies).files {
+        add_once(mut files, record.file)
+    }
+    for record in issues.of(fknip.model.IssueType.DevDependencies).files {
+        add_once(mut files, record.file)
+    }
+    for file in files {
+        let path = fknip.vfs.join(options.cwd, file)
+        let manifest = load_json(path)?
+        let changed = remove_dependencies(mut issues, fknip.model.IssueType.Dependencies, file, mut manifest)
+        if remove_dependencies(mut issues, fknip.model.IssueType.DevDependencies, file, mut manifest) {
+            changed = true
+        }
+        if !changed {
+            continue
+        }
+        save_json(path, manifest)?
+        add_once(mut touched, path)
+    }
+}
+
+/// How many entries the catalog `name` of `source` has, as far as knip looks: `.None`
+/// when it does not look (the default catalog in its usual form).
+priv fn catalog_size(source: Option<view CatalogSource>, name: str) -> Option<i64> {
+    if name == DEFAULT_CATALOG {
+        let .Some(s) = source else {
+            return .None
+        }
+        let .Some(n) = s.default_entries else {
+            return .None
+        }
+        return .Some(n.to_i64())
+    }
+    if source is .Some(s) {
+        for c in s.named {
+            if c.name == name {
+                return .Some(c.entries.to_i64())
+            }
+        }
+    }
+    .Some(0)
+}
+
+/// A line of YAML with everything from its first character that is not white space
+/// replaced by `{}`.
+priv fn replace_entry(line: str) -> str {
+    let .Ok(rest) = try fknip.text.JsRegex.compile(r"\S.*", "") else {
+        return owned(line)
+    }
+    rest.replace(line, "{}")
+}
+
+/// Removes the lines of unused catalog entries from a YAML file. The line of the last
+/// entry of a catalog becomes `{}`, so the catalog stays a mapping.
+priv fn fix_yaml_catalog(mut issues: Issues, file: str, at: u64, options: fknip.model.Options, catalogs: [CatalogSource]) needs { std.sys.Fs } fails { Error } {
+    let path = fknip.vfs.join(options.cwd, file)
+    let content = read_source(path)?
+    let lines: Vec<str> = []
+    for line in content.split("\n") {
+        lines.push(line.clone())
+    }
+    let source: Option<view CatalogSource> = .None
+    for c in catalogs {
+        if c.file_path == path {
+            source = .Some(c)
+            break
+        }
+    }
+    let remaining: Map<str, i64> = Map.new()
+    let removed: Vec<bool> = Vec.filled(lines.len() + 1, false)
+    let k = std.arena.Ordinal.index(fknip.model.IssueType.Catalog)
+    for i in 0..issues.kinds[k].files[at].issues.len() {
+        let issue = issues.kinds[k].files[at].issues[i]
+        if issue.fixes.len() == 0 || issue.fixes[0].start == 0 {
+            continue
+        }
+        let line = issue.fixes[0].start.to_u64()
+        let name = issue.parent_symbol.clone()
+        issues.kinds[k].files[at].issues[i].is_fixed = true
+        if line > lines.len() {
+            fail Error { message: "Cannot read properties of undefined (reading 'replace')" }
+        }
+        if name != "" {
+            if catalog_size(source, name) is .Some(size) {
+                let count = remaining.lookup(name) ?? size
+                if count == 1 {
+                    lines[line - 1] = replace_entry(lines[line - 1])
+                    continue
+                }
+                remaining.insert(name, count - 1)
+            }
+        }
+        removed[line] = true
+    }
+    let out = ""
+    let first = true
+    for i in 0..lines.len() {
+        if removed[i + 1] {
+            continue
+        }
+        if !first {
+            out.push("\n")
+        }
+        first = false
+        out.push(lines[i])
+    }
+    write_source(path, out)?
+}
+
+/// Removes unused catalog entries from a `package.json`.
+priv fn fix_json_catalog(mut issues: Issues, file: str, at: u64, options: fknip.model.Options) -> str needs { std.sys.Fs } fails { Error } {
+    let path = fknip.vfs.join(options.cwd, file)
+    let manifest = load_json(path)?
+    let root = manifest.doc.root
+    let workspaces = manifest.doc.get(root, "workspaces")
+    let catalog = manifest.doc.get(root, "catalog")
+    if !manifest.doc.truthy(catalog) && !manifest.doc.is_array(workspaces) {
+        catalog = manifest.doc.get(workspaces, "catalog")
+    }
+    let named = manifest.doc.get(root, "catalogs")
+    if !manifest.doc.truthy(named) && !manifest.doc.is_array(workspaces) {
+        named = manifest.doc.get(workspaces, "catalogs")
+    }
+    let k = std.arena.Ordinal.index(fknip.model.IssueType.Catalog)
+    for i in 0..issues.kinds[k].files[at].issues.len() {
+        let parent = issues.kinds[k].files[at].issues[i].parent_symbol.clone()
+        let symbol = issues.kinds[k].files[at].issues[i].symbol.clone()
+        if parent == DEFAULT_CATALOG {
+            if manifest.doc.truthy(catalog) {
+                if manifest.doc.is_object(catalog) {
+                    manifest.doc.remove(catalog, symbol)
+                }
+                issues.kinds[k].files[at].issues[i].is_fixed = true
+            }
+        } else if manifest.doc.truthy(named) && parent != "" {
+            let entries = manifest.doc.get(named, parent)
+            if manifest.doc.is_nullish(entries) {
+                fail Error { message: "Cannot convert undefined or null to object" }
+            }
+            if manifest.doc.is_object(entries) {
+                manifest.doc.remove(entries, symbol)
+            }
+            issues.kinds[k].files[at].issues[i].is_fixed = true
+        }
+    }
+    save_json(path, manifest)?
+    path
+}
+
+/// Removes unused catalog entries from the files that define them.
+priv fn remove_unused_catalog_entries(mut issues: Issues, options: fknip.model.Options, catalogs: [CatalogSource], mut touched: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    if !options.is_fix_catalog {
+        return
+    }
+    let files: Vec<str> = []
+    for record in issues.of(fknip.model.IssueType.Catalog).files {
+        files.push(record.file.clone())
+    }
+    for at in 0..files.len() {
+        let file = files[at]
+        let extension = fknip.vfs.extname(file)
+        if extension == ".yml" || extension == ".yaml" {
+            fix_yaml_catalog(mut issues, file, at, options, catalogs)?
+            // knip passes this one to the formatter as it is, relative.
+            add_once(mut touched, file)
+        } else {
+            let path = fix_json_catalog(mut issues, file, at, options)?
+            add_once(mut touched, path)
+        }
+    }
+}
+
+/// knip's `IssueFixer.fixIssues`: changes the files of the project so the fixable issues
+/// go away, and marks those issues `is_fixed`. Returns the files it wrote, for the
+/// formatter. What is fixed depends on the `is_fix_*` settings (`--fix-type`,
+/// `--allow-remove-files`):
+/// - unused files are deleted;
+/// - unused exports, types, enum and namespace members are cut out of their source files
+///   (the `fixes` of each issue, UTF-16 offsets);
+/// - unused dependencies and devDependencies are taken out of `package.json`;
+/// - unused catalog entries are taken out of `pnpm-workspace.yaml`, `.yarnrc.yml` or
+///   `package.json`; `catalogs` describes the YAML ones.
+pub fn fix_issues(mut issues: Issues, options: fknip.model.Options, catalogs: [CatalogSource]) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let touched: Vec<str> = []
+    remove_unused_files(mut issues, options)?
+    remove_unused_exports(mut issues, options, mut touched)?
+    remove_unused_dependencies(mut issues, options, mut touched)?
+    remove_unused_catalog_entries(mut issues, options, catalogs, mut touched)?
+    touched
+}
+
+/// knip's `fix`: `fix_issues`, then every fixed issue is taken off its counter, and with
+/// `--format` the project's formatter runs on the files that were written. `process_cwd`
+/// is the working directory of the process and `home` the user's home directory: the
+/// formatter is looked for and run from there, as formatly does.
+pub fn fix(mut results: Results, options: fknip.model.Options, catalogs: [CatalogSource], process_cwd: str, home: str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let touched = fix_issues(mut results.issues, options, catalogs)?
+    for k in 0..results.issues.kinds.len() {
+        let fixed: u64 = 0
+        for f in results.issues.kinds[k].files {
+            for issue in f.issues {
+                if issue.is_fixed {
+                    fixed += 1
+                }
+            }
+        }
+        // JavaScript's counter would go below zero; nothing reads it then.
+        results.counters.kinds[k] = if results.counters.kinds[k] > fixed { results.counters.kinds[k] - fixed } else { 0 }
+    }
+    if options.is_format {
+        let _ = format_files(touched, process_cwd, home)?
+    }
+}

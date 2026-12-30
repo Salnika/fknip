@@ -1,0 +1,55 @@
+namespace fknip.graph
+
+priv const MAX_ENUMERATED_DEPTH: u32 = 4000
+
+priv fn enumerated_follow(g: ModuleGraph, mut seen: FileSet, sources: [u32], id: str, depth: u32) -> bool {
+    for source in sources {
+        if enumerated_walk(g, mut seen, source, id, depth + 1) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn enumerated_walk(g: ModuleGraph, mut seen: FileSet, file: u32, id: str, depth: u32) -> bool {
+    let .Some(at) = g.at(file) else {
+        return false
+    }
+    if !g.nodes[at].has_imported_by || depth > MAX_ENUMERATED_DEPTH {
+        return false
+    }
+    if !seen.add(file) {
+        return false
+    }
+    let by: view ImportedBy = g.nodes[at].imported_by
+    if by.enumerated.contains(id) {
+        return true
+    }
+    if by.re_export.at(id) is .Some(i) {
+        if enumerated_follow(g, mut seen, by.re_export.files[i], id, depth) {
+            return true
+        }
+    }
+    if by.re_export.at(fknip.model.IMPORT_STAR) is .Some(i) {
+        if enumerated_follow(g, mut seen, by.re_export.files[i], id, depth) {
+            return true
+        }
+    }
+    if by.re_export_as.at(id) is .Some(i) {
+        let aliases: view IdFiles = by.re_export_as.inner[i]
+        for k in 0..aliases.ids.len() {
+            if enumerated_follow(g, mut seen, aliases.files[k], aliases.ids[k], depth) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Is the export `id` of `file` consumed whole somewhere (`Object.values(Enum)`,
+/// `for (k in ns)`), directly or through re-exports (knip: `isEnumerated`)? Then every
+/// member counts as used.
+pub fn is_enumerated(g: ModuleGraph, file: u32, id: str) -> bool {
+    let seen = FileSet {}
+    enumerated_walk(g, mut seen, file, id, 0)
+}

@@ -1,0 +1,121 @@
+namespace fknip.plugins.ember
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p` besides its fixed patterns.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let fixed: Set<str> = Set.new()
+    for pattern in meta().entry {
+        let _ = fixed.insert("ember entry:$pattern")
+    }
+    for pattern in meta().production {
+        let _ = fixed.insert("ember entry:$pattern production")
+    }
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("ember ") && !fixed.contains(line) {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve: an application: its own name, and what the installed addons bring" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"my-app","dependencies":{"ember-cli":"5","ember-source":"5","ember-fetch":"1","plain":"1"},"devDependencies":{"ember-auto-import":"2","v1-addon":"1","v2-addon":"1","v2-implicit":"1","v2-renamed":"1","gone":"1"},"ember-addon":{"paths":["lib/one","lib/two"],"main":"./addon-main.js"}}"#)?
+        fknip.plugins.fixture_put("/p/lib/one/package.json", r#"{"name":"one"}"#)?
+        fknip.plugins.fixture_put("/p/lib/two/index.js", "")?
+        fknip.plugins.fixture_put("/p/node_modules/ember-source/package.json", r#"{"name":"ember-source","version":"1.0.0","keywords":["ember-addon"]}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/ember-source/dist/packages/@ember/object.js", "")?
+        fknip.plugins.fixture_put("/p/node_modules/ember-source/dist/packages/@ember/debug/index.js", "")?
+        fknip.plugins.fixture_put("/p/node_modules/ember-source/dist/packages/ember/index.js", "")?
+        fknip.plugins.fixture_put("/p/node_modules/ember-source/dist/dependencies/rsvp.js", "")?
+        fknip.plugins.fixture_put("/p/node_modules/plain/package.json", r#"{"name":"plain","version":"1.0.0"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/ember-auto-import/package.json", r#"{"name":"ember-auto-import","version":"1.0.0","keywords":["ember-addon"],"ember-addon":{}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/v1-addon/package.json", r#"{"name":"v1-addon","version":"1.0.0","keywords":["ember-addon"],"dependencies":{"nested":"1","nested-plain":"1","plain":"1","nested-gone":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/nested/package.json", r#"{"name":"nested","version":"1.0.0","keywords":["ember-addon"]}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/nested-plain/package.json", r#"{"name":"nested-plain","version":"1.0.0"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/v2-addon/package.json", r#"{"name":"v2-addon","version":"1.0.0","keywords":["ember-addon"],"ember-addon":{"version":2,"app-js":{}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/v2-implicit/package.json", r#"{"name":"v2-implicit","version":"1.0.0","keywords":["ember-addon"],"ember-addon":{"version":2,"implicit-modules":["./x.js"]},"dependencies":{"nested":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/v2-renamed/package.json", r#"{"name":"v2-renamed","version":"1.0.0","keywords":["ember-addon"],"ember-addon":{"version":2,"renamed-modules":{"@old/name/x.js":"v2-renamed/x.js","old/y.js":"b","./z.js":"c","plain/q":"d"}}}"#)?
+        assert found()? == [
+            "ember deferResolveEntry:/p/addon-main.js production",
+            "ember entry:lib/one/index.js",
+            "ember entry:lib/one/{addon,app}/**/*.{js,ts,gjs,gts} production",
+            "ember alias:one dir=/p",
+            "ember alias:one/* dir=/p",
+            "ember entry:lib/two/index.js",
+            "ember entry:lib/two/{addon,app}/**/*.{js,ts,gjs,gts} production",
+            r#"ember ignore:^@embroider/virtual($|/)"#,
+            "ember project:!blueprints/*/files/**",
+            "ember alias:my-app/tests/* dir=/p",
+            "ember alias:my-app/* dir=/p",
+            "ember dependency:ember-source production",
+            "ember dependency:webpack optional production",
+            "ember dependency:ember-auto-import",
+            "ember dependency:v1-addon",
+            "ember dependency:v2-implicit",
+            "ember dependency:v2-renamed",
+            "ember ignore:@ember/debug",
+            "ember ignore:@ember/object",
+            "ember ignore:ember",
+            "ember ignore:rsvp",
+            "ember ignore:fetch",
+            "ember ignore:nested",
+            "ember ignore:@old/name",
+            "ember ignore:old",
+        ]
+    }
+}
+
+test "resolve: a classic addon and its dummy application" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"my-addon","keywords":["ember-addon"],"peerDependencies":{"ember-source":">= 4"}}"#)?
+        assert found()? == [
+            r#"ember ignore:^@embroider/virtual($|/)"#,
+            "ember project:!blueprints/*/files/**",
+            "ember alias:dummy/tests/* dir=/p",
+            "ember alias:dummy/* dir=/p",
+            "ember ignore:dummy",
+            "ember entry:app/**/*.{js,ts,gjs,gts} production",
+        ]
+    }
+}
+
+test "resolve: a package with exports is imported through them" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"v2","keywords":["ember-addon"],"exports":{".":"./dist/index.js"},"peerDependencies":{"ember-source":">= 4"},"devDependencies":{"@embroider/addon-dev":"1"},"ember-addon":{"version":2,"type":"addon","main":"addon-main.cjs"}}"#)?
+        assert found()? == [
+            "ember deferResolveEntry:/p/addon-main.cjs production",
+            r#"ember ignore:^@embroider/virtual($|/)"#,
+            "ember project:!blueprints/*/files/**",
+        ]
+    }
+}
+
+test "resolve_out_dirs: a v2 addon is built from src to dist" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"v2","exports":{".":"./dist/index.js"},"peerDependencies":{"ember-source":"4"},"devDependencies":{"@embroider/addon-dev":"1"}}"#)?
+        let registry = fknip.plugins.Registry.new()
+        let manifest = fknip.model.Manifest.empty()
+        let dependencies: Set<str> = Set.new()
+        let config = fknip.config.WorkspaceConfig { entry: [], project: [] }
+        let maps: Vec<fknip.resolve.OutDirMap> = []
+        resolve_out_dirs(fknip.plugins.EnableOptions { plugin: 0, cwd: "/p", root_cwd: "/p", manifest, dependencies, config, registry }, mut maps)
+        assert maps.len() == 0
+        let _ = dependencies.insert("@embroider/addon-dev")
+        resolve_out_dirs(fknip.plugins.EnableOptions { plugin: 0, cwd: "/p", root_cwd: "/p", manifest, dependencies, config, registry }, mut maps)
+        assert maps.len() == 1
+        assert maps[0].src_dir == "/p/src" && maps[0].out_dir == "/p/dist"
+    }
+}
+
+test "compile_template_tag: imports and re-exports outside of comments, strings and templates" {
+    assert compile_template_tag("import a from \"./a.js\";\n// import b from \"./b.js\"\nconst s = \"import c from \\\"./c.js\\\"\"\n<template>\n  import d from \"./d.js\"\n</template>\nexport { e } from \"./e.js\";\nconst f = importSync(\"./f.js\"), g = import(\"./g.js\")\nfoo.import(\"./h.js\")\nexport { a }\n") == "import a from \"./a.js\";\nexport { e } from \"./e.js\";\nimportSync(\"./f.js\");\nimport(\"./g.js\")"
+    assert compile_template_tag("const x = `import a from \"./a\" \\` `\nexport * as ns from \"./b\"\nimport type { T } from \"./c\"") == "export * as ns from \"./b\";\nimport type { T } from \"./c\""
+}
+
+test "compile_template_tag: a quote or a template that is not closed hides nothing" {
+    assert compile_template_tag("don't import z from \"./z\"") == "import z from \"./z\""
+    assert compile_template_tag("<template>never closed\nimport a from \"./a\"") == "import a from \"./a\""
+}

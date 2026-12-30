@@ -1,0 +1,110 @@
+namespace fknip.glob
+
+/// A compiled glob: what `picomatch(glob, options)` returns.
+///
+/// Compiling follows picomatch to the letter (see `parse.blood`), matching runs a small
+/// program and allocates nothing.
+pub struct Pattern {
+    priv glob: str
+    priv options: Options
+    priv source: str
+    priv prog: Program
+    /// The glob is negated (`!x`): `prog` is the program of `x`, and a text matches when
+    /// `prog` does not (and the text holds no line terminator, which `.` never matches).
+    priv inverted: bool
+}
+
+/// Compiles `glob`. An empty glob (picomatch throws) matches nothing.
+pub fn Pattern.compile(glob: str, options: Options) -> Pattern {
+    let source = regex_source(glob, options)
+    let tree = re_parse(source)
+    if !tree.valid {
+        // What picomatch falls back to when JavaScript refuses the expression: `$$^`, which
+        // matches the empty text only (a path whose last segment is empty, with `match_base`).
+        source = "$$^"
+        tree = re_parse(source)
+    }
+    // A negated glob is `^(?!^(?:x)$$).*$$`: running the program of `^(?:x)$$` and turning
+    // the answer round is the same thing, and lets the program use its shortcuts.
+    let head = "^(?!"
+    let tail = ").*$$"
+    if source.starts_with(head) && source.ends_with(tail) {
+        let inner: str = source[head.len()..source.len() - tail.len()].clone()
+        let inner_tree = re_parse(inner)
+        if inner_tree.valid && inner.starts_with("^(?:") {
+            let prog = compile_program(inner_tree, options.nocase)
+            return Pattern { glob: glob.clone(), options, source, prog, inverted: true }
+        }
+    }
+    let prog = compile_program(tree, options.nocase)
+    Pattern { glob: glob.clone(), options, source, prog, inverted: false }
+}
+
+/// True when `path` matches. An empty path never does; a path equal to the glob text
+/// always does (picomatch tests that before anything else).
+pub fn Pattern.matches(p: Pattern, path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    if path == p.glob {
+        return true
+    }
+    let s: [u8] = path
+    if p.options.match_base {
+        return pattern_test(p, last_segment(s))
+    }
+    pattern_test(p, s)
+}
+
+/// What the regular expression of the pattern says about `s`.
+priv fn pattern_test(p: Pattern, s: [u8]) -> bool {
+    if !p.inverted {
+        return program_matches(p.prog, s)
+    }
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == '\n' || c == '\r' {
+            return false
+        }
+        if c == 0xE2 && i + 2 < s.len() && s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9) {
+            return false
+        }
+    }
+    !program_matches(p.prog, s)
+}
+
+/// True when the regular expression of the glob matches `text`: what
+/// `picomatch.makeRe(glob, options).test(text)` gives. Unlike `matches` there is no test
+/// for an empty text or one equal to the glob, and `match_base` plays no part.
+pub fn Pattern.regex_matches(p: Pattern, text: [u8]) -> bool {
+    pattern_test(p, text)
+}
+
+/// The glob the pattern was compiled from.
+pub fn Pattern.glob(p: Pattern) -> view str from { p } {
+    p.glob
+}
+
+/// The regular expression picomatch builds for the glob (`makeRe(glob).source` before
+/// JavaScript escapes it): `$^` when JavaScript refuses it. For tests and debugging.
+pub fn Pattern.regex_source(p: Pattern) -> view str from { p } {
+    p.source
+}
+
+/// picomatch's `basename`: the last segment of a path, or the one before a trailing slash.
+priv fn last_segment(s: [u8]) -> [u8] from { s } {
+    let end = s.len()
+    if end > 0 && s[end - 1] == '/' {
+        end -= 1
+    }
+    let start = end
+    while start > 0 && s[start - 1] != '/' {
+        start -= 1
+    }
+    s[start..end]
+}
+
+/// `picomatch.isMatch(path, glob, options)` for a single glob.
+pub fn is_match(path: str, glob: str, options: Options) -> bool {
+    Pattern.compile(glob, options).matches(path)
+}

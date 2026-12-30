@@ -1,0 +1,50 @@
+namespace fknip_plugins
+
+/// Copies value `v` of `from`, written in the notation of the probe events, into the
+/// document of the evaluator: `{"$$undefined":true}` becomes `undefined`,
+/// `{"$$function":name}` a function that can be called and returns `undefined`,
+/// `{"$$regexp":source,"flags":flags}` a regular expression value, a map or a set the
+/// evaluator's value for it, and the other markers an unknown value.
+pub fn probe_value(mut ev: fknip.eval.Evaluator, from: fknip.data.Doc, v: u32) -> u32 {
+    match from.kind(v) {
+        .Array => {
+            let items: Vec<u32> = []
+            for item in from.items(v) {
+                items.push(probe_value(mut ev, from, item))
+            }
+            ev.doc.add_array(items)
+        },
+        .Object => {
+            if from.len(v) >= 1 && from.key(v, 0).starts_with("$$") {
+                let marker = from.key(v, 0)
+                if marker == "$$undefined" {
+                    return fknip.data.UNDEFINED
+                }
+                if marker == "$$function" {
+                    return ev.host_function(fknip.eval.HostMode.Value, fknip.data.UNDEFINED)
+                }
+                if marker == "$$regexp" {
+                    let keys: Vec<str> = ["source", "flags"]
+                    let values: Vec<u32> = [ev.doc.add_str(from.as_str(from.value(v, 0))), ev.doc.add_str(from.as_str(from.get(v, "flags")))]
+                    let described = ev.doc.add_object(keys, values)
+                    return ev.doc.add_tagged(fknip.eval.TAG_REGEXP, described, 0)
+                }
+                if marker == "$$map" || marker == "$$set" {
+                    let inner = probe_value(mut ev, from, from.value(v, 0))
+                    return ev.doc.add_tagged(if marker == "$$map" { fknip.eval.TAG_MAP } else { fknip.eval.TAG_SET }, inner, 0)
+                }
+                if marker == "$$bigint" || marker == "$$symbol" || marker == "$$date" || marker == "$$url" || marker == "$$error" || marker == "$$bytes" || marker == "$$number" || marker == "$$circular" {
+                    return ev.doc.add_opaque()
+                }
+            }
+            let keys: Vec<str> = []
+            let values: Vec<u32> = []
+            for i in 0..from.len(v) {
+                keys.push(from.key(v, i).to_owned())
+                values.push(probe_value(mut ev, from, from.value(v, i)))
+            }
+            ev.doc.add_object(keys, values)
+        },
+        _ => ev.doc.copy_from(from, v),
+    }
+}

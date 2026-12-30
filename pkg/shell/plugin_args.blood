@@ -1,0 +1,154 @@
+namespace fknip.shell
+
+// The seam to the plugins: how a plugin's binary reads its command line (knip's
+// `Plugin.args`, `types/args.ts`). The plugins are a higher layer; they implement
+// `PluginArgs`, and everything in this package that needs them takes it as a generic
+// parameter.
+
+/// An option whose value names a configuration file of the plugin.
+pub struct ConfigArg {
+    /// The option, as `parse_args` names it.
+    pub name: str
+    /// The value is not the path itself: `PluginArgs.config_path` turns it into one.
+    pub transform: bool = false
+}
+
+/// The declarative part of a plugin's `args`: plain data, read by `plugin_inputs`.
+pub struct ArgsSpec {
+    /// The plugin's name (`typescript`); configuration files found are loaded by it.
+    pub plugin: str
+    /// Free for the implementation of `PluginArgs`, which gets the spec back in every
+    /// hook: an index into its own table, for example.
+    pub id: u32 = 0
+    /// The first positional argument is an entry file (knip: `positional: true`).
+    pub positional: bool = false
+    /// Options whose value is text (knip: `string`).
+    pub strings: Vec<str> = []
+    /// Options without a value (knip: `boolean` as a list).
+    pub booleans: Vec<str> = []
+    /// Every option that is not text is without a value (knip: `boolean: true`).
+    pub all_boolean: bool = false
+    /// Options end at the first positional argument (knip: `stopEarly`).
+    pub stop_early: bool = false
+    pub aliases: Vec<ArgAlias> = []
+    /// Options whose values are modules to resolve: packages or files (knip: `resolve`).
+    pub resolve: Vec<str> = []
+    /// `-r`, `--require`, `--import`, `--loader` and `--experimental-loader` name modules.
+    pub node_import_args: bool = false
+    /// `--config` and `-c` name a configuration file (knip: `config: true`).
+    pub config_flag: bool = false
+    /// Options that name a configuration file (knip: `config` as a list).
+    pub config: Vec<ConfigArg> = []
+    /// Report each parsed command line through `Analyzer.config_args`, for the plugin's
+    /// configuration resolver (knip: `passToConfig`).
+    pub pass_to_config: bool = false
+    /// Options whose values are scripts to analyse (knip: `fromArgs` as a list).
+    pub from_args: Vec<str> = []
+    /// `PluginArgs.filter_args` changes the argument vector before it is parsed (knip:
+    /// the function `args`).
+    pub filters_args: bool = false
+    /// `PluginArgs.wrapped_command` picks the command the binary runs (knip: `fromArgs`
+    /// as a function). When set, `from_args` is not read.
+    pub wraps_command: bool = false
+    /// `PluginArgs.positionals` picks the entry files (knip: `positional` as a function).
+    pub picks_positionals: bool = false
+    /// `PluginArgs.resolve_inputs` adds inputs of its own (knip: `resolveInputs`).
+    pub resolves_inputs: bool = false
+    /// The hooks want to know what some paths are on disk: `PluginArgs.probe_paths`
+    /// lists them and the hooks receive the answers.
+    pub probes_paths: bool = false
+}
+
+/// The command a wrapping binary runs, as its plugin reads it from the arguments.
+pub enum WrappedCommand {
+    /// An argument vector. Each value is matched with the word it came from, which
+    /// keeps the quoting of the original script.
+    Words(Vec<str>),
+    /// Shell script text.
+    Text(str),
+}
+
+/// What the paths a plugin asked about are on disk.
+pub struct PathFacts {
+    pub paths: Vec<str> = []
+    pub kinds: Vec<Option<fknip.vfs.EntryKind>> = []
+}
+
+/// Whether `path` was asked about and is a directory.
+pub fn PathFacts.is_dir(f: PathFacts, path: str) -> bool {
+    for i in 0..f.paths.len() {
+        if f.paths[i] == path {
+            return f.kinds[i] is .Some(kind) && kind == fknip.vfs.EntryKind.Dir
+        }
+    }
+    false
+}
+
+/// Whether `path` was asked about and is a file.
+pub fn PathFacts.is_file(f: PathFacts, path: str) -> bool {
+    for i in 0..f.paths.len() {
+        if f.paths[i] == path {
+            return f.kinds[i] is .Some(kind) && kind == fknip.vfs.EntryKind.File
+        }
+    }
+    false
+}
+
+/// What this package asks the plugins. Hooks are only called for a spec that says it
+/// has them; `spec` is always one that `args_of` returned.
+pub trait PluginArgs {
+    /// The `args` of the plugin that owns the binary `binary` (knip: `pluginArgsMap`):
+    /// a plugin with `args` owns the binaries it lists, or the one named like itself.
+    fn args_of(p: Self, binary: str) -> Option<view ArgsSpec> from { p };
+    /// Whether a plugin has this name, with or without `args` (knip: `name in Plugins`).
+    fn is_plugin_name(p: Self, name: str) -> bool;
+    /// The argument vector to parse instead of `args`, the values of the command's words.
+    fn filter_args(p: Self, spec: ArgsSpec, args: [str]) -> Vec<str>;
+    /// The command the binary runs. `args` is the filtered argument vector, `cwd` the
+    /// directory the command runs in.
+    fn wrapped_command(p: Self, spec: ArgsSpec, parsed: ParsedArgs, args: [str], cwd: str, facts: PathFacts) -> WrappedCommand;
+    /// The positional arguments that are entry files.
+    fn positionals(p: Self, spec: ArgsSpec, parsed: ParsedArgs) -> Vec<ArgValue>;
+    /// More inputs, from the parsed arguments. `manifest` is the `package.json` of the
+    /// workspace the command runs in.
+    fn resolve_inputs(p: Self, spec: ArgsSpec, parsed: ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: PathFacts) -> Vec<fknip.model.Input>;
+    /// The configuration file path for the value of a `ConfigArg` with `transform`.
+    fn config_path(p: Self, spec: ArgsSpec, option: str, value: str) -> str;
+    /// The absolute paths the hooks of this plugin want to know the kind of. Called
+    /// once per command, before the other hooks, when the spec has `probes_paths`.
+    fn probe_paths(p: Self, spec: ArgsSpec, parsed: ParsedArgs, cwd: str) -> Vec<str>;
+}
+
+/// No plugins: every binary is read by the built-in rules.
+pub struct NoPlugins {}
+
+impl PluginArgs for NoPlugins {
+    fn args_of(p: NoPlugins, binary: str) -> Option<view ArgsSpec> {
+        .None
+    }
+    fn is_plugin_name(p: NoPlugins, name: str) -> bool {
+        false
+    }
+    fn filter_args(p: NoPlugins, spec: ArgsSpec, args: [str]) -> Vec<str> {
+        let out: Vec<str> = []
+        for arg in args {
+            out.push(arg.clone())
+        }
+        out
+    }
+    fn wrapped_command(p: NoPlugins, spec: ArgsSpec, parsed: ParsedArgs, args: [str], cwd: str, facts: PathFacts) -> WrappedCommand {
+        .Words([])
+    }
+    fn positionals(p: NoPlugins, spec: ArgsSpec, parsed: ParsedArgs) -> Vec<ArgValue> {
+        []
+    }
+    fn resolve_inputs(p: NoPlugins, spec: ArgsSpec, parsed: ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: PathFacts) -> Vec<fknip.model.Input> {
+        []
+    }
+    fn config_path(p: NoPlugins, spec: ArgsSpec, option: str, value: str) -> str {
+        value.clone()
+    }
+    fn probe_paths(p: NoPlugins, spec: ArgsSpec, parsed: ParsedArgs, cwd: str) -> Vec<str> {
+        []
+    }
+}

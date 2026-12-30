@@ -1,0 +1,178 @@
+namespace fknip.report
+
+/// The keys of an entry of the JSON report, in the order knip writes them.
+priv const JSON_KEYS: [fknip.model.IssueType; 18] = [
+    fknip.model.IssueType.Binaries,
+    fknip.model.IssueType.Catalog,
+    fknip.model.IssueType.CatalogReferences,
+    fknip.model.IssueType.Cycles,
+    fknip.model.IssueType.Dependencies,
+    fknip.model.IssueType.DevDependencies,
+    fknip.model.IssueType.Duplicates,
+    fknip.model.IssueType.EnumMembers,
+    fknip.model.IssueType.Exports,
+    fknip.model.IssueType.Files,
+    fknip.model.IssueType.NamespaceMembers,
+    fknip.model.IssueType.NsExports,
+    fknip.model.IssueType.NsTypes,
+    fknip.model.IssueType.OptionalPeerDependencies,
+    fknip.model.IssueType.Subpaths,
+    fknip.model.IssueType.Types,
+    fknip.model.IssueType.Unlisted,
+    fknip.model.IssueType.Unresolved,
+]
+
+/// One file of the JSON report: its path and, per kind, the items found so far.
+priv struct JsonEntry {
+    priv file: str
+    /// Per kind (by ordinal), the JSON text of the items, comma-separated.
+    priv items: Vec<std.bytes.Bytes>
+}
+
+priv fn push_position(mut out: std.bytes.Bytes, at: fknip.model.Pos) {
+    if at.is_set() {
+        out.push_str(",\"line\":${at.line},\"col\":${at.col}")
+        if at.has_offset() {
+            out.push_str(",\"pos\":${at.pos}")
+        }
+    }
+}
+
+/// knip's `convert` for an issue: `{ namespace, name, line, col, pos }`.
+priv fn push_issue_item(mut out: std.bytes.Bytes, issue: fknip.model.Issue) {
+    out.push_byte('{')
+    if issue.parent_symbol != "" {
+        out.push_str("\"namespace\":")
+        fknip.data.write_json_string(mut out, issue.parent_symbol)
+        out.push_byte(',')
+    }
+    out.push_str("\"name\":")
+    fknip.data.write_json_string(mut out, issue.symbol)
+    push_position(mut out, issue.at)
+    out.push_byte('}')
+}
+
+/// knip's `convert` for one name of a group: `{ name, kind, specifier, line, col, pos }`.
+priv fn push_symbol_item(mut out: std.bytes.Bytes, symbol: fknip.model.IssueSymbol) {
+    out.push_str("{\"name\":")
+    fknip.data.write_json_string(mut out, symbol.symbol)
+    if symbol.kind != "" {
+        out.push_str(",\"kind\":")
+        fknip.data.write_json_string(mut out, symbol.kind)
+        if symbol.specifier != "" {
+            out.push_str(",\"specifier\":")
+            fknip.data.write_json_string(mut out, symbol.specifier)
+        }
+    }
+    push_position(mut out, symbol.at)
+    out.push_byte('}')
+}
+
+/// The entries for one set of issues: one per file, in the order the files are first met
+/// walking the kinds in report order.
+priv fn json_entries(source: Issues, kinds: [fknip.model.IssueType], cwd: str, owners: Option<Codeowners>, mut out: std.bytes.Bytes) {
+    let index: Map<str, u32> = Map.new()
+    let entries: Vec<JsonEntry> = []
+    for kind in kinds {
+        let slot = std.arena.Ordinal.index(kind)
+        for f in source.of(kind).files {
+            for issue in f.issues {
+                let at: u64 = 0
+                if index.get_view(issue.file_path) is .Some(known) {
+                    at = known.to_u64()
+                } else {
+                    at = entries.len()
+                    index.insert(issue.file_path.clone(), at.to_u32())
+                    let items: Vec<std.bytes.Bytes> = []
+                    for _ in 0..fknip.model.ISSUE_TYPE_COUNT {
+                        items.push(std.bytes.Bytes.new())
+                    }
+                    entries.push(JsonEntry { file: fknip.vfs.relative(cwd, issue.file_path), items })
+                }
+                let grouped = kind == fknip.model.IssueType.Duplicates || kind == fknip.model.IssueType.Cycles
+                if grouped && issue.symbols.len() == 0 {
+                    continue
+                }
+                if entries[at].items[slot].len() > 0 {
+                    entries[at].items[slot].push_byte(',')
+                }
+                if grouped {
+                    entries[at].items[slot].push_byte('[')
+                    for i in 0..issue.symbols.len() {
+                        if i > 0 {
+                            entries[at].items[slot].push_byte(',')
+                        }
+                        push_symbol_item(mut entries[at].items[slot], issue.symbols[i])
+                    }
+                    entries[at].items[slot].push_byte(']')
+                } else if kind == fknip.model.IssueType.Binaries {
+                    entries[at].items[slot].push_str("{\"name\":")
+                    fknip.data.write_json_string(mut entries[at].items[slot], issue.symbol)
+                    entries[at].items[slot].push_byte('}')
+                } else {
+                    push_issue_item(mut entries[at].items[slot], issue)
+                }
+            }
+        }
+    }
+    out.push_byte('[')
+    for e in 0..entries.len() {
+        if e > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"file\":")
+        fknip.data.write_json_string(mut out, entries[e].file)
+        if owners is .Some(engine) {
+            out.push_str(",\"owners\":[")
+            let names = engine.owners(entries[e].file)
+            for i in 0..names.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                out.push_str("{\"name\":")
+                fknip.data.write_json_string(mut out, names[i])
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+        for kind in JSON_KEYS {
+            let included = false
+            for k in kinds {
+                if k == kind {
+                    included = true
+                    break
+                }
+            }
+            if !included {
+                continue
+            }
+            out.push_str(",\"${kind.key()}\":[")
+            out.push_bytes(entries[e].items[std.arena.Ordinal.index(kind)].view_of())
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// The JSON reporter (knip: `reporters/json.ts`): `{ issues, suppressed }`, each a list of
+/// files with their items per kind. With a CODEOWNERS file (`.github/CODEOWNERS`, or the
+/// one named by `codeowners` in `--reporter-options`) every file also lists its owners.
+pub fn report_json(results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) needs { std.sys.Fs } {
+    let path = reporter_option(options.reporter_options, "codeowners", mut sink) ?? ".github/CODEOWNERS"
+    let codeowners_path = fknip.vfs.resolve(env.process_cwd, path)
+    let owners: Option<Codeowners> = .None
+    if fknip.vfs.is_file(codeowners_path) {
+        if fknip.vfs.read_text(codeowners_path) is .Some(content) {
+            owners = .Some(Codeowners.parse(content))
+        }
+    }
+    let kinds = included_kinds(options)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"issues\":")
+    json_entries(results.issues, kinds, options.cwd, owners, mut out)
+    out.push_str(",\"suppressed\":")
+    json_entries(results.suppressed_issues, kinds, options.cwd, owners, mut out)
+    out.push_byte('}')
+    sink.write(out.into_str() ?? "")
+}

@@ -1,0 +1,136 @@
+namespace fknip.config
+
+/// The catalogs one file declares (knip's `CatalogContainer`): a package manager lets a
+/// project name dependency versions once (`catalog:` ranges) in `pnpm-workspace.yaml`,
+/// `.yarnrc.yml` or `package.json`.
+pub struct CatalogContainer {
+    /// Absolute path of the file the catalogs are declared in.
+    pub file_path: str
+    /// An object with what the file gives under `catalog`, `catalogs` and `overrides`; a
+    /// key the file does not give is absent.
+    pub doc: fknip.data.Doc
+}
+
+/// The default catalog: an object of package names and versions, or 0 when absent.
+pub fn CatalogContainer.catalog(c: CatalogContainer) -> u32 {
+    c.doc.get(c.doc.root, "catalog")
+}
+
+/// The named catalogs: an object of catalogs by name, or 0 when absent.
+pub fn CatalogContainer.catalogs(c: CatalogContainer) -> u32 {
+    c.doc.get(c.doc.root, "catalogs")
+}
+
+/// pnpm's `overrides`, or 0 when absent.
+pub fn CatalogContainer.overrides(c: CatalogContainer) -> u32 {
+    c.doc.get(c.doc.root, "overrides")
+}
+
+/// A value picked from one of several documents.
+priv struct Picked {
+    /// 0: none, 1: the pnpm workspace file, 2: the yarn file, 3: the manifest.
+    source: u8
+    value: u32
+}
+
+/// `pnpm?.[key] ?? yarn?.[key] ?? manifest[key] ?? manifest.workspaces?.[key]`: the first
+/// of these that is neither undefined nor null. The last one only counts when
+/// `workspaces` is not an array and the value is truthy.
+priv fn pick(key: str, pnpm: Option<fknip.data.Doc>, yarn: Option<fknip.data.Doc>, manifest: fknip.data.Doc) -> Picked {
+    if pnpm is .Some(d) {
+        let v = d.get(d.root, key)
+        if !d.is_nullish(v) {
+            return Picked { source: 1, value: v }
+        }
+    }
+    if yarn is .Some(d) {
+        let v = d.get(d.root, key)
+        if !d.is_nullish(v) {
+            return Picked { source: 2, value: v }
+        }
+    }
+    let direct = manifest.get(manifest.root, key)
+    if !manifest.is_nullish(direct) {
+        return Picked { source: 3, value: direct }
+    }
+    let workspaces = manifest.get(manifest.root, "workspaces")
+    if !manifest.is_array(workspaces) {
+        let nested = manifest.get(workspaces, key)
+        if manifest.truthy(nested) {
+            return Picked { source: 3, value: nested }
+        }
+    }
+    Picked { source: 0, value: 0 }
+}
+
+/// Adds the entry `key` to the object being built in `out`: the picked value copied
+/// over, or an empty object when nothing was picked.
+priv fn put_picked(mut out: fknip.data.Doc, key: str, p: Picked, pnpm: Option<fknip.data.Doc>, yarn: Option<fknip.data.Doc>, manifest: fknip.data.Doc) {
+    let id: u32 = 0
+    if p.source == 1 {
+        if pnpm is .Some(d) {
+            id = out.copy_from(d, p.value)
+        }
+    } else if p.source == 2 {
+        if yarn is .Some(d) {
+            id = out.copy_from(d, p.value)
+        }
+    } else if p.source == 3 {
+        id = out.copy_from(manifest, p.value)
+    } else {
+        id = out.add_object([], [])
+    }
+    out.entry(key, id)
+}
+
+/// The catalogs of the root of a project (knip's `getCatalogContainer`). They are taken
+/// from the pnpm workspace file when there is one (`pnpm_path` and its parsed content
+/// `pnpm`), else from `.yarnrc.yml` in `cwd`, else from the root manifest, whose own
+/// `catalog` and `catalogs` keys (also below `workspaces`) are the fallback for each.
+pub fn root_catalog_container(mut tree: fknip.vfs.Tree, cwd: str, manifest: fknip.data.Doc, manifest_path: str, pnpm_path: Option<str>, pnpm: Option<fknip.data.Doc>) -> CatalogContainer needs { std.sys.Fs } fails { Error } {
+    let yarn_path = fknip.vfs.join(cwd, ".yarnrc.yml")
+    let file_path = if pnpm_path is .Some(p) {
+        "$p"
+    } else if tree.is_file(yarn_path) {
+        yarn_path
+    } else {
+        "$manifest_path"
+    }
+    let yarn: Option<fknip.data.Doc> = if fknip.vfs.basename(file_path) == ".yarnrc.yml" {
+        let loaded = load_data_file(file_path)?
+        .Some(loaded.doc)
+    } else {
+        .None
+    }
+    let catalog = pick("catalog", pnpm, yarn, manifest)
+    let catalogs = pick("catalogs", pnpm, yarn, manifest)
+    let out = fknip.data.Doc.new()
+    out.begin_object()
+    put_picked(mut out, "catalog", catalog, pnpm, yarn, manifest)
+    put_picked(mut out, "catalogs", catalogs, pnpm, yarn, manifest)
+    if pnpm is .Some(d) {
+        let overrides = d.get(d.root, "overrides")
+        if !d.is_undefined(overrides) {
+            let id = out.copy_from(d, overrides)
+            out.entry("overrides", id)
+        }
+    }
+    out.root = out.end_object()
+    CatalogContainer { file_path: file_path, doc: out }
+}
+
+/// The catalogs of a file that the pnpm workspace file includes: its `catalog`,
+/// `catalogs` and `overrides` keys as they are.
+pub fn included_catalog_container(file_path: str, included: fknip.data.Doc) -> CatalogContainer {
+    let out = fknip.data.Doc.new()
+    out.begin_object()
+    for key in ["catalog", "catalogs", "overrides"] {
+        let v = included.get(included.root, key)
+        if !included.is_undefined(v) {
+            let id = out.copy_from(included, v)
+            out.entry(key, id)
+        }
+    }
+    out.root = out.end_object()
+    CatalogContainer { file_path: "$file_path", doc: out }
+}

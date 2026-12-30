@@ -1,0 +1,49 @@
+namespace fknip.plugins.textlint
+
+/// knip: `resolveConfig`: the rules that are not switched off, the filter rules and the
+/// plugins (a list, or an object by name).
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let rules = ctx.get(config, "rules")
+    for key in ctx.keys(rules) {
+        if ctx.truthy(ctx.get(rules, key)) {
+            out.push(module_input(.Rule, key, ctx.cwd, { name => ctx.has_dependency(name) }))
+        }
+    }
+    for key in ctx.keys(ctx.get(config, "filters")) {
+        out.push(module_input(.FilterRule, key, ctx.cwd, { name => ctx.has_dependency(name) }))
+    }
+    let plugins = ctx.get(config, "plugins")
+    for key in if ctx.is_array(plugins) { ctx.strs(plugins) } else { ctx.keys(plugins) } {
+        out.push(module_input(.Plugin, key, ctx.cwd, { name => ctx.has_dependency(name) }))
+    }
+}
+
+/// knip's `toList`: the names of `--rule a,b --rule c`.
+priv fn name_list(parsed: fknip.shell.ParsedArgs, option: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in parsed.get(option) {
+        for item in value.text.split(",") {
+            let name = "${fknip.text.trim(item)}"
+            if name.len() > 0 {
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
+/// knip: `args.resolveInputs`: `--rule`, `--preset` and `--plugin`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for rule in name_list(parsed, "rule") {
+        out.push(module_input(.Rule, rule, cwd, { name => manifest.has_dependency(name) }))
+    }
+    for preset in name_list(parsed, "preset") {
+        let key = if fknip.vfs.is_internal(preset) || preset.contains("preset-") { preset.clone() } else { "preset-$preset" }
+        out.push(module_input(.Rule, key, cwd, { name => manifest.has_dependency(name) }))
+    }
+    for plugin in name_list(parsed, "plugin") {
+        out.push(module_input(.Plugin, plugin, cwd, { name => manifest.has_dependency(name) }))
+    }
+    out
+}

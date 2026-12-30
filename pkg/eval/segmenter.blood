@@ -1,0 +1,83 @@
+namespace fknip.eval
+
+// `Intl.Segmenter`: a text cut into the characters a reader sees.
+
+/// `segmenter.segment(text)`: one `{ segment, index, input }` for each character. Texts in
+/// scripts whose letters join in other ways than the ones below raise a doubt.
+priv fn segments(mut ev: Evaluator, text: u32) -> u32 {
+    let out: Vec<u32> = []
+    let n = ev.doc.as_str(text).len()
+    let i: u64 = 0
+    let units: u64 = 0
+    while i < n {
+        let end = segment_end(ev.doc.as_str(text), i)
+        if !cuts_simply(ev.doc.as_str(text), i, end) {
+            doubt_why(mut ev, "Intl.Segmenter on this text")
+        }
+        let piece = ev.doc.add_substr(text, i, end)
+        let index = num_u(mut ev, units)
+        units += fknip.text.utf16_len(ev.doc.as_str(piece))
+        ev.doc.begin_object()
+        ev.doc.entry("segment", piece)
+        ev.doc.entry("index", index)
+        ev.doc.entry("input", text)
+        out.push(ev.doc.end_object())
+        i = end
+    }
+    new_array(mut ev, out)
+}
+
+/// Where the character that starts at byte `from` of `s` ends.
+priv fn segment_end(s: str, from: u64) -> u64 {
+    let b: [u8] = s
+    let first = std.text.scalar_at(s, from)
+    let i = from + char_len(b[from])
+    if first == 13 && i < b.len() && b[i] == 10 {
+        return i + 1
+    }
+    if first < 32 {
+        return i
+    }
+    if is_flag_letter(first) && i < b.len() && is_flag_letter(std.text.scalar_at(s, i)) {
+        i += char_len(b[i])
+    }
+    let joined = false
+    while i < b.len() {
+        let c = std.text.scalar_at(s, i)
+        if !joins_previous(c) && !(joined && is_pictogram(c)) {
+            break
+        }
+        joined = c == 0x200D
+        i += char_len(b[i])
+    }
+    i
+}
+
+/// Accents, variation selectors, the joiner, skin tones.
+priv fn joins_previous(c: u32) -> bool {
+    (c >= 0x300 && c <= 0x36F) || c == 0x200D || c == 0x200C || (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFE00 && c <= 0xFE0F) || (c >= 0xFE20 && c <= 0xFE2F) || (c >= 0x1F3FB && c <= 0x1F3FF) || (c >= 0x302A && c <= 0x302F) || c == 0x3099 || c == 0x309A
+}
+
+priv fn is_pictogram(c: u32) -> bool {
+    (c >= 0x1F000 && c <= 0x1FFFF) || (c >= 0x2190 && c <= 0x2BFF) || c == 0xA9 || c == 0xAE
+}
+
+priv fn is_flag_letter(c: u32) -> bool {
+    c >= 0x1F1E6 && c <= 0x1F1FF
+}
+
+/// True when bytes `from..to` of `s` hold only characters that `segment_end` knows the rules
+/// of.
+priv fn cuts_simply(s: str, from: u64, to: u64) -> bool {
+    let b: [u8] = s
+    let i = from
+    while i < to {
+        let c = std.text.scalar_at(s, i)
+        let is_known = c < 0x483 || (c >= 0x48A && c < 0x591) || (c >= 0x1E00 && c < 0x302A) || (c >= 0x3030 && c < 0xA66F) || (c >= 0xAC00 && c < 0xD7B0) || (c >= 0xF900 && c < 0xFB1E) || (c >= 0xFE00 && c <= 0xFFFD) || (c >= 0x1F000 && c <= 0x1FFFF)
+        if !is_known {
+            return false
+        }
+        i += char_len(b[i])
+    }
+    true
+}

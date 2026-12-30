@@ -1,0 +1,146 @@
+namespace fknip.eval
+
+/// Value `v` in the notation of the probe's `load` events (`tools/probe/README.md`): JSON,
+/// with `{"$function":name}`, `{"$regexp":source,"flags":f}`, `{"$map":[...]}`,
+/// `{"$set":[...]}`, `{"$undefined":true}` for an undefined array item (undefined
+/// properties are left out), `{"$number":"NaN"}`, `{"$circular":true}` and the others.
+/// What the evaluator did not compute prints as `{"$opaque":reason}`, which the real knip
+/// never prints.
+pub fn Evaluator.to_probe_json(ev: Evaluator, v: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<u32> = []
+    write_probe(ev, v, mut out, mut stack)
+    out.into_str() ?? ""
+}
+
+/// Past this size the arrays and objects that remain print as unknown values.
+priv const MAX_PROBE_BYTES: u64 = 33_554_432
+
+priv fn write_probe(ev: Evaluator, v: u32, mut out: std.bytes.Bytes, mut stack: Vec<u32>) {
+    match ev.doc.kind(v) {
+        .Undefined => out.push_str("{\"$$undefined\":true}"),
+        .Null => out.push_str("null"),
+        .Bool => out.push_str(if v == fknip.data.TRUE { "true" } else { "false" }),
+        .Num => {
+            let x = ev.doc.as_num(v)
+            if x.is_nan() {
+                out.push_str("{\"$$number\":\"NaN\"}")
+            } else if x.is_infinite() {
+                out.push_str(if x > 0.0 { "{\"$$number\":\"Infinity\"}" } else { "{\"$$number\":\"-Infinity\"}" })
+            } else {
+                fknip.data.write_json_number(mut out, x)
+            }
+        },
+        .Str => fknip.data.write_json_string(mut out, ev.doc.as_str(v)),
+        .Func => {
+            out.push_str("{\"$$function\":")
+            fknip.data.write_json_string(mut out, ev.sym_names[func_rec(ev, v).name])
+            out.push_str("}")
+        },
+        .Array => {
+            if stack.contains(v) || stack.len() > 60 {
+                out.push_str("{\"$$circular\":true}")
+                return
+            }
+            if out.len() > MAX_PROBE_BYTES {
+                out.push_str("{\"$$opaque\":\"too large to print\"}")
+                return
+            }
+            stack.push(v)
+            out.push_str("[")
+            for i in 0..ev.doc.len(v) {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                write_probe(ev, ev.doc.item(v, i), mut out, mut stack)
+            }
+            out.push_str("]")
+            stack.truncate(stack.len() - 1)
+        },
+        .Object => {
+            if stack.contains(v) || stack.len() > 60 {
+                out.push_str("{\"$$circular\":true}")
+                return
+            }
+            if out.len() > MAX_PROBE_BYTES {
+                out.push_str("{\"$$opaque\":\"too large to print\"}")
+                return
+            }
+            stack.push(v)
+            out.push_str("{")
+            let first = true
+            for i in 0..ev.doc.len(v) {
+                let item = ev.doc.value(v, i)
+                if ev.doc.is_undefined(item) {
+                    continue
+                }
+                if !first {
+                    out.push_str(",")
+                }
+                first = false
+                fknip.data.write_json_string(mut out, ev.doc.key(v, i))
+                out.push_str(":")
+                write_probe(ev, item, mut out, mut stack)
+            }
+            out.push_str("}")
+            stack.truncate(stack.len() - 1)
+        },
+        .Opaque => write_probe_opaque(ev, v, mut out, mut stack),
+    }
+}
+
+priv fn write_probe_opaque(ev: Evaluator, v: u32, mut out: std.bytes.Bytes, mut stack: Vec<u32>) {
+    let tag = ev.doc.tag(v)
+    let a = ev.doc.tag_a(v)
+    if tag == TAG_REGEXP {
+        out.push_str("{\"$$regexp\":")
+        fknip.data.write_json_string(mut out, ev.doc.as_str(ev.doc.get(a, "source")))
+        out.push_str(",\"flags\":")
+        fknip.data.write_json_string(mut out, ev.doc.as_str(ev.doc.get(a, "flags")))
+        out.push_str("}")
+    } else if tag == TAG_MAP || tag == TAG_SET {
+        out.push_str(if tag == TAG_MAP { "{\"$$map\":" } else { "{\"$$set\":" })
+        if stack.len() > 60 {
+            out.push_str("[]")
+        } else {
+            stack.push(v)
+            write_probe(ev, a, mut out, mut stack)
+            stack.truncate(stack.len() - 1)
+        }
+        out.push_str("}")
+    } else if tag == TAG_SYMBOL || tag == TAG_URL || tag == TAG_BIGINT {
+        out.push_str(if tag == TAG_SYMBOL { "{\"$$symbol\":" } else if tag == TAG_URL { "{\"$$url\":" } else { "{\"$$bigint\":" })
+        fknip.data.write_json_string(mut out, ev.doc.as_str(a))
+        out.push_str("}")
+    } else if tag == TAG_ERROR {
+        out.push_str("{\"$$error\":")
+        fknip.data.write_json_string(mut out, ev.doc.as_str(ev.doc.get(a, "message")))
+        out.push_str("}")
+    } else if tag == TAG_DATE {
+        out.push_str("{\"$$date\":")
+        fknip.data.write_json_string(mut out, ev.doc.as_str(a))
+        out.push_str("}")
+    } else if tag == TAG_BYTES {
+        out.push_str("{\"$$bytes\":")
+        out.push_u64(ev.doc.as_str(a).len())
+        out.push_str("}")
+    } else if tag == TAG_NAMESPACE {
+        if ns_is_function(ev.doc.tag_b(v)) {
+            out.push_str("{\"$$function\":\"\"}")
+        } else {
+            out.push_str("{\"$$builtin\":")
+            out.push_u64(ev.doc.tag_b(v).to_u64())
+            out.push_str("}")
+        }
+    } else {
+        out.push_str("{\"$$opaque\":")
+        let why: str = ""
+        if a != 0 {
+            why.push(ev.sym_names[a])
+            why.push(" of ")
+        }
+        why.push(ev.sym_names[ev.doc.tag_b(v)])
+        fknip.data.write_json_string(mut out, why)
+        out.push_str("}")
+    }
+}

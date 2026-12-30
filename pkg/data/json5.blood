@@ -1,0 +1,475 @@
+namespace fknip.data
+
+/// Where the JSON5 reader stands between two tokens.
+priv const J5_VALUE: u8 = 0
+priv const J5_VALUE_OR_END: u8 = 1
+priv const J5_KEY_OR_END: u8 = 2
+priv const J5_AFTER: u8 = 3
+
+/// Reads JSON5 as the npm package `json5` parses it: JSON plus comments, trailing commas,
+/// single-quoted strings, strings continued over lines, keys written as identifiers,
+/// hexadecimal numbers, numbers with a sign or with a dot at either end, `Infinity` and
+/// `NaN`. (knip itself reads `.json5` files as JSON with comments: see `parse_jsonc`.)
+pub fn parse_json5(text: str) -> Doc fails { Error } {
+    let d = Doc.new()
+    parse_json5_into(mut d, text)?
+    d
+}
+
+/// `parse_json5` into a document that already exists. Returns the id of the value and makes
+/// it the root; on failure the document keeps what it had.
+pub fn parse_json5_into(mut d: Doc, text: str) -> u32 fails { Error } {
+    let frames = d.frames.len()
+    let stack = d.stack.len()
+    match try json5_document(mut d, text) {
+        .Ok(v) => {
+            d.root = v
+            v
+        },
+        .Err(e) => {
+            d.frames.truncate(frames)
+            d.stack.truncate(stack)
+            fail e
+        },
+    }
+}
+
+/// One pass over the bytes; the containers being read live on the builder stack of `d`.
+priv fn json5_document(mut d: Doc, text: str) -> u32 fails { Error } {
+    let b: [u8] = text
+    let n = b.len()
+    if d.text.len() + n * 3 > MAX_TEXT {
+        fail error_at(b, 0, "the text is too large")
+    }
+    // One entry per open container: 1 for an object, 0 for an array.
+    let open: Vec<u8> = []
+    let state = J5_VALUE
+    let i: u64 = 0
+    let root: u32 = UNDEFINED
+    loop {
+        i = json5_skip(b, i)?
+        let c: u8 = if i < n { b[i] } else { 0 }
+        let v: u32 = UNDEFINED
+        if state == J5_AFTER {
+            if open.len() == 0 {
+                if i < n {
+                    fail error_at(b, i, "unexpected character after the JSON5 value")
+                }
+                return root
+            }
+            let in_object = open[open.len() - 1] == 1
+            if i < n && c == ',' {
+                i += 1
+                state = if in_object { J5_KEY_OR_END } else { J5_VALUE_OR_END }
+                continue
+            }
+            if i < n && c == '}' && in_object {
+                v = d.end_object()
+            } else if i < n && c == ']' && !in_object {
+                v = d.end_array()
+            } else {
+                fail error_at(b, i, "expected ',' or the end of the collection in JSON5")
+            }
+            i += 1
+            open.truncate(open.len() - 1)
+        } else if i >= n {
+            fail error_at(b, n, "unexpected end of JSON5 input")
+        } else if state == J5_VALUE_OR_END && c == ']' {
+            i += 1
+            v = d.end_array()
+            open.truncate(open.len() - 1)
+        } else if state == J5_KEY_OR_END {
+            if c == '}' {
+                i += 1
+                v = d.end_object()
+                open.truncate(open.len() - 1)
+            } else {
+                let from = d.text.len()
+                if c == '"' || c == '\'' {
+                    json5_string(mut d, text, mut i)?
+                } else {
+                    json5_identifier(mut d, text, mut i)?
+                }
+                field_span(mut d, from, d.text.len() - from)
+                i = json5_skip(b, i)?
+                if i >= n || b[i] != ':' {
+                    fail error_at(b, i, "expected ':' after a key in JSON5")
+                }
+                i += 1
+                state = J5_VALUE
+                continue
+            }
+        } else if c == '{' {
+            i += 1
+            d.begin_object()
+            open.push(1)
+            state = J5_KEY_OR_END
+            continue
+        } else if c == '[' {
+            i += 1
+            d.begin_array()
+            open.push(0)
+            state = J5_VALUE_OR_END
+            continue
+        } else if c == '"' || c == '\'' {
+            let from = d.text.len()
+            json5_string(mut d, text, mut i)?
+            v = add_str_span(mut d, from, d.text.len() - from)
+        } else if json5_word(b, i, "null") {
+            i += 4
+            v = NULL
+        } else if json5_word(b, i, "true") {
+            i += 4
+            v = TRUE
+        } else if json5_word(b, i, "false") {
+            i += 5
+            v = FALSE
+        } else {
+            v = json5_number(mut d, b, mut i)?
+        }
+        // `v` is complete: it is the whole text or goes into the container around it.
+        if open.len() == 0 {
+            root = v
+        } else {
+            d.push(v)
+        }
+        state = J5_AFTER
+    }
+}
+
+/// True when the bytes at `at` are `word`.
+priv fn json5_word(b: [u8], at: u64, word: [u8]) -> bool {
+    at + word.len() <= b.len() && std.bytes.eq(b[at..at + word.len()], word)
+}
+
+/// The index of the first byte at or after `i` that is neither white space nor inside a
+/// comment. White space is what ECMAScript 5 calls so, line ends included.
+priv fn json5_skip(b: [u8], from: u64) -> u64 fails { Error } {
+    let n = b.len()
+    let i = from
+    loop {
+        if i >= n {
+            return n
+        }
+        let c = b[i]
+        if c == ' ' || (c >= 9 && c <= 13) {
+            i += 1
+        } else if c == '/' {
+            if i + 1 < n && b[i + 1] == '/' {
+                i += 2
+                while i < n && b[i] != '\n' && b[i] != '\r' && !(b[i] == 0xe2 && json5_line_separator(b, i)) {
+                    i += 1
+                }
+            } else if i + 1 < n && b[i + 1] == '*' {
+                let end = i + 2
+                while end + 1 < n && !(b[end] == '*' && b[end + 1] == '/') {
+                    end += 1
+                }
+                if end + 1 >= n {
+                    fail error_at(b, n, "unterminated comment in JSON5")
+                }
+                i = end + 2
+            } else {
+                fail error_at(b, i, "unexpected '/' in JSON5")
+            }
+        } else if c >= 0x80 {
+            let width = json5_space_width(b, i)
+            if width == 0 {
+                return i
+            }
+            i += width
+        } else {
+            return i
+        }
+    }
+}
+
+/// True when U+2028 or U+2029 starts at `i`.
+priv fn json5_line_separator(b: [u8], i: u64) -> bool {
+    i + 2 < b.len() && b[i] == 0xe2 && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9)
+}
+
+/// The byte length of the white space character that starts at `i` and is not ASCII: the no-
+/// break space, the byte order mark, the two Unicode line ends, a space separator. 0 for
+/// any other character.
+priv fn json5_space_width(b: [u8], i: u64) -> u64 {
+    let n = b.len()
+    if b[i] == 0xc2 && i + 1 < n && b[i + 1] == 0xa0 {
+        return 2
+    }
+    if i + 2 >= n {
+        return 0
+    }
+    let x = b[i]
+    let y = b[i + 1]
+    let z = b[i + 2]
+    if x == 0xef && y == 0xbb && z == 0xbf {
+        return 3
+    }
+    if x == 0xe1 && y == 0x9a && z == 0x80 {
+        return 3
+    }
+    if x == 0xe2 && y == 0x80 && ((z >= 0x80 && z <= 0x8a) || z == 0xa8 || z == 0xa9 || z == 0xaf) {
+        return 3
+    }
+    if x == 0xe2 && y == 0x81 && z == 0x9f {
+        return 3
+    }
+    if x == 0xe3 && y == 0x80 && z == 0x80 {
+        return 3
+    }
+    0
+}
+
+/// Reads the string that starts with the quote at `i` and appends its content to the text
+/// of `d`. Leaves `i` after the closing quote.
+priv fn json5_string(mut d: Doc, text: str, mut i: u64) fails { Error } {
+    let b: [u8] = text
+    let n = b.len()
+    let quote = b[i]
+    let j = i + 1
+    let run = j
+    loop {
+        if j >= n {
+            fail error_at(b, n, "unterminated string in JSON5")
+        }
+        let c = b[j]
+        if c == quote {
+            d.text.push(text[run..j])
+            i = j + 1
+            return
+        }
+        if c == '\n' || c == '\r' {
+            fail error_at(b, j, "a line end inside a string in JSON5")
+        }
+        if c != '\\' {
+            j += 1
+            continue
+        }
+        d.text.push(text[run..j])
+        if j + 1 >= n {
+            fail error_at(b, n, "unterminated string in JSON5")
+        }
+        let e = b[j + 1]
+        j += 2
+        if e == 'u' {
+            let unit = json5_hex(b, j, 4)?
+            j += 4
+            if unit >= 0xd800 && unit <= 0xdbff && j + 6 <= n && b[j] == '\\' && b[j + 1] == 'u' {
+                // A high surrogate: with a low one right behind it, the two are one character.
+                let low = json5_hex(b, j + 2, 4) ?? 0
+                if low >= 0xdc00 && low <= 0xdfff {
+                    d.text.push_scalar(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00))
+                    j += 6
+                    unit = 0xffff_ffff
+                }
+            }
+            if unit != 0xffff_ffff {
+                if unit >= 0xd800 && unit <= 0xdfff {
+                    note_lone_surrogate(mut d, d.text.len(), unit)
+                    d.text.push_scalar(0xfffd)
+                } else {
+                    d.text.push_scalar(unit)
+                }
+            }
+        } else if e == 'x' {
+            d.text.push_scalar(json5_hex(b, j, 2)?)
+            j += 2
+        } else if e == 'n' {
+            d.text.push_byte('\n')
+        } else if e == 't' {
+            d.text.push_byte('\t')
+        } else if e == 'r' {
+            d.text.push_byte('\r')
+        } else if e == 'b' {
+            d.text.push_byte(8)
+        } else if e == 'f' {
+            d.text.push_byte(12)
+        } else if e == 'v' {
+            d.text.push_byte(11)
+        } else if e == '0' {
+            if j < n && is_digit(b[j]) {
+                fail error_at(b, j, "an octal escape in a JSON5 string")
+            }
+            d.text.push_byte(0)
+        } else if e >= '1' && e <= '9' {
+            fail error_at(b, j - 1, "a digit after '\\' in a JSON5 string")
+        } else if e == '\r' {
+            // A string continued on the next line: the line end is not part of it.
+            if j < n && b[j] == '\n' {
+                j += 1
+            }
+        } else if e == '\n' {
+        } else if e == 0xe2 && json5_line_separator(b, j - 1) {
+            j += 2
+        } else {
+            // Any other character stands for itself: it starts the next run of plain text.
+            j -= 1
+            run = j
+            j += if e >= 0xf0 { 4 } else if e >= 0xe0 { 3 } else if e >= 0xc0 { 2 } else { 1 }
+            continue
+        }
+        run = j
+    }
+}
+
+/// The value of the `count` hexadecimal digits at `at`.
+priv fn json5_hex(b: [u8], at: u64, count: u64) -> u32 fails { Error } {
+    if at + count > b.len() {
+        fail error_at(b, b.len(), "bad escape in JSON5")
+    }
+    let x: u32 = 0
+    for k in 0..count {
+        let h = hex_value(b[at + k])
+        if h == 255 {
+            fail error_at(b, at + k, "bad escape in JSON5")
+        }
+        x = x * 16 + h.to_u32()
+    }
+    x
+}
+
+/// Reads the key at `i` that is written without quotes, an ECMAScript 5 identifier name,
+/// and appends it to the text of `d`. Letters outside ASCII are judged by Unicode's
+/// "alphabetic" property, which is close to, not the same as, the identifier classes.
+priv fn json5_identifier(mut d: Doc, text: str, mut i: u64) fails { Error } {
+    let b: [u8] = text
+    let n = b.len()
+    let from = d.text.len()
+    let start = i
+    loop {
+        if i >= n {
+            break
+        }
+        let c = b[i]
+        if c == '\\' {
+            if i + 1 >= n || b[i + 1] != 'u' {
+                fail error_at(b, i, "bad escape in a JSON5 key")
+            }
+            let unit = json5_hex(b, i + 2, 4)?
+            if unit >= 0xd800 && unit <= 0xdfff {
+                fail error_at(b, i, "bad escape in a JSON5 key")
+            }
+            d.text.push_scalar(unit)
+            i += 6
+        } else if c == '$' || c == '_' || std.text.is_ascii_alnum(c) {
+            d.text.push_byte(c)
+            i += 1
+        } else if c >= 0x80 && json5_space_width(b, i) == 0 {
+            let width: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else { 2 }
+            let end = std.num.min(i + width, n)
+            d.text.push(text[i..end])
+            i = end
+        } else {
+            break
+        }
+    }
+    // Judge the characters after the escapes are read: the first may not be a digit or a
+    // joiner, the others may.
+    let name: [u8] = d.text
+    let k = from
+    let first = true
+    while k < name.len() {
+        let c = name[k]
+        if c < 0x80 {
+            let fine = c == '$' || c == '_' || std.text.is_ascii_alpha(c) || (!first && is_digit(c))
+            if !fine {
+                fail error_at(b, start, "bad character in a JSON5 key")
+            }
+            k += 1
+        } else {
+            let width: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else { 2 }
+            let joiner = !first && c == 0xe2 && k + 2 < name.len() && name[k + 1] == 0x80 && (name[k + 2] == 0x8c || name[k + 2] == 0x8d)
+            if !joiner {
+                match try std.bytes.decode_utf8_at(name, k) {
+                    .Ok(decoded) => {
+                        let fine = std.text.is_alphabetic(decoded.c) || (!first && std.text.is_alphanumeric(decoded.c))
+                        if !fine {
+                            fail error_at(b, start, "bad character in a JSON5 key")
+                        }
+                    },
+                    .Err(_) => fail error_at(b, start, "bad character in a JSON5 key"),
+                }
+            }
+            k += width
+        }
+        first = false
+    }
+    if first {
+        fail error_at(b, start, "expected a key in JSON5")
+    }
+}
+
+/// Reads the number at `i` and adds it: an optional sign, then `Infinity`, `NaN`, `0x` and
+/// hexadecimal digits, or a decimal number that may start or end with its dot.
+priv fn json5_number(mut d: Doc, b: [u8], mut i: u64) -> u32 fails { Error } {
+    let n = b.len()
+    let start = i
+    let negative = false
+    if b[i] == '+' || b[i] == '-' {
+        negative = b[i] == '-'
+        i += 1
+    }
+    if json5_word(b, i, "Infinity") {
+        i += 8
+        return d.add_num(if negative { -std.f64.INFINITY } else { std.f64.INFINITY })
+    }
+    if json5_word(b, i, "NaN") {
+        i += 3
+        return d.add_num(std.f64.NAN)
+    }
+    if i + 1 < n && b[i] == '0' && (b[i + 1] == 'x' || b[i + 1] == 'X') {
+        let digits = i + 2
+        i = digits
+        while i < n && hex_value(b[i]) != 255 {
+            i += 1
+        }
+        if i == digits {
+            fail error_at(b, i, "expected hexadecimal digits in JSON5")
+        }
+        let x = radix_value(b[digits..i], 4)
+        return add_int_f64(mut d, if negative { -x } else { x })
+    }
+    let whole = i
+    while i < n && is_digit(b[i]) {
+        i += 1
+    }
+    let whole_end = i
+    if whole_end - whole > 1 && b[whole] == '0' {
+        fail error_at(b, whole + 1, "a number may not start with 0 in JSON5")
+    }
+    let fraction = false
+    if i < n && b[i] == '.' {
+        fraction = true
+        i += 1
+        let digits = i
+        while i < n && is_digit(b[i]) {
+            i += 1
+        }
+        if whole_end == whole && i == digits {
+            fail error_at(b, i, "expected a digit in JSON5")
+        }
+    } else if whole_end == whole {
+        fail error_at(b, start, "unexpected character in JSON5")
+    }
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        fraction = true
+        i += 1
+        if i < n && (b[i] == '+' || b[i] == '-') {
+            i += 1
+        }
+        let digits = i
+        while i < n && is_digit(b[i]) {
+            i += 1
+        }
+        if i == digits {
+            fail error_at(b, i, "expected a digit in the exponent in JSON5")
+        }
+    }
+    if !fraction {
+        let x = decimal_value(b[whole..whole_end])
+        return add_int_f64(mut d, if negative { -x } else { x })
+    }
+    let x = float_value(b[whole..i]) ?? std.f64.NAN
+    d.add_num(if negative { -x } else { x })
+}

@@ -1,0 +1,51 @@
+namespace fknip.plugins.react_router
+
+/// knip's `entryExts`: the extensions of the application's own files.
+priv const EXTENSIONS: [str; 6] = ["js", "jsx", "ts", "tsx", "mjs", "mts"]
+priv const EXTENSION_PATTERN: str = "{js,jsx,ts,tsx,mjs,mts}"
+
+/// knip's `mapRoute`: the files of a route and of the routes in it.
+priv fn route_files(ctx: fknip.plugins.Ctx, routes: u32, app_dir: str, depth: u32, mut out: fknip.plugins.Inputs) {
+    if depth > 100 {
+        return
+    }
+    for route in ctx.items(routes) {
+        let file = ctx.get(route, "file")
+        if ctx.is_str(file) {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.to_absolute(ctx.str(file), app_dir))))
+        }
+        route_files(ctx, ctx.get(route, "children"), app_dir, depth + 1, mut out)
+    }
+}
+
+/// knip: `resolveConfig`: the routes `routes.ts` lists, the root route and the entry
+/// files of the application; without an `entry.server` file, what the built-in one needs.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let app_dir = fknip.vfs.to_absolute(ctx.str_or(ctx.get(config, "appDirectory"), "app"), ctx.config_file_dir)
+    // `routes.ts` may read it.
+    let app_dir_value = ctx.add_str(app_dir)
+    ctx.ev.set_global("__reactRouterAppDirectory", app_dir_value)
+    let routes = fknip.data.UNDEFINED
+    let from_files: Vec<str> = []
+    for ext in EXTENSIONS {
+        let path = fknip.vfs.join(app_dir, "routes.$ext")
+        if ctx.tree.exists(path) {
+            routes = fknip.plugins.load_file(mut ctx, path)?
+            from_files = file_routes(mut ctx, path, app_dir)
+            break
+        }
+    }
+    // `routes.*` is only read by the build.
+    out.entry(fknip.vfs.join(app_dir, "routes.$EXTENSION_PATTERN"))
+    out.production_entry(fknip.vfs.join(app_dir, "root.$EXTENSION_PATTERN"))
+    out.production_entry(fknip.vfs.join(app_dir, "entry.{client,server}.$EXTENSION_PATTERN"))
+    route_files(ctx, routes, app_dir, 0, mut out)
+    for file in from_files {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry_path(file)))
+    }
+    if ctx.glob_not_ignored(app_dir, ["entry.server.$EXTENSION_PATTERN"]).len() == 0 {
+        for name in ["@react-router/node", "isbot"] {
+            out.push(fknip.plugins.in_production(fknip.model.to_dependency(name)))
+        }
+    }
+}

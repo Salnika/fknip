@@ -1,0 +1,511 @@
+namespace fknip.graph
+
+/// What the plugin layer says about a workspace before its plugins run.
+pub struct PluginSetup {
+    /// The names of the plugins that are on, in knip's order.
+    pub enabled: Vec<str> = []
+    /// The extensions (with their dot) plugins registered a compiler for, in the order
+    /// registered; an extension that has a compiler already is left out by the plugin
+    /// layer (see `WorkspaceStart.taken_extensions`).
+    pub compiler_extensions: Vec<str> = []
+    /// The extensions plugins registered an entry compiler for: such a compiler reads
+    /// entry files only.
+    pub entry_compiler_extensions: Vec<str> = []
+    /// Source and output directories the plugins know of (knip: `resolveOutDirs`).
+    pub out_dirs: Vec<fknip.resolve.OutDirMap> = []
+}
+
+/// What the plugin layer says about a workspace after its plugins ran.
+pub struct PluginPatterns {
+    /// The project patterns of the enabled plugins (knip:
+    /// `getPluginProjectFilePatterns` without the workspace exclusions).
+    pub project: Vec<str> = []
+    /// Their configuration file patterns (knip: `getPluginConfigPatterns`).
+    pub config: Vec<str> = []
+}
+
+/// What `begin_workspace` answers.
+pub struct WorkspaceStart {
+    /// False for a workspace without `package.json`: it has no further steps.
+    pub runs: bool = false
+    /// The extensions that have a compiler before the plugins register theirs: the
+    /// functions of the configuration, then knip's own that are on.
+    pub taken_extensions: Vec<str> = []
+}
+
+/// Patterns by group, groups and patterns in first-seen order (knip: `PatternMap`).
+priv struct PatternGroups {
+    names: Vec<str> = []
+    patterns: Vec<Vec<str>> = []
+}
+
+priv fn pattern_group_at(g: PatternGroups, group: str) -> Option<u64> {
+    for i in 0..g.names.len() {
+        if g.names[i] == group {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pattern_group_add(mut g: PatternGroups, group: str, pattern: str) {
+    let at: u64 = match pattern_group_at(g, group) {
+        .Some(i) => i,
+        .None => {
+            g.names.push(group.clone())
+            g.patterns.push([])
+            g.names.len() - 1
+        },
+    }
+    for known in g.patterns[at] {
+        if known == pattern {
+            return
+        }
+    }
+    g.patterns[at].push(pattern.clone())
+}
+
+/// Makes sure the group exists, also without patterns.
+priv fn pattern_group_add_group(mut g: PatternGroups, group: str) {
+    if pattern_group_at(g, group) is .None {
+        g.names.push(group.clone())
+        g.patterns.push([])
+    }
+}
+
+priv fn pattern_group_extend(g: PatternGroups, group: str, mut out: Vec<str>) {
+    if pattern_group_at(g, group) is .Some(i) {
+        for p in g.patterns[i] {
+            out.push(p.clone())
+        }
+    }
+}
+
+/// What `begin_workspace` and `setup_workspace` leave for the next step.
+pub struct WorkspaceStep {
+    pub index: u64 = 0
+    priv tsconfig_path: str = ""
+    priv tsconfig: fknip.resolve.LoadedTsconfig = fknip.resolve.LoadedTsconfig {}
+    priv definition_paths: Vec<str> = []
+    priv has_tsc_sources: bool = false
+    priv tsc_source_paths: Vec<str> = []
+    /// The compiler extensions of this workspace (knip: `[...compilers.keys()]`).
+    priv extensions: Vec<str> = []
+    priv entry_compiler_extensions: Vec<str> = []
+    priv config: Option<fknip.config.WorkspaceConfig> = Option.None
+    priv inputs: Vec<fknip.model.Input> = []
+}
+
+/// The file names of a tsconfig and, with `--use-tsconfig-files`, of the projects it
+/// references at or below its directory (knip: `fileNames` of `loadTSConfig`).
+priv fn tsconfig_file_names(mut a: Analysis, loaded: fknip.resolve.LoadedTsconfig, tsconfig_path: str, mut visited: Set<str>, depth: u32) -> Vec<str> needs { std.sys.Fs } {
+    let dir: str = "${fknip.vfs.dirname(tsconfig_path)}"
+    let names = loaded.file_names(mut a.glob.walker, mut a.glob.tree, dir)
+    if a.options.is_use_tsc_files && depth < 64 {
+        for reference in loaded.references_below {
+            if !visited.insert(reference.clone()) {
+                continue
+            }
+            let sub = fknip.resolve.load_tsconfig_for_knip(mut a.modules.resolver, reference)
+            if !sub.is_file {
+                continue
+            }
+            for name in move tsconfig_file_names(mut a, sub, reference, mut visited, depth + 1) {
+                names.push(name)
+            }
+        }
+    }
+    names
+}
+
+/// The first step of a workspace (`index` is its position in `chief.workspaces`): its
+/// tsconfig is read and the compilers that do not come from plugins are set.
+pub fn Analysis.begin_workspace(mut a: Analysis, chief: fknip.config.Chief, index: u64) -> WorkspaceStart needs { std.sys.Fs } {
+    let w: view fknip.config.Workspace = chief.workspaces[index]
+    a.current = WorkspaceStep { index }
+    if w.package is .None {
+        return WorkspaceStart {}
+    }
+    let tsconfig_name: str = if a.options.ts_config_file.len() > 0 { a.options.ts_config_file.clone() } else { "tsconfig.json" }
+    let tsconfig_path = fknip.vfs.join(w.dir, tsconfig_name)
+    let loaded = fknip.resolve.load_tsconfig_for_knip(mut a.modules.resolver, tsconfig_path)
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(tsconfig_path.clone())
+    let file_names: Vec<str> = if loaded.is_file { tsconfig_file_names(mut a, loaded, tsconfig_path, mut visited, 0) } else { [] }
+    a.current.has_tsc_sources = a.options.is_use_tsc_files && loaded.is_file
+    for name in move file_names {
+        if is_declaration_path(name) {
+            a.current.definition_paths.push(name)
+        } else if a.current.has_tsc_sources {
+            a.current.tsc_source_paths.push(name)
+        }
+    }
+    a.current.tsconfig_path = tsconfig_path
+    a.current.tsconfig = loaded
+
+    // knip: `getIncludedCompilers`.
+    let enabled: Vec<str> = []
+    let custom: Vec<str> = []
+    let extensions: Vec<str> = []
+    for setting in chief.config.compilers {
+        match setting.kind {
+            .BuiltIn => enabled.push(setting.extension.clone()),
+            .Function => {
+                custom.push(setting.extension.clone())
+                extensions.push(setting.extension.clone())
+            },
+            .Other => custom.push(setting.extension.clone()),
+        }
+    }
+    let referenced: Vec<str> = []
+    let builtins = fknip.extract.included_compilers(enabled, custom, a.deputy.dependencies(w.name), mut referenced)
+    for dependency in referenced {
+        a.deputy.add_referenced_dependency(w.name, dependency)
+    }
+    let changed = false
+    for ext in move builtins.extensions() {
+        let known = false
+        for e in a.builtin_extensions {
+            if e == ext {
+                known = true
+            }
+        }
+        if !known {
+            a.builtin_extensions.push(ext.clone())
+            changed = true
+        }
+        let listed = false
+        for e in extensions {
+            if e == ext {
+                listed = true
+            }
+        }
+        if !listed {
+            extensions.push(ext)
+        }
+    }
+    if changed {
+        let unused: Vec<str> = []
+        a.builtins = fknip.extract.included_compilers(a.builtin_extensions, [], Set.new(), mut unused)
+    }
+    a.current.extensions = extensions.clone()
+    WorkspaceStart { runs: true, taken_extensions: extensions }
+}
+
+/// knip's `hasMappedSource` of one workspace: whether a source pattern has a file.
+priv struct MappedSources {
+    dir: str
+    extension_glob: str
+    source_extensions: Vec<str>
+    literal_extensions: bool
+    parents: Map<str, u32> = Map.new()
+    listings: Vec<Set<str>> = []
+}
+
+/// True when every byte of `text` is a letter, a digit, `_` or one of `extra`.
+priv fn is_plain_text(text: str, extra: str) -> bool {
+    let b: [u8] = text
+    let e: [u8] = extra
+    for c in b {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+            continue
+        }
+        let ok = false
+        for x in e {
+            if x == c {
+                ok = true
+            }
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_mapped_source(mut a: Analysis, mut m: MappedSources, pattern: str) -> bool needs { std.sys.Fs } {
+    let with_extensions = pattern.ends_with(m.extension_glob)
+    let stem: str = if with_extensions { "${pattern[..pattern.len() - m.extension_glob.len()]}" } else { pattern.clone() }
+    let relative_stem = fknip.vfs.relative(m.dir, stem)
+    if !m.literal_extensions || relative_stem.len() == 0 || !is_plain_text(relative_stem, "@./ -") {
+        return a.glob.sync_glob(m.dir, [pattern.clone()], false).len() > 0
+    }
+    let parent: str = "${fknip.vfs.dirname(pattern)}"
+    let at: u64 = match m.parents.get_view_str(parent) {
+        .Some(i) => i.to_u64(),
+        .None => {
+            let found = a.glob.sync_glob(m.dir, [fknip.vfs.join(parent, "*"), fknip.vfs.join(parent, ".*")], false)
+            let listing: Set<str> = Set.new()
+            for f in move found {
+                let _ = listing.insert(f)
+            }
+            m.listings.push(listing)
+            m.parents.insert(parent.clone(), (m.listings.len() - 1).to_u32())
+            m.listings.len() - 1
+        },
+    }
+    if with_extensions {
+        for ext in m.source_extensions {
+            if m.listings[at].contains("$stem$ext") {
+                return true
+            }
+        }
+    }
+    m.listings[at].contains(pattern)
+}
+
+/// knip's `prependDirToPattern`.
+priv fn prepend_dir(dir: str, pattern: str) -> str {
+    if pattern.starts_with("!") {
+        return "!${fknip.vfs.join(dir, "${pattern[1..]}")}"
+    }
+    fknip.vfs.join(dir, pattern)
+}
+
+/// The pattern without the `!` at its end that marks it for production mode.
+priv fn without_production_mark(pattern: str) -> str {
+    if pattern.ends_with("!") { "${pattern[..pattern.len() - 1]}" } else { pattern.clone() }
+}
+
+/// The second step of a workspace, once the plugin layer knows which plugins are on
+/// (knip: `build` from `principal.addCompilers` to just before `worker.runPlugins`): the
+/// compilers are registered, the entry files of the manifest and the declaration files
+/// of the tsconfig become inputs, the published types are checked.
+///
+/// Returns the configuration of the workspace with the compiler extensions in its
+/// default patterns (knip: `chief.getConfigForWorkspace(name, extensions)`), which is
+/// what the plugins of the workspace are run with.
+pub fn Analysis.setup_workspace(mut a: Analysis, chief: fknip.config.Chief, move setup: PluginSetup) -> fknip.config.WorkspaceConfig needs { std.sys.Fs, std.tasks.Tasks } {
+    let index = a.current.index
+    let w: view fknip.config.Workspace = chief.workspaces[index]
+    let name: str = w.name.clone()
+    let dir: str = w.dir.clone()
+    let manifest_path: str = w.manifest_path.clone()
+    let .Some(package) = w.package else {
+        return w.config.clone()
+    }
+    let manifest: view fknip.model.Manifest = chief.packages[package].manifest
+
+    a.enabled_plugins.push(EnabledPlugins { workspace: name.clone(), plugins: setup.enabled.clone() })
+    for ext in setup.compiler_extensions {
+        let known = false
+        for e in a.current.extensions {
+            if e == ext {
+                known = true
+            }
+        }
+        if !known {
+            a.current.extensions.push(ext.clone())
+        }
+    }
+    a.current.entry_compiler_extensions = setup.entry_compiler_extensions.clone()
+    let extensions = a.current.extensions.clone()
+    for ext in extensions {
+        a.principal.add_compiler_extension(ext)
+    }
+    let source_extensions: Vec<str> = []
+    let extension_glob = ".{"
+    for e in fknip.model.DEFAULT_EXTENSIONS {
+        source_extensions.push(e.clone())
+    }
+    for e in extensions {
+        source_extensions.push(e.clone())
+    }
+    for i in 0..source_extensions.len() {
+        if i > 0 {
+            extension_glob.push(",")
+        }
+        extension_glob.push(source_extensions[i][1..])
+    }
+    extension_glob.push("}")
+    let config = chief.config_for_workspace(name, extensions)
+
+    // knip: `augmentWorkspace`.
+    let maps: Vec<fknip.resolve.OutDirMap> = []
+    for m in setup.out_dirs {
+        maps.push(fknip.resolve.OutDirMap { src_dir: m.src_dir.clone(), out_dir: m.out_dir.clone() })
+    }
+    for m in a.current.tsconfig.source_map_pairs {
+        maps.push(fknip.resolve.OutDirMap { src_dir: m.src_dir.clone(), out_dir: m.out_dir.clone() })
+    }
+    let has_tsconfig = a.current.tsconfig.is_file
+    let root_dir = a.current.tsconfig.root_dir.clone()
+    let out_dir = a.current.tsconfig.out_dir.clone()
+    fknip.resolve.augment_workspace(mut a.setup.workspaces.entries[index], has_tsconfig, root_dir, out_dir, maps)
+
+    let inputs = std.mem.replace(mut a.pending_inputs[index], [])
+    let definition_paths = std.mem.replace(mut a.current.definition_paths, [])
+    if a.glob.debug.on && definition_paths.len() > 0 {
+        a.glob.debug.events.push(fknip.model.DebugEvent { shape: .List, context: name.clone(), heading: "Definition paths", paths: definition_paths.clone() })
+    }
+    for id in definition_paths {
+        let input = fknip.model.to_production_entry(fknip.vfs.real_path(id))
+        input.containing_file_path = a.current.tsconfig_path.clone()
+        inputs.push(input)
+    }
+
+    let ignore: Vec<fknip.report.IgnorePattern> = []
+    let config_key: str = w.config_key ?? ""
+    for id in config.ignore {
+        ignore.push(fknip.report.IgnorePattern { pattern: prepend_dir(name, id), id: id.clone(), workspace_name: name.clone(), config_key: config_key.clone() })
+    }
+    a.collector.add_ignore_patterns(ignore)
+    let ignore_files: Vec<fknip.report.IgnorePattern> = []
+    for id in config.ignore_files {
+        ignore_files.push(fknip.report.IgnorePattern { pattern: prepend_dir(name, id), id: id.clone(), workspace_name: name.clone(), config_key: config_key.clone() })
+    }
+    a.collector.add_ignore_files_patterns(ignore_files)
+
+    let entry_specifiers = fknip.resolve.entry_specifiers_from_manifest(manifest.doc, manifest.doc.root, config.is_include_subpath_exports)
+
+    if a.options.is_report_dependencies && !manifest.doc.truthy(manifest.get("private")) && !manifest.doc.truthy(manifest.doc.get(manifest.get("publishConfig"), "directory")) {
+        let found = published_type_dependencies(mut a.published_types, mut a.modules.resolver, mut a.glob, dir, w.pkg_name, manifest)
+        for dependency in found {
+            let reference = DependencyReference {
+                specifier: dependency.specifier.clone(),
+                is_type_only: true,
+                is_resolved: if dependency.is_resolved { fknip.model.Tri.Yes } else { fknip.model.Tri.No },
+                is_published_type: true,
+            }
+            if !a.deputy.maybe_add_referenced_external_dependency(w, dependency.package_name, reference) {
+                let _ = a.collector.add_issue(fknip.model.Issue {
+                    kind: .Unlisted,
+                    file_path: dependency.containing_file_path.clone(),
+                    workspace: name.clone(),
+                    symbol: dependency.package_name.clone(),
+                    specifier: dependency.specifier.clone(),
+                    at: dependency.at,
+                })
+            }
+        }
+    }
+
+    let literal_extensions = true
+    for ext in extensions {
+        if ext.len() == 0 || !is_plain_text(ext, ".-") {
+            literal_extensions = false
+        }
+    }
+    let mapped_sources = MappedSources { dir: dir.clone(), extension_glob: extension_glob.clone(), source_extensions, literal_extensions }
+
+    // knip: `toSourceFilePaths(entrySpecifiersFromManifest, ...)`.
+    let patterns: Vec<str> = []
+    for specifier in entry_specifiers {
+        let negated = specifier.starts_with("!")
+        let id: str = if negated { "${specifier[1..]}" } else { specifier.clone() }
+        let absolute: str = if fknip.vfs.is_absolute(id) { id.clone() } else { prepend_dir(dir, id) }
+        let mapped: Vec<str> = []
+        if chief.find_workspace_by_file_path(absolute) is .Some(owner) {
+            mapped = fknip.resolve.to_source_mapped_specifiers(a.setup.workspaces.entries[owner], absolute, extension_glob)
+        }
+        let source: str = id
+        if mapped.len() > 0 {
+            source = mapped[0].clone()
+            if mapped.len() > 1 {
+                for candidate in mapped {
+                    if has_mapped_source(mut a, mut mapped_sources, candidate) {
+                        source = candidate.clone()
+                        break
+                    }
+                }
+            }
+        }
+        let pattern: str = if negated { "!$source" } else { source }
+        let known = false
+        for p in patterns {
+            if p == pattern {
+                known = true
+            }
+        }
+        if !known {
+            patterns.push(pattern)
+        }
+    }
+    let manifest_entries = a.glob.glob(dir, patterns, true, "entry paths from package.json")
+    if a.glob.debug.on {
+        a.glob.debug.events.push(fknip.model.DebugEvent { shape: .List, context: name.clone(), heading: "Source mapping (package.json)", paths: manifest_entries.clone() })
+    }
+    for file_path in manifest_entries {
+        inputs.push(fknip.model.to_production_entry(file_path))
+    }
+
+    for identifier in entry_specifiers {
+        if identifier.starts_with("!") || a.glob.is_git_ignored(fknip.vfs.join(dir, identifier)) {
+            continue
+        }
+        if !identifier.starts_with(".") && !identifier.starts_with("/") {
+            let package_name: view str = fknip.resolve.package_name_from_specifier(identifier)
+            if package_name.len() > 0 && a.deputy.dependencies(name).contains_str(package_name) {
+                continue
+            }
+        }
+        let absolute = prepend_dir(dir, identifier)
+        let mapped = fknip.resolve.to_source_mapped_specifiers(a.setup.workspaces.entries[index], absolute, extension_glob)
+        let exists = false
+        let ib: [u8] = identifier
+        let has_wildcard = false
+        for c in ib {
+            if c == '*' {
+                has_wildcard = true
+            }
+        }
+        if has_wildcard {
+            let all: Vec<str> = [identifier.clone()]
+            for m in mapped {
+                all.push(m.clone())
+            }
+            exists = a.glob.sync_glob(dir, all, false).len() > 0
+        } else {
+            exists = fknip.vfs.stat_kind(absolute) is .Some(_)
+            if !exists {
+                for m in mapped {
+                    if has_mapped_source(mut a, mut mapped_sources, m) {
+                        exists = true
+                        break
+                    }
+                }
+            }
+        }
+        if !exists {
+            a.collector.add_configuration_hint(fknip.model.ConfigurationHint {
+                kind: .PackageEntry,
+                identifier: identifier.clone(),
+                file_path: manifest_path.clone(),
+                workspace_name: name.clone(),
+            })
+        }
+    }
+
+    for dependency in fknip.resolve.manifest_import_dependencies(manifest.doc, manifest.doc.root) {
+        a.deputy.add_referenced_dependency(name, dependency)
+    }
+    let browser = manifest.get("browser")
+    if manifest.doc.is_object(browser) {
+        for i in 0..manifest.doc.len(browser) {
+            let value = manifest.doc.value(browser, i)
+            if manifest.doc.is_str(value) {
+                let input = fknip.model.to_entry_path(manifest.doc.as_str(value).to_owned())
+                input.production = true
+                input.containing_file_path = manifest_path.clone()
+                inputs.push(input)
+            }
+        }
+    }
+
+    let keys: Vec<str> = []
+    let values: Vec<Vec<str>> = []
+    for mapping in config.paths {
+        keys.push(mapping.key.clone())
+        values.push(mapping.targets.clone())
+    }
+    if keys.len() > 0 {
+        fknip.resolve.add_scoped_paths(mut a.scoped_paths, keys, values, dir, dir)
+    }
+    if a.current.tsconfig.path_keys.len() > 0 {
+        fknip.resolve.add_scoped_paths(mut a.scoped_paths, a.current.tsconfig.path_keys, a.current.tsconfig.path_values, dir, dir)
+    }
+
+    a.current.inputs = inputs
+    a.current.config = .Some(config.clone())
+    config
+}

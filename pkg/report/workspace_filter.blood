@@ -1,0 +1,99 @@
+namespace fknip.report
+
+/// Says whether a file belongs to one of the workspaces selected with `--workspace`
+/// (knip: `createWorkspaceFilePathFilter`). Without a selection every file passes.
+///
+/// A file belongs to the deepest workspace whose directory holds it, and to the root
+/// workspace when none does. Asking allocates nothing: the ancestors of the path are
+/// looked up in a table, longest first.
+pub struct WorkspaceFilter {
+    /// False when nothing was selected: every path passes.
+    priv active: bool
+    priv include_root: bool
+    /// Directory of each workspace but the root, to its place in knip's search order and
+    /// whether it is selected.
+    priv dirs: Map<str, WorkspaceSlot>
+    /// The lengths the directories have, so that only prefixes of such a length are looked up.
+    priv shortest: u64
+}
+
+@derive(Copy)
+priv struct WorkspaceSlot {
+    priv rank: u32
+    priv selected: bool
+}
+
+/// The filter that lets every file through.
+pub fn WorkspaceFilter.all() -> WorkspaceFilter {
+    WorkspaceFilter { active: false, include_root: true, dirs: Map.new(), shortest: 0 }
+}
+
+/// The filter for a run rooted at `cwd` where the workspaces named in `selected` were
+/// chosen among the `available` ones (names are paths relative to `cwd`; `"."` is the root).
+pub fn WorkspaceFilter.create(cwd: str, selected: [str], available: [str]) -> WorkspaceFilter {
+    let chosen: Set<str> = []
+    for name in selected {
+        chosen.insert(name.clone())
+    }
+    // knip searches the workspaces by number of name segments, most first, and keeps the
+    // order of the list among equals.
+    let order: Vec<u32> = []
+    for i in 0..available.len() {
+        if available[i] != fknip.model.ROOT_WORKSPACE_NAME {
+            order.push(i.to_u32())
+        }
+    }
+    order.sort_by { a, b =>
+        let sa = segment_count(available[a.to_u64()])
+        let sb = segment_count(available[b.to_u64()])
+        if sa != sb { sb.cmp(sa) } else { a.cmp(b) }
+    }
+    let dirs: Map<str, WorkspaceSlot> = Map.new()
+    let shortest: u64 = std.u64.MAX
+    for rank in 0..order.len() {
+        let name = available[order[rank].to_u64()]
+        let dir = fknip.vfs.join(cwd, name)
+        if dir.len() < shortest {
+            shortest = dir.len()
+        }
+        // The first workspace in search order wins a directory two names lead to.
+        if !dirs.contains(dir) {
+            dirs.insert(dir, WorkspaceSlot { rank: rank.to_u32(), selected: chosen.contains(name) })
+        }
+    }
+    WorkspaceFilter { active: true, include_root: chosen.contains(fknip.model.ROOT_WORKSPACE_NAME), dirs, shortest }
+}
+
+/// True when the file at the absolute path `path` is part of the selection.
+pub fn WorkspaceFilter.accepts(f: WorkspaceFilter, path: str) -> bool {
+    if !f.active {
+        return true
+    }
+    let b: [u8] = path
+    let best_rank: u32 = std.u32.MAX
+    let best_selected = f.include_root
+    let end = b.len()
+    while end > f.shortest {
+        end -= 1
+        if b[end] != '/' {
+            continue
+        }
+        let prefix: view str = path[0..end]
+        if f.dirs.get_view(prefix) is .Some(slot) && slot.rank < best_rank {
+            best_rank = slot.rank
+            best_selected = slot.selected
+        }
+    }
+    best_selected
+}
+
+priv fn segment_count(name: str) -> u64 {
+    let n: u64 = 1
+    let b: [u8] = name
+    for c in b {
+        if c == '/' {
+            n += 1
+        }
+    }
+    n
+}

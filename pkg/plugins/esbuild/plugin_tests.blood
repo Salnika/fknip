@@ -1,0 +1,56 @@
+namespace fknip.plugins.esbuild
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("esbuild ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_from_ast: build script" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"esbuild":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/esbuild.config.mjs", "import { build } from 'esbuild'\nconst common = { inject: ['./shim.js', '/abs/y.js'] }\nawait build({ ...common, entryPoints: { a: 'src/a.ts', b: './src/b.ts' } })\nawait build({ entryPoints: ['src/a.ts', `src/c.ts`, x], inject: 'one.js' })\n")?
+        assert found()? == [
+            "esbuild entry:/p/src/a.ts production",
+            "esbuild entry:/p/src/b.ts production",
+            "esbuild entry:/p/src/c.ts production",
+            "esbuild deferResolveEntry:./shim.js production",
+            "esbuild deferResolveEntry:/abs/y.js production",
+            "esbuild deferResolveEntry:one.js production",
+            "esbuild entry:/p/esbuild.config.mjs",
+        ]
+    }
+}
+
+test "args: what the command line names" {
+    provide { std.sys.MemFs } {
+        assert used_by("esbuild src/a.ts src/b.ts --inject:./shim.js --inject:shim2.js") == [
+            "binary:esbuild",
+            "entry:src/a.ts production",
+            "entry:src/b.ts production",
+            "deferResolveEntry:./shim.js production dir=/p",
+            "deferResolveEntry:shim2.js production dir=/p",
+        ]
+        assert used_by("esbuild --inject=x --loader:.js=jsx src/c.ts") == [
+            "binary:esbuild",
+            "entry:src/c.ts production",
+            "deferResolveEntry:x production dir=/p",
+        ]
+    }
+}

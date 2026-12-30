@@ -1,0 +1,18 @@
+namespace fknip.plugins.panda_css
+
+/// knip: `resolveConfig`: the presets named by a text, the manifest of the design system,
+/// and PostCSS, which Panda runs on.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for preset in ctx.items(ctx.get(config, "presets")) {
+        if ctx.is_str(preset) {
+            out.module(ctx.str(preset))
+        }
+    }
+    let design_system = ctx.str(ctx.get(config, "designSystem"))
+    if design_system.len() > 0 {
+        let manifest = "$design_system/panda/lib.json"
+        let input = if fknip.vfs.is_internal(design_system) { fknip.model.to_entry_path(manifest) } else { fknip.model.to_dependency(manifest) }
+        out.push(fknip.plugins.in_dir(input, ctx.cwd))
+    }
+    out.dependency("postcss")
+}

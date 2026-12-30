@@ -1,0 +1,14 @@
+namespace fknip.extract
+
+test "compiler patterns: every pattern compiles with exact captures" {
+    let list = all_patterns()
+    assert list.len() == 28
+    for i in 0..list.len() {
+        let p = Pattern { source: list[i].source.clone(), flags: list[i].flags.clone() }
+        let .Some(re) = compiled(p) else {
+            assert list[i].source == ""
+            continue
+        }
+        assert re.source == list[i].source
+    }
+}

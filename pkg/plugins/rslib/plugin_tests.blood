@@ -1,0 +1,53 @@
+namespace fknip.plugins.rslib
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("rslib ") {
+            out.push(line[6..].clone())
+        }
+    }
+    out
+}
+
+test "rslib: the entries of the libraries" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rslib/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rslib.config.ts", "export default defineConfig({ lib: [{ source: { entry: { index: ['./src/a.ts', './src/b.ts'] } } }], source: { entry: { c: 'c.ts' } } })")?
+        assert inputs_found([])? == [
+            "entry:c.ts production",
+            "entry:/p/rslib.config.ts",
+        ]
+    }
+}
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","@rslib/core":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "rslib: command lines" {
+    provide { std.sys.MemFs } {
+        assert script_uses("rslib build -c conf/rslib.ts")? == [
+            "binary:rslib",
+            "config:conf/rslib.ts dir=/p plugin=rslib",
+        ]
+        assert script_uses("rslib build --config a.ts --root sub")? == [
+            "binary:rslib",
+        ]
+        assert script_uses("rslib build -c a.ts -c b.ts")? == [
+            "binary:rslib",
+        ]
+        assert script_uses("rslib build")? == [
+            "binary:rslib",
+        ]
+    }
+}

@@ -1,0 +1,218 @@
+namespace fknip.plugins.rstest
+
+/// The extensions of a configuration file, in the order Rstest tries them.
+priv const CONFIG_EXTENSIONS: [str; 6] = [".mts", ".mjs", ".ts", ".js", ".cjs", ".cts"]
+
+/// knip's `testEntry` and `mocks`.
+priv const TESTS: str = "**/*.{test,spec}.?(c|m)[jt]s?(x)"
+priv const MOCKS: str = "**/__mocks__/**/*.?(c|m)[jt]s?(x)"
+
+/// What stays the same while the projects of a configuration are followed.
+priv struct Projects {
+    /// knip's `runnerRoot`: the root of the configuration Rstest is started with.
+    runner_root: str
+    /// The configuration files read already.
+    seen: Vec<str>
+}
+
+/// knip's `getEnvironmentDependency`: `node` needs no package.
+priv fn environment_input(name: str, mut out: fknip.plugins.Inputs) {
+    if name.len() > 0 && name != "node" {
+        out.dependency(name)
+    }
+}
+
+/// knip's `replaceRootDir`: the first `<rootDir>` of a path.
+priv fn replace_root_dir(path: str, root: str) -> str {
+    let token = "<rootDir>"
+    match try path.find(token) {
+        .Ok(at) => "${path[0..at]}$root${path[at + token.len()..]}",
+        .Err(_) => path.clone(),
+    }
+}
+
+/// A pattern of a project as an absolute one.
+priv fn absolute_pattern(pattern: str, root: str) -> str {
+    fknip.vfs.to_absolute(replace_root_dir(pattern, root), root)
+}
+
+/// The value of a configuration file, called when it is a function (knip's `getConfig`).
+priv fn config_value(mut ctx: fknip.plugins.Ctx, config: u32) -> u32 needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    if !ctx.is_func(config) {
+        return config
+    }
+    let params = ctx.json("{\"env\":\"test\",\"command\":\"run\",\"envMode\":\"test\"}")
+    match ctx.ev.try_call(config, 0, [params]) {
+        .Ok(value) => value,
+        .Err(e) => fail fknip.plugins.LoadFailure { message: e.message },
+    }
+}
+
+/// The test files of a project. With an `exclude` knip looks the files up itself.
+priv fn test_entries(mut ctx: fknip.plugins.Ctx, project: u32, root: str, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let exclude_option = ctx.get(project, "exclude")
+    let exclude = ctx.strs(if ctx.is_array(exclude_option) { exclude_option } else { ctx.get(exclude_option, "patterns") })
+    let include_option = ctx.get(project, "include")
+    let given: Vec<str> = if ctx.is_nullish(include_option) { [TESTS.clone()] } else { ctx.strs(include_option) }
+    given.push(MOCKS.clone())
+    let include: Vec<str> = []
+    for pattern in given {
+        if pattern.starts_with("!") {
+            exclude.push("${pattern[1..]}")
+        } else {
+            include.push(absolute_pattern(pattern, root))
+        }
+    }
+    if exclude.len() == 0 {
+        out.entries(include)
+        return
+    }
+    for pattern in exclude {
+        let absolute = absolute_pattern(pattern, root)
+        include.push(if absolute.starts_with("!") { absolute } else { "!$absolute" })
+    }
+    let cwd = ctx.cwd.clone()
+    for path in ctx.glob_not_ignored(cwd, include) {
+        out.entry_path(path)
+    }
+}
+
+/// knip: `resolve.alias` of a project: `name$` is the name alone, `name` also what is
+/// below it.
+priv fn alias_inputs(ctx: fknip.plugins.Ctx, project: u32, runner_root: str, mut out: fknip.plugins.Inputs) {
+    let aliases = ctx.get_path(project, ["resolve", "alias"])
+    for name in ctx.keys(aliases) {
+        let prefixes: Vec<str> = []
+        let below: Vec<str> = []
+        for target in ctx.strs(ctx.get(aliases, name)) {
+            let path = if target.starts_with(".") { fknip.vfs.join(runner_root, target) } else { target.clone() }
+            below.push("$path/*")
+            prefixes.push(path)
+        }
+        if name.ends_with("$$") {
+            out.alias("${name[0..name.len() - 1]}", prefixes)
+        } else {
+            out.alias(name, prefixes)
+            out.alias("$name/*", below)
+        }
+    }
+}
+
+/// knip's `addProject`: what one project in `root` uses.
+priv fn add_project(mut ctx: fknip.plugins.Ctx, projects: Projects, project: u32, root: str, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if !(ctx.options.entry is .Some(_)) {
+        test_entries(mut ctx, project, root, mut out)
+    }
+    let environment = ctx.get(project, "testEnvironment")
+    environment_input(ctx.str(if ctx.is_str(environment) { environment } else { ctx.get(environment, "name") }), mut out)
+    for key in ["setupFiles", "globalSetup"] {
+        for specifier in ctx.strs(ctx.get(project, key)) {
+            out.push(fknip.plugins.in_dir(fknip.model.to_module(replace_root_dir(specifier, root)), root))
+        }
+    }
+    if ctx.truthy(ctx.get_path(project, ["browser", "enabled"])) {
+        out.dependency("@rstest/browser")
+        out.dependency("playwright")
+    }
+    alias_inputs(ctx, project, projects.runner_root, mut out)
+}
+
+/// The root of a project of the list `test.projects`, or of a configuration file; `base`
+/// when it does not say.
+priv fn project_root(ctx: fknip.plugins.Ctx, project: u32, base: str, runner_root: str) -> str {
+    let root = ctx.get(project, "root")
+    fknip.vfs.to_absolute(replace_root_dir(if ctx.is_nullish(root) { base.clone() } else { ctx.str(root) }, base), runner_root)
+}
+
+/// Whether the file `path` belongs to the workspace the plugin runs in: Rstest's
+/// configuration of another workspace is left to that workspace.
+priv fn is_in_workspace(ctx: fknip.plugins.Ctx, path: str) -> bool {
+    let dir = "${fknip.vfs.dirname(path)}"
+    let own = ctx.manifests.find(ctx.cwd) ?? 4294967295
+    (ctx.manifests.find(dir) ?? 4294967295) == own
+}
+
+/// The configuration of a project in a file of its own; 0 when it cannot be loaded or
+/// belongs to another workspace.
+priv fn project_config(mut ctx: fknip.plugins.Ctx, path: str) -> u32 needs { std.sys.Fs } {
+    if !is_in_workspace(ctx, path) {
+        return fknip.data.UNDEFINED
+    }
+    let loaded = fknip.plugins.load_file(mut ctx, path) ?? fknip.data.UNDEFINED
+    config_value(mut ctx, loaded) ?? fknip.data.UNDEFINED
+}
+
+/// knip's `addProjects`: the projects of a list: objects, and patterns of configuration
+/// files and of directories.
+priv fn add_projects(mut ctx: fknip.plugins.Ctx, mut projects: Projects, list: u32, root: str, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let patterns: Vec<str> = []
+    for project in ctx.items(list) {
+        if ctx.is_str(project) {
+            patterns.push(replace_root_dir(ctx.str(project), root))
+        } else {
+            let dir = project_root(ctx, project, root, projects.runner_root)
+            add_project(mut ctx, projects, project, dir, mut out)
+        }
+    }
+    let files = ctx.glob(root, patterns)
+    for found in ctx.glob_directories(root, patterns) {
+        let dir = fknip.vfs.to_absolute(found, root)
+        match fknip.plugins.vite.find_with_extensions(mut ctx, fknip.vfs.join(dir, "rstest.config"), CONFIG_EXTENSIONS) {
+            .Some(path) => files.push(path),
+            .None => add_project(mut ctx, projects, fknip.data.UNDEFINED, dir, mut out),
+        }
+    }
+    for path in files {
+        if fknip.plugins.is_one_of(path, projects.seen) {
+            continue
+        }
+        projects.seen.push(path.clone())
+        let project = project_config(mut ctx, path)
+        if !ctx.truthy(project) {
+            out.config("rstest", path)
+            continue
+        }
+        out.entry_path(path)
+        let dir = "${fknip.vfs.dirname(path)}"
+        let nested = ctx.get(project, "projects")
+        if ctx.truthy(nested) {
+            add_projects(mut ctx, mut projects, nested, dir, mut out)
+        } else {
+            let own = ctx.get(project, "root")
+            let own_root = if ctx.is_nullish(own) { dir } else { ctx.str(own) }
+            add_project(mut ctx, projects, project, fknip.vfs.to_absolute(own_root, projects.runner_root), mut out)
+        }
+    }
+}
+
+/// knip: `resolveConfig`: the test files and modules of the projects of a configuration,
+/// or of the configuration itself when it has none.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let options = config_value(mut ctx, config)?
+    if ctx.is_nullish(options) {
+        let kind = if ctx.is_undefined(options) { "undefined" } else { "null" }
+        fail fknip.plugins.LoadFailure { message: "Cannot read properties of $kind (reading 'root')" }
+    }
+    let base = if ctx.is_resolved_config_file { ctx.config_file_dir.clone() } else { ctx.cwd.clone() }
+    let runner_root = fknip.vfs.to_absolute(ctx.str_or(ctx.get(options, "root"), "."), base)
+    let projects = Projects { runner_root: runner_root.clone(), seen: [ctx.config_file_path.clone()] }
+    let list = ctx.get(options, "projects")
+    if ctx.truthy(list) {
+        add_projects(mut ctx, mut projects, list, runner_root, mut out)
+    } else {
+        add_project(mut ctx, projects, options, runner_root, mut out)
+    }
+    if !ctx.is_resolved_config_file {
+        out.optional_dependency("@rstest/coverage-${ctx.str_or(ctx.get_path(options, ["coverage", "provider"]), "istanbul")}")
+    }
+}
+
+/// knip: `args.resolveInputs`: the package of `--testEnvironment`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out = fknip.plugins.Inputs.new()
+    let names = fknip.plugins.arg_texts(parsed, "testEnvironment")
+    if names.len() == 1 {
+        environment_input(names[0], mut out)
+    }
+    out.items
+}

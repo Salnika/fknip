@@ -1,0 +1,10 @@
+namespace fknip.plugins.starlight
+
+/// knip: `resolveFromAST`: the components, style sheets and route middleware given to the
+/// `starlight()` integration.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let options = fknip.plugins.find_imported_call_arg(file, ["@astrojs/starlight"])
+    for name in ["components", "customCss", "routeMiddleware"] {
+        out.production_entries(fknip.plugins.property_values(file, options, name))
+    }
+}

@@ -1,0 +1,83 @@
+namespace fknip.plugins
+
+/// The packages a workspace depends on, as the plugins see them (knip:
+/// `deputy.getDependencies(name)`): `dependencies` and `devDependencies` of its manifest.
+pub fn workspace_dependencies(manifest: fknip.model.Manifest) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for section in ["dependencies", "devDependencies"] {
+        let deps = manifest.get(section)
+        if manifest.doc.is_object(deps) {
+            for i in 0..manifest.doc.len(deps) {
+                let _ = out.insert(manifest.doc.key(deps, i).to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// What the knip configuration of a workspace says about plugin `name`.
+@derive(Copy, Eq)
+pub enum Setting {
+    /// Nothing.
+    Unset
+    /// `false`.
+    Off
+    /// `true` or a section with `config`, `entry` or `project`.
+    On
+}
+
+/// The setting of the plugin called `name` in a workspace configuration (knip:
+/// `this.config[pluginName]`).
+pub fn plugin_setting(config: fknip.config.WorkspaceConfig, name: str) -> Setting {
+    match config.plugin(name) {
+        .Some(i) => {
+            if config.plugins[i].is_switch && !config.plugins[i].enabled { Setting.Off } else { Setting.On }
+        },
+        .None => Setting.Unset,
+    }
+}
+
+/// The plugins that are on in a workspace, as ids in knip's order (knip:
+/// `WorkspaceWorker.determineEnabledPlugins`).
+///
+/// - `dir`, `root_cwd`: the directory of the workspace and of the run.
+/// - `config`: the knip configuration of the workspace.
+/// - `dependencies`: see `workspace_dependencies`.
+/// - `in_ancestors`: the plugins that are on in a workspace above this one.
+pub fn enabled_plugins(registry: Registry, dir: str, root_cwd: str, manifest: fknip.model.Manifest, config: fknip.config.WorkspaceConfig, dependencies: Set<str>, in_ancestors: [u64]) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    let settings: Vec<Setting> = Vec.filled(fknip.config.PLUGIN_COUNT, Setting.Unset)
+    for p in config.plugins {
+        if plugin_id(p.name) is .Some(id) {
+            settings[id] = if p.is_switch && !p.enabled { Setting.Off } else { Setting.On }
+        }
+    }
+    let ancestors: Vec<bool> = Vec.filled(fknip.config.PLUGIN_COUNT, false)
+    for id in in_ancestors {
+        ancestors[id] = true
+    }
+    for id in 0..fknip.config.PLUGIN_COUNT {
+        if settings[id] == Setting.Off {
+            continue
+        }
+        if root_cwd != dir && registry.metas[id].is_root_only {
+            continue
+        }
+        if settings[id] == Setting.On || ancestors[id] {
+            out.push(id)
+            continue
+        }
+        let on = if plugin_hooks(id) & HOOK_IS_ENABLED != 0 {
+            call_is_enabled(id, EnableOptions { plugin: id, cwd: dir, root_cwd, manifest, dependencies, config, registry })
+        } else if knip_hooks(id) & HOOK_IS_ENABLED != 0 {
+            // knip's plugin decides by a function that is not ported yet.
+            false
+        } else {
+            registry.has_enabler(id, dependencies)
+        }
+        if on {
+            out.push(id)
+        }
+    }
+    out
+}

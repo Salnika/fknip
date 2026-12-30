@@ -1,0 +1,29 @@
+namespace fknip.cli
+
+priv fn plain_process() -> Process {
+    let env: Map<str, str> = Map.new()
+    env.insert("NO_COLOR", "1")
+    Process { cwd: "/p", env, style: fknip.report.Style { on: false } }
+}
+
+test "debug: a search shows its patterns and what it found" {
+    let sink = fknip.report.Sink {}
+    let log = fknip.model.DebugLog { on: true }
+    log.events.push(fknip.model.DebugEvent { shape: .Search, context: ".", heading: "Finding entry paths", patterns: ["index.ts"], paths: ["/p/index.ts"] })
+    log.events.push(fknip.model.DebugEvent { shape: .Line, context: "*", heading: "Unable to resolve a" })
+    debug_events(mut log, plain_process(), mut sink)
+    assert sink.out == "[.] Finding entry paths\n{ patterns: [ 'index.ts' ], paths: Set(1) { '/p/index.ts' } }\n[*] Unable to resolve a\n"
+    assert log.events.len() == 0
+}
+
+test "debug: a list is counted and sorted" {
+    let sink = fknip.report.Sink {}
+    debug_list(".", "Plugin dependencies", ["entry:b", "binary:a"], plain_process(), mut sink)
+    assert sink.out == "[.] Plugin dependencies (2)\n[ 'binary:a', 'entry:b' ]\n"
+}
+
+test "debug: what JSON has no notation for" {
+    let d = fknip.data.Doc.new()
+    let v = parse_event(mut d, "{\"a\":{\"$$regexp\":\"^x\",\"flags\":\"i\"},\"b\":{\"$$set\":[1]},\"c\":{\"$$map\":[[\"k\",{\"$$set\":[]}]]}}")
+    assert inspect(d, v, false) == "{ a: /^x/i, b: Set(1) { 1 }, c: Map(1) { 'k' => Set(0) {} } }"
+}

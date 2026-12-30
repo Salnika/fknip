@@ -1,0 +1,367 @@
+namespace fknip.graph
+
+// The glob patterns a workspace is searched with, and the hints about the `entry` and
+// `project` patterns of its configuration (knip: the pattern functions of
+// `WorkspaceWorker`, `isDefaultPattern`, `util/pattern-extensions.ts`).
+//
+// In all of them `config` is the configuration of the workspace
+// (`Chief.config_for_workspace`), `negated_workspace_patterns` the directories of the
+// workspaces inside this one, negated (`Chief.negated_workspace_patterns`), and
+// `ignored_workspace_patterns` the ignored ones (`Chief.ignored_workspaces_for`).
+// A pattern that ends in `!` also applies in production mode.
+
+/// Which list of the configuration a pattern is from.
+@derive(Copy, Eq)
+pub enum PatternType {
+    Entry
+    Project
+}
+
+/// The pattern as an exclusion: `!` in front unless it has one.
+priv fn wspat_negate(pattern: str) -> str {
+    if pattern.starts_with("!") { pattern.clone() } else { "!$pattern" }
+}
+
+/// `!pattern!`: an exclusion that only holds in production mode. Left out of the
+/// patterns of a default run.
+priv fn wspat_is_production_exclusion(pattern: str) -> bool {
+    pattern.starts_with("!") && pattern.ends_with("!")
+}
+
+priv fn wspat_push_all(mut out: Vec<str>, items: [str]) {
+    for item in items {
+        out.push(item.clone())
+    }
+}
+
+priv fn wspat_has(items: [str], wanted: str) -> bool {
+    for item in items {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// True for the patterns knip itself fills in when the configuration has none
+/// (knip: `isDefaultPattern`).
+pub fn is_default_pattern(kind: PatternType, id: str) -> bool {
+    if kind == .Project {
+        return id.starts_with("**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts")
+    }
+    id.starts_with("{index,cli,main}.{js,mjs,cjs,jsx,ts,tsx,mts,cts") || id.starts_with("src/{index,cli,main}.{js,mjs,cjs,jsx,ts,tsx,mts,cts")
+}
+
+/// knip's `getEntryFilePatterns`: the `entry` patterns of a default run.
+pub fn entry_file_patterns(config: fknip.config.WorkspaceConfig, negated_workspace_patterns: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if config.entry.len() == 0 {
+        return out
+    }
+    for pattern in config.entry {
+        if !wspat_is_production_exclusion(pattern) {
+            out.push(pattern.clone())
+        }
+    }
+    wspat_push_all(mut out, negated_workspace_patterns)
+    out
+}
+
+/// knip's `getProjectFilePatterns`: the `project` patterns of a default run, then
+/// `plugin_patterns` (what the plugins add to the project files).
+pub fn project_file_patterns(config: fknip.config.WorkspaceConfig, plugin_patterns: [str], negated_workspace_patterns: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if config.project.len() == 0 {
+        return out
+    }
+    for pattern in config.project {
+        if !wspat_is_production_exclusion(pattern) {
+            out.push(pattern.clone())
+        }
+    }
+    wspat_push_all(mut out, plugin_patterns)
+    wspat_push_all(mut out, negated_workspace_patterns)
+    out
+}
+
+/// knip's `getPluginProjectFilePatterns`: the project patterns of the enabled plugins
+/// (`patterns`, collected by the caller) without the workspaces inside this one.
+pub fn plugin_project_file_patterns(patterns: [str], negated_workspace_patterns: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    wspat_push_all(mut out, patterns)
+    wspat_push_all(mut out, negated_workspace_patterns)
+    out
+}
+
+/// knip's `getPluginEntryFilePatterns`: the entry patterns plugins return for one group
+/// of inputs. `is_scoped` groups leave out the workspaces inside this one; ignored
+/// workspaces are always left out, relative to the workspace `name` when the group has a
+/// `base` directory (non-empty).
+pub fn plugin_entry_file_patterns(patterns: [str], is_scoped: bool, base: str, name: str, negated_workspace_patterns: [str], ignored_workspace_patterns: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    wspat_push_all(mut out, patterns)
+    if is_scoped {
+        wspat_push_all(mut out, negated_workspace_patterns)
+    }
+    let prefix = "$name/"
+    for ignored in ignored_workspace_patterns {
+        if base.len() > 0 && ignored.starts_with(prefix) {
+            let rest: str = "${ignored[prefix.len()..]}"
+            out.push(wspat_negate(rest))
+        } else {
+            out.push(wspat_negate(ignored))
+        }
+    }
+    out
+}
+
+/// knip's `getNegatedDevelopmentEntryFiles`: the entry patterns that do not apply in
+/// production mode, as exclusions.
+priv fn wspat_negated_development_entries(config: fknip.config.WorkspaceConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for pattern in config.entry {
+        if !pattern.ends_with("!") && !wspat_has(config.entry, "$pattern!") {
+            out.push(wspat_negate(pattern))
+        }
+    }
+    out
+}
+
+/// knip's `getProductionEntryFilePatterns`: the `entry` patterns of a production run.
+pub fn production_entry_file_patterns(config: fknip.config.WorkspaceConfig, negated_workspace_patterns: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for pattern in config.entry {
+        if pattern.ends_with("!") {
+            out.push(pattern.clone())
+        }
+    }
+    if out.len() == 0 {
+        return out
+    }
+    for pattern in move wspat_negated_development_entries(config) {
+        out.push(pattern)
+    }
+    wspat_push_all(mut out, negated_workspace_patterns)
+    out
+}
+
+/// knip's `getProductionProjectFilePatterns`: the `project` patterns of a production
+/// run. `plugin_config_patterns` are the configuration file patterns of the enabled
+/// plugins and `plugin_project_patterns` their project patterns: both are excluded.
+pub fn production_project_file_patterns(config: fknip.config.WorkspaceConfig, plugin_config_patterns: [str], plugin_project_patterns: [str], negated_workspace_patterns: [str]) -> Vec<str> {
+    if config.project.len() == 0 {
+        return production_entry_file_patterns(config, negated_workspace_patterns)
+    }
+    let out: Vec<str> = []
+    for pattern in config.project {
+        if pattern.ends_with("!") || pattern.starts_with("!") {
+            out.push(pattern.clone())
+        } else if !wspat_has(config.project, "$pattern!") {
+            out.push(wspat_negate(pattern))
+        }
+    }
+    for pattern in move wspat_negated_development_entries(config) {
+        out.push(pattern)
+    }
+    for pattern in plugin_config_patterns {
+        out.push(wspat_negate(pattern))
+    }
+    for pattern in plugin_project_patterns {
+        out.push(wspat_negate(pattern))
+    }
+    // knip negates the plugin project patterns together with the workspace exclusions
+    // (which stay as they are), then adds the exclusions once more.
+    wspat_push_all(mut out, negated_workspace_patterns)
+    wspat_push_all(mut out, negated_workspace_patterns)
+    out
+}
+
+priv fn wspat_is_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+/// JavaScript's `String.prototype.trim` for ASCII white space.
+priv fn wspat_trim(text: str) -> view str from { text } {
+    let b: [u8] = text
+    let a: u64 = 0
+    let z = b.len()
+    while a < z && (b[a] == ' ' || (b[a] >= 9 && b[a] <= 13)) {
+        a += 1
+    }
+    while z > a && (b[z - 1] == ' ' || (b[z - 1] >= 9 && b[z - 1] <= 13)) {
+        z -= 1
+    }
+    text[a..z]
+}
+
+/// The parts of `inner` between `delim` that are plain extensions, each with its dot.
+priv fn wspat_collect_extensions(inner: str, delim: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in inner.split(delim) {
+        let t = wspat_trim(part)
+        let tb: [u8] = t
+        let simple = tb.len() > 0
+        for c in tb {
+            if !wspat_is_alnum(c) {
+                simple = false
+            }
+        }
+        if simple {
+            out.push(".$t")
+        }
+    }
+    out
+}
+
+/// knip's `extractPatternExtensions`: the file extensions a glob pattern ends with:
+/// `.vue` for `src/**/*.vue`, `.ts` and `.tsx` for `**/*.{ts,tsx}` or `**/*.@(ts|tsx)`.
+/// Empty when the last segment does not end in an extension.
+pub fn pattern_extensions(pattern: str) -> Vec<str> {
+    let b: [u8] = pattern
+    let end = if pattern.ends_with("!") { b.len() - 1 } else { b.len() }
+    // The last slash at or before `end - 1` (index 0 for an empty pattern, as JavaScript's
+    // `lastIndexOf` does with a negative position).
+    let start: u64 = 0
+    let i = if end == 0 { 1 } else { end }
+    while i > 0 {
+        if i - 1 < b.len() && b[i - 1] == '/' {
+            start = i
+            break
+        }
+        i -= 1
+    }
+    if start >= end {
+        return []
+    }
+    let segment: str = "${pattern[start..end]}"
+    let s: [u8] = segment
+    let last = s[s.len() - 1]
+    if last == '}' || last == ')' {
+        let open: u8 = if last == '}' { '{' } else { '(' }
+        let at = s.len() - 1
+        while at > 0 && s[at - 1] != open {
+            at -= 1
+        }
+        // `at` is the index after the last opening bracket; 0 when there is none.
+        if at == 0 || at == s.len() - 1 {
+            return []
+        }
+        for k in at..s.len() - 1 {
+            if s[k] == last || s[k] == open {
+                return []
+            }
+        }
+        let before = at - 1
+        if last == ')' && before > 0 && (s[before - 1] == '@' || s[before - 1] == '+' || s[before - 1] == '*' || s[before - 1] == '?') {
+            if before >= 2 && s[before - 2] == '.' {
+                return wspat_collect_extensions("${segment[at..s.len() - 1]}", "|")
+            }
+        }
+        if before == 0 || s[before - 1] != '.' {
+            return []
+        }
+        return wspat_collect_extensions("${segment[at..s.len() - 1]}", if last == '}' { "," } else { "|" })
+    }
+    let at = s.len()
+    while at > 0 && wspat_is_alnum(s[at - 1]) {
+        at -= 1
+    }
+    if at == s.len() || at == 0 || s[at - 1] != '.' {
+        return []
+    }
+    [".${segment[at..]}"]
+}
+
+priv fn wspat_hint_kind(kind: PatternType, entry: fknip.model.HintType, project: fknip.model.HintType) -> fknip.model.HintType {
+    if kind == .Entry { entry } else { project }
+}
+
+priv fn wspat_without_mark(pattern: str) -> str {
+    if pattern.ends_with("!") { "${pattern[..pattern.len() - 1]}" } else { pattern.clone() }
+}
+
+/// knip's `WorkspaceWorker.getConfigurationHints`: what is wrong with the `entry` or
+/// `project` patterns the user configured for a workspace.
+///
+/// - `kind` says which list; `name` and `dir` are the workspace's name and directory,
+///   `config_key` the key of `workspaces` its configuration comes from (when not its name).
+/// - `patterns` are the patterns that were searched and `file_paths` the files found.
+/// - `is_included(path)` says whether a file is an entry (or project) file anyway: a
+///   pattern that names such a file is redundant. A pattern without `!` is redundant too when the
+///   same pattern with `!` is listed. A pattern that matches none of the files is empty.
+/// - `extensions` are the extensions of the compilers in use; only read for `.Project`:
+///   an extension the patterns name that no compiler handles is unregistered, a compiler
+///   extension the patterns do not name is excluded.
+///
+/// Nothing is reported when the configuration only has knip's default patterns.
+pub fn configuration_hints(kind: PatternType, config: fknip.config.WorkspaceConfig, name: str, dir: str, config_key: Option<str>, patterns: [str], file_paths: [str], extensions: [str], is_included: str -> bool) -> Vec<fknip.model.ConfigurationHint> {
+    let hints: Vec<fknip.model.ConfigurationHint> = []
+    let key: str = config_key ?? ""
+    let configured: [str] = if kind == .Entry { config.entry } else { config.project }
+    let user_defined: Vec<str> = []
+    for pattern in configured {
+        if !pattern.starts_with("!") && !is_default_pattern(kind, pattern) {
+            user_defined.push(pattern.clone())
+        }
+    }
+    if user_defined.len() == 0 {
+        return hints
+    }
+    let empty_kind = wspat_hint_kind(kind, .EntryEmpty, .ProjectEmpty)
+    if file_paths.len() == 0 {
+        for pattern in user_defined {
+            hints.push(fknip.model.ConfigurationHint { kind: empty_kind, identifier: wspat_without_mark(pattern), workspace_name: name.clone(), config_key: key.clone() })
+        }
+        return hints
+    }
+    // Relative paths, made up to the first match only.
+    let relative_paths: Vec<str> = []
+    for pattern in patterns {
+        if pattern.starts_with("!") {
+            continue
+        }
+        let id = wspat_without_mark(pattern)
+        if (!pattern.ends_with("!") && wspat_has(patterns, "$pattern!")) || is_included(fknip.vfs.join(dir, id)) {
+            hints.push(fknip.model.ConfigurationHint { kind: wspat_hint_kind(kind, .EntryRedundant, .ProjectRedundant), identifier: pattern.clone(), workspace_name: name.clone(), config_key: key.clone() })
+            continue
+        }
+        let glob = fknip.glob.Pattern.compile(id, fknip.glob.Options {})
+        let matched = false
+        for i in 0..file_paths.len() {
+            if i == relative_paths.len() {
+                relative_paths.push(fknip.vfs.relative(dir, file_paths[i]))
+            }
+            if glob.matches(relative_paths[i]) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            hints.push(fknip.model.ConfigurationHint { kind: empty_kind, identifier: pattern.clone(), workspace_name: name.clone(), config_key: key.clone() })
+        }
+    }
+    if kind == .Project {
+        let reported: Set<str> = Set.new()
+        let named: Set<str> = Set.new()
+        for pattern in user_defined {
+            for ext in pattern_extensions(pattern) {
+                let _ = named.insert(ext.clone())
+                if reported.contains(ext) || wspat_has(fknip.model.DEFAULT_EXTENSIONS, ext) || wspat_has(extensions, ext) {
+                    continue
+                }
+                let _ = reported.insert(ext.clone())
+                hints.push(fknip.model.ConfigurationHint { kind: .ProjectExtensionUnregistered, identifier: ext.clone(), workspace_name: name.clone(), config_key: key.clone() })
+            }
+        }
+        if named.len() > 0 {
+            let done: Set<str> = Set.new()
+            for ext in extensions {
+                if !done.insert(ext.clone()) || named.contains(ext) {
+                    continue
+                }
+                hints.push(fknip.model.ConfigurationHint { kind: .ProjectExtensionExcluded, identifier: ext.clone(), workspace_name: name.clone(), config_key: key.clone() })
+            }
+        }
+    }
+    hints
+}

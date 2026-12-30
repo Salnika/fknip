@@ -1,0 +1,187 @@
+namespace fknip.report
+
+priv const STORED: str = "{\n  \"version\": 1,\n  \"suppressions\": {\n    \"module.ts\": {\n      \"exports\": {\n        \"ghost\": {},\n        \"unusedExport\": {\"until\":\"2099-12-31\"}\n      }\n    },\n    \"package.json\": {\n      \"dependencies\": {\n        \"unused-pkg\": {}\n      }\n    }\n  }\n}\n"
+
+/// Results with two unused exports, an unused dependency, an unused file and a type that is
+/// only a warning.
+priv fn found() -> Results {
+    let r = Results.new()
+    r.issues.put(.Exports, "module.ts", "unusedExport", issue_at(.Exports, "module.ts", "unusedExport", 1, 14, 13))
+    r.issues.put(.Exports, "module.ts", "anotherUnused", issue_at(.Exports, "module.ts", "anotherUnused", 2, 14, 40))
+    r.issues.put(.Dependencies, "package.json", "unused-pkg", issue_at(.Dependencies, "package.json", "unused-pkg", 4, 6, 50))
+    r.issues.put(.Files, "unused.ts", "unused.ts", fknip.model.Issue { kind: .Files, file_path: "/p/unused.ts", workspace: ".", symbol: "unused.ts" })
+    r.issues.put(.Types, "module.ts", "T", issue_at(.Types, "module.ts", "T", 3, 13, 60))
+    r.issues.count_into(mut r.counters)
+    r
+}
+
+priv fn suppression_options() -> fknip.model.Options {
+    let options = sample_options()
+    options.suppressions_location = ".knip-suppressions.json"
+    options.rules[std.arena.Ordinal.index(fknip.model.IssueType.Types)] = fknip.model.Severity.Warn
+    options
+}
+
+priv fn outcome_text(outcome: SuppressionsOutcome) -> str {
+    match outcome {
+        .Message { text } => text.clone(),
+        .Stale { count } => "stale ${count}",
+    }
+}
+
+test "suppressions: parse, count, write back sorted" {
+    let s = Suppressions.parse(STORED, "x.json")?
+    assert s.count() == 3
+    assert s.has("module.ts", .Exports, "ghost")
+    assert !s.has("module.ts", .Types, "ghost")
+    assert !s.has("other.ts", .Exports, "ghost")
+    assert s.to_text() == STORED
+    // knip writes an empty object over two lines.
+    assert Suppressions.new().to_text() == "{\n  \"version\": 1,\n  \"suppressions\": {\n  }\n}\n"
+    let unsorted = Suppressions.parse("{\"version\":1,\"suppressions\":{\"b.ts\":{\"types\":{\"Z\":{},\"A\":{}},\"exports\":{\"__proto__\":{},\"constructor\":{}}},\"a.ts\":{\"files\":{\"a.ts\":{}}}}}", "x.json")?
+    assert unsorted.to_text() == "{\n  \"version\": 1,\n  \"suppressions\": {\n    \"a.ts\": {\n      \"files\": {\n        \"a.ts\": {}\n      }\n    },\n    \"b.ts\": {\n      \"exports\": {\n        \"__proto__\": {},\n        \"constructor\": {}\n      },\n      \"types\": {\n        \"A\": {},\n        \"Z\": {}\n      }\n    }\n  }\n}\n"
+}
+
+priv fn parse_failure(text: str) -> str {
+    match try Suppressions.parse(text, "./custom.json") {
+        .Ok(_) => "ok",
+        .Err(e) => if e.cause != "" { "${e.message} [reason]" } else { e.message.clone() },
+    }
+}
+
+test "suppressions: what is not a suppressions file is refused with knip's messages" {
+    let expected = "Invalid suppressions file ./custom.json. Expected an object with version 1 and a suppressions object."
+    assert parse_failure("{}") == expected
+    assert parse_failure("{\"lib.js\":{\"no-unused\":{\"count\":2}}}") == expected
+    assert parse_failure("null") == expected
+    assert parse_failure("[]") == expected
+    assert parse_failure("{\"version\":1}") == expected
+    assert parse_failure("{\"version\":1,\"suppressions\":null}") == expected
+    assert parse_failure("{\"version\":1,\"suppressions\":[]}") == expected
+    assert parse_failure("{\"version\":\"1\",\"suppressions\":{}}") == expected
+    assert parse_failure("{\"version\":2,\"suppressions\":{}}") == "Invalid suppressions file ./custom.json. Unsupported version 2. Expected version 1."
+    assert parse_failure("{\"version\":") == "Error parsing suppressions file ./custom.json [reason]"
+    assert parse_failure("") == "Error parsing suppressions file ./custom.json [reason]"
+    assert parse_failure("{\"version\":1,\"suppressions\":{}}") == "ok"
+}
+
+test "suppressions: the key of an issue" {
+    assert suppression_key("unusedExport", issue_at(.Exports, "a.ts", "unusedExport", 1, 1, 0), "/p") == "unusedExport"
+    let member = issue_at(.EnumMembers, "a.ts", "A", 1, 1, 0)
+    member.parent_symbol = "E"
+    assert suppression_key("E.A", member, "/p") == "E.A"
+    let ns = issue_at(.NsExports, "a.ts", "inner", 1, 1, 0)
+    ns.parent_symbol = "NS"
+    assert suppression_key("NS.inner", ns, "/p") == "inner"
+    assert suppression_key("/p/__mocks__/file.js", issue_at(.Unresolved, "jest.config.js", "/p/__mocks__/file.js", 1, 1, 0), "/p") == "file:./__mocks__/file.js"
+    assert suppression_key("/elsewhere/file.js", issue_at(.Unresolved, "jest.config.js", "/elsewhere/file.js", 1, 1, 0), "/p") == "/elsewhere/file.js"
+    assert suppression_key("./missing", issue_at(.Unresolved, "a.ts", "./missing", 1, 1, 0), "/p") == "./missing"
+}
+
+test "suppressions: applying moves the issues out and counts again" {
+    let results = found()
+    let options = suppression_options()
+    let s = Suppressions.parse(STORED, "x.json")?
+    apply_suppressions_to_results(s, mut results, options)
+    assert results.suppressed_count == 2
+    assert results.counters.of(.Exports) == 1
+    assert results.counters.of(.Dependencies) == 0
+    assert results.counters.of(.Files) == 1
+    assert results.issues.file(.Exports, "module.ts").get()?.has("anotherUnused")
+    assert !results.issues.file(.Exports, "module.ts").get()?.has("unusedExport")
+    // A file left without issues of a kind loses its record.
+    assert results.issues.file(.Dependencies, "package.json").is_none()
+    assert results.suppressed_issues.file(.Exports, "module.ts").get()?.has("unusedExport")
+    assert results.suppressed_issues.file(.Dependencies, "package.json").get()?.has("unused-pkg")
+
+    // Kinds that are not errors are neither suppressed nor written.
+    let warned = found()
+    let types = Suppressions.parse("{\"version\":1,\"suppressions\":{\"module.ts\":{\"types\":{\"T\":{}}}}}", "x.json")?
+    apply_suppressions_to_results(types, mut warned, options)
+    assert warned.suppressed_count == 0 && warned.counters.of(.Types) == 1
+    let generated = Suppressions.generate(found().issues, "/p", options)
+    assert generated.count() == 4
+    assert !generated.has("module.ts", .Types, "T")
+    assert generated.has("unused.ts", .Files, "unused.ts")
+}
+
+test "suppressions: merge keeps what the file stores" {
+    let existing = Suppressions.parse(STORED, "x.json")?
+    let incoming = Suppressions.generate(found().issues, "/p", suppression_options())
+    let merged = existing.merge(incoming)
+    assert merged.count() == 5
+    assert merged.to_text().contains("\"unusedExport\": {\"until\":\"2099-12-31\"}")
+    assert merged.has("module.ts", .Exports, "ghost")
+    assert merged.has("module.ts", .Exports, "anotherUnused")
+    assert merged.has("unused.ts", .Files, "unused.ts")
+}
+
+test "suppressions: a plain run reads, a check counts the stale entries, nothing is written" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/.knip-suppressions.json", STORED)?
+        std.sys.write_text("/p/module.ts", "")?
+        let results = found()
+        let options = suppression_options()
+        let state = read_and_apply_suppressions(mut results, options)?
+        assert results.suppressed_count == 2
+        let outcome = write_suppressions(results, options, WorkspaceFilter.all(), state, { path => path == "/p/module.ts" || path == "/p/package.json" })?
+        assert outcome_text(outcome) == "stale 1"
+        assert (fknip.vfs.read_text("/p/.knip-suppressions.json") ?? "") == STORED
+
+        // Without the file, or with --no-suppressions, nothing is suppressed.
+        let untouched = found()
+        options.no_suppressions = true
+        assert read_and_apply_suppressions(mut untouched, options)?.is_none()
+        assert untouched.suppressed_count == 0 && untouched.counters.of(.Exports) == 2
+    }
+}
+
+test "suppressions: prune drops stale entries the run could have reported" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/packages/b")?
+        let stored = "{\"version\":1,\"suppressions\":{\"module.ts\":{\"exports\":{\"unusedExport\":{},\"ghost\":{}},\"types\":{\"Old\":{}}},\"deleted.ts\":{\"exports\":{\"gone\":{}}},\"packages/b/x.ts\":{\"exports\":{\"other\":{}}},\"unanalysed.ts\":{\"exports\":{\"kept\":{}}}}}"
+        std.sys.write_text("/p/.knip-suppressions.json", stored)?
+        std.sys.write_text("/p/module.ts", "")?
+        std.sys.write_text("/p/unanalysed.ts", "")?
+        std.sys.write_text("/p/packages/b/x.ts", "")?
+        let results = found()
+        let options = suppression_options()
+        options.is_prune_suppressions = true
+        let state = read_and_apply_suppressions(mut results, options)?
+        let available: Vec<str> = [".", "packages/b"]
+        let filter = WorkspaceFilter.create("/p", ["."], available)
+        let outcome = write_suppressions(results, options, filter, state, { path => path == "/p/module.ts" })?
+        // `ghost` is stale; `deleted.ts` no longer exists; the `types` entry is kept because
+        // types are warnings in this run; the other workspace and the file the run did not
+        // look at are kept too.
+        assert outcome_text(outcome) == "Pruned 2 suppressions from .knip-suppressions.json"
+        assert (fknip.vfs.read_text("/p/.knip-suppressions.json") ?? "") == "{\n  \"version\": 1,\n  \"suppressions\": {\n    \"module.ts\": {\n      \"exports\": {\n        \"unusedExport\": {}\n      },\n      \"types\": {\n        \"Old\": {}\n      }\n    },\n    \"packages/b/x.ts\": {\n      \"exports\": {\n        \"other\": {}\n      }\n    },\n    \"unanalysed.ts\": {\n      \"exports\": {\n        \"kept\": {}\n      }\n    }\n  }\n}\n"
+    }
+}
+
+test "suppressions: suppress-all writes every error, keeps metadata, drops what is gone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/.knip-suppressions.json", STORED)?
+        std.sys.write_text("/p/module.ts", "")?
+        let results = found()
+        let options = suppression_options()
+        options.is_suppress_all = true
+        assert read_and_apply_suppressions(mut results, options)?.is_none()
+        let outcome = write_suppressions(results, options, WorkspaceFilter.all(), .None, { path => path == "/p/module.ts" || path == "/p/package.json" })?
+        assert outcome_text(outcome) == "Suppressions written to .knip-suppressions.json"
+        assert (fknip.vfs.read_text("/p/.knip-suppressions.json") ?? "") == "{\n  \"version\": 1,\n  \"suppressions\": {\n    \"module.ts\": {\n      \"exports\": {\n        \"anotherUnused\": {},\n        \"unusedExport\": {\"until\":\"2099-12-31\"}\n      }\n    },\n    \"package.json\": {\n      \"dependencies\": {\n        \"unused-pkg\": {}\n      }\n    },\n    \"unused.ts\": {\n      \"files\": {\n        \"unused.ts\": {}\n      }\n    }\n  }\n}\n"
+    }
+}
+
+test "errors are printed like knip's" {
+    let sink = Sink {}
+    Error { message: "Error parsing suppressions file x.json", cause: "Unexpected end of JSON input", is_loader: true }.print(Style { on: false }, mut sink)
+    assert sink.err == "ERROR: Error parsing suppressions file x.json\nReason: Unexpected end of JSON input\n"
+    assert sink.out == "Configuration file load error? Visit https://knip.dev/reference/known-issues\n"
+    let configuration = Sink {}
+    Error { message: "bad option", is_configuration: true }.print(Style { on: true }, mut configuration)
+    assert configuration.err == "\u{1b}[31mERROR\u{1b}[39m: bad option\n"
+    assert configuration.out == "\nRun `knip --help` or visit https://knip.dev for help\n"
+}

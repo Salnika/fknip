@@ -1,0 +1,32 @@
+namespace fknip.cli
+
+/// A length of time as knip prints it in summaries (knip: `prettyMilliseconds`): `12ms`,
+/// `3.4s`, `12s`, `2m 5s`, `1h 2m 3s`.
+pub fn pretty_duration(ns: u64) -> str {
+    let ms: u64 = (ns + 500_000) / 1_000_000
+    let total_seconds: u64 = ns / 1_000_000_000
+    let minutes = total_seconds / 60
+    let hours = minutes / 60
+    if hours > 0 {
+        return "${hours}h ${minutes % 60}m ${total_seconds % 60}s"
+    }
+    if minutes > 0 {
+        return "${minutes}m ${total_seconds % 60}s"
+    }
+    if ns > 10_000_000_000 {
+        return "${(ns + 500_000_000) / 1_000_000_000}s"
+    }
+    if ns > 1_000_000_000 {
+        return "${std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000_000.0, 1)}s"
+    }
+    "${ms}ms"
+}
+
+/// A length of time as the table of `--performance` prints it: milliseconds with two
+/// decimals, microseconds below a hundredth of one.
+pub fn precise_duration(ns: u64) -> str {
+    if ns < 10_000 {
+        return "${std.text.fmt_f64_fixed(ns.to_f64() / 1000.0, 2)}µs"
+    }
+    "${std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 2)}ms"
+}

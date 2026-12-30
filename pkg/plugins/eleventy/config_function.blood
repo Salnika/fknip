@@ -1,0 +1,23 @@
+namespace fknip.plugins.eleventy
+
+/// Calls a function found in a configuration file, as a method of `this_value` (0 for
+/// none), and answers what it returns. When the function throws, the configuration file
+/// counts as not loaded, as in knip. The docusaurus and mikro-orm plugins call theirs
+/// with it too.
+///
+/// The evaluator tells a `throw` statement from an error it raises itself, which may be
+/// its own mistake, and gives an unknown value for the second. Reading a property of
+/// `undefined` is taken for real here: it is what a function does that expects an
+/// argument knip does not pass.
+pub fn call_config_function(mut ctx: fknip.plugins.Ctx, function: u32, this_value: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    match ctx.ev.try_call(function, this_value, args) {
+        .Ok(value) => {
+            let why = ctx.ev.last_abort().to_owned()
+            if why.starts_with("threw: Cannot read properties of ") || why.starts_with("threw: Cannot destructure ") {
+                fail fknip.plugins.LoadFailure { message: "${why[7..]}" }
+            }
+            value
+        },
+        .Err(error) => fail fknip.plugins.LoadFailure { message: error.message.clone() },
+    }
+}

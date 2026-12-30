@@ -1,0 +1,123 @@
+namespace fknip.shell
+
+// Binaries without a plugin and without rules of their own (knip:
+// `binaries/fallback.ts`): the binary itself, and for the wrappers knip knows by name
+// the scripts they run.
+
+/// Wrappers that run the command that follows their arguments, without a shell
+/// (`cross-env`) or through one (`cross-env-shell`).
+priv fn is_spawning_binary(binary: str) -> bool {
+    binary == "cross-env" || binary == "cross-env-shell"
+}
+
+/// Binaries that run the script after `--`.
+priv fn is_end_of_command_binary(binary: str) -> bool {
+    binary == "doppler" || binary == "dotenvx" || binary == "infisical" || binary == "op"
+}
+
+/// The options whose value is a script, per binary.
+priv fn command_flags(binary: str) -> Vec<str> {
+    match binary {
+        "doppler" => ["command"],
+        "infisical" => ["command", "c"],
+        "bash" | "sh" => ["c"],
+        _ => [],
+    }
+}
+
+/// Whether a binary runs other commands by knip's built-in rules (knip: `isWrapper`
+/// of `fallback.ts`).
+priv fn is_fallback_wrapper(binary: str) -> bool {
+    is_spawning_binary(binary) || is_end_of_command_binary(binary) || binary == "concurrently"
+}
+
+/// Reads the arguments of a binary without a plugin.
+priv fn fallback_parse(binary: str, values: Vec<str>) -> ParsedArgs {
+    let booleans: Vec<str> = ["quiet", "verbose"]
+    if binary == "concurrently" {
+        for name in ["g", "group", "i", "handle-input", "k", "kill-others", "kill-others-on-fail", "P", "passthrough-arguments", "pad-prefix", "r", "raw", "timings"] {
+            booleans.push(name.clone())
+        }
+    }
+    parse_args(values, ArgOptions {
+        strings: command_flags(binary),
+        booleans,
+        rest: is_end_of_command_binary(binary),
+        stop_early: binary == "bash" || binary == "sh",
+    })
+}
+
+/// The scripts a wrapper runs, each as the arguments to analyse (knip:
+/// `toWrappedScripts`). An entry may be one argument without text: knip counts it as a
+/// script although it reads nothing from it.
+priv fn wrapped_scripts(binary: str, words: [ScriptArg], parsed: ParsedArgs) -> Vec<Vec<ScriptArg>> {
+    let scripts: Vec<Vec<ScriptArg>> = []
+    if parsed.rest.len() > 0 {
+        let from = args_from(words, "--")
+        if from.len() > 0 {
+            scripts.push(copy_args(from[1..]))
+        } else {
+            scripts.push([])
+        }
+    }
+    if binary == "concurrently" {
+        for v in parsed.positionals {
+            if v.kind == .Text {
+                scripts.push([ScriptArg.of_text(v.text)])
+            } else {
+                scripts.push([ScriptArg { value: "", text: "" }])
+            }
+        }
+    }
+    for flag in command_flags(binary) {
+        if option_script(parsed, flag) is .Some(arg) {
+            scripts.push([arg])
+        }
+    }
+    scripts
+}
+
+/// The scripts a binary runs by the built-in rules; none for a binary that is not such
+/// a wrapper (knip: `getWrappedScripts`).
+priv fn fallback_wrapped_scripts(binary: str, words: [ScriptArg]) -> Vec<Vec<ScriptArg>> {
+    if is_end_of_command_binary(binary) || command_flags(binary).len() > 0 || binary == "concurrently" {
+        return wrapped_scripts(binary, words, fallback_parse(binary, arg_values(words)))
+    }
+    []
+}
+
+/// The command `cross-env` or `cross-env-shell` runs (knip: `getWrappedCommand` for
+/// the spawning binaries): the words after the assignments, or for the shell form all
+/// of them as one script.
+priv fn builtin_wrapped_command(binary: str, words: [ScriptArg]) -> Vec<ScriptArg> {
+    let command = to_cross_env_command(arg_values(words))
+    if binary == "cross-env-shell" {
+        let text = std.text.join(command, " ")
+        if text.len() == 0 {
+            return []
+        }
+        return [ScriptArg.of_text(text)]
+    }
+    to_word_args(command, words)
+}
+
+/// The inputs of a command whose binary has no plugin (knip: `resolve` of
+/// `fallback.ts`).
+priv fn fallback_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, binary: str, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    let out: Vec<fknip.model.Input> = []
+    let parsed = fallback_parse(binary, arg_values(words))
+    if binary.starts_with(".") || (binary.contains("/") && !fknip.vfs.is_absolute(binary)) {
+        let entry = fknip.model.to_entry(binary)
+        entry.dir = dir_option(env, ctx)
+        out.push(entry)
+    } else if fknip.resolve.is_valid_binary(binary) {
+        out.push(command_binary(binary, ctx, ""))
+    }
+    if (binary == "execa" || binary == "jiti") && positional_truthy(parsed, 0) {
+        out.push(fknip.model.to_module(value_specifier(parsed.positionals[0])))
+    }
+    for script in wrapped_scripts(binary, words, parsed) {
+        Vec.append_move(mut out, from_args(p, env, mut st, ctx, script, Forward {}))
+    }
+    out
+}

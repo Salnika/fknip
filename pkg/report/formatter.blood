@@ -1,0 +1,400 @@
+namespace fknip.report
+
+// `--format` runs the project's own formatter on the files `--fix` wrote. knip leaves
+// this to the formatly package (0.14.1); this file does what formatly does when knip
+// calls it: find the formatter from the files and the `package.json` of the working
+// directory, then run it as a child process. fknip never loads the formatter into its
+// own process, which formatly does with Prettier when it can.
+
+/// The formatters that are recognised, in the order they are looked for.
+@derive(Copy, Eq)
+pub enum Formatter {
+    Biome,
+    Deno,
+    Dprint,
+    Oxfmt,
+    Prettier,
+}
+
+priv const FORMATTERS: [Formatter; 5] = [Formatter.Biome, Formatter.Deno, Formatter.Dprint, Formatter.Oxfmt, Formatter.Prettier]
+
+/// The name of the formatter's program.
+pub fn Formatter.command(f: Formatter) -> str {
+    match f {
+        .Biome => "biome",
+        .Deno => "deno",
+        .Dprint => "dprint",
+        .Oxfmt => "oxfmt",
+        .Prettier => "prettier",
+    }
+}
+
+/// The npm package that has the program.
+priv fn Formatter.package_name(f: Formatter) -> str {
+    match f {
+        .Biome => "@biomejs/biome",
+        _ => f.command(),
+    }
+}
+
+/// The names of the formatter's configuration file, as a JavaScript expression.
+priv fn Formatter.config_file(f: Formatter) -> str {
+    match f {
+        .Biome => r"^\.?biome\.jsonc?$",
+        .Deno => r"^deno\.jsonc?$",
+        .Dprint => r"^(?:\.config\/|\.)?dprint\.jsonc?$",
+        .Oxfmt => r"^(?:\.oxfmtrc\.(?:json|jsonc)|oxfmt\.config\.(?:mts|ts))$",
+        .Prettier => r"^(?:\.prettierrc(?:\.(?:json5?|toml|ya?ml|[cm]?[jt]s))?|prettier\.config\.[cm]?[jt]s)$",
+    }
+}
+
+/// What a `package.json` script that formats with it looks like.
+priv fn Formatter.format_script(f: Formatter) -> str {
+    match f {
+        .Biome => r"(?<![\w-])biome\s+(?:check|ci|format)\b",
+        .Deno => r"(?<![\w-])deno\s+fmt\b",
+        .Dprint => r"(?<![\w-])dprint\s+(?:check|fmt)\b",
+        .Oxfmt => r"(?<![\w-])oxfmt(?![\w-])",
+        .Prettier => r"(?<![\w-])prettier(?![\w-])",
+    }
+}
+
+/// What a `package.json` script that merely mentions it looks like.
+priv fn Formatter.script(f: Formatter) -> str {
+    match f {
+        .Biome => r"(?<![\w-])biome(?![\w-])",
+        .Deno => r"(?<![\w-])deno(?![\w-])",
+        .Dprint => r"(?<![\w-])dprint(?![\w-])",
+        .Oxfmt => r"(?<![\w-])oxfmt(?![\w-])",
+        .Prettier => r"(?<![\w-])prettier(?![\w-])",
+    }
+}
+
+/// The arguments that make it rewrite the files named after them.
+priv fn Formatter.write_args(f: Formatter) -> Vec<str> {
+    match f {
+        .Biome => ["format", "--no-errors-on-unmatched", "--write"],
+        .Deno => ["fmt"],
+        .Dprint => ["fmt", "--allow-no-files"],
+        .Oxfmt => ["--no-error-on-unmatched-pattern"],
+        .Prettier => ["--log-level", "warn", "--write", "--ignore-unknown"],
+    }
+}
+
+priv fn matches(pattern: str, text: str) -> bool {
+    let .Ok(re) = try fknip.text.JsRegex.compile(pattern, "") else {
+        return false
+    }
+    re.test(text)
+}
+
+/// The first `package.json` in `dir` or a directory above it, parsed.
+priv fn nearest_manifest(dir: str) -> Option<fknip.data.Doc> needs { std.sys.Fs } {
+    let at = owned(dir)
+    loop {
+        let path = fknip.vfs.join(at, "package.json")
+        if fknip.vfs.is_file(path) {
+            let .Some(text) = fknip.vfs.read_text(path) else {
+                return .None
+            }
+            let .Ok(doc) = try fknip.data.parse_json(fknip.vfs.strip_bom(text)) else {
+                return .None
+            }
+            return .Some(doc)
+        }
+        let parent = owned(fknip.vfs.dirname(at))
+        if parent == at {
+            return .None
+        }
+        at = parent
+    }
+}
+
+/// The formatter the project in `cwd` uses (formatly: `resolveFormatter`): the one whose
+/// configuration file is in `cwd` (or in `cwd/.config`, unless `cwd` is `home`), else the
+/// one a script of the nearest `package.json` runs, else the one a script mentions, else
+/// Prettier when that manifest has a `prettier` key.
+pub fn detect_formatter(cwd: str, home: str) -> Option<Formatter> needs { std.sys.Fs } {
+    let children: Vec<str> = []
+    let has_dot_config = false
+    for entry in fknip.vfs.read_dir(cwd) {
+        if entry.name == ".config" {
+            has_dot_config = true
+        }
+        children.push(entry.name.clone())
+    }
+    if has_dot_config && (home == "" || fknip.vfs.real_path(cwd) != fknip.vfs.real_path(home)) {
+        for entry in fknip.vfs.read_dir(fknip.vfs.join(cwd, ".config")) {
+            children.push(".config/${entry.name}")
+        }
+    }
+    for f in FORMATTERS {
+        for child in children {
+            if matches(f.config_file(), child) {
+                return .Some(f)
+            }
+        }
+    }
+    let .Some(manifest) = nearest_manifest(cwd) else {
+        return .None
+    }
+    let root = manifest.root
+    if !manifest.is_object(root) {
+        return .None
+    }
+    let scripts = manifest.get(root, "scripts")
+    if manifest.is_object(scripts) {
+        for round in 0..2 {
+            for f in FORMATTERS {
+                let pattern = if round == 0 { f.format_script() } else { f.script() }
+                for i in 0..manifest.len(scripts) {
+                    let script = manifest.value(scripts, i)
+                    if manifest.is_str(script) && matches(pattern, manifest.as_str(script)) {
+                        return .Some(f)
+                    }
+                }
+            }
+        }
+    }
+    if manifest.has(root, "prettier") {
+        return .Some(Formatter.Prettier)
+    }
+    .None
+}
+
+/// The program in `node_modules/.bin` of `cwd` or of a directory above it.
+priv fn local_bin(command: str, cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let at = owned(cwd)
+    loop {
+        let bin = fknip.vfs.join(fknip.vfs.join3(at, "node_modules", ".bin"), command)
+        if std.sys.Fs.exists(bin) ?? false {
+            return .Some(bin)
+        }
+        let parent = owned(fknip.vfs.dirname(at))
+        if parent == at {
+            return .None
+        }
+        at = parent
+    }
+}
+
+/// The lock files that tell the package manager, in the order they are tried.
+priv const LOCK_FILES: [str; 13] = [
+    "aube-lock.yaml", "aube-workspace.yaml", "bun.lock", "bun.lockb", "deno.lock", "nub.lock", "upm.lock",
+    "vlt-lock.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock", "package-lock.json", "npm-shrinkwrap.json",
+]
+priv const LOCK_AGENTS: [str; 13] = [
+    "aube", "aube", "bun", "bun", "deno", "nub", "upm", "vlt", "pnpm", "pnpm", "yarn", "npm", "npm",
+]
+priv const AGENTS: [str; 12] = ["npm", "yarn", "yarn@berry", "pnpm", "pnpm@6", "pnpm-rush", "bun", "deno", "nub", "aube", "upm", "vlt"]
+
+/// The first whole number in `version` (`"^9.12.1"` gives 9).
+priv fn major_version(version: str) -> Option<u64> {
+    let b: [u8] = version
+    let i: u64 = 0
+    while i < b.len() && !(b[i] >= '0' && b[i] <= '9') {
+        i += 1
+    }
+    if i == b.len() {
+        return .None
+    }
+    let n: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' && n < 1_000_000 {
+        n = n * 10 + (b[i] - '0').to_u64()
+        i += 1
+    }
+    .Some(n)
+}
+
+/// package-manager-detector's `resolveAgent`: the agent for a package manager's name and
+/// version. Yarn above 1 is `yarn@berry`, pnpm below 7 is `pnpm@6`.
+priv fn resolve_agent(name: str, version: str) -> Option<str> {
+    if version != "" {
+        if major_version(version) is .Some(major) {
+            if name == "yarn" && major > 1 {
+                return .Some("yarn@berry")
+            }
+            if name == "pnpm" && major < 7 {
+                return .Some("pnpm@6")
+            }
+        }
+    }
+    for agent in AGENTS {
+        if agent == name {
+            return .Some(owned(name))
+        }
+    }
+    .None
+}
+
+/// The agent named by the `packageManager` field of a manifest (`"pnpm@9.1.0"`).
+priv fn agent_of_package_manager(doc: fknip.data.Doc) -> Option<str> {
+    let field = doc.get(doc.root, "packageManager")
+    if !doc.is_str(field) {
+        return .None
+    }
+    let raw = owned(doc.as_str(field))
+    let text = owned(if raw.starts_with("^") { raw[1..] } else { raw[0..] })
+    let parts = text.split("@")
+    let name = if parts.len() > 0 { owned(parts[0]) } else { "" }
+    let version = if parts.len() > 1 { owned(parts[1]) } else { "" }
+    resolve_agent(name, version)
+}
+
+/// The agent named by `devEngines.packageManager` of a manifest.
+priv fn agent_of_dev_engines(doc: fknip.data.Doc) -> Option<str> {
+    let engine = doc.get(doc.get(doc.root, "devEngines"), "packageManager")
+    let name = doc.get(engine, "name")
+    if !doc.is_str(name) {
+        return .None
+    }
+    let version = doc.get(engine, "version")
+    resolve_agent(doc.as_str(name), if doc.is_str(version) { owned(doc.as_str(version)) } else { "" })
+}
+
+priv fn agent_of_manifest(doc: fknip.data.Doc) -> Option<str> {
+    if doc.is_str(doc.get(doc.root, "packageManager")) {
+        return agent_of_package_manager(doc)
+    }
+    agent_of_dev_engines(doc)
+}
+
+/// The `package.json` of `dir`, when there is one that can be read.
+priv fn manifest_in(dir: str) -> Option<fknip.data.Doc> needs { std.sys.Fs } {
+    let path = fknip.vfs.join(dir, "package.json")
+    if !fknip.vfs.is_file(path) {
+        return .None
+    }
+    let .Some(text) = fknip.vfs.read_text(path) else {
+        return .None
+    }
+    let .Ok(doc) = try fknip.data.parse_json(text) else {
+        return .None
+    }
+    .Some(doc)
+}
+
+/// package-manager-detector's `detect`: the package manager of the project around `cwd`,
+/// from the lock files and manifests of `cwd` and the directories above it. `"npm"` when
+/// nothing tells.
+pub fn detect_package_manager(cwd: str) -> str needs { std.sys.Fs } {
+    let at = owned(cwd)
+    while at != "" && at != "/" {
+        if fknip.vfs.is_file(fknip.vfs.join(at, "rush.json")) {
+            return "pnpm-rush"
+        }
+        let manifest = manifest_in(at)
+        for i in 0..LOCK_FILES.len() {
+            if fknip.vfs.is_file(fknip.vfs.join(at, LOCK_FILES[i])) {
+                if manifest is .Some(doc) {
+                    if agent_of_manifest(doc) is .Some(agent) {
+                        return agent
+                    }
+                }
+                return LOCK_AGENTS[i].clone()
+            }
+        }
+        if manifest is .Some(doc) {
+            if agent_of_package_manager(doc) is .Some(agent) {
+                return agent
+            }
+            if agent_of_dev_engines(doc) is .Some(agent) {
+                return agent
+            }
+        }
+        at = owned(fknip.vfs.dirname(at))
+    }
+    "npm"
+}
+
+/// The command line that runs the program `command` of the package `package_name` with
+/// `args` through the package manager `agent`, without installing anything
+/// (package-manager-detector: the `execute-local` command).
+priv fn execute_local(agent: str, command: str, package_name: str, args: [str]) -> Vec<str> {
+    let line: Vec<str> = []
+    let dash_dash = false
+    if agent == "npm" {
+        line = ["npx", "--no", "--", owned(package_name)]
+    } else if agent == "bun" {
+        line = ["bun", "x", owned(package_name)]
+    } else if agent == "yarn" {
+        line = ["yarn", "exec", owned(command)]
+        dash_dash = true
+    } else if agent == "vlt" {
+        line = ["vlt", "exec-local", owned(command)]
+        dash_dash = true
+    } else if agent == "yarn@berry" {
+        line = ["yarn", "exec", owned(command)]
+    } else if agent == "pnpm-rush" {
+        line = ["rush-pnpm", "exec", owned(command)]
+    } else if agent == "pnpm" || agent == "pnpm@6" {
+        line = ["pnpm", "exec", owned(command)]
+    } else if agent == "deno" {
+        line = ["deno", "task", "--eval", owned(command)]
+    } else {
+        // aube, nub, upm
+        line = [owned(agent), "exec", owned(command)]
+    }
+    if dash_dash && args.len() > 0 {
+        line.push("--")
+    }
+    for a in args {
+        line.push(a.clone())
+    }
+    line
+}
+
+/// The command line that formats `files` with `formatter` from the directory `cwd`: the
+/// program itself for Deno, otherwise the program in `node_modules/.bin` when it is
+/// installed, otherwise the package manager's way of running it.
+pub fn formatter_command_line(formatter: Formatter, files: [str], cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let args = formatter.write_args()
+    for f in files {
+        args.push(f.clone())
+    }
+    let line: Vec<str> = []
+    if formatter == Formatter.Deno {
+        line.push("deno")
+    } else if local_bin(formatter.command(), cwd) is .Some(bin) {
+        line.push(bin)
+    } else {
+        return execute_local(detect_package_manager(cwd), formatter.command(), formatter.package_name(), args)
+    }
+    for a in args {
+        line.push(a.clone())
+    }
+    line
+}
+
+/// Formats `files` with the formatter of the project in `cwd` (formatly's `formatly`
+/// function, as knip calls it for `--format`). Returns the formatter that ran; `.None`
+/// when there are no files or no formatter is found. The formatter's standard output is
+/// dropped and its standard error goes to ours; its exit status is ignored, as knip
+/// ignores it. Fails when the program cannot be started.
+pub fn format_files(files: [str], cwd: str, home: str) -> Option<Formatter> needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let any = false
+    for f in files {
+        if fknip.text.trim(f).len() > 0 {
+            any = true
+        }
+    }
+    if !any {
+        return .None
+    }
+    let .Some(formatter) = detect_formatter(cwd, home) else {
+        return .None
+    }
+    let line = formatter_command_line(formatter, files, cwd)
+    let cmd = std.sys.command(line[0])
+    for i in 1..line.len() {
+        std.sys.arg(mut cmd, line[i])
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Inherit
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(_) => {},
+        .Err(_) => fail Error { message: "spawn ${line[0]} ENOENT" },
+    }
+    .Some(formatter)
+}

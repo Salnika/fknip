@@ -1,0 +1,108 @@
+namespace fknip.plugins.rsbuild
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: entries, aliases, SWC plugins and environments" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rsbuild/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rsbuild.config.ts", r#"export default { root: "r", source: { entry: { a: "./a.ts", b: ["./b.ts", "./a.ts"], c: { import: "./c.ts", html: false }, d: { import: ["./d.ts"] } }, preEntry: ["./pre.ts"] }, resolve: { alias: [{ "@": "./src", no: false, l: ["./l", false] }, x => x, { "@": "./other" }] }, tools: { swc: { jsc: { experimental: { plugins: [["@swc/plugin-x", {}]] } } } }, environments: { web: { source: { entry: { w: "./w.ts" } } }, node: { output: { target: "node" }, source: { preEntry: "./n.ts" } } } };"#)?
+        assert found("rsbuild", [])? == [
+            "alias:@/* dir=/p",
+            "alias:l/* dir=/p",
+            "deferResolve:@swc/plugin-x",
+            "entry:./a.ts production dir=/p/r",
+            "entry:./b.ts production dir=/p/r",
+            "entry:./c.ts production dir=/p/r",
+            "entry:./d.ts production dir=/p/r",
+            "entry:./pre.ts production dir=/p/r",
+            "entry:./w.ts production dir=/p/r",
+            "entry:./n.ts production dir=/p/r",
+            "entry:/p/rsbuild.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: `tools.rspack` functions are called for each mode" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rsbuild/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rsbuild.config.ts", r#"export default { tools: { rspack: [(config, u) => { config.entry[u.target] = "./" + [config.mode, u.isDev, u.isProd, u.isServer, u.isWebWorker, u.env].join("-") + ".js"; }, (c, u) => ({ plugins: [], module: { rules: [{ loader: u.isProd ? "prod-loader" : "builtin:swc-loader" }] } })] }, environments: { s: { output: { target: "node" }, mode: "production", tools: { rspack: c => { c.module.rules.push({ use: ["svelte-loader"] }); return c; } } } } };"#)?
+        assert found("rsbuild", [])? == [
+            "deferResolveEntry:./development-true-false-false-false-.js dir=/p",
+            "deferResolveEntry:./production-false-true-false-false-.js production dir=/p",
+            "deferResolve:prod-loader",
+            "deferResolve:svelte-loader",
+            "entry:/p/rsbuild.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: `tools.rspack` as an object" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rsbuild/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rsbuild.config.ts", r#"export default { mode: "none", tools: { rspack: { entry: "./x.js", module: { rules: [{ use: "css-loader" }] } }, swc: () => {} } };"#)?
+        assert found("rsbuild", [])? == [
+            "deferResolve:css-loader",
+            "deferResolveEntry:./x.js dir=/p",
+            "entry:/p/rsbuild.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: `tools.rspack` in production" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rsbuild/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rsbuild.config.ts", r#"export default { tools: { rspack: (c, u) => ({ entry: "./" + c.mode + ".js" }) } };"#)?
+        assert found("rsbuild", ["--production"])? == [
+            "deferResolveEntry:./production.js production dir=/p",
+            "entry:/p/rsbuild.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a function is called for each command" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rsbuild/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rsbuild.config.ts", r#"export default ({ env, command, envMode }) => ({ root: command === "dev" ? "" : "b", source: { entry: { a: "./" + env + command + envMode + ".ts" } } });"#)?
+        assert found("rsbuild", [])? == [
+            "entry:./developmentdevdevelopment.ts production",
+            "entry:./productionbuildproduction.ts production dir=/p/b",
+            "entry:/p/rsbuild.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a function that returns nothing" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rsbuild/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rsbuild.config.ts", "export default () => {};")?
+        assert found("rsbuild", [])? == [
+            "entry:/p/rsbuild.config.ts",
+            "error Error loading rsbuild.config.ts (Cannot read properties of undefined (reading 'root'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_inputs: `--config` without `--root`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1"},"gitHooks":{"h0":"rsbuild build -c conf/a.ts","h1":"rsbuild dev --config conf/b.ts --root sub","h2":"rsbuild -r sub"}}"#)?
+        assert found("yorkie", [])? == [
+            "dependency:yorkie",
+            "binary:rsbuild",
+            "binary:rsbuild",
+            "binary:rsbuild",
+        ]
+    }
+}

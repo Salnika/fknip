@@ -1,0 +1,58 @@
+namespace fknip.resolve
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } {
+    let dir: str = fknip.vfs.dirname(path).to_owned()
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    std.sys.Fs.write(path, std.bytes.of_str(text)) ?? ()
+}
+
+test "normalize_absolute reads segments like Rust's Path" {
+    assert normalize_absolute("/a/./b//c/") == "/a/b/c"
+    assert normalize_absolute("/a/../../b") == "/b"
+    assert normalize_absolute("/..") == "/"
+    assert normalize_absolute("/") == "/"
+}
+
+test "PathTable interns paths and their parents" {
+    let t = PathTable.new()
+    let a = t.intern("/p/src/a.ts")
+    assert t.text(a) == "/p/src/a.ts"
+    assert t.name(a) == "a.ts"
+    assert t.text(t.parent(a)) == "/p/src"
+    assert t.intern("/p/src/./x/../a.ts") == a
+    assert t.child(t.parent(a), "a.ts") == a
+    assert t.with_suffix(t.intern("/p/src/a"), ".ts") == a
+    assert t.child_with(t.parent(a), "a", ".ts") == a
+    assert t.with_tail(t.intern("/p/src/a.js"), 3, ".ts") == a
+    assert t.join(t.parent(a), "./a.ts") == a
+    assert t.join(t.parent(a), "../src//a.ts") == a
+    assert t.text(t.join(a, "../../../../..")) == "/"
+    assert t.join(a, "") == NO_PATH
+    assert t.text(t.join(a, "/x/../y")) == "/y"
+    let nm = t.intern("/p/node_modules/@s/pkg/index.js")
+    assert t.in_node_modules(nm)
+    assert !t.is_node_modules(nm)
+    assert t.is_node_modules(t.intern("/p/node_modules"))
+    assert !t.in_node_modules(a)
+}
+
+test "PathTable answers from listings and follows links" {
+    provide { std.sys.MemFs } {
+        write_file("/p/src/a.ts", "")
+        write_file("/p/real/pkg/index.js", "")
+        std.sys.Fs.make_dir_all("/p/node_modules") ?? ()
+        std.sys.Fs.symlink("../real/pkg", "/p/node_modules/pkg") ?? ()
+        let t = PathTable.new()
+        assert t.is_file(t.intern("/p/src/a.ts"))
+        assert !t.is_dir(t.intern("/p/src/a.ts"))
+        assert t.is_dir(t.intern("/p/src"))
+        assert t.kind(t.intern("/p/src/b.ts")) == KIND_MISSING
+        assert t.kind(t.intern("/p/nope/b.ts")) == KIND_MISSING
+        let linked = t.intern("/p/node_modules/pkg/index.js")
+        assert t.is_file(linked)
+        let real = t.canonical(linked) ?? NO_PATH
+        assert t.text(real) == "/p/real/pkg/index.js"
+        let missing = t.canonical(t.intern("/p/node_modules/pkg/nope.js")) ?? NO_PATH
+        assert t.text(missing) == "/p/real/pkg/nope.js"
+    }
+}

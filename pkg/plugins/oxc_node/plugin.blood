@@ -1,0 +1,17 @@
+namespace fknip.plugins.oxc_node
+
+/// knip: `args.args`: `oxnode watch file.ts` runs `file.ts`.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    let from: u64 = if args.len() > 0 && args[0] == "watch" { 1 } else { 0 }
+    fknip.plugins.copy_strs(args[from..])
+}
+
+/// knip: `args.positional`: as for `node`.
+pub fn positionals(parsed: fknip.shell.ParsedArgs) -> Vec<fknip.shell.ArgValue> {
+    fknip.plugins.node.scripts_to_run(parsed)
+}
+
+/// knip: `args.resolveInputs`: as for `node`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    fknip.plugins.node.test_reporters(parsed)
+}

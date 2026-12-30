@@ -1,0 +1,26 @@
+namespace fknip.plugins.playwright_ct
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("playwright-ct ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: what a Playwright configuration names, and the page of the components" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@playwright/experimental-ct-react":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/playwright-ct.config.js", "module.exports={testDir:'ct',reporter:'r'}")?
+        assert found([])? == [
+            "playwright-ct entry:/p/ct/**/*.@(spec|test).?(c|m)[jt]s?(x)",
+            "playwright-ct deferResolve:r",
+            "playwright-ct entry:playwright/index.{js,ts,jsx,tsx}",
+            "playwright-ct entry:/p/playwright-ct.config.js",
+        ]
+    }
+}

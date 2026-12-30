@@ -1,0 +1,76 @@
+namespace fknip.plugins.drizzle
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: files, patterns and folders of a literal configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"drizzle-kit":"1.0.0"},"scripts":{"a":"drizzle-kit generate --schema ./db --config=./other.config.json","b":"drizzle-kit push --schema=q.ts --schema=db/","c":"drizzle-kit up"}}"#)?
+        fknip.plugins.fixture_put("/p/drizzle.config.ts", "import { defineConfig } from 'drizzle-kit';\nexport default defineConfig({ schema: ['./db', './x.ts', './s/*.ts'], out: './o' });")?
+        fknip.plugins.fixture_put("/p/db/a.ts", "")?
+        assert found("drizzle", [])? == [
+            "drizzle entry:db/*.{ts,js,cjs,mjs,mts,cts} optional production",
+            "drizzle entry:./x.ts optional production",
+            "drizzle entry:./s/*.ts optional production",
+            "drizzle entry:/p/drizzle.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a computed schema" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"drizzle-kit":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/drizzle.config.ts", "const dir = './' + 'db';\nexport default { schema: dir };")?
+        fknip.plugins.fixture_put("/p/db/a.ts", "")?
+        assert found("drizzle", [])? == [
+            "drizzle entry:db/*.{ts,js,cjs,mjs,mts,cts} optional production",
+            "drizzle entry:/p/drizzle.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a folder in a JSON configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"drizzle-kit":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/drizzle.config.json", r#"{"schema":"./db"}"#)?
+        fknip.plugins.fixture_put("/p/db/a.ts", "")?
+        assert found("drizzle", [])? == [
+            "drizzle entry:db/*.{ts,js,cjs,mjs,mts,cts} optional production",
+            "drizzle entry:/p/drizzle.config.json",
+        ]
+    }
+}
+
+test "resolve_from_ast: an empty schema" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"drizzle-kit":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/drizzle.config.js", "module.exports = { out: 'x', schema: '' };")?
+        assert found("drizzle", [])? == [
+            "drizzle entry:/p/drizzle.config.js",
+        ]
+    }
+}
+
+test "resolve_inputs: files of `--schema`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0","drizzle-kit":"1.0.0"},"gitHooks":{"h0":"drizzle-kit generate --schema ./src/schema.ts --config=./other.config.json","h1":"drizzle-kit push --schema=q.ts --schema=db/*.ts","h2":"drizzle-kit up"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:drizzle-kit",
+            "yorkie entry:./src/schema.ts optional production",
+            "yorkie binary:drizzle-kit",
+            "yorkie entry:q.ts optional production",
+            "yorkie entry:db/*.ts optional production",
+            "yorkie binary:drizzle-kit",
+        ]
+    }
+}

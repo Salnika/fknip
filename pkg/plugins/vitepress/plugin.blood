@@ -1,0 +1,17 @@
+namespace fknip.plugins.vitepress
+
+/// knip: `args.resolveInputs`: the configuration and the theme in the directory of
+/// `vitepress dev DIR`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    let root = fknip.plugins.positional_text(parsed, 1)
+    if root.len() == 0 || !fknip.plugins.is_one_of(fknip.plugins.positional_text(parsed, 0), ["dev", "build", "preview", "serve"]) {
+        return out
+    }
+    for pattern in meta().entry {
+        if pattern.starts_with(".vitepress/") {
+            out.push(fknip.model.to_entry(fknip.vfs.join(root, pattern)))
+        }
+    }
+    out
+}

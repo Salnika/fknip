@@ -1,0 +1,75 @@
+namespace fknip.graph
+
+priv fn dep_meta_write(path: str, text: str) needs { std.sys.Fs } {
+    let dir: str = fknip.vfs.dirname(path).to_owned()
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    std.sys.Fs.write(path, std.bytes.of_str(text)) ?? ()
+}
+
+/// What the dependencies `names` of the workspace in `dir` say.
+priv fn dep_meta_read(dir: str, names: [str]) -> DependencyMeta needs { std.sys.Fs, std.tasks.Tasks } {
+    let queries: Vec<InstalledQuery> = []
+    for name in names {
+        queries.push(InstalledQuery { dir: dir.clone(), name: name.clone() })
+    }
+    dependency_meta(names, read_installed_packages(queries))
+}
+
+test "dependency_meta: binaries, hosts, included types, uninstalled packages" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        dep_meta_write("/p/node_modules/tool/package.json", "{\"name\":\"tool\",\"bin\":\"./cli.js\",\"types\":\"index.d.ts\"}")
+        dep_meta_write("/p/node_modules/@scope/cli/package.json", "{\"name\":\"@scope/cli\",\"bin\":\"./cli.js\",\"typings\":\"x.d.ts\"}")
+        dep_meta_write("/p/node_modules/multi/package.json", "{\"bin\":{\"one\":\"a\",\"@s/two\":\"b\",\"tool\":\"c\"},\"peerDependencies\":{\"react\":\"*\",\"vue\":\"*\"},\"peerDependenciesMeta\":{\"vue\":{\"optional\":true}}}")
+        dep_meta_write("/p/node_modules/next/package.json", "{\"peerDependencies\":{\"react\":\"*\"}}")
+        dep_meta_write("/p/node_modules/@types/tool/package.json", "{\"types\":\"index.d.ts\"}")
+        dep_meta_write("/p/node_modules/broken/package.json", "{ not json")
+        let names: Vec<str> = ["tool", "@scope/cli", "multi", "next", "@types/tool", "broken", "missing"]
+        let m = dep_meta_read("/p", names)
+        assert m.binary_keys == ["tool", "cli", "one", "two"]
+        assert m.binaries[0] == ["tool", "multi"]
+        assert m.binaries[1] == ["@scope/cli"]
+        assert m.host_keys == ["react", "vue"]
+        assert m.hosts[0].len() == 2
+        assert m.hosts[0][0].name == "multi"
+        assert m.hosts[0][1].name == "next"
+        assert !m.hosts[0][0].is_peer_optional
+        assert m.hosts[1][0].is_peer_optional
+        assert m.types_included.items_view() == ["tool", "@scope/cli"]
+        assert m.uninstalled.items_view() == ["broken", "missing"]
+        assert m.providers_of("two") is .Some(_)
+        assert m.providers_of("nope") is .None
+        assert m.hosts_of("react") is .Some(_)
+        assert m.hosts_of("tool") is .None
+    }
+}
+
+test "dependency_meta: a package is found in a directory above the workspace" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        dep_meta_write("/p/node_modules/up/package.json", "{\"bin\":{\"up\":\"x\"}}")
+        dep_meta_write("/p/packages/a/package.json", "{}")
+        let names: Vec<str> = ["up"]
+        let m = dep_meta_read("/p/packages/a", names)
+        assert m.binary_keys == ["up"]
+        assert m.uninstalled.len() == 0
+    }
+}
+
+test "read_installed_packages: threads answer in the order of the queries" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let queries: Vec<InstalledQuery> = []
+        for i in 0..200u64 {
+            if i % 3 != 0 {
+                dep_meta_write("/p/node_modules/n$i/package.json", "{\"bin\":{\"b$i\":\"x\"}}")
+            }
+            queries.push(InstalledQuery { dir: "/p", name: "n$i" })
+        }
+        let packages = read_installed_packages(queries)
+        assert packages.len() == 200
+        for i in 0..200u64 {
+            assert packages[i].is_found == (i % 3 != 0)
+            if i % 3 != 0 {
+                assert packages[i].programs == ["b$i"]
+            }
+        }
+    }
+}

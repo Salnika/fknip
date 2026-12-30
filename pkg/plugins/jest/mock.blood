@@ -1,0 +1,71 @@
+namespace fknip.plugins.jest
+
+// knip's `createJestMockVisitor`: `jest.mock("./a")` and the like count as imports of the
+// module they name, unless a mock of the file is declared `{ virtual: true }`.
+//
+// Notes of the file: `jest.name` the local names of the `jest` object, `jest.virtual` and
+// `jest.virtual_esm` the modules that only exist as mocks.
+
+/// The node kinds the visitor looks at.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    [.Program, .CallExpression]
+}
+
+/// The methods of `jest` whose first argument is a module.
+priv const MOCK_METHODS: [str; 11] = ["mock", "doMock", "requireActual", "requireMock", "createMockFromModule", "unmock", "dontMock", "deepUnmock", "setMock", "unstable_mockModule", "unstable_unmockModule"]
+
+/// Whether `options` is an object literal with `virtual: true`.
+priv fn is_virtual(file: fknip.plugins.ConfigSource, options: u32) -> bool {
+    for property in fknip.plugins.properties(file, options) {
+        if file.ast.kind(property) == .Property && !file.ast.has_flag(property, fknip.syntax.FLAG_COMPUTED) && fknip.plugins.property_is(file, property, "virtual") && file.ast.is_literal(file.ast.child(property, .Value), fknip.syntax.LIT_TRUE) {
+            return true
+        }
+    }
+    false
+}
+
+/// knip: the visitor's handlers.
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    if ast.kind(n) == .Program {
+        fknip.plugins.note(mut vc, "jest.name", "jest")
+        for name in fknip.plugins.named_import_locals(ast, src, "@jest/globals", ["jest"]) {
+            fknip.plugins.note(mut vc, "jest.name", name)
+        }
+        return
+    }
+    let callee = ast.child(n, .Callee)
+    if ast.kind(callee) != .MemberExpression || ast.has_flag(callee, fknip.syntax.FLAG_COMPUTED) {
+        return
+    }
+    let object = ast.child(callee, .Object)
+    let property = ast.child(callee, .Property)
+    if ast.kind(object) != .Identifier || ast.kind(property) != .Identifier {
+        return
+    }
+    let method = ast.name(src, property)
+    if !fknip.plugins.is_one_of(method, MOCK_METHODS) || !fknip.plugins.noted(vc, "jest.name", ast.name(src, object)) {
+        return
+    }
+    let file = fknip.plugins.ConfigSource { ast, src, path }
+    let argument = fknip.plugins.argument(file, n, 0)
+    let .Some(specifier) = fknip.plugins.string_value(file, argument) else {
+        return
+    }
+    vc.unless_shadowed(ast.name(src, object), ast.start(object))
+
+    let pos = ast.start(argument)
+    let mocks_esm = method == "unstable_mockModule"
+    if (mocks_esm || method == "mock" || method == "doMock") && is_virtual(file, fknip.plugins.argument(file, n, 2)) {
+        vc.add_note(fknip.plugins.note_text(if mocks_esm { "jest.virtual_esm" } else { "jest.virtual" }, specifier))
+        return
+    }
+    if method == "requireActual" {
+        vc.add_import(specifier, pos, fknip.model.IMPORT_OPAQUE)
+    } else if method == "createMockFromModule" {
+        vc.add_import(specifier, pos, fknip.model.IMPORT_SIDE_EFFECTS)
+    } else {
+        // Whether the module is virtual is known at the end of the file only.
+        let is_esm = mocks_esm || method == "unstable_unmockModule"
+        vc.add_import_at_end(specifier, pos, fknip.model.IMPORT_SIDE_EFFECTS, fknip.plugins.note_text(if is_esm { "jest.virtual_esm" } else { "jest.virtual" }, specifier))
+    }
+}

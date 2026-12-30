@@ -1,0 +1,118 @@
+namespace fknip.plugins.tsup
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("tsup ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a package script uses, with `manifest` as its package.json. The expected values
+/// below are the real knip's for the same script.
+priv fn script_uses(script: str, manifest: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(manifest)?, "")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "resolve_config: a JSON configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"tsup":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/tsup.config.json", r#"{"entry":["a.ts","b.ts"],"onSuccess":"after-tool x"}"#)?
+        assert found([])? == [
+            "tsup entry:a.ts production",
+            "tsup entry:b.ts production",
+            "tsup binary:after-tool dir=/p",
+            "tsup entry:/p/tsup.config.json",
+        ]
+    }
+}
+
+test "resolve_config: a list of configurations, `entry` as an object or a text" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"tsup":"1"},"tsup":[{"entry":{"a":"a.ts","b":"b.ts"},"onSuccess":"t1"},{"entry":"xy"},{"onSuccess":"t1"},{"entry":""}]}"#)?
+        assert found([])? == [
+            "tsup entry:a.ts production",
+            "tsup entry:b.ts production",
+            "tsup entry:x production",
+            "tsup entry:y production",
+            "tsup binary:t1 dir=/p",
+        ]
+    }
+}
+
+test "resolve_from_ast: a module is read from its syntax tree" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"tsup":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/tsup.config.ts", "import {defineConfig} from 'tsup';export default defineConfig([{entry:{m:'src/m.ts'},onSuccess:'node_modules/.bin/t2'},{entry:['src/n.ts'],onSuccess:async()=>{}},{entry:'src/o.ts'}])")?
+        assert found([])? == [
+            "tsup entry:src/m.ts production",
+            "tsup entry:src/n.ts production",
+            "tsup entry:src/o.ts production",
+            "tsup binary:t2 dir=/p",
+            "tsup entry:/p/tsup.config.ts",
+        ]
+    }
+}
+
+test "command line: positionals are entries" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("tsup src/a.ts src/b.ts", manifest)? == [
+            "binary:tsup",
+            "entry:src/a.ts production",
+            "entry:src/b.ts production",
+        ]
+        assert script_uses("tsup", manifest)? == ["binary:tsup"]
+        assert script_uses("tsup --entry src/one.ts", manifest)? == ["binary:tsup"]
+        assert script_uses("tsup src/a.ts --entry src/one.ts --clean src/b.ts", manifest)? == [
+            "binary:tsup",
+            "entry:src/a.ts production",
+            "entry:src/b.ts production",
+        ]
+    }
+}
+
+test "command line: `--entry` given twice or with names" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("tsup --entry src/a.ts --entry src/b.ts", manifest)? == [
+            "binary:tsup",
+            "deferResolveEntry:src/a.ts production dir=/p",
+            "deferResolveEntry:src/b.ts production dir=/p",
+        ]
+        assert script_uses("tsup --entry.main src/m.ts --entry.other src/o.ts pos.ts", manifest)? == [
+            "binary:tsup",
+            "deferResolveEntry:src/m.ts production dir=/p",
+            "deferResolveEntry:src/o.ts production dir=/p",
+        ]
+        assert script_uses("tsup --entry.a 1 --entry.b x.ts", manifest)? == [
+            "binary:tsup",
+            "deferResolveEntry:x.ts production dir=/p",
+        ]
+    }
+}
+
+test "command line: `--onSuccess` runs a script" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses(r#"tsup --onSuccess "node ./x.js""#, manifest)? == [
+            "binary:tsup",
+            "binary:node",
+            "deferResolveEntry:./x.js optional",
+        ]
+        assert script_uses("tsup -c conf.ts x.ts", manifest)? == [
+            "binary:tsup",
+            "config:conf.ts plugin=tsup",
+            "entry:x.ts production",
+        ]
+    }
+}

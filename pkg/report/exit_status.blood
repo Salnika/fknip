@@ -1,0 +1,46 @@
+namespace fknip.report
+
+/// The exit status of a run that got as far as its report (knip: the end of `run-cli.ts`).
+///
+/// 2 when a configuration file failed to load. 1, unless `--no-exit-code` was given, when
+/// the issues of the reported kinds whose rule is `error` number more than `--max-issues`,
+/// when `--check-suppressions` found stale suppressions, or when hints are treated as
+/// errors and there are some. 0 otherwise. Call it after the reporters ran: the default
+/// reporter adds hints, and `--fix` lowers the counters.
+pub fn exit_status(results: Results, options: fknip.model.Options, stale_suppressions: u64) -> u8 {
+    if results.has_config_load_errors {
+        return 2
+    }
+    if options.no_exit_code {
+        return 0
+    }
+    let errors: u64 = 0
+    for kind in REPORT_ORDER {
+        if options.includes(kind) && options.rule(kind) == fknip.model.Severity.Error {
+            errors += results.counters.of(kind)
+        }
+    }
+    if errors > options.max_issues {
+        return 1
+    }
+    if options.check_suppressions && stale_suppressions > 0 {
+        return 1
+    }
+    if !options.is_disable_config_hints && options.is_treat_config_hints_as_errors && results.configuration_hints.len() > 0 {
+        return 1
+    }
+    if !options.is_disable_tag_hints && options.is_treat_tag_hints_as_errors && results.tag_hints.len() > 0 {
+        return 1
+    }
+    0
+}
+
+/// The line knip prints on standard error after the report when the suppressions file
+/// holds entries that no longer apply; empty when there are none.
+pub fn stale_suppressions_message(stale: u64) -> str {
+    if stale == 0 {
+        return ""
+    }
+    let label = if stale == 1 { "suppression no longer applies" } else { "suppressions no longer apply" }
+    "\nSuppressions file is out of date: ${stale} ${label}. Rerun with `--prune-suppressions` to update it."
+}

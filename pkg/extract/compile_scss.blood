@@ -1,0 +1,115 @@
+namespace fknip.extract
+
+/// The packages whose presence turns the Sass compiler on.
+priv const SCSS_DEPENDENCIES: [str; 3] = ["sass", "sass-embedded", "node-sass"]
+
+/// The files a relative Sass URL may name, in the order Sass tries them: with the
+/// `.scss`/`.sass` extension, as a partial (`_x`), as the index of a folder.
+priv fn push_scss_candidates(mut out: Vec<str>, specifier: str) {
+    let relative = ensure_relative(specifier)
+    let dir = fknip.vfs.dirname(relative)
+    let name = fknip.vfs.basename(relative)
+    let has_ext = name.ends_with(".scss") || name.ends_with(".sass") || name.ends_with(".css")
+    let partial = name.starts_with("_")
+    if has_ext {
+        out.push("$dir/$name")
+        if !partial {
+            out.push("$dir/_$name")
+        }
+        return
+    }
+    out.push("$dir/$name.scss")
+    if !partial {
+        out.push("$dir/_$name.scss")
+    }
+    out.push("$dir/$name.sass")
+    if !partial {
+        out.push("$dir/_$name.sass")
+    }
+    out.push("$dir/$name/_index.scss")
+    out.push("$dir/$name/index.scss")
+    out.push("$dir/$name/_index.sass")
+    out.push("$dir/$name/index.sass")
+}
+
+/// knip's `getImportSpecifiers`: what the `@use`, `@import`, `@forward`, `load-css()`
+/// and `url()` of a Sass file may load. A package comes as its name, a file as the list
+/// of the paths Sass would try.
+pub fn scss_import_specifiers(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !std.text.contains(text, "@use") && !std.text.contains(text, "@import") && !std.text.contains(text, "@forward") && !std.text.contains(text, "url(") {
+        return out
+    }
+    let .Some(re) = compiled(SCSS_DEPENDENCY) else {
+        return out
+    }
+    let .Some(not_blank) = compiled(NOT_SPACE_OR_COMMA) else {
+        return out
+    }
+    // Where the last `@import` item ended; 0 when the previous match was not one. A
+    // string that follows after commas only is one more item of the same `@import`.
+    let import_end: u64 = 0
+    let at: u64 = 0
+    while re.captures(text, at) is .Some(caps) {
+        let .Some(whole) = caps[0] else {
+            break
+        }
+        at = after_match(whole)
+        let matched = text[whole.start..whole.end]
+        let listed = import_end > 0 && import_end <= whole.start && !not_blank.test(text[import_end..whole.start])
+        import_end = if listed || matched.starts_with("@import") { whole.end } else { 0 }
+        if group_matched(caps, 3) || group_matched(caps, 4) {
+            let url = own(if group_matched(caps, 3) { group_text(text, caps, 3) } else { group_text(text, caps, 4) })
+            let spec = url_specifier(url)
+            if spec.len() > 0 {
+                out.push(spec)
+            }
+            continue
+        }
+        let spec = ""
+        if group_matched(caps, 2) {
+            spec = own(group_text(text, caps, 2))
+        } else if listed && (matched.starts_with("'") || matched.starts_with("\"")) {
+            // JavaScript's `slice(1, -1)`.
+            let quoted = own(matched)
+            if quoted.len() >= 2 {
+                spec = own(quoted[1..last_char_start(quoted)])
+            }
+        }
+        if spec.len() == 0 || spec.starts_with("//") || has_url_scheme(spec) || std.text.contains(spec, "#{") {
+            continue
+        }
+        let bare = (group_matched(caps, 1) && group_text(text, caps, 1).len() > 0) || is_scoped_package(spec)
+        if is_tilde_package(spec) {
+            spec = own(spec[1..])
+            bare = true
+        }
+        if bare {
+            out.push(spec)
+        } else {
+            push_scss_candidates(mut out, spec)
+        }
+    }
+    out
+}
+
+/// The byte offset where the last character of `s` starts (`s` is not empty).
+priv fn last_char_start(s: str) -> u64 {
+    let b: [u8] = s
+    let i = b.len() - 1
+    while i > 0 && (b[i] & 0xC0) == 0x80 {
+        i -= 1
+    }
+    i
+}
+
+/// The Sass compiler (knip's `compilers/scss.ts`): one JavaScript import for each
+/// specifier `scss_import_specifiers` finds.
+pub fn compile_scss(text: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for spec in scss_import_specifiers(text) {
+        push_style_import(mut out, mut count, spec)
+    }
+    out
+}

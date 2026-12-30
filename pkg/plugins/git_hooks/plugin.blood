@@ -1,0 +1,27 @@
+namespace fknip.plugins.git_hooks
+
+/// knip: `parseConfig`: a hook file is a shell script: its text is the configuration.
+pub fn parse_config(mut ctx: fknip.plugins.Ctx, source: str) -> u32 {
+    ctx.add_str(source)
+}
+
+/// knip: `resolveConfig`: the hook scripts written in JavaScript are entry files; a
+/// shell hook names what it runs.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    out.entries(ctx.options.entry ?? meta().entry)
+    if !ctx.truthy(config) || ctx.is_production {
+        return
+    }
+    // Git runs hooks from the repository root.
+    let scripts: Vec<str> = [ctx.string_of(config)]
+    let found = ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun { optional_binaries: true })
+    for input in move found {
+        out.push(fknip.plugins.in_dir(move input, ctx.cwd))
+    }
+}
+
+/// knip: `resolve`: git-hooks installs itself from its own postinstall script, so
+/// nothing in the project refers to it.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    out.dependency("git-hooks")
+}

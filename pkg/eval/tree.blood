@@ -1,0 +1,96 @@
+namespace fknip.eval
+
+// Reading the syntax tree of the module being run (`Evaluator.cur`). The tree is never
+// copied: these read it where it is, and return plain numbers so that nothing stays
+// borrowed while the evaluator changes.
+
+/// A list field of a node: `len` node ids starting at slot `at` of the tree's `extra`.
+@derive(Copy)
+priv struct Run {
+    at: u64
+    len: u64
+}
+
+@inline
+priv fn nd(ev: Evaluator, n: u32) -> fknip.syntax.Node {
+    ev.modules[ev.cur].ast.nodes[n]
+}
+
+@inline
+priv fn kind_at(ev: Evaluator, n: u32) -> fknip.syntax.Kind {
+    ev.modules[ev.cur].ast.nodes[n].kind
+}
+
+/// The node in single-node field `f` of `n`; 0 when it is empty.
+@inline
+priv fn kid(ev: Evaluator, n: u32, f: fknip.syntax.Field) -> u32 {
+    ev.modules[ev.cur].ast.child(n, f)
+}
+
+/// The list field `f` of `n`.
+priv fn run(ev: Evaluator, n: u32, f: fknip.syntax.Field) -> Run {
+    let node = ev.modules[ev.cur].ast.nodes[n]
+    let enc = fknip.syntax.FIELD_SLOT[std.arena.Ordinal.index(node.kind) * fknip.syntax.FIELD_COUNT + std.arena.Ordinal.index(f)]
+    if enc < 128 || node.data == 0 {
+        return Run { at: 0, len: 0 }
+    }
+    let at = node.data.to_u64() + (enc & 127).to_u64() - 1
+    Run { at: ev.modules[ev.cur].ast.extra[at].to_u64(), len: ev.modules[ev.cur].ast.extra[at + 1].to_u64() }
+}
+
+/// Item `i` of a list; 0 for a hole.
+@inline
+priv fn at(ev: Evaluator, r: Run, i: u64) -> u32 {
+    ev.modules[ev.cur].ast.extra[r.at + i]
+}
+
+/// `n` without the parentheses and TypeScript wrappers around it (`(x)`, `x as T`, `x!`,
+/// `x satisfies T`, `<T>x`, `f<T>`).
+priv fn unwrap(ev: Evaluator, n: u32) -> u32 {
+    let at = n
+    loop {
+        let k = kind_at(ev, at)
+        if k == .ParenthesizedExpression || k == .TSAsExpression || k == .TSSatisfiesExpression || k == .TSNonNullExpression || k == .TSTypeAssertion || k == .TSInstantiationExpression {
+            at = kid(ev, at, .Expression)
+        } else {
+            return at
+        }
+    }
+}
+
+/// The symbol of the name node `n` spells: an identifier, a private name, or a string or
+/// number literal used as a key. Looked up once per node.
+priv fn node_sym(mut ev: Evaluator, n: u32) -> u32 {
+    let c = ev.cur
+    let cached = ev.modules[c].sym_cache[n]
+    if cached != 0 {
+        return cached
+    }
+    let name: str = ""
+    let node = ev.modules[c].ast.nodes[n]
+    if node.kind == .Literal {
+        if node.op == fknip.syntax.LIT_STRING {
+            name.push(ev.modules[c].ast.string_value(ev.modules[c].src, n))
+        } else if node.op == fknip.syntax.LIT_NUMBER {
+            name.push(fknip.data.js_number_text(ev.modules[c].ast.number_value(ev.modules[c].src, n)))
+        } else {
+            name.push(ev.modules[c].ast.text(ev.modules[c].src, n))
+        }
+    } else {
+        if node.kind == .PrivateIdentifier {
+            name.push("\x01#")
+        }
+        let written = ev.modules[c].ast.name(ev.modules[c].src, n)
+        name.push(if written.starts_with("#") { written[1..] } else { written[0..] })
+    }
+    let sym = intern(mut ev, name)
+    ev.modules[c].sym_cache[n] = sym
+    sym
+}
+
+/// The source text of node `n`, copied.
+priv fn node_text(ev: Evaluator, n: u32) -> str {
+    let out: str = ""
+    out.push(ev.modules[ev.cur].ast.text(ev.modules[ev.cur].src, n))
+    out
+}

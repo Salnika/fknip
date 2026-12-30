@@ -1,0 +1,52 @@
+namespace fknip.plugins.tanstack_router
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: `tsr.config.json`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@tanstack/react-router":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/tsr.config.json", r#"{ "generatedRouteTree": "./src/tree.ts", "virtualRouteConfig": "./routes.ts" }"#)?
+        assert found("tanstack-router", [])? == [
+            "deferResolveEntry:/p/src/tree.ts production",
+            "entry:src/{router,start,client,server}.{js,jsx,ts,tsx} production dir=/p",
+            "deferResolveEntry:/p/routes.ts",
+            "entry:/p/tsr.config.json",
+        ]
+    }
+}
+
+test "resolve_config: virtual routes written in the file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@tanstack/react-router":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/tsr.config.json", r#"{ "virtualRouteConfig": {} }"#)?
+        assert found("tanstack-router", [])? == [
+            "entry:src/routeTree.gen.{ts,js} production dir=/p",
+            "entry:src/{router,start,client,server}.{js,jsx,ts,tsx} production dir=/p",
+            "entry:/p/tsr.config.json",
+        ]
+    }
+}
+
+test "resolve_from_ast: the options of the Vite plugin" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@tanstack/react-router":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import { tanstackRouter } from "@tanstack/router-plugin/vite"; export default { root: "w", plugins: [tanstackRouter({ generatedRouteTree: "./gen/t.ts" })] };"#)?
+        assert found("tanstack-router", [])? == [
+            "deferResolveEntry:/p/w/gen/t.ts production",
+            "entry:src/{router,start,client,server}.{js,jsx,ts,tsx} production dir=/p/w",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}

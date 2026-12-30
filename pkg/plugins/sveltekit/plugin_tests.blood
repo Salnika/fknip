@@ -1,0 +1,145 @@
+namespace fknip.plugins.sveltekit
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: `kit.files.lib` of `svelte.config.js`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@sveltejs/kit":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/svelte.config.js", r#"export default { kit: { files: { lib: "src/library" } } };"#)?
+        assert found("sveltekit", [])? == [
+            "entry:src/routes/**/+{page,server,page.server,error,layout,layout.server}{,@*}.{js,ts,svelte} production",
+            "entry:src/hooks{,.server,.client}.{js,ts} production",
+            "entry:src/params/*.{js,ts} production",
+            "entry:src/service-worker.{js,ts} production",
+            "entry:src/service-worker/index.{js,ts} production",
+            "entry:src/instrumentation.server.{js,ts} production",
+            r#"alias:$lib"#,
+            r#"alias:$lib/*"#,
+            r#"ignore:\$app/.+"#,
+            r#"ignore:\$env/.+"#,
+            r#"ignore:\$service-worker"#,
+            "entry:/p/svelte.config.js",
+        ]
+    }
+}
+
+test "resolve_from_ast: `svelte.config.js` does not count when `sveltekit()` has options" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@sveltejs/kit":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/svelte.config.js", r#"export default { kit: { files: { lib: "ignored" } } };"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import { sveltekit } from "@sveltejs/kit/vite"; export default { plugins: [sveltekit({ files: { lib: "src/vl" } })] };"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@sveltejs/kit/package.json", r#"{"name":"@sveltejs/kit","main":"index.js"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@sveltejs/kit/index.js", "exports.sveltekit = () => ({})")?
+        fknip.plugins.fixture_put("/p/node_modules/@sveltejs/kit/vite.js", "exports.sveltekit = () => ({})")?
+        assert found("sveltekit", [])? == [
+            "entry:/p/svelte.config.js",
+            "entry:src/routes/**/+{page,server,page.server,error,layout,layout.server}{,@*}.{js,ts,svelte} production",
+            "entry:src/hooks{,.server,.client}.{js,ts} production",
+            "entry:src/params/*.{js,ts} production",
+            "entry:src/service-worker.{js,ts} production",
+            "entry:src/service-worker/index.{js,ts} production",
+            "entry:src/instrumentation.server.{js,ts} production",
+            r#"alias:$lib"#,
+            r#"alias:$lib/*"#,
+            r#"ignore:\$app/.+"#,
+            r#"ignore:\$env/.+"#,
+            r#"ignore:\$service-worker"#,
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: `sveltekit()` without options" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@sveltejs/kit":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/svelte.config.js", r#"export default { kit: { files: { lib: "used" } } };"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import { sveltekit } from "@sveltejs/kit/vite"; export default { plugins: [sveltekit()] };"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@sveltejs/kit/package.json", r#"{"name":"@sveltejs/kit","main":"index.js"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@sveltejs/kit/index.js", "exports.sveltekit = () => ({})")?
+        fknip.plugins.fixture_put("/p/node_modules/@sveltejs/kit/vite.js", "exports.sveltekit = () => ({})")?
+        assert found("sveltekit", [])? == [
+            "entry:src/routes/**/+{page,server,page.server,error,layout,layout.server}{,@*}.{js,ts,svelte} production",
+            "entry:src/hooks{,.server,.client}.{js,ts} production",
+            "entry:src/params/*.{js,ts} production",
+            "entry:src/service-worker.{js,ts} production",
+            "entry:src/service-worker/index.{js,ts} production",
+            "entry:src/instrumentation.server.{js,ts} production",
+            r#"alias:$lib"#,
+            r#"alias:$lib/*"#,
+            r#"ignore:\$app/.+"#,
+            r#"ignore:\$env/.+"#,
+            r#"ignore:\$service-worker"#,
+            "entry:/p/svelte.config.js",
+            "entry:src/routes/**/+{page,server,page.server,error,layout,layout.server}{,@*}.{js,ts,svelte} production",
+            "entry:src/hooks{,.server,.client}.{js,ts} production",
+            "entry:src/params/*.{js,ts} production",
+            "entry:src/service-worker.{js,ts} production",
+            "entry:src/service-worker/index.{js,ts} production",
+            "entry:src/instrumentation.server.{js,ts} production",
+            r#"alias:$lib"#,
+            r#"alias:$lib/*"#,
+            r#"ignore:\$app/.+"#,
+            r#"ignore:\$env/.+"#,
+            r#"ignore:\$service-worker"#,
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: a Vite configuration without SvelteKit" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@sveltejs/kit":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/svelte.config.js", "export default {};")?
+        fknip.plugins.fixture_put("/p/vite.config.ts", "export default {};")?
+        assert found("sveltekit", [])? == [
+            "entry:src/routes/**/+{page,server,page.server,error,layout,layout.server}{,@*}.{js,ts,svelte} production",
+            "entry:src/hooks{,.server,.client}.{js,ts} production",
+            "entry:src/params/*.{js,ts} production",
+            "entry:src/service-worker.{js,ts} production",
+            "entry:src/service-worker/index.{js,ts} production",
+            "entry:src/instrumentation.server.{js,ts} production",
+            r#"alias:$lib"#,
+            r#"alias:$lib/*"#,
+            r#"ignore:\$app/.+"#,
+            r#"ignore:\$env/.+"#,
+            r#"ignore:\$service-worker"#,
+            "entry:/p/svelte.config.js",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: `withPwa()`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@sveltejs/kit":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import { withPwa } from "@vite-pwa/sveltekit"; export default withPwa({ files: {} });"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@vite-pwa/sveltekit/package.json", r#"{"name":"@vite-pwa/sveltekit","main":"index.js"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@vite-pwa/sveltekit/index.js", "exports.withPwa = a => a")?
+        assert found("sveltekit", [])? == [
+            "entry:src/routes/**/+{page,server,page.server,error,layout,layout.server}{,@*}.{js,ts,svelte} production",
+            "entry:src/hooks{,.server,.client}.{js,ts} production",
+            "entry:src/params/*.{js,ts} production",
+            "entry:src/service-worker.{js,ts} production",
+            "entry:src/service-worker/index.{js,ts} production",
+            "entry:src/instrumentation.server.{js,ts} production",
+            r#"alias:$lib"#,
+            r#"alias:$lib/*"#,
+            r#"ignore:\$app/.+"#,
+            r#"ignore:\$env/.+"#,
+            r#"ignore:\$service-worker"#,
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}

@@ -1,0 +1,63 @@
+namespace fknip.graph
+
+/// Results of the plugin layer that a replay tool hands to the walk, by file path, in
+/// place of what the walk would compute itself: used to check the graph against a
+/// recorded run of knip without `fknip.plugins`.
+priv struct Supplied {
+    facts_index: Map<str, u32> = Map.new()
+    facts: Vec<fknip.model.FileFacts> = []
+    script_index: Map<str, u32> = Map.new()
+    script_inputs: Vec<Vec<fknip.model.Input>> = []
+    texts: Map<str, str> = Map.new()
+}
+
+/// Gives the walk the facts of the file `path`, to use in place of its own analysis of
+/// that file (for files only a plugin's visitor or compiler can read).
+pub fn Analysis.supply_facts(mut a: Analysis, path: str, move facts: fknip.model.FileFacts) {
+    a.supplied.facts_index.insert(path.clone(), a.supplied.facts.len().to_u32())
+    a.supplied.facts.push(facts)
+}
+
+/// Gives the walk the inputs of the scripts found in the source file `path`, to use in
+/// place of reading the scripts itself (the plugins say how their binaries read their
+/// arguments).
+pub fn Analysis.supply_script_inputs(mut a: Analysis, path: str, move inputs: Vec<fknip.model.Input>) {
+    a.supplied.script_index.insert(path.clone(), a.supplied.script_inputs.len().to_u32())
+    a.supplied.script_inputs.push(inputs)
+}
+
+/// Gives the walk the JavaScript a compiler made of the file `path`, for a file outside
+/// the project files whose compiler is a function of a plugin or of the configuration.
+pub fn Analysis.supply_text(mut a: Analysis, path: str, text: str) {
+    a.supplied.texts.insert(path.clone(), text.clone())
+}
+
+/// The supplied facts of `path`, once.
+priv fn take_supplied_facts(mut a: Analysis, path: str) -> Option<fknip.model.FileFacts> {
+    if a.supplied.facts.len() == 0 {
+        return .None
+    }
+    let .Some(at) = a.supplied.facts_index.lookup_str(path) else {
+        return .None
+    }
+    .Some(std.mem.replace(mut a.supplied.facts[at.to_u64()], fknip.model.FileFacts {}))
+}
+
+/// The supplied script inputs of `path`, once.
+priv fn take_supplied_script_inputs(mut a: Analysis, path: str) -> Option<Vec<fknip.model.Input>> {
+    if a.supplied.script_inputs.len() == 0 {
+        return .None
+    }
+    let .Some(at) = a.supplied.script_index.lookup_str(path) else {
+        return .None
+    }
+    .Some(std.mem.replace(mut a.supplied.script_inputs[at.to_u64()], []))
+}
+
+/// The supplied compiled text of `path`.
+priv fn supplied_text(a: Analysis, path: str) -> Option<str> {
+    if a.supplied.texts.len() == 0 {
+        return .None
+    }
+    a.supplied.texts.lookup_str(path)
+}

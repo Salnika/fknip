@@ -1,0 +1,141 @@
+namespace fknip.extract
+
+/// knip's `stripQuotes`: `text` without the quote characters around it.
+priv fn strip_quotes(text: str) -> view str from { text } {
+    let b: [u8] = text
+    let n = b.len()
+    if n >= 2 && b[0] == b[n - 1] && (b[0] == '\'' || b[0] == '"' || b[0] == '`') {
+        return text[1..n - 1]
+    }
+    text[..]
+}
+
+/// knip's `extractEnumMembers`: the members of the exported enum `decl`, each marked as
+/// used when another member's initializer mentions it.
+priv fn enum_members(mut w: Walk, a: fknip.syntax.Ast, s: str, decl: u32) -> Vec<fknip.model.ExportMember> {
+    let out: Vec<fknip.model.ExportMember> = []
+    let list = a.list(a.child(decl, .Body), .Members)
+    for i in 0..list.len() {
+        let m = list[i]
+        let id = a.child(m, .Id)
+        let name: view str = if is_id(a, id) {
+            a.name(s, id)
+        } else if a.nodes[id].kind == .Literal {
+            strip_quotes(a.text(s, id))
+        } else {
+            s[0..0]
+        }
+        let fixable = i + 1 >= list.len() || a.child(list[i + 1], .Initializer) != 0
+        let fix: Option<fknip.model.Fix> = if w.fix_exports && fixable {
+            .Some(fknip.model.Fix {
+                start: unit_at(w, s, a.start(m)),
+                end: unit_at(w, s, a.end(m)),
+                flags: fknip.model.FIX_OBJECT_BINDING | fknip.model.FIX_WITH_NEWLINE,
+            })
+        } else {
+            .None
+        }
+        out.push(fknip.model.ExportMember {
+            identifier: own(name),
+            kind: .Member,
+            at: pos_at(w, s, a.start(id)),
+            fix,
+            tags: tag_set_texts(w, s, tags_at(w, a.start(m))),
+            has_refs_in_file: name.len() == 0,
+        })
+    }
+    // knip's `markEnumMemberRefs`.
+    for m in list {
+        let init = a.child(m, .Initializer)
+        if init == 0 || a.nodes[init].kind == .Literal {
+            continue
+        }
+        let base = w.work.len()
+        w.work.push(init)
+        while w.work.len() > base {
+            let n = w.work.pop() ?? 0
+            let kind = a.nodes[n].kind
+            if kind == .Identifier {
+                let name: view str = a.name(s, n)
+                // A Map keyed by name: the last member with the name is the one marked.
+                let at = out.len()
+                while at > 0 {
+                    at -= 1
+                    if out[at].identifier == name {
+                        out[at].has_refs_in_file = true
+                        break
+                    }
+                }
+                continue
+            }
+            if kind == .MemberExpression && !a.has_flag(n, fknip.syntax.FLAG_COMPUTED) {
+                w.work.push(a.child(n, .Object))
+                continue
+            }
+            push_children(a, n, mut w.work, 0)
+        }
+    }
+    out
+}
+
+/// knip's `collectAugmentationRefs`: the names a `declare module "x" { ... }` block
+/// refers to and does not declare itself, in the order met.
+priv fn augmentation_refs(mut w: Walk, a: fknip.syntax.Ast, s: str, decl: u32) -> Vec<str> {
+    let refs: Vec<str> = []
+    let block = a.child(decl, .Body)
+    if a.nodes[block].kind != .TSModuleBlock {
+        return refs
+    }
+    let declared: Vec<view str> = []
+    for stmt in a.list(block, .Body) {
+        let inner = a.child(stmt, .Declaration)
+        let d = if a.nodes[stmt].kind == .ExportNamedDeclaration && inner != 0 { inner } else { stmt }
+        let id = a.child(d, .Id)
+        if is_id(a, id) {
+            declared.push(a.name(s, id))
+        } else if a.nodes[d].kind == .VariableDeclaration {
+            for v in a.list(d, .Declarations) {
+                if is_id(a, a.child(v, .Id)) {
+                    declared.push(a.name(s, a.child(v, .Id)))
+                }
+            }
+        }
+    }
+    let base = w.work.len()
+    let stmts = a.list(block, .Body)
+    let i = stmts.len()
+    while i > 0 {
+        i -= 1
+        w.work.push(stmts[i])
+    }
+    while w.work.len() > base {
+        let n = w.work.pop() ?? 0
+        let kind = a.nodes[n].kind
+        let target = if kind == .TSTypeReference {
+            a.child(n, .TypeName)
+        } else if kind == .TSInterfaceHeritage {
+            a.child(n, .Expression)
+        } else {
+            0u32
+        }
+        if target != 0 && is_id(a, target) {
+            let name: view str = a.name(s, target)
+            let known = false
+            for d in declared {
+                if d == name {
+                    known = true
+                }
+            }
+            for r in refs {
+                if r == name {
+                    known = true
+                }
+            }
+            if !known {
+                refs.push(own(name))
+            }
+        }
+        push_children(a, n, mut w.work, 0)
+    }
+    refs
+}

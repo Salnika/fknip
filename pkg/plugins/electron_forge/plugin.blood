@@ -1,0 +1,106 @@
+namespace fknip.plugins.electron_forge
+
+/// knip's `toArray`: the items of a list, or the value itself; none for `undefined`.
+priv fn to_items(ctx: fknip.plugins.Ctx, value: u32) -> Vec<u32> {
+    if ctx.is_array(value) {
+        return ctx.items(value)
+    }
+    if ctx.is_undefined(value) { [] } else { [value] }
+}
+
+/// knip's `isPlainObject`: `{ name, config }`, not `new MakerZIP(...)`.
+priv fn is_plain_object(mut ctx: fknip.plugins.Ctx, value: u32) -> bool needs { std.sys.Fs } {
+    ctx.is_object(value) && (ctx.has(value, "constructor") || !ctx.is_func(ctx.ev.get(value, "constructor")))
+}
+
+/// knip's `addEntry`: a file, a list of files, or an object whose values are files.
+priv fn add_entries(ctx: fknip.plugins.Ctx, value: u32, mut out: fknip.plugins.Inputs) {
+    let ids: Vec<str> = []
+    if ctx.is_object(value) {
+        for item in ctx.values(value) {
+            if ctx.is_str(item) {
+                ids.push(ctx.str(item))
+            }
+        }
+    } else {
+        ids = ctx.strs(value)
+    }
+    for id in ids {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.to_absolute(id, ctx.cwd))))
+    }
+}
+
+/// knip's `addConfig`: the path of a configuration file of the plugin `bundler`; a
+/// webpack configuration may be there itself.
+priv fn add_config(mut ctx: fknip.plugins.Ctx, bundler: str, value: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if ctx.is_str(value) {
+        out.push(fknip.plugins.in_dir(fknip.model.to_config(bundler, ctx.str(value)), ctx.cwd))
+    } else if bundler == "webpack" && ctx.is_object(value) {
+        fknip.plugins.webpack.config_inputs(mut ctx, value, mut out)
+    }
+}
+
+/// The `build` and `renderer` lists of the Vite plugin.
+priv fn vite_inputs(mut ctx: fknip.plugins.Ctx, options: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for build in to_items(ctx, ctx.get(options, "build")) {
+        if ctx.is_object(build) {
+            add_entries(ctx, ctx.get(build, "entry"), mut out)
+            add_config(mut ctx, "vite", ctx.get(build, "config"), mut out)
+        }
+    }
+    for renderer in to_items(ctx, ctx.get(options, "renderer")) {
+        add_config(mut ctx, "vite", ctx.get(renderer, "config"), mut out)
+    }
+}
+
+/// The main and renderer configurations of the webpack plugin, and the windows' scripts.
+priv fn webpack_inputs(mut ctx: fknip.plugins.Ctx, options: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    add_config(mut ctx, "webpack", ctx.get(options, "mainConfig"), mut out)
+    for renderer in to_items(ctx, ctx.get(options, "renderer")) {
+        if !ctx.is_object(renderer) {
+            continue
+        }
+        add_config(mut ctx, "webpack", ctx.get(renderer, "config"), mut out)
+        for entry_point in to_items(ctx, ctx.get(renderer, "entryPoints")) {
+            if !ctx.is_object(entry_point) {
+                continue
+            }
+            add_entries(ctx, ctx.get(entry_point, "js"), mut out)
+            let preload = ctx.get(entry_point, "preload")
+            if ctx.is_object(preload) {
+                add_entries(ctx, ctx.get(preload, "js"), mut out)
+                add_config(mut ctx, "webpack", ctx.get(preload, "config"), mut out)
+            }
+        }
+    }
+}
+
+/// knip: `resolveConfig`: the makers, publishers and plugins named by their package, and
+/// the files the Vite and webpack plugins are given. `config.forge` in `package.json` may
+/// be the path of the configuration file.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if ctx.is_str(config) {
+        out.config("electron-forge", ctx.str(config))
+        return
+    }
+    for list in ["makers", "publishers", "plugins"] {
+        for item in to_items(ctx, ctx.get(config, list)) {
+            if !ctx.is_object(item) {
+                continue
+            }
+            let name = ctx.str(ctx.ev.get(item, "name"))
+            if ctx.is_str(ctx.ev.get(item, "name")) && is_plain_object(mut ctx, item) {
+                out.dependency(name)
+            }
+            let options = ctx.ev.get(item, "config")
+            if !ctx.is_object(options) {
+                continue
+            }
+            if name == "vite" || name == "@electron-forge/plugin-vite" {
+                vite_inputs(mut ctx, options, mut out)
+            } else if name == "webpack" || name == "@electron-forge/plugin-webpack" {
+                webpack_inputs(mut ctx, options, mut out)
+            }
+        }
+    }
+}

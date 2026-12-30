@@ -1,0 +1,240 @@
+namespace fknip.graph
+
+/// What a caller says about the exports of an entry file (knip: the optional
+/// `{ skipExportsAnalysis }` argument of `addEntryPath`).
+@derive(Copy, Eq)
+pub enum EntryExports {
+    /// Nothing is said: an earlier answer stands.
+    Unsaid,
+    /// The exports of the file are not analysed, unless someone asked for them.
+    Skip,
+    /// The exports are analysed; a later `Skip` does not change that.
+    Include,
+}
+
+/// A file taken as an entry because a subpath of a workspace package was referenced.
+@derive(Copy)
+priv struct EntryClaim {
+    file: u32
+    /// The file was a project file before the claim.
+    was_project: bool
+    /// False once the claim was turned into a real entry or dropped.
+    live: bool
+}
+
+/// The files of the run and their roles (knip: the path sets of `ProjectPrincipal`):
+/// entry files, project files, files added to the program, and the queue of the walk
+/// while it runs.
+pub struct Principal {
+    pub entry_paths: FileSet = FileSet {}
+    pub project_paths: FileSet = FileSet {}
+    pub program_paths: FileSet = FileSet {}
+    /// Entry files whose exports are not analysed.
+    pub skip_exports: FileSet = FileSet {}
+    priv include_exports: FileSet = FileSet {}
+    priv claims: Vec<EntryClaim> = []
+    /// By file id: 1 + the position of its live claim in `claims`, else 0.
+    priv claim_of: Vec<u32> = []
+    /// The extensions of files that can be analysed: knip's defaults and the compilers'.
+    priv extensions: Set<str> = Set.new()
+    /// The extensions that have a compiler, in the order they were first registered.
+    pub compiler_extensions: Vec<str> = []
+    /// Files accepted as entries through an entry compiler of a plugin although their
+    /// extension has no compiler (knip: `fileManager.compilersByPath`).
+    pub entry_compiled: FileSet = FileSet {}
+
+    // --- the walk (knip: the locals of `walkAndAnalyze`)
+    priv walking: bool = false
+    pub queue: Vec<u32> = []
+    /// Every file the walk has seen; after the walk, knip's `resolvedFiles`.
+    pub visited: FileSet = FileSet {}
+    /// Files that were read on the light path, as files outside the project.
+    priv extracted: FileSet = FileSet {}
+}
+
+pub fn Principal.new() -> Principal {
+    let p = Principal {}
+    for e in fknip.model.DEFAULT_EXTENSIONS {
+        let _ = p.extensions.insert(e.clone())
+    }
+    p
+}
+
+/// Registers a compiler for the extension `ext` (with its dot); knip: `addCompilers`.
+pub fn Principal.add_compiler_extension(mut p: Principal, ext: str) {
+    if p.extensions.insert(ext.clone()) {
+        p.compiler_extensions.push(ext.clone())
+        return
+    }
+    for e in p.compiler_extensions {
+        if e == ext {
+            return
+        }
+    }
+    // A default extension given a compiler: knip lists it among the compilers too.
+    p.compiler_extensions.push(ext.clone())
+}
+
+/// True when the extension `ext` (with its dot) has a compiler.
+pub fn Principal.has_compiler(p: Principal, ext: str) -> bool {
+    for e in p.compiler_extensions {
+        if e == ext {
+            return true
+        }
+    }
+    false
+}
+
+/// knip: `hasAcceptedExtension`.
+pub fn Principal.has_accepted_extension(p: Principal, path: str) -> bool {
+    p.extensions.contains_str(fknip.vfs.extname(path))
+}
+
+priv fn principal_path_added(mut p: Principal, file: u32) {
+    if !p.walking {
+        return
+    }
+    if p.project_paths.has(file) && p.extracted.remove(file) {
+        p.queue.push(file)
+        return
+    }
+    if p.visited.add(file) {
+        p.queue.push(file)
+    }
+}
+
+priv fn principal_drop_claim(mut p: Principal, file: u32) {
+    let i = file.to_u64()
+    if i < p.claim_of.len() && p.claim_of[i] != 0 {
+        p.claims[(p.claim_of[i] - 1).to_u64()].live = false
+        p.claim_of[i] = 0
+    }
+}
+
+/// knip: `recordEntryPath`. The file becomes an entry and a project file.
+pub fn Principal.record_entry(mut p: Principal, file: u32, exports: EntryExports) {
+    principal_drop_claim(mut p, file)
+    let _ = p.entry_paths.add(file)
+    let _ = p.project_paths.add(file)
+    match exports {
+        .Unsaid => {},
+        .Skip => {
+            if !p.include_exports.has(file) {
+                let _ = p.skip_exports.add(file)
+            }
+        },
+        .Include => {
+            let _ = p.include_exports.add(file)
+            let _ = p.skip_exports.remove(file)
+        },
+    }
+    principal_path_added(mut p, file)
+}
+
+/// knip: `addEntryPath`: `record_entry` for a file outside `node_modules` that can be
+/// analysed.
+pub fn Principal.add_entry(mut p: Principal, mut files: FileTable, path: str, exports: EntryExports) {
+    if !fknip.vfs.is_in_node_modules(path) && p.has_accepted_extension(path) {
+        let file = files.intern(path)
+        p.record_entry(file, exports)
+    }
+}
+
+/// knip: `addProgramPath`.
+pub fn Principal.add_program(mut p: Principal, mut files: FileTable, path: str) {
+    if !fknip.vfs.is_in_node_modules(path) && p.has_accepted_extension(path) {
+        let file = files.intern(path)
+        let _ = p.program_paths.add(file)
+        principal_path_added(mut p, file)
+    }
+}
+
+/// knip: `addProjectPath`.
+pub fn Principal.add_project(mut p: Principal, mut files: FileTable, path: str) {
+    if !fknip.vfs.is_in_node_modules(path) && p.has_accepted_extension(path) {
+        let file = files.intern(path)
+        let _ = p.project_paths.add(file)
+    }
+}
+
+/// knip: `claimEntryPath`: the file is an entry until the claims are released.
+pub fn Principal.claim_entry(mut p: Principal, mut files: FileTable, path: str) {
+    if fknip.vfs.is_in_node_modules(path) || !p.has_accepted_extension(path) {
+        return
+    }
+    let file = files.intern(path)
+    if p.entry_paths.has(file) {
+        return
+    }
+    principal_drop_claim(mut p, file)
+    p.claims.push(EntryClaim { file, was_project: p.project_paths.has(file), live: true })
+    let i = file.to_u64()
+    while p.claim_of.len() <= i {
+        p.claim_of.push(0)
+    }
+    p.claim_of[i] = p.claims.len().to_u32()
+    let _ = p.entry_paths.add(file)
+    let _ = p.project_paths.add(file)
+    principal_path_added(mut p, file)
+}
+
+/// knip: `releaseEntryClaims`.
+pub fn Principal.release_entry_claims(mut p: Principal) {
+    for i in 0..p.claims.len() {
+        let c = p.claims[i]
+        if !c.live {
+            continue
+        }
+        let _ = p.entry_paths.remove(c.file)
+        if !c.was_project {
+            let _ = p.project_paths.remove(c.file)
+        }
+        p.claim_of[c.file.to_u64()] = 0
+    }
+    p.claims = []
+}
+
+/// Starts the walk: the queue holds the entry files, then the program files.
+pub fn Principal.begin_walk(mut p: Principal) {
+    p.visited = FileSet {}
+    p.extracted = FileSet {}
+    p.queue = []
+    for f in p.entry_paths.to_vec() {
+        if p.visited.add(f) {
+            p.queue.push(f)
+        }
+    }
+    for f in p.program_paths.to_vec() {
+        if p.visited.add(f) {
+            p.queue.push(f)
+        }
+    }
+    p.walking = true
+}
+
+/// Adds a file an analysed file imports to the queue, once.
+pub fn Principal.enqueue(mut p: Principal, file: u32) {
+    if p.visited.add(file) {
+        p.queue.push(file)
+    }
+}
+
+/// Notes that `file` was read as a file outside the project.
+pub fn Principal.mark_extracted(mut p: Principal, file: u32) {
+    let _ = p.extracted.add(file)
+}
+
+pub fn Principal.end_walk(mut p: Principal) {
+    p.walking = false
+}
+
+/// knip: `getUnreferencedFiles`: the project files the walk did not reach.
+pub fn Principal.unreferenced_files(p: Principal) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for f in p.project_paths.to_vec() {
+        if !p.visited.has(f) {
+            out.push(f)
+        }
+    }
+    out
+}

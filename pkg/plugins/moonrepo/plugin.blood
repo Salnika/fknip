@@ -1,0 +1,41 @@
+namespace fknip.plugins.moonrepo
+
+/// knip's `expand`: a text of the configuration with moon's directory variables filled
+/// in. The workspace root is written relative to the project, so that a path with
+/// spaces does not end up in the command.
+priv fn expand(ctx: fknip.plugins.Ctx, text: str) -> str {
+    text.replace("$$workspaceRoot", fknip.vfs.relative(ctx.cwd, ctx.root_cwd)).replace("$$projectRoot", ".")
+}
+
+/// knip's `toCommand`: a `command` or `args` value as shell text: a list is quoted, a
+/// text is taken as it is.
+priv fn to_command(ctx: fknip.plugins.Ctx, value: u32) -> str {
+    if !ctx.is_array(value) {
+        return expand(ctx, ctx.string_of(value))
+    }
+    let words: Vec<str> = []
+    for item in ctx.items(value) {
+        words.push(expand(ctx, ctx.string_of(item)))
+    }
+    fknip.shell.to_shell_command(words)
+}
+
+/// knip: `resolveConfig`: the `script` of each task, or its `command` with its `args`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let scripts: Vec<str> = []
+    for task in ctx.values(ctx.get(config, "tasks")) {
+        let script = ctx.get(task, "script")
+        let command = ctx.get(task, "command")
+        let args = ctx.get(task, "args")
+        if ctx.truthy(script) {
+            scripts.push(to_command(ctx, script))
+        } else if ctx.truthy(command) {
+            let text = to_command(ctx, command)
+            if ctx.truthy(args) {
+                text.push(" ${to_command(ctx, args)}")
+            }
+            scripts.push(text)
+        }
+    }
+    fknip.plugins.nodemon.add_script_inputs(mut ctx, scripts, fknip.plugins.ScriptRun {}, ctx.cwd.clone(), mut out)
+}

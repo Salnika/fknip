@@ -1,0 +1,646 @@
+namespace fknip.extract
+
+/// knip's `extractNamespaceMembers`: the exported declarations of the exported namespace
+/// `decl`, nested namespaces included (`Outer.Inner.name`). Members used inside the
+/// namespace itself are marked.
+priv fn namespace_members(mut w: Walk, a: fknip.syntax.Ast, s: str, decl: u32) -> Vec<fknip.model.ExportMember> {
+    let out: Vec<fknip.model.ExportMember> = []
+    if a.nodes[a.child(decl, .Body)].kind != .TSModuleBlock {
+        return out
+    }
+    // (declaration, prefix) pairs still to list; a nested namespace is listed where it
+    // stands, so the pairs are worked off depth first.
+    collect_namespace_members(mut w, a, s, decl, "", mut out)
+    if out.len() > 0 {
+        mark_namespace_refs(a, s, decl, mut out)
+    }
+    out
+}
+
+/// Adds the members of namespace `decl` to `out`, their names prefixed with `prefix`.
+/// Nested namespaces recurse: the depth is the nesting of `namespace` blocks.
+priv fn collect_namespace_members(mut w: Walk, a: fknip.syntax.Ast, s: str, decl: u32, prefix: str, mut out: Vec<fknip.model.ExportMember>) {
+    let block = a.child(decl, .Body)
+    if a.nodes[block].kind != .TSModuleBlock {
+        return
+    }
+    let first = out.len()
+    for stmt in a.list(block, .Body) {
+        if a.nodes[stmt].kind != .ExportNamedDeclaration {
+            continue
+        }
+        let d = a.child(stmt, .Declaration)
+        if d == 0 {
+            continue
+        }
+        let kind = a.nodes[d].kind
+        if kind == .VariableDeclaration {
+            let declarators = a.list(d, .Declarations)
+            for v in declarators {
+                let id = a.child(v, .Id)
+                if is_id(a, id) {
+                    add_namespace_member(mut w, a, s, mut out, first, prefix, id, stmt, declarators.len() == 1)
+                }
+            }
+        } else if kind == .TSModuleDeclaration && a.nodes[d].op != fknip.syntax.MODULE_GLOBAL && is_id(a, a.child(d, .Id)) {
+            let nested = ""
+            if prefix.len() > 0 {
+                nested.push(prefix)
+                nested.push(".")
+            }
+            nested.push(a.name(s, a.child(d, .Id)))
+            collect_namespace_members(mut w, a, s, d, nested, mut out)
+        } else {
+            let id = a.child(d, .Id)
+            if is_id(a, id) {
+                add_namespace_member(mut w, a, s, mut out, first, prefix, id, stmt, true)
+            }
+        }
+    }
+}
+
+/// knip's `addMember` inside `extractNamespaceMembers`. `first` is where the members of
+/// the namespace being listed start in `out`: a name met twice there is one member.
+priv fn add_namespace_member(mut w: Walk, a: fknip.syntax.Ast, s: str, mut out: Vec<fknip.model.ExportMember>, first: u64, prefix: str, id: u32, stmt: u32, fixable: bool) {
+    let full = ""
+    if prefix.len() > 0 {
+        full.push(prefix)
+        full.push(".")
+    }
+    full.push(a.name(s, id))
+    let tags = tags_at(w, a.start(stmt))
+    for i in first..out.len() {
+        if out[i].identifier == full {
+            tag_set_add_to(w, s, tags, mut out[i].tags)
+            return
+        }
+    }
+    let fix: Option<fknip.model.Fix> = if w.fix_exports && fixable {
+        .Some(fknip.model.Fix {
+            start: unit_at(w, s, a.start(stmt)),
+            end: unit_at(w, s, a.end(stmt)),
+            flags: fknip.model.FIX_OBJECT_BINDING | fknip.model.FIX_WITH_NEWLINE,
+        })
+    } else {
+        .None
+    }
+    out.push(fknip.model.ExportMember {
+        identifier: full,
+        kind: .Member,
+        at: pos_at(w, s, a.start(id)),
+        fix,
+        tags: tag_set_texts(w, s, tags),
+    })
+}
+
+// --- knip's `markNamespaceMemberRefs`: which members are referred to inside the namespace.
+
+/// The names one level of scope declares.
+priv struct NsScope {
+    /// Dotted path of the namespace the scope belongs to; empty at the top.
+    prefix: str
+    names: Vec<str>
+    /// Full names of the declaration being visited: a declaration does not use itself.
+    own: Vec<str> = []
+    /// A function, block or class scope: its names hide the namespace members.
+    is_shadow: bool = false
+}
+
+priv const M_VISIT: u32 = 0
+priv const M_BINDING: u32 = 0x1000_0000
+priv const M_POP: u32 = 0x2000_0000
+priv const M_STATEMENT: u32 = 0x3000_0000
+priv const M_DECLARATOR: u32 = 0x4000_0000
+priv const M_OPEN: u32 = 0x5000_0000
+priv const M_NODE: u32 = 0x0fff_ffff
+priv const M_MODE: u32 = 0xf000_0000
+
+priv fn has_name(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `addBindingNames`: the names a binding pattern declares.
+priv fn add_binding_names(a: fknip.syntax.Ast, s: str, pattern: u32, mut names: Vec<str>) {
+    let todo: Vec<u32> = [pattern]
+    while todo.len() > 0 {
+        let n = todo.pop() ?? 0
+        if n == 0 {
+            continue
+        }
+        let kind = a.nodes[n].kind
+        if kind == .Identifier {
+            let name: view str = a.name(s, n)
+            if !has_name(names, name) {
+                names.push(own(name))
+            }
+        } else if kind == .ObjectPattern {
+            let props = a.list(n, .Properties)
+            let i = props.len()
+            while i > 0 {
+                i -= 1
+                let p = props[i]
+                let v = a.child(p, .Value)
+                todo.push(if v != 0 { v } else { a.child(p, .Argument) })
+            }
+        } else if kind == .ArrayPattern {
+            let els = a.list(n, .Elements)
+            let i = els.len()
+            while i > 0 {
+                i -= 1
+                todo.push(els[i])
+            }
+        } else if kind == .AssignmentPattern {
+            todo.push(a.child(n, .Left))
+        } else if kind == .RestElement {
+            todo.push(a.child(n, .Argument))
+        }
+    }
+}
+
+/// knip's `addDeclaredNames`: what a list of statements declares in its own scope.
+priv fn add_declared_names(a: fknip.syntax.Ast, s: str, statements: [u32], mut names: Vec<str>) {
+    for stmt in statements {
+        let kind = a.nodes[stmt].kind
+        if kind == .VariableDeclaration {
+            for d in a.list(stmt, .Declarations) {
+                add_binding_names(a, s, a.child(d, .Id), mut names)
+            }
+        } else if kind != .ExpressionStatement {
+            let id = a.child(stmt, .Id)
+            if is_id(a, id) && !has_name(names, a.name(s, id)) {
+                names.push(own(a.name(s, id)))
+            }
+        }
+    }
+}
+
+/// knip's `addVarNames`: the `var` names a function body hoists.
+priv fn add_var_names(a: fknip.syntax.Ast, s: str, root: u32, mut names: Vec<str>) {
+    let todo: Vec<u32> = [root]
+    while todo.len() > 0 {
+        let n = todo.pop() ?? 0
+        if n == 0 {
+            continue
+        }
+        let kind = a.nodes[n].kind
+        if kind == .VariableDeclaration {
+            if a.nodes[n].op == fknip.syntax.VAR_VAR {
+                for d in a.list(n, .Declarations) {
+                    add_binding_names(a, s, a.child(d, .Id), mut names)
+                }
+            }
+        } else if kind == .BlockStatement {
+            let body = a.list(n, .Body)
+            let i = body.len()
+            while i > 0 {
+                i -= 1
+                todo.push(body[i])
+            }
+        } else if kind == .IfStatement {
+            todo.push(a.child(n, .Alternate))
+            todo.push(a.child(n, .Consequent))
+        } else if kind == .ForStatement {
+            todo.push(a.child(n, .Body))
+            todo.push(a.child(n, .Init))
+        } else if kind == .ForInStatement || kind == .ForOfStatement {
+            todo.push(a.child(n, .Body))
+            todo.push(a.child(n, .Left))
+        } else if kind == .WhileStatement || kind == .DoWhileStatement || kind == .LabeledStatement {
+            todo.push(a.child(n, .Body))
+        } else if kind == .TryStatement {
+            todo.push(a.child(n, .Finalizer))
+            let handler = a.child(n, .Handler)
+            if handler != 0 {
+                todo.push(a.child(handler, .Body))
+            }
+            todo.push(a.child(n, .Block))
+        } else if kind == .SwitchStatement {
+            let cases = a.list(n, .Cases)
+            let i = cases.len()
+            while i > 0 {
+                i -= 1
+                let body = a.list(cases[i], .Consequent)
+                let j = body.len()
+                while j > 0 {
+                    j -= 1
+                    todo.push(body[j])
+                }
+            }
+        }
+    }
+}
+
+/// knip's `getShadowedNames`: adds to `names` the names node `n` declares for its
+/// children (nothing when the node opens no scope).
+priv fn shadowed_names(a: fknip.syntax.Ast, s: str, n: u32, mut names: Vec<str>) {
+    let kind = a.nodes[n].kind
+    if kind == .BlockStatement || kind == .StaticBlock {
+        add_declared_names(a, s, a.list(n, .Body), mut names)
+        return
+    }
+    if kind == .SwitchStatement {
+        for c in a.list(n, .Cases) {
+            add_declared_names(a, s, a.list(c, .Consequent), mut names)
+        }
+        return
+    }
+    if kind == .ForStatement || kind == .ForInStatement || kind == .ForOfStatement {
+        let init = if kind == .ForStatement { a.child(n, .Init) } else { a.child(n, .Left) }
+        if a.nodes[init].kind == .VariableDeclaration {
+            for d in a.list(init, .Declarations) {
+                add_binding_names(a, s, a.child(d, .Id), mut names)
+            }
+        }
+        return
+    }
+    if kind == .CatchClause {
+        add_binding_names(a, s, a.child(n, .Param), mut names)
+        return
+    }
+    if kind == .ClassExpression {
+        let id = a.child(n, .Id)
+        if is_id(a, id) {
+            names.push(own(a.name(s, id)))
+        }
+        return
+    }
+    if !has_params_field(kind) || kind == .TSTypeParameterDeclaration {
+        return
+    }
+    for p in a.list(n, .Params) {
+        let target = if a.nodes[p].kind == .TSParameterProperty { a.child(p, .Parameter) } else { p }
+        add_binding_names(a, s, target, mut names)
+    }
+    if kind == .FunctionExpression {
+        let id = a.child(n, .Id)
+        if is_id(a, id) && !has_name(names, a.name(s, id)) {
+            names.push(own(a.name(s, id)))
+        }
+    }
+    let body = a.child(n, .Body)
+    if a.nodes[body].kind == .BlockStatement {
+        add_var_names(a, s, body, mut names)
+    }
+}
+
+/// True for the kinds that have a `params` field.
+priv fn has_params_field(kind: fknip.syntax.Kind) -> bool {
+    fknip.syntax.FIELD_SLOT[std.arena.Ordinal.index(kind) * fknip.syntax.FIELD_COUNT + std.arena.Ordinal.index(fknip.syntax.Field.Params)] != 0
+}
+
+/// knip's `addRef`: `name` followed by `.path` parts is used; marks the members it names.
+priv fn namespace_ref(scopes: [NsScope], name: str, a: fknip.syntax.Ast, s: str, path: [u32], mut members: Vec<fknip.model.ExportMember>) {
+    let i = scopes.len()
+    while i > 0 {
+        i -= 1
+        if !has_name(scopes[i].names, name) {
+            continue
+        }
+        if scopes[i].is_shadow {
+            return
+        }
+        let id = ""
+        if scopes[i].prefix.len() > 0 {
+            id.push(scopes[i].prefix)
+            id.push(".")
+        }
+        id.push(name)
+        // `path` holds the property nodes from the outermost access inwards: the last
+        // one is the first name after the root.
+        let j: u64 = 0
+        loop {
+            if !has_name(scopes[i].own, id) {
+                // A Map keyed by identifier: the last member with the name wins.
+                let at = members.len()
+                while at > 0 {
+                    at -= 1
+                    if members[at].identifier == id {
+                        members[at].has_refs_in_file = true
+                        break
+                    }
+                }
+            }
+            if j >= path.len() {
+                break
+            }
+            id.push(".")
+            id.push(a.name(s, path[path.len() - 1 - j]))
+            j += 1
+        }
+        return
+    }
+}
+
+/// Queues the children of `n` the way knip's generic `visit` walks them: binding
+/// positions as bindings, labels and plain keys skipped.
+priv fn queue_namespace_children(a: fknip.syntax.Ast, n: u32, mut todo: Vec<u32>) {
+    let node = a.nodes[n]
+    if node.data == 0 || fknip.syntax.is_leaf_payload(node.kind) {
+        return
+    }
+    let k = std.arena.Ordinal.index(node.kind)
+    let row = k * fknip.syntax.FIELD_COUNT
+    let label = fknip.syntax.FIELD_SLOT[row + std.arena.Ordinal.index(fknip.syntax.Field.Label)]
+    let key = fknip.syntax.FIELD_SLOT[row + std.arena.Ordinal.index(fknip.syntax.Field.Key)]
+    let id = fknip.syntax.FIELD_SLOT[row + std.arena.Ordinal.index(fknip.syntax.Field.Id)]
+    let name = if node.kind == .TSTypeParameter { fknip.syntax.FIELD_SLOT[row + std.arena.Ordinal.index(fknip.syntax.Field.Name)] } else { 0u8 }
+    let param = fknip.syntax.FIELD_SLOT[row + std.arena.Ordinal.index(fknip.syntax.Field.Param)]
+    let params = fknip.syntax.FIELD_SLOT[row + std.arena.Ordinal.index(fknip.syntax.Field.Params)]
+    let parameter = fknip.syntax.FIELD_SLOT[row + std.arena.Ordinal.index(fknip.syntax.Field.Parameter)]
+    let parameter_name = fknip.syntax.FIELD_SLOT[row + std.arena.Ordinal.index(fknip.syntax.Field.ParameterName)]
+    let parameters = fknip.syntax.FIELD_SLOT[row + std.arena.Ordinal.index(fknip.syntax.Field.Parameters)]
+    let computed = (node.flags & fknip.syntax.FLAG_COMPUTED) != 0 && node.kind != .Identifier
+    let lo = fknip.syntax.SHAPE_OFF[k].to_u64()
+    let hi = fknip.syntax.SHAPE_OFF[k + 1].to_u64()
+    let base = node.data.to_u64()
+    let first = todo.len()
+    for i in lo..hi {
+        let enc = fknip.syntax.SHAPE[i]
+        if enc == label {
+            continue
+        }
+        if enc == key && !computed {
+            continue
+        }
+        let mode = if enc == id || enc == name || enc == param || enc == params || enc == parameter || enc == parameter_name || enc == parameters { M_BINDING } else { M_VISIT }
+        if enc < 128 {
+            let c = a.extra[base + enc.to_u64() - 1]
+            if c != 0 {
+                todo.push(c | mode)
+            }
+        } else {
+            let at = base + (enc & 127).to_u64() - 1
+            let from = a.extra[at].to_u64()
+            let to = from + a.extra[at + 1].to_u64()
+            for j in from..to {
+                let c = a.extra[j]
+                if c != 0 {
+                    todo.push(c | mode)
+                }
+            }
+        }
+    }
+    reverse_from(mut todo, first)
+}
+
+priv fn reverse_from(mut list: Vec<u32>, first: u64) {
+    let last = list.len()
+    if last < first + 2 {
+        return
+    }
+    let i = first
+    let j = last - 1
+    while i < j {
+        let t = list[i]
+        list[i] = list[j]
+        list[j] = t
+        i += 1
+        j -= 1
+    }
+}
+
+/// knip's `markNamespaceMemberRefs` for the namespace declaration `root`.
+priv fn mark_namespace_refs(a: fknip.syntax.Ast, s: str, root: u32, mut members: Vec<fknip.model.ExportMember>) {
+    let scopes: Vec<NsScope> = []
+    let todo: Vec<u32> = [root | M_OPEN]
+    let path: Vec<u32> = []
+    let is_root = true
+    while todo.len() > 0 {
+        let item = todo.pop() ?? 0
+        let n = item & M_NODE
+        let mode = item & M_MODE
+        if mode == M_POP {
+            let _ = scopes.pop() ?? NsScope { prefix: "", names: [] }
+            continue
+        }
+        if mode == M_OPEN {
+            // visitNamespace: the scope of a namespace block.
+            let prefix = ""
+            if !is_root && scopes.len() > 0 {
+                let id = a.child(n, .Id)
+                let parent_prefix: str = scopes[scopes.len() - 1].prefix.clone()
+                if parent_prefix.len() > 0 {
+                    prefix.push(parent_prefix)
+                    prefix.push(".")
+                    if is_id(a, id) {
+                        prefix.push(a.name(s, id))
+                    } else {
+                        prefix.push("undefined")
+                    }
+                } else if is_id(a, id) {
+                    prefix.push(a.name(s, id))
+                }
+            }
+            is_root = false
+            let names: Vec<str> = []
+            let statements = a.list(a.child(n, .Body), .Body)
+            for stmt in statements {
+                let d = if a.nodes[stmt].kind == .ExportNamedDeclaration { a.child(stmt, .Declaration) } else { stmt }
+                if d == 0 {
+                    continue
+                }
+                if a.nodes[d].kind == .VariableDeclaration {
+                    for v in a.list(d, .Declarations) {
+                        add_binding_names(a, s, a.child(v, .Id), mut names)
+                    }
+                } else {
+                    let id = a.child(d, .Id)
+                    if is_id(a, id) && !has_name(names, a.name(s, id)) {
+                        names.push(own(a.name(s, id)))
+                    }
+                }
+            }
+            scopes.push(NsScope { prefix, names })
+            todo.push(M_POP)
+            let i = statements.len()
+            while i > 0 {
+                i -= 1
+                todo.push(statements[i] | M_STATEMENT)
+            }
+            continue
+        }
+        if mode == M_STATEMENT {
+            let inner = a.child(n, .Declaration)
+            let d = if a.nodes[n].kind == .ExportNamedDeclaration && inner != 0 { inner } else { n }
+            let top = scopes.len() - 1
+            if a.nodes[d].kind == .VariableDeclaration {
+                let declarators = a.list(d, .Declarations)
+                let i = declarators.len()
+                while i > 0 {
+                    i -= 1
+                    todo.push(declarators[i] | M_DECLARATOR)
+                }
+            } else {
+                scopes[top].own.clear()
+                let id = a.child(d, .Id)
+                if is_id(a, id) {
+                    let full = ""
+                    if scopes[top].prefix.len() > 0 {
+                        full.push(scopes[top].prefix)
+                        full.push(".")
+                    }
+                    full.push(a.name(s, id))
+                    scopes[top].own.push(full)
+                }
+                todo.push(d | M_VISIT)
+            }
+            continue
+        }
+        if mode == M_DECLARATOR {
+            let top = scopes.len() - 1
+            let names: Vec<str> = []
+            add_binding_names(a, s, a.child(n, .Id), mut names)
+            scopes[top].own.clear()
+            for name in names {
+                let full = ""
+                if scopes[top].prefix.len() > 0 {
+                    full.push(scopes[top].prefix)
+                    full.push(".")
+                }
+                full.push(name)
+                scopes[top].own.push(full)
+            }
+            let init = a.child(n, .Init)
+            if init != 0 {
+                todo.push(init | M_VISIT)
+            }
+            todo.push(a.child(n, .Id) | M_BINDING)
+            continue
+        }
+        if n == 0 {
+            continue
+        }
+        let kind = a.nodes[n].kind
+        if mode == M_BINDING {
+            // visitBinding
+            if kind == .Identifier {
+                let t = a.child(n, .TypeAnnotation)
+                if t != 0 {
+                    todo.push(t | M_VISIT)
+                }
+                continue
+            }
+            if kind == .ObjectPattern {
+                let first = todo.len()
+                for p in a.list(n, .Properties) {
+                    if a.nodes[p].kind == .RestElement {
+                        todo.push(p | M_BINDING)
+                    } else {
+                        if a.has_flag(p, fknip.syntax.FLAG_COMPUTED) && a.child(p, .Key) != 0 {
+                            todo.push(a.child(p, .Key) | M_VISIT)
+                        }
+                        if a.child(p, .Value) != 0 {
+                            todo.push(a.child(p, .Value) | M_BINDING)
+                        }
+                    }
+                }
+                if a.child(n, .TypeAnnotation) != 0 {
+                    todo.push(a.child(n, .TypeAnnotation) | M_VISIT)
+                }
+                reverse_from(mut todo, first)
+                continue
+            }
+            if kind == .ArrayPattern {
+                let first = todo.len()
+                for el in a.list(n, .Elements) {
+                    if el != 0 {
+                        todo.push(el | M_BINDING)
+                    }
+                }
+                if a.child(n, .TypeAnnotation) != 0 {
+                    todo.push(a.child(n, .TypeAnnotation) | M_VISIT)
+                }
+                reverse_from(mut todo, first)
+                continue
+            }
+            if kind == .AssignmentPattern {
+                if a.child(n, .Right) != 0 {
+                    todo.push(a.child(n, .Right) | M_VISIT)
+                }
+                todo.push(a.child(n, .Left) | M_BINDING)
+                continue
+            }
+            if kind == .RestElement {
+                if a.child(n, .TypeAnnotation) != 0 {
+                    todo.push(a.child(n, .TypeAnnotation) | M_VISIT)
+                }
+                todo.push(a.child(n, .Argument) | M_BINDING)
+                continue
+            }
+            if kind == .TSParameterProperty {
+                let first = todo.len()
+                for d in a.list(n, .Decorators) {
+                    todo.push(d | M_VISIT)
+                }
+                todo.push(a.child(n, .Parameter) | M_BINDING)
+                reverse_from(mut todo, first)
+                continue
+            }
+        }
+        // visit
+        if kind == .Identifier {
+            path.clear()
+            namespace_ref(scopes, a.name(s, n), a, s, path, mut members)
+            let t = a.child(n, .TypeAnnotation)
+            if t != 0 {
+                todo.push(t | M_VISIT)
+            }
+            continue
+        }
+        if kind == .JSXIdentifier {
+            path.clear()
+            namespace_ref(scopes, a.name(s, n), a, s, path, mut members)
+            continue
+        }
+        if kind == .JSXMemberExpression {
+            todo.push(a.child(n, .Object) | M_VISIT)
+            continue
+        }
+        if kind == .JSXAttribute {
+            if a.child(n, .Value) != 0 {
+                todo.push(a.child(n, .Value) | M_VISIT)
+            }
+            continue
+        }
+        if kind == .TSModuleDeclaration && a.nodes[a.child(n, .Body)].kind == .TSModuleBlock {
+            todo.push(n | M_OPEN)
+            continue
+        }
+        if kind == .MemberExpression || kind == .TSQualifiedName {
+            path.clear()
+            let object = n
+            loop {
+                let ok = a.nodes[object].kind
+                if ok == .MemberExpression && !a.has_flag(object, fknip.syntax.FLAG_COMPUTED) && is_id(a, a.child(object, .Property)) {
+                    path.push(a.child(object, .Property))
+                    object = a.child(object, .Object)
+                } else if ok == .TSQualifiedName && is_id(a, a.child(object, .Right)) {
+                    path.push(a.child(object, .Right))
+                    object = a.child(object, .Left)
+                } else {
+                    break
+                }
+            }
+            if path.len() > 0 {
+                if is_id(a, object) {
+                    namespace_ref(scopes, a.name(s, object), a, s, path, mut members)
+                } else if object != 0 {
+                    todo.push(object | M_VISIT)
+                }
+                continue
+            }
+        }
+        let shadowed: Vec<str> = []
+        shadowed_names(a, s, n, mut shadowed)
+        if shadowed.len() > 0 {
+            scopes.push(NsScope { prefix: "", names: shadowed, is_shadow: true })
+            todo.push(M_POP)
+        }
+        queue_namespace_children(a, n, mut todo)
+    }
+}

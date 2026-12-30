@@ -1,0 +1,600 @@
+namespace fknip.syntax
+
+// Statements and the variable declarations. Functions, classes, import/export and the
+// TypeScript declarations have their own files.
+
+/// Parses the whole file: `Program`.
+priv fn parse_program(mut p: Parser) -> u32 {
+    let mark = p.scratch.len()
+    parse_statement_list(mut p, .Eof, true)
+    let body = take_list(mut p, mark)
+    node_list(mut p, .Program, 0, p.src.len().to_u32(), body)
+}
+
+/// Parses statements up to the token `until` (`}` or the end of the file) and pushes
+/// them on the scratch stack. With `directives`, the string statements at the start
+/// (`"use strict"`) are marked as directives.
+priv fn parse_statement_list(mut p: Parser, until: Tok, directives: bool) {
+    let prologue = directives
+    while p.tok != until && p.tok != .Eof {
+        if prologue {
+            if p.tok == .String {
+                let from = p.start
+                let to = p.end
+                let stmt = parse_statement(mut p, false)
+                let node = p.ast.nodes[stmt]
+                let directive = false
+                if node.kind == .ExpressionStatement {
+                    let e = p.ast.nodes[p.ast.extra[node.data]]
+                    directive = e.kind == .Literal && e.start == from && e.end == to
+                }
+                if directive {
+                    p.ast.nodes[stmt].flags = node.flags | FLAG_DIRECTIVE
+                } else {
+                    prologue = false
+                }
+                p.scratch.push(stmt)
+                continue
+            }
+            prologue = false
+        }
+        let stmt = parse_statement(mut p, false)
+        p.scratch.push(stmt)
+    }
+}
+
+/// Parses one statement or declaration. `single` says it is the body of an `if`, a
+/// loop, a label or `with`, where `let` before a name is an expression and a lexical
+/// declaration is reported.
+priv fn parse_statement(mut p: Parser, single: bool) -> u32 {
+    p.depth += 1
+    if p.depth > MAX_DEPTH {
+        fail_at(mut p, p.start, "Maximum nesting depth exceeded")
+        p.depth -= 1
+        return 0
+    }
+    let start = p.start
+    let n = parse_statement_inner(mut p, single)
+    p.depth -= 1
+    if single && !p.failed && p.ast.nodes[n].kind == .VariableDeclaration && p.ast.nodes[n].op != VAR_VAR {
+        error_at(mut p, start, "Lexical declaration cannot appear in a single-statement context")
+    }
+    n
+}
+
+priv fn parse_statement_inner(mut p: Parser, single: bool) -> u32 {
+    let start = p.start
+    let t = p.tok
+    match t {
+        .LBrace => parse_block(mut p),
+        .Semi => {
+            next(mut p)
+            node0(mut p, .EmptyStatement, start, p.prev_end)
+        },
+        .Var => parse_var_statement(mut p, start, VAR_VAR, 0),
+        .Const => {
+            if p.ts && peek(mut p) == .Enum {
+                next(mut p)
+                return parse_ts_enum(mut p, start, FLAG_CONST)
+            }
+            parse_var_statement(mut p, start, VAR_CONST, 0)
+        },
+        .Enum => {
+            if p.ts {
+                return parse_ts_enum(mut p, start, 0)
+            }
+            parse_expression_statement(mut p, single)
+        },
+        .If => parse_if(mut p),
+        .Return => {
+            if (p.ctx & CTX_RETURN) == 0 {
+                error_at(mut p, start, "A 'return' statement can only be used within a function body.")
+            }
+            next(mut p)
+            let arg: u32 = 0
+            if !can_insert_semicolon(p) {
+                arg = parse_expression(mut p)
+            }
+            semicolon(mut p)
+            node1(mut p, .ReturnStatement, start, p.prev_end, arg)
+        },
+        .Function => parse_function(mut p, start, FN_DECLARATION, false, 0),
+        .For => parse_for(mut p),
+        .While => {
+            next(mut p)
+            let cond = parse_paren_expression(mut p)
+            let body = parse_statement(mut p, true)
+            node2(mut p, .WhileStatement, start, p.prev_end, cond, body)
+        },
+        .Do => {
+            next(mut p)
+            let body = parse_statement(mut p, true)
+            expect(mut p, .While)
+            let cond = parse_paren_expression(mut p)
+            // The `;` after `do ... while (x)` may be left out anywhere.
+            if p.tok == .Semi {
+                next(mut p)
+            }
+            node2(mut p, .DoWhileStatement, start, p.prev_end, body, cond)
+        },
+        .Break | .Continue => {
+            next(mut p)
+            let label: u32 = 0
+            if p.tok.is_ident() && !nl_before(p) {
+                label = parse_ident_name(mut p)
+            }
+            semicolon(mut p)
+            node1(mut p, if t == .Break { Kind.BreakStatement } else { Kind.ContinueStatement }, start, p.prev_end, label)
+        },
+        .Throw => {
+            next(mut p)
+            let arg = parse_expression(mut p)
+            semicolon(mut p)
+            node1(mut p, .ThrowStatement, start, p.prev_end, arg)
+        },
+        .Try => parse_try(mut p),
+        .Switch => parse_switch(mut p),
+        .Class => parse_class(mut p, start, List { from: 0, len: 0 }, true, 0),
+        .Import => {
+            let after = peek(mut p)
+            if after == .LParen || after == .Dot {
+                return parse_expression_statement(mut p, single)
+            }
+            parse_import(mut p)
+        },
+        .Export => parse_export(mut p, List { from: 0, len: 0 }, start),
+        .At => parse_decorated(mut p),
+        .With => {
+            next(mut p)
+            let object = parse_paren_expression(mut p)
+            let body = parse_statement(mut p, true)
+            node2(mut p, .WithStatement, start, p.prev_end, object, body)
+        },
+        .Debugger => {
+            next(mut p)
+            semicolon(mut p)
+            node0(mut p, .DebuggerStatement, start, p.prev_end)
+        },
+        _ => {
+            if t.is_ident() && t != .Ident {
+                let n = parse_contextual_statement(mut p, single)
+                if n != 0 || p.failed {
+                    return n
+                }
+            }
+            parse_expression_statement(mut p, single)
+        },
+    }
+}
+
+/// At a contextual keyword that may start a declaration (`let`, `async`, `using`,
+/// `type`, `interface`, `declare`...): parses that declaration. Returns 0, with nothing
+/// consumed, when the word is used as a plain identifier.
+priv fn parse_contextual_statement(mut p: Parser, single: bool) -> u32 {
+    let start = p.start
+    let t = p.tok
+    if t == .Let {
+        if is_let_declaration(mut p, single) {
+            return parse_var_statement(mut p, start, VAR_LET, 0)
+        }
+        return 0
+    }
+    if t == .Async {
+        if peek_same_line_is(mut p, .Function) {
+            next(mut p)
+            return parse_function(mut p, start, FN_DECLARATION, true, 0)
+        }
+        return 0
+    }
+    if t == .Using {
+        if is_using_declaration(mut p, false) {
+            return parse_var_statement(mut p, start, VAR_USING, 0)
+        }
+        return 0
+    }
+    if t == .Await {
+        if is_await_using(mut p) {
+            note_await_using(mut p)
+            next(mut p)
+            return parse_var_statement(mut p, start, VAR_AWAIT_USING, 0)
+        }
+        return 0
+    }
+    if p.ts {
+        return parse_ts_statement(mut p, start)
+    }
+    0
+}
+
+/// At `let` where a statement starts: true when it starts a declaration and is not an
+/// identifier (`let = 1`, `let.x`, `let in y`).
+priv fn is_let_declaration(mut p: Parser, single: bool) -> bool {
+    let s = lex_state(p)
+    next(mut p)
+    let t = p.tok
+    lex_restore(mut p, s)
+    if t == .LBracket {
+        return true
+    }
+    if t == .LBrace || t.is_ident() {
+        // As the body of an `if` or a loop, oxc reads `let` as a name here.
+        return !single
+    }
+    false
+}
+
+/// At `using`: true when it starts a declaration: a name follows on the same line. In
+/// the head of a `for`, `using of` is the plain identifier.
+priv fn is_using_declaration(mut p: Parser, in_for: bool) -> bool {
+    let s = lex_state(p)
+    next(mut p)
+    let t = p.tok
+    let nl = nl_before(p)
+    let plain_of = in_for && t == .Of && (p.tok_flags & TF_ESCAPE) == 0
+    if plain_of {
+        // `for (using of x)` loops over `x`; `for (using of = y;;)` declares `of`.
+        next(mut p)
+        plain_of = p.tok != .Eq && p.tok != .Semi && p.tok != .Colon
+    }
+    lex_restore(mut p, s)
+    t.is_ident() && !nl && !plain_of
+}
+
+/// At `await`: true when `await using name` follows on one line.
+priv fn is_await_using(mut p: Parser) -> bool {
+    let s = lex_state(p)
+    next(mut p)
+    let yes = false
+    if p.tok == .Using && !nl_before(p) {
+        next(mut p)
+        yes = p.tok.is_ident() && !nl_before(p)
+    }
+    lex_restore(mut p, s)
+    yes
+}
+
+/// `await using` outside an async function: at the top level it makes the file a module.
+priv fn note_await_using(mut p: Parser) {
+    if (p.ctx & (CTX_AWAIT | CTX_STATIC_BLOCK)) != 0 {
+        return
+    }
+    if (p.ctx & CTX_TOP_LEVEL) != 0 {
+        p.ast.has_module_syntax = true
+    } else {
+        error_at(mut p, p.start, "`await` is only allowed within async functions and at the top levels of modules")
+    }
+}
+
+/// Parses an expression statement, or a labeled statement when the expression is one
+/// identifier followed by `:`.
+priv fn parse_expression_statement(mut p: Parser, single: bool) -> u32 {
+    let start = p.start
+    let first = p.tok
+    let expr = parse_expression(mut p)
+    if p.tok == .Colon && first.is_ident() {
+        let node = p.ast.nodes[expr]
+        if node.kind == .Identifier && node.start == start && node.end == p.prev_end {
+            next(mut p)
+            let body = parse_statement(mut p, true)
+            return node2(mut p, .LabeledStatement, start, p.prev_end, expr, body)
+        }
+    }
+    semicolon(mut p)
+    node1(mut p, .ExpressionStatement, start, p.prev_end, expr)
+}
+
+/// Parses `( expression )`, the test of an `if`, a loop, `switch` or `with`.
+priv fn parse_paren_expression(mut p: Parser) -> u32 {
+    expect(mut p, .LParen)
+    let saved = open_context(mut p)
+    let e = parse_expression(mut p)
+    p.ctx = saved
+    expect(mut p, .RParen)
+    e
+}
+
+/// Parses `{ statements }`.
+priv fn parse_block(mut p: Parser) -> u32 {
+    let start = p.start
+    if p.tok != .LBrace {
+        unexpected(mut p)
+        return 0
+    }
+    next(mut p)
+    let mark = p.scratch.len()
+    parse_statement_list(mut p, .RBrace, false)
+    expect(mut p, .RBrace)
+    let body = take_list(mut p, mark)
+    node_list(mut p, .BlockStatement, start, p.prev_end, body)
+}
+
+/// Parses `if (test) consequent else alternate`.
+priv fn parse_if(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let cond = parse_paren_expression(mut p)
+    let consequent = parse_statement(mut p, true)
+    let alternate: u32 = 0
+    if p.tok == .Else {
+        next(mut p)
+        alternate = parse_statement(mut p, true)
+    }
+    node3(mut p, .IfStatement, start, p.prev_end, cond, consequent, alternate)
+}
+
+/// Parses `try {} catch (e) {} finally {}`.
+priv fn parse_try(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let block = parse_block(mut p)
+    let handler: u32 = 0
+    if p.tok == .Catch {
+        let catch_start = p.start
+        next(mut p)
+        let param: u32 = 0
+        if p.tok == .LParen {
+            next(mut p)
+            param = parse_binding_target(mut p)
+            if p.tok == .Colon && p.ts {
+                let annotation = parse_type_annotation(mut p)
+                annotate_binding(mut p, param, annotation, p.ast.nodes[param].start, p.prev_end, false, List { from: 0, len: 0 })
+            }
+            expect(mut p, .RParen)
+        }
+        let body = parse_block(mut p)
+        handler = node2(mut p, .CatchClause, catch_start, p.prev_end, param, body)
+    }
+    let finalizer: u32 = 0
+    if p.tok == .Finally {
+        next(mut p)
+        finalizer = parse_block(mut p)
+    }
+    if handler == 0 && finalizer == 0 {
+        unexpected(mut p)
+        return 0
+    }
+    node3(mut p, .TryStatement, start, p.prev_end, block, handler, finalizer)
+}
+
+/// Parses `switch (discriminant) { case a: ... default: ... }`.
+priv fn parse_switch(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let discriminant = parse_paren_expression(mut p)
+    expect(mut p, .LBrace)
+    let mark = p.scratch.len()
+    while p.tok == .Case || p.tok == .Default {
+        let case_start = p.start
+        let cond: u32 = 0
+        if p.tok == .Case {
+            next(mut p)
+            cond = parse_expression(mut p)
+        } else {
+            next(mut p)
+        }
+        expect(mut p, .Colon)
+        let inner = p.scratch.len()
+        while p.tok != .Case && p.tok != .Default && p.tok != .RBrace && p.tok != .Eof {
+            let stmt = parse_statement(mut p, false)
+            p.scratch.push(stmt)
+        }
+        let consequent = take_list(mut p, inner)
+        let n = p.ast.begin(.SwitchCase, case_start, p.prev_end, 0, 0)
+        p.ast.put(cond)
+        p.ast.put_list(consequent)
+        p.scratch.push(n)
+    }
+    expect(mut p, .RBrace)
+    let cases = take_list(mut p, mark)
+    let n = p.ast.begin(.SwitchStatement, start, p.prev_end, 0, 0)
+    p.ast.put(discriminant)
+    p.ast.put_list(cases)
+    n
+}
+
+/// Parses a `for`, `for-in` or `for-of` statement.
+priv fn parse_for(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let flags: u16 = 0
+    if p.tok == .Await {
+        flags = FLAG_AWAIT
+        if (p.ctx & CTX_AWAIT) == 0 {
+            if (p.ctx & CTX_STATIC_BLOCK) != 0 {
+                // oxc lets this one through.
+            } else if (p.ctx & CTX_TOP_LEVEL) == 0 {
+                error_at(mut p, p.start, "`for await` loops are only allowed within async functions and at the top levels of modules")
+            } else if p.for_await_top == 0 {
+                // Fine in a module; whether the file is one is known at its end.
+                p.for_await_top = start + 1
+            }
+        }
+        next(mut p)
+    }
+    expect(mut p, .LParen)
+    let saved = p.ctx
+    let init: u32 = 0
+    let init_start = p.start
+    let t = p.tok
+    if t != .Semi {
+        p.ctx = (saved | CTX_NO_IN) & ~(CTX_DECORATOR | CTX_TERNARY_ARROW)
+        let declaration = true
+        if t == .Var {
+            init = parse_var_declaration(mut p, init_start, VAR_VAR, 0)
+        } else if t == .Const {
+            init = parse_var_declaration(mut p, init_start, VAR_CONST, 0)
+        } else if t == .Let && is_let_declaration(mut p, false) {
+            init = parse_var_declaration(mut p, init_start, VAR_LET, 0)
+        } else if t == .Using && is_using_declaration(mut p, true) {
+            init = parse_var_declaration(mut p, init_start, VAR_USING, 0)
+        } else if t == .Await && is_await_using(mut p) {
+            note_await_using(mut p)
+            next(mut p)
+            init = parse_var_declaration(mut p, init_start, VAR_AWAIT_USING, 0)
+        } else {
+            declaration = false
+            init = parse_expression(mut p)
+        }
+        p.ctx = saved
+        let u = p.tok
+        if u == .Of || u == .In {
+            if !declaration {
+                init = to_assignment_target(mut p, init)
+            } else if !p.failed && p.ast.extra[p.ast.nodes[init].data.to_u64() + 1] > 1 {
+                error_at(mut p, init_start, "Only a single declaration is allowed in a `for...of` statement")
+            }
+            next(mut p)
+            let outer = open_context(mut p)
+            let right = if u == .Of { parse_assign(mut p) } else { parse_expression(mut p) }
+            p.ctx = outer
+            expect(mut p, .RParen)
+            let body = parse_statement(mut p, true)
+            let n = p.ast.begin(if u == .Of { Kind.ForOfStatement } else { Kind.ForInStatement }, start, p.prev_end, 0, flags)
+            p.ast.put(init)
+            p.ast.put(right)
+            p.ast.put(body)
+            return n
+        }
+        if declaration && !p.failed {
+            check_declarators(mut p, init)
+        }
+    }
+    expect(mut p, .Semi)
+    let outer = open_context(mut p)
+    let cond: u32 = 0
+    if p.tok != .Semi {
+        cond = parse_expression(mut p)
+    }
+    expect(mut p, .Semi)
+    let update: u32 = 0
+    if p.tok != .RParen {
+        update = parse_expression(mut p)
+    }
+    p.ctx = outer
+    expect(mut p, .RParen)
+    let body = parse_statement(mut p, true)
+    node4(mut p, .ForStatement, start, p.prev_end, init, cond, update, body)
+}
+
+/// Parses a variable declaration statement; the current token is `var`, `let`,
+/// `const` or `using`, and the node starts at `start`.
+priv fn parse_var_statement(mut p: Parser, start: u32, kind: u8, flags: u16) -> u32 {
+    let n = parse_var_declaration(mut p, start, kind, flags)
+    if !p.failed {
+        check_declarators(mut p, n)
+    }
+    semicolon(mut p)
+    p.ast.nodes[n].end = p.prev_end
+    n
+}
+
+/// Reports what is wrong with the declarators of the variable declaration `n`, which
+/// is not the head of a `for-in` or `for-of`: a `const` or a pattern without
+/// initializer, or an initializer in an ambient declaration.
+priv fn check_declarators(mut p: Parser, n: u32) {
+    let node = p.ast.nodes[n]
+    let ambient = (p.ctx & CTX_AMBIENT) != 0
+    let from = p.ast.extra[node.data].to_u64()
+    let len = p.ast.extra[node.data.to_u64() + 1].to_u64()
+    for i in 0..len {
+        let declarator = p.ast.nodes[p.ast.extra[from + i]]
+        let id = p.ast.nodes[p.ast.extra[declarator.data]]
+        let init = p.ast.extra[declarator.data.to_u64() + 1]
+        if init == 0 {
+            if ambient {
+                continue
+            }
+            if node.op == VAR_CONST {
+                error_at(mut p, id.end, "Missing initializer in const declaration")
+            } else if node.op == VAR_USING || node.op == VAR_AWAIT_USING {
+                error_at(mut p, id.end, "Using declarations must have an initializer.")
+            } else if id.kind != .Identifier {
+                error_at(mut p, id.end, "Missing initializer in destructuring declaration")
+            }
+        } else if ambient {
+            // Only `const x = value` without a type may have one.
+            let annotation: u32 = 0
+            if id.kind == .Identifier {
+                if id.data != 0 {
+                    annotation = p.ast.extra[id.data.to_u64() + IDENT_SLOT_TYPE]
+                }
+            } else {
+                annotation = p.ast.extra[id.data.to_u64() + 4]
+            }
+            if node.op != VAR_CONST || annotation != 0 {
+                error_at(mut p, p.ast.nodes[init].start, "Initializers are not allowed in ambient contexts.")
+            }
+        }
+    }
+}
+
+/// Parses `var a = 1, b` without what ends it; the current token is the keyword.
+priv fn parse_var_declaration(mut p: Parser, start: u32, kind: u8, flags: u16) -> u32 {
+    next(mut p)
+    let mark = p.scratch.len()
+    while true {
+        let from = p.start
+        let id = parse_binding_target(mut p)
+        let declarator_flags: u16 = 0
+        if p.ts {
+            if p.tok == .Bang && !nl_before(p) {
+                declarator_flags = FLAG_DEFINITE
+                next(mut p)
+            }
+            if p.tok == .Colon {
+                let annotation = parse_type_annotation(mut p)
+                annotate_binding(mut p, id, annotation, p.ast.nodes[id].start, p.prev_end, false, List { from: 0, len: 0 })
+            }
+        }
+        let init: u32 = 0
+        if p.tok == .Eq {
+            next(mut p)
+            init = parse_assign(mut p)
+        }
+        let d = p.ast.begin(.VariableDeclarator, from, p.prev_end, 0, declarator_flags)
+        p.ast.put(id)
+        p.ast.put(init)
+        p.scratch.push(d)
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    let items = take_list(mut p, mark)
+    let n = p.ast.begin(.VariableDeclaration, start, p.prev_end, kind, flags)
+    p.ast.put_list(items)
+    n
+}
+
+/// At `@`: parses the decorators and the class (or the `export` of a class) they
+/// belong to.
+priv fn parse_decorated(mut p: Parser) -> u32 {
+    let start = p.start
+    let decorators = parse_decorators(mut p)
+    let t = p.tok
+    if t == .Class {
+        return parse_class(mut p, start, decorators, true, 0)
+    }
+    if t == .Export {
+        return parse_export(mut p, decorators, start)
+    }
+    if t == .Abstract && p.ts {
+        next(mut p)
+        if p.tok == .Class {
+            return parse_class(mut p, start, decorators, true, FLAG_ABSTRACT)
+        }
+    }
+    if t == .Declare && p.ts {
+        next(mut p)
+        let flags = FLAG_DECLARE
+        if p.tok == .Abstract {
+            flags = flags | FLAG_ABSTRACT
+            next(mut p)
+        }
+        if p.tok == .Class {
+            return parse_class(mut p, start, decorators, true, flags)
+        }
+    }
+    unexpected(mut p)
+    0
+}

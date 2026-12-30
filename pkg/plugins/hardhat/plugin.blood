@@ -1,0 +1,40 @@
+namespace fknip.plugins.hardhat
+
+/// knip: `resolve`: the project uses Hardhat, whatever its configuration imports.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    out.dependency("hardhat")
+}
+
+/// knip: `resolveFromAST`: the test files, in the directory `paths.tests` names (or one
+/// for each test runner: `paths.tests.mocha`, `paths.tests.nodejs`), else in `test`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let tests: u32 = 0
+    for object in fknip.plugins.nodes_of_kind(file, .ObjectExpression) {
+        tests = fknip.plugins.find_property(file, fknip.plugins.find_property(file, object, "paths"), "tests")
+        if tests != 0 {
+            break
+        }
+    }
+    let dirs: Vec<str> = []
+    let dir = fknip.plugins.string_or_empty(file, tests)
+    if dir.len() > 0 {
+        dirs.push(dir)
+    } else {
+        for runner in ["mocha", "nodejs"] {
+            let name = fknip.plugins.string_value(file, fknip.plugins.find_property(file, tests, runner)) ?? "test"
+            if !dirs.contains(name) {
+                dirs.push(name)
+            }
+        }
+    }
+    // Hardhat 2 resolves from the configuration file, Hardhat 3 from the closest package.json.
+    let roots: Vec<str> = [ctx.config_file_dir.clone()]
+    if ctx.cwd != ctx.config_file_dir {
+        roots.push(ctx.cwd.clone())
+    }
+    for root in roots {
+        for name in dirs {
+            out.entry(fknip.vfs.join3(root, name, "**/*.{js,cjs,mjs,ts,cts,mts}"))
+        }
+    }
+}

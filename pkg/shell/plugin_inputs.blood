@@ -1,0 +1,269 @@
+namespace fknip.shell
+
+// Commands whose binary belongs to a plugin (knip: `binaries/plugins.ts`): the plugin's
+// `ArgsSpec` says which arguments are entry files, configuration files, modules or
+// scripts to analyse.
+
+/// The arguments of a command as its plugin wants them parsed.
+priv fn plugin_arg_values<P: PluginArgs>(p: P, spec: ArgsSpec, words: [ScriptArg]) -> Vec<str> {
+    let values = arg_values(words)
+    if spec.filters_args {
+        return p.filter_args(spec, values)
+    }
+    values
+}
+
+/// Adds an alias group, replacing the group of the same name (a later key of a
+/// JavaScript object replaces the value and keeps the place).
+priv fn set_alias(mut aliases: Vec<ArgAlias>, name: str, others: [str]) {
+    let copied: Vec<str> = []
+    for other in others {
+        copied.push(other.clone())
+    }
+    for i in 0..aliases.len() {
+        if aliases[i].name == name {
+            aliases[i].others = copied
+            return
+        }
+    }
+    aliases.push(ArgAlias { name: name.clone(), others: copied })
+}
+
+/// How the arguments of a plugin's binary are parsed (knip: `parse` of `plugins.ts`).
+pub fn plugin_arg_options(spec: ArgsSpec) -> ArgOptions {
+    let strings: Vec<str> = []
+    if spec.node_import_args {
+        strings.push("import")
+    }
+    for name in spec.resolve {
+        strings.push(name.clone())
+    }
+    for name in spec.strings {
+        strings.push(name.clone())
+    }
+    if spec.config_flag {
+        strings.push("config")
+    } else {
+        for arg in spec.config {
+            strings.push(arg.name.clone())
+        }
+    }
+    if !spec.wraps_command {
+        for name in spec.from_args {
+            strings.push(name.clone())
+        }
+    }
+    let booleans: Vec<str> = []
+    if !spec.all_boolean {
+        booleans = ["quiet", "verbose", "watch"]
+        for name in spec.booleans {
+            booleans.push(name.clone())
+        }
+    }
+    let aliases: Vec<ArgAlias> = []
+    if spec.node_import_args {
+        set_alias(mut aliases, "import", ["r", "experimental-loader", "require", "loader"])
+    }
+    if spec.config_flag {
+        set_alias(mut aliases, "config", ["c"])
+    }
+    for alias in spec.aliases {
+        set_alias(mut aliases, alias.name, alias.others)
+    }
+    ArgOptions {
+        strings,
+        booleans,
+        all_boolean: spec.all_boolean,
+        aliases,
+        rest: true,
+        stop_early: spec.stop_early,
+        store_positions: true,
+    }
+}
+
+/// What the paths the plugin's hooks ask about are on disk.
+priv fn probe_facts<P: PluginArgs>(p: P, spec: ArgsSpec, parsed: ParsedArgs, cwd: str) -> PathFacts needs { std.sys.Fs } {
+    let facts = PathFacts {}
+    if !spec.probes_paths {
+        return facts
+    }
+    for path in move p.probe_paths(spec, parsed, cwd) {
+        facts.kinds.push(fknip.vfs.stat_kind(path))
+        facts.paths.push(path)
+    }
+    facts
+}
+
+/// The command a plugin's binary runs, as arguments to analyse; none when it runs
+/// none (knip: `toWrappedCommand`).
+priv fn plugin_wrapped_command<P: PluginArgs>(p: P, spec: ArgsSpec, parsed: ParsedArgs, args: [str], words: [ScriptArg], cwd: str, facts: PathFacts) -> Vec<ScriptArg> {
+    if spec.wraps_command {
+        return match p.wrapped_command(spec, parsed, args, cwd, facts) {
+            .Words(values) => to_word_args(values, words),
+            .Text(text) => if text.len() > 0 { [ScriptArg.of_text(text)] } else { [] },
+        }
+    }
+    let out: Vec<ScriptArg> = []
+    for key in spec.from_args {
+        for v in parsed.get(key) {
+            if !value_truthy(v) {
+                continue
+            }
+            if v.kind == .Text {
+                out.push(ScriptArg.of_text(v.text))
+            } else {
+                out.push(ScriptArg { value: "", text: "" })
+            }
+        }
+    }
+    out
+}
+
+/// The command a wrapping binary runs (knip: `getWrappedCommand`): by its plugin, or
+/// by the built-in rule for `cross-env`. `None` for a binary that wraps nothing; an
+/// empty list for a wrapper that runs nothing this time.
+priv fn wrapped_command<P: PluginArgs>(p: P, binary: str, words: [ScriptArg], cwd: str) -> Option<Vec<ScriptArg>> needs { std.sys.Fs } {
+    if p.args_of(binary) is .Some(spec) {
+        if !spec.wraps_command && spec.from_args.len() == 0 {
+            return .None
+        }
+        let args = plugin_arg_values(p, spec, words)
+        let parsed = parse_args(args, plugin_arg_options(spec))
+        let facts = probe_facts(p, spec, parsed, cwd)
+        return .Some(plugin_wrapped_command(p, spec, parsed, args, words, cwd, facts))
+    }
+    if is_spawning_binary(binary) {
+        return .Some(builtin_wrapped_command(binary, words))
+    }
+    .None
+}
+
+/// Whether a binary runs other commands: by its plugin or by the built-in rules
+/// (knip: `isWrapper`).
+pub fn is_wrapper<P: PluginArgs>(p: P, binary: str) -> bool {
+    if p.args_of(binary) is .Some(spec) {
+        if spec.wraps_command || spec.from_args.len() > 0 {
+            return true
+        }
+    }
+    is_fallback_wrapper(binary)
+}
+
+/// Adds the values of an option that are truthy, each once (knip: `compact`).
+priv fn push_compact(mut out: Vec<str>, values: [ArgValue]) {
+    for v in values {
+        if !value_truthy(v) {
+            continue
+        }
+        let text = value_specifier(v)
+        if v.kind != .Text || !out.contains(text) {
+            out.push(text)
+        }
+    }
+}
+
+/// The inputs of a command whose binary is `binary` (knip: `resolve` of `plugins.ts`),
+/// the binary itself first.
+priv fn plugin_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, spec: ArgsSpec, binary: str, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let dir = dir_option(env, ctx)
+    let args = plugin_arg_values(p, spec, words)
+    let parsed = parse_args(args, plugin_arg_options(spec))
+    let facts = probe_facts(p, spec, parsed, ctx.cwd)
+
+    if spec.pass_to_config && ctx.record {
+        st.config_args.push(PluginCommand { plugin: spec.plugin.clone(), cwd: ctx.cwd.clone(), args: parsed.clone() })
+    }
+
+    let out: Vec<fknip.model.Input> = [command_binary(binary, ctx, dir)]
+
+    let ids: Vec<ArgValue> = []
+    if spec.picks_positionals {
+        ids = p.positionals(spec, parsed)
+    } else if spec.positional {
+        if parsed.positionals.len() > 0 {
+            if value_truthy(parsed.positionals[0]) {
+                ids.push(parsed.positionals[0].clone())
+            }
+        } else if parsed.rest.len() > 0 && parsed.rest[0].len() > 0 {
+            ids.push(ArgValue { kind: .Text, text: parsed.rest[0].clone() })
+        }
+    }
+    for id in ids {
+        if is_glob_like(id.text) {
+            out.push(fknip.model.to_entry(id.text))
+            continue
+        }
+        if id.kind != .Text {
+            fail Thrown {}
+        }
+        if fknip.resolve.is_in_node_modules_bin(id.text) {
+            out.push(fknip.model.to_binary(fknip.resolve.extract_binary(id.text)))
+        } else {
+            let entry = fknip.model.to_entry_path(id.text)
+            entry.optional = true
+            out.push(entry)
+        }
+    }
+
+    let resolved: Vec<str> = []
+    for key in spec.resolve {
+        push_compact(mut resolved, parsed.get(key))
+    }
+    for id in resolved {
+        out.push(fknip.model.to_module(id))
+    }
+    if spec.node_import_args && parsed.truthy("import") {
+        for v in parsed.get("import") {
+            out.push(fknip.model.to_module(value_specifier(v)))
+        }
+    }
+
+    let wrapped = plugin_wrapped_command(p, spec, parsed, args, words, ctx.cwd, facts)
+    if wrapped.len() > 0 {
+        Vec.append_move(mut out, from_args(p, env, mut st, ctx, wrapped, Forward {}))
+    }
+
+    if spec.config_flag {
+        let paths: Vec<str> = []
+        push_compact(mut paths, parsed.get("config"))
+        for path in paths {
+            let input = fknip.model.to_config(spec.plugin, path)
+            input.dir = dir.clone()
+            out.push(input)
+        }
+    } else {
+        for arg in spec.config {
+            let paths: Vec<str> = []
+            push_compact(mut paths, parsed.get(arg.name))
+            for path in paths {
+                let input = if arg.transform {
+                    // The plugin's function gets a value that is not a string: most
+                    // call a string method on it.
+                    if path == NOT_TEXT_SPECIFIER {
+                        fail Thrown {}
+                    }
+                    fknip.model.to_config(spec.plugin, p.config_path(spec, arg.name, path))
+                } else {
+                    fknip.model.to_config(spec.plugin, path)
+                }
+                input.dir = dir.clone()
+                out.push(input)
+            }
+        }
+    }
+
+    if spec.resolves_inputs {
+        Vec.append_move(mut out, p.resolve_inputs(spec, parsed, args, ctx.cwd, manifest_of(env, ctx.manifest), facts))
+    }
+
+    out
+}
+
+/// The inputs of a command read as if its binary were `binary` (knip: `resolve` of
+/// `plugins.ts`, which falls back on the built-in rules when no plugin owns it).
+priv fn plugin_or_fallback_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, binary: str, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    if p.args_of(binary) is .Some(spec) {
+        return plugin_inputs(p, env, mut st, ctx, spec, binary, words)?
+    }
+    fallback_inputs(p, env, mut st, ctx, binary, words)
+}

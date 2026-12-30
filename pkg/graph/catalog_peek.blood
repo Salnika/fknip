@@ -1,0 +1,282 @@
+namespace fknip.graph
+
+// Where a catalog entry or a reference to one is written (knip: `JsonCatalogPeeker`,
+// `YamlCatalogPeeker`, `PackagePeeker.getCatalogReferenceLocation`). knip finds these line
+// by line in the text, without parsing it; so does this.
+
+/// A place found line by line: a line and a column, no offset.
+priv fn catalog_line_pos(line_index: u64, line: str, byte_col: u64) -> fknip.model.Pos {
+    fknip.model.Pos { pos: fknip.model.NO_POS, line: (line_index + 1).to_u32(), col: (fknip.text.byte_to_utf16(line, byte_col) + 1).to_u32() }
+}
+
+/// JavaScript's `String.prototype.trim` for the white space that occurs in these files.
+priv fn catalog_trim(line: str) -> view str from { line } {
+    let b: [u8] = line
+    let a: u64 = 0
+    let z = b.len()
+    while a < z && (b[a] == ' ' || (b[a] >= 9 && b[a] <= 13)) {
+        a += 1
+    }
+    while z > a && (b[z - 1] == ' ' || (b[z - 1] >= 9 && b[z - 1] <= 13)) {
+        z -= 1
+    }
+    line[a..z]
+}
+
+priv fn catalog_count_byte(line: str, c: u8) -> i64 {
+    let b: [u8] = line
+    let n: i64 = 0
+    for x in b {
+        if x == c {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The lines of one catalog in a JSON file: the entries are on the lines between.
+priv struct CatalogJsonSection {
+    name: str
+    start: u64
+    end: u64
+}
+
+/// Finds catalog entries in a `package.json` (knip: `JsonCatalogPeeker`).
+pub struct JsonCatalogPeeker {
+    priv lines: Vec<str>
+    priv sections: Vec<CatalogJsonSection>
+}
+
+priv fn catalog_json_section(mut sections: Vec<CatalogJsonSection>, name: str, start: u64) -> u64 {
+    for i in 0..sections.len() {
+        if sections[i].name == name {
+            sections[i].start = start
+            sections[i].end = 0
+            return i
+        }
+    }
+    sections.push(CatalogJsonSection { name: name.clone(), start, end: 0 })
+    sections.len() - 1
+}
+
+/// Reads the text of the file once: where `"catalog"` and each catalog of `"catalogs"`
+/// begin and end.
+pub fn JsonCatalogPeeker.new(text: str) -> JsonCatalogPeeker {
+    let lines = text.split("\n")
+    let sections: Vec<CatalogJsonSection> = []
+    let in_catalogs = false
+    let open: Option<u64> = .None
+    let level: i64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = catalog_trim(line)
+        if open is .Some(at) {
+            if line.contains("{") {
+                level += 1
+            }
+            if line.contains("}") {
+                level -= 1
+            }
+            if level == 0 {
+                sections[at].end = i
+                open = .None
+            }
+        } else if trimmed.starts_with("\"catalog\":") {
+            let at = catalog_json_section(mut sections, DEFAULT_CATALOG, i)
+            level = catalog_count_byte(line, '{') - catalog_count_byte(line, '}')
+            if level == 0 {
+                sections[at].end = i
+            } else {
+                open = .Some(at)
+            }
+        } else if trimmed.starts_with("\"catalogs\":") {
+            in_catalogs = true
+        } else if in_catalogs {
+            if trimmed.starts_with("}") {
+                in_catalogs = false
+                continue
+            }
+            let b: [u8] = trimmed
+            let q1: u64 = 0
+            while q1 < b.len() && b[q1] != '"' {
+                q1 += 1
+            }
+            let q2 = q1 + 1
+            while q2 < b.len() && b[q2] != '"' && b[q2] != '\r' {
+                q2 += 1
+            }
+            if q2 < b.len() && b[q2] == '"' {
+                let name: str = "${trimmed[q1 + 1..q2]}"
+                open = .Some(catalog_json_section(mut sections, name, i))
+                level = catalog_count_byte(line, '{') - catalog_count_byte(line, '}')
+            }
+        }
+    }
+    JsonCatalogPeeker { lines, sections }
+}
+
+/// The place of the entry `symbol` of the catalog `parent_symbol` (`default` for the
+/// unnamed one); `.None` when it is not found on a line of its own.
+pub fn JsonCatalogPeeker.location(p: JsonCatalogPeeker, parent_symbol: str, symbol: str) -> Option<fknip.model.Pos> {
+    for s in p.sections {
+        if s.name != parent_symbol {
+            continue
+        }
+        let quoted = "\"$symbol\""
+        let key = "$quoted:"
+        let i = s.start + 1
+        while i < s.end {
+            let line = p.lines[i]
+            if catalog_trim(line).starts_with(key) {
+                return .Some(catalog_line_pos(i, line, line.find(quoted) ?? 0))
+            }
+            i += 1
+        }
+        return .None
+    }
+    .None
+}
+
+/// A line that starts with `indent`, the key (bare or quoted) and a colon.
+priv fn catalog_yaml_key(line: str, indent: str, key: str) -> bool {
+    line.starts_with("$indent$key:") || line.starts_with("$indent\"$key\":") || line.starts_with("$indent'$key':")
+}
+
+/// A line that is empty, white space, or a comment (knip: `/^\s*(#|$)/`).
+priv fn catalog_blank_or_comment(line: str) -> bool {
+    let t = catalog_trim(line)
+    // `$` only matches at the very end: a line break inside the line cannot happen here.
+    t.len() == 0 || (t.starts_with("#"))
+}
+
+/// Finds catalog entries and overrides in a `pnpm-workspace.yaml` or `.yarnrc.yml` (knip:
+/// `YamlCatalogPeeker`).
+pub struct YamlCatalogPeeker {
+    priv lines: Vec<str>
+    /// The line of the last top-level `catalog:`, `catalogs:` and `overrides:` key.
+    priv catalog: Option<u64>
+    priv catalogs: Option<u64>
+    priv overrides: Option<u64>
+    /// The default catalog is written with settings: its packages are under `entries`.
+    priv is_grouped: bool
+}
+
+pub fn YamlCatalogPeeker.new(text: str, is_grouped: bool) -> YamlCatalogPeeker {
+    let lines = text.split("\n")
+    let p = YamlCatalogPeeker { lines: [], catalog: .None, catalogs: .None, overrides: .None, is_grouped }
+    for i in 0..lines.len() {
+        if lines[i].starts_with("catalog:") {
+            p.catalog = .Some(i)
+        } else if lines[i].starts_with("catalogs:") {
+            p.catalogs = .Some(i)
+        } else if lines[i].starts_with("overrides:") {
+            p.overrides = .Some(i)
+        }
+    }
+    p.lines = lines
+    p
+}
+
+/// The place of the entry `symbol` of the catalog `parent_symbol`.
+pub fn YamlCatalogPeeker.location(p: YamlCatalogPeeker, parent_symbol: str, symbol: str) -> Option<fknip.model.Pos> {
+    let is_default = parent_symbol == DEFAULT_CATALOG
+    let .Some(start) = (if is_default { p.catalog } else { p.catalogs }) else {
+        return .None
+    }
+    if is_default && !p.is_grouped {
+        for i in start + 1..p.lines.len() {
+            let line = p.lines[i]
+            if catalog_blank_or_comment(line) {
+                continue
+            }
+            if !line.starts_with("  ") {
+                break
+            }
+            if catalog_yaml_key(line, "  ", symbol) {
+                return .Some(catalog_line_pos(i, line, line.find(symbol) ?? 0))
+            }
+        }
+        return .None
+    }
+    let catalog_key: str = if is_default { "entries" } else { parent_symbol.clone() }
+    let inside = false
+    for i in start + 1..p.lines.len() {
+        let line = p.lines[i]
+        if catalog_blank_or_comment(line) {
+            continue
+        }
+        if !line.starts_with("  ") {
+            break
+        }
+        if catalog_yaml_key(line, "  ", catalog_key) {
+            inside = true
+        } else if inside {
+            if !line.starts_with("    ") {
+                inside = false
+                continue
+            }
+            if catalog_yaml_key(line, "    ", symbol) {
+                return .Some(catalog_line_pos(i, line, line.find(symbol) ?? 0))
+            }
+        }
+    }
+    .None
+}
+
+/// The place of the entry of `overrides` whose key is `selector`.
+pub fn YamlCatalogPeeker.override_location(p: YamlCatalogPeeker, selector: str) -> Option<fknip.model.Pos> {
+    let .Some(start) = p.overrides else {
+        return .None
+    }
+    for i in start + 1..p.lines.len() {
+        let line = p.lines[i]
+        if catalog_blank_or_comment(line) {
+            continue
+        }
+        if !line.starts_with("  ") {
+            break
+        }
+        if catalog_yaml_key(line, "  ", selector) || catalog_yaml_key(line, "    ", selector) {
+            return .Some(catalog_line_pos(i, line, line.find(selector) ?? 0))
+        }
+    }
+    .None
+}
+
+/// knip's `PackagePeeker.getCatalogReferenceLocation`: where a `package.json` gives the
+/// key `selector` (a package name or an override selector) the value `catalog:` of the
+/// catalog `catalog_name`. The place is that of the key, after its quote, with an offset.
+pub fn catalog_reference_location(manifest_text: str, selector: str, catalog_name: str) -> Option<fknip.model.Pos> {
+    let property = "\"$selector\""
+    let value: str = if catalog_name == DEFAULT_CATALOG { "\"catalog:\"" } else { "\"catalog:$catalog_name\"" }
+    let b: [u8] = manifest_text
+    let none = std.u64.MAX
+    let at = manifest_text.find(property) ?? none
+    while at != none {
+        let colon = manifest_text.find_from(":", at + property.len()) ?? none
+        if colon != none {
+            let v = colon + 1
+            while v < b.len() && (b[v] == ' ' || (b[v] >= 9 && b[v] <= 13)) {
+                v += 1
+            }
+            if v <= b.len() && manifest_text[v..].starts_with(value) {
+                let pos = at + 1
+                let line: u32 = 1
+                let line_start: u64 = 0
+                for i in 0..pos {
+                    if b[i] == '\n' {
+                        line += 1
+                        line_start = i + 1
+                    }
+                }
+                return .Some(fknip.model.Pos {
+                    pos: fknip.text.byte_to_utf16(manifest_text, pos).to_u32(),
+                    line,
+                    col: (fknip.text.utf16_len(manifest_text[line_start..pos]) + 1).to_u32(),
+                })
+            }
+        }
+        at = manifest_text.find_from(property, at + property.len()) ?? none
+    }
+    .None
+}

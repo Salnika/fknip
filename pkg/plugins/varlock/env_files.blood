@@ -1,0 +1,102 @@
+namespace fknip.plugins.varlock
+
+// knip's `varlock/scan.ts`: the `.env` files varlock loads, and the plugins they name.
+
+/// A path as varlock reads it: `~/` is the home directory, others are relative to `dir`.
+priv fn resolve_path(ctx: fknip.plugins.Ctx, path: str, dir: str) -> str {
+    if path.starts_with("~/") {
+        return fknip.vfs.join(ctx.env_var("HOME"), path[2..])
+    }
+    fknip.vfs.to_absolute(path, dir)
+}
+
+/// Whether a text is an address on the network: `//host` or `scheme:...`.
+priv fn is_external_url(text: str) -> bool {
+    if text.starts_with("//") {
+        return true
+    }
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() && (is_name_byte(b[i]) && b[i] != '_' || b[i] == '+' || b[i] == '.' || b[i] == '-') {
+        i += 1
+    }
+    i > 0 && i < b.len() && b[i] == ':' && is_letter(b[0])
+}
+
+priv fn is_local_path(text: str) -> bool {
+    text.starts_with("~/") || fknip.vfs.is_internal(text)
+}
+
+/// Adds a file to load, or the `.env` files of a directory (knip: `expandLoadPath`).
+priv fn add_load_path(mut ctx: fknip.plugins.Ctx, path: str, mut queue: Vec<str>) needs { std.sys.Fs } {
+    if !ctx.is_dir(path) {
+        queue.push(path.clone())
+        return
+    }
+    for entry in fknip.vfs.read_dir(path) {
+        if entry.name == ".env" || entry.name.starts_with(".env.") {
+            queue.push(fknip.vfs.join(path, entry.name))
+        }
+    }
+}
+
+/// Adds what a `@plugin` directive of the file `path` loads: a file or a package.
+priv fn add_plugin(ctx: fknip.plugins.Ctx, descriptor: str, path: str, mut out: fknip.plugins.Inputs) {
+    let input = fknip.model.to_entry_path(descriptor)
+    if !is_local_path(descriptor) {
+        let name = fknip.resolve.package_name_from_specifier(descriptor).to_owned()
+        if name.len() == 0 {
+            return
+        }
+        input = fknip.model.to_dependency(name)
+    } else if descriptor.starts_with("~/") {
+        input = fknip.model.to_entry_path(resolve_path(ctx, descriptor, ""))
+    }
+    out.push(fknip.model.Input { production: true, containing_file_path: path.clone(), ..input })
+}
+
+/// knip's `scanVarlockFiles`: loads `paths` (files or directories, relative to `dir`) and
+/// the files they import, and adds the plugins these name. A file git ignores is not
+/// read.
+priv fn scan_env_files(mut ctx: fknip.plugins.Ctx, paths: [str], dir: str, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let queue: Vec<str> = []
+    for path in paths {
+        add_load_path(mut ctx, resolve_path(ctx, path, dir), mut queue)
+    }
+    let visited: Set<str> = Set.new()
+    let next: u64 = 0
+    while next < queue.len() {
+        let path = queue[next].clone()
+        next += 1
+        if !ctx.is_file(path) || ctx.is_git_ignored(path) {
+            continue
+        }
+        let real = fknip.vfs.real_path(path)
+        if !visited.insert(real.clone()) {
+            continue
+        }
+        let header = parse_env_header(ctx.read_file(real))
+        if header.disabled {
+            continue
+        }
+        for directive in header.directives {
+            let descriptor = directive.descriptor.clone()
+            if descriptor.len() == 0 || descriptor.contains("$$") || is_external_url(descriptor) || directive.enabled == .No {
+                continue
+            }
+            if directive.is_plugin {
+                add_plugin(ctx, descriptor, real, mut out)
+                continue
+            }
+            if !is_local_path(descriptor) {
+                continue
+            }
+            let imported = resolve_path(ctx, descriptor, fknip.vfs.dirname(real).to_owned())
+            if ctx.is_file(imported) || ctx.is_dir(imported) {
+                add_load_path(mut ctx, imported, mut queue)
+            } else if directive.allow_missing != .Yes && directive.allow_missing != .Unknown && directive.enabled != .Unknown {
+                out.push(fknip.model.Input { containing_file_path: real.clone(), ..fknip.model.to_module(descriptor) })
+            }
+        }
+    }
+}

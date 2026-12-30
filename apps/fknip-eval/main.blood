@@ -1,0 +1,216 @@
+namespace fknip_eval
+
+priv const USAGE: str = "usage: fknip-eval [--time] [--rounds N] [--warm] [--tolerant] LIST\nLIST holds one job per line: the path of a module, then optionally a tab and the working\ndirectory, then optionally a tab and a JSON array of calls to make on the loaded value:\n  [{\"path\":[\"a\",\"b\"],\"args\":[...]}]  calls value.a.b(...args) and prints what it returns.\nThe arguments may hold stand-ins (see tools/layers/eval/call-oracle.cjs): {\"$$host\":MODE,...} and\n{\"$$module\":PATH,...}; with \"after\":true the arguments are printed after the call.\nOne JSON line is printed per job: {\"value\":V}, {\"error\":MESSAGE}, with \"calls\":[...] when\ncalls were asked, \"abort\":WHY when the evaluator gave up, \"us\":MICROSECONDS with --time.\n--rounds N evaluates every job N times (a fresh evaluator each time) for timing.\n--warm keeps the resolver's knowledge of the disk from one round to the next.\n--tolerant makes imports of packages that are not installed unknown values, not errors.\n"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 2
+    }
+    let timed = false
+    let tolerant = false
+    let warm = false
+    let rounds: u64 = 1
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == "--time" {
+            timed = true
+        } else if args[i] == "--warm" {
+            warm = true
+        } else if args[i] == "--tolerant" {
+            tolerant = true
+        } else if args[i] == "--rounds" && i + 2 < args.len() {
+            rounds = std.num.parse_u64(args[i + 1]) ?? 1
+            i += 1
+        }
+        i += 1
+    }
+    let .Some(list) = fknip.vfs.read_text(args[args.len() - 1]) else {
+        std.sys.Stdio.write_err_bytes("fknip-eval: cannot read the list file\n") ?? ()
+        return 2
+    }
+    let out = std.bytes.Bytes.new()
+    let ev = fknip.eval.Evaluator.new()
+    for line in list.lines() {
+        if line.len() == 0 {
+            continue
+        }
+        let fields: Vec<str> = []
+        for field in line.split("\t") {
+            fields.push(field.clone())
+        }
+        let path = fields[0].clone()
+        let cwd: str = if fields.len() > 1 && fields[1].len() > 0 { fields[1].clone() } else { "${fknip.vfs.dirname(path)}" }
+        let calls: str = if fields.len() > 2 { fields[2].clone() } else { "" }
+        let started = std.sys.Clock.now()
+        for round in 0..rounds {
+            if warm && round > 0 {
+                // Keeps what the resolver learned about the disk, as a whole run of
+                // fknip does from one configuration file to the next.
+                let kept = std.mem.replace(mut ev.resolver, fknip.resolve.Resolver.new())
+                ev.reset()
+                ev.resolver = kept
+            } else {
+                ev.reset()
+            }
+            ev.use_process_env()
+            ev.cwd = cwd.clone()
+            ev.missing_package_fails = !tolerant
+            let loaded = ev.load(path)
+            if round + 1 < rounds {
+                continue
+            }
+            match loaded {
+                .Ok(v) => {
+                    out.push_str("{\"value\":")
+                    out.push_str(ev.to_probe_json(v))
+                    if calls.len() > 0 {
+                        out.push_str(",\"calls\":")
+                        run_calls(mut ev, v, calls, mut out)
+                    }
+                },
+                .Err(e) => {
+                    out.push_str("{\"error\":")
+                    fknip.data.write_json_string(mut out, e.message)
+                },
+            }
+            if ev.last_abort().len() > 0 {
+                out.push_str(",\"abort\":")
+                fknip.data.write_json_string(mut out, ev.last_abort())
+            }
+        }
+        if timed {
+            let elapsed = (std.sys.Clock.now() - started) / (rounds * 1000)
+            out.push_str(",\"us\":")
+            out.push_u64(elapsed)
+        }
+        out.push_str("}\n")
+        if out.len() > 65536 {
+            std.sys.Stdio.write_out(out) ?? ()
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
+
+/// Makes the calls described by JSON text `calls` on loaded value `v` and prints an array
+/// of their results: `{"value":V}` or `{"error":MESSAGE}` each.
+priv fn run_calls(mut ev: fknip.eval.Evaluator, v: u32, calls: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let .Ok(list) = try fknip.data.parse_json_into(mut ev.doc, calls) else {
+        out.push_str("\"bad calls\"")
+        return
+    }
+    out.push_str("[")
+    for i in 0..ev.doc.len(list) {
+        if i > 0 {
+            out.push_str(",")
+        }
+        let call = ev.doc.item(list, i)
+        let path = ev.doc.get(call, "path")
+        let target = v
+        let this_val: u32 = 0
+        for j in 0..ev.doc.len(path) {
+            let name: str = ev.doc.as_str(ev.doc.item(path, j)).to_owned()
+            this_val = target
+            target = ev.get(target, name)
+        }
+        let args: Vec<u32> = []
+        let given = ev.doc.get(call, "args")
+        for j in 0..ev.doc.len(given) {
+            args.push(materialize(mut ev, ev.doc.item(given, j), 0))
+        }
+        let after = ev.doc.truthy(ev.doc.get(call, "after"))
+        match ev.try_call(target, this_val, args) {
+            .Ok(r) => {
+                out.push_str("{\"value\":")
+                if after {
+                    // As the probe prints an object: a property that is `undefined` is left out.
+                    out.push_str("{")
+                    if !ev.doc.is_undefined(r) {
+                        out.push_str("\"result\":")
+                        out.push_str(ev.to_probe_json(r))
+                        out.push_str(",")
+                    }
+                    out.push_str("\"args\":[")
+                    for j in 0..args.len() {
+                        if j > 0 {
+                            out.push_str(",")
+                        }
+                        out.push_str(ev.to_probe_json(args[j]))
+                    }
+                    out.push_str("]}")
+                } else {
+                    out.push_str(ev.to_probe_json(r))
+                }
+                out.push_str("}")
+            },
+            .Err(e) => {
+                out.push_str("{\"error\":")
+                fknip.data.write_json_string(mut out, e.message)
+                out.push_str("}")
+            },
+        }
+    }
+    out.push_str("]")
+}
+
+/// An argument of a call with its markers replaced by what they stand for:
+/// `{"$$host":mode,"value":V,"props":{...}}` by a host function, `{"$$module":PATH,
+/// "export":NAME,"new":true}` by (an instance of) an export of another module.
+priv fn materialize(mut ev: fknip.eval.Evaluator, v: u32, depth: u32) -> u32 needs { std.sys.Fs } {
+    if depth > 50 {
+        return v
+    }
+    let k = ev.doc.kind(v)
+    if k == fknip.data.Kind.Array {
+        for i in 0..ev.doc.len(v) {
+            let item = materialize(mut ev, ev.doc.item(v, i), depth + 1)
+            ev.doc.set_item(v, i, item)
+        }
+        return v
+    }
+    if k != fknip.data.Kind.Object {
+        return v
+    }
+    let host = ev.doc.get(v, "$$host")
+    if ev.doc.kind(host) == fknip.data.Kind.Str {
+        let mode = if ev.doc.as_str(host) == "first" { fknip.eval.HostMode.FirstArg } else if ev.doc.as_str(host) == "this" { fknip.eval.HostMode.This } else { fknip.eval.HostMode.Value }
+        let value = materialize(mut ev, ev.doc.get(v, "value"), depth + 1)
+        let f = ev.host_function(mode, value)
+        let props = ev.doc.get(v, "props")
+        for i in 0..ev.doc.len(props) {
+            let name: str = ev.doc.key(props, i).to_owned()
+            let prop = materialize(mut ev, ev.doc.value(props, i), depth + 1)
+            ev.set(f, name, prop)
+        }
+        return f
+    }
+    let module = ev.doc.get(v, "$$module")
+    if ev.doc.kind(module) == fknip.data.Kind.Str {
+        let path: str = ev.doc.as_str(module).to_owned()
+        let loaded: u32 = 0
+        match ev.load(path) {
+            .Ok(value) => {
+                loaded = value
+            },
+            .Err(_) => {},
+        }
+        let name = ev.doc.get(v, "export")
+        if ev.doc.kind(name) == fknip.data.Kind.Str {
+            let export: str = ev.doc.as_str(name).to_owned()
+            loaded = ev.get(loaded, export)
+        }
+        if ev.doc.truthy(ev.doc.get(v, "new")) {
+            return ev.construct(loaded, [])
+        }
+        return loaded
+    }
+    for i in 0..ev.doc.len(v) {
+        let name: str = ev.doc.key(v, i).to_owned()
+        let item = materialize(mut ev, ev.doc.value(v, i), depth + 1)
+        ev.doc.set(v, name, item)
+    }
+    v
+}

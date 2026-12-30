@@ -1,0 +1,131 @@
+namespace fknip.plugins.pino
+
+// knip's `createPinoTransportVisitor`: the packages and files named as `target` of a pino
+// transport (`pino({ transport: { target: "pino-pretty" } })`, `pino.transport({...})`)
+// are imports of the file.
+
+/// The node kinds the visitor looks at.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    [.ImportDeclaration, .VariableDeclarator, .CallExpression]
+}
+
+/// How deep nested transports and conditional options are followed.
+priv const MAX_DEPTH: u32 = 64
+
+/// knip: the visitor's handlers. The notes of the file hold the local name of the module
+/// (`pino.name`) and of its `transport` function (`pino.transport`).
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    let file = fknip.plugins.ConfigSource { ast, src, path }
+    let kind = ast.kind(n)
+    if kind == .ImportDeclaration {
+        if fknip.plugins.string_or_empty(file, ast.child(n, .Source)) != "pino" {
+            return
+        }
+        for specifier in ast.list(n, .Specifiers) {
+            let local = ast.name(src, ast.child(specifier, .Local))
+            if ast.kind(specifier) == .ImportDefaultSpecifier {
+                note_name(mut vc, local)
+            } else if ast.kind(specifier) == .ImportSpecifier && ast.is_ident(src, ast.child(specifier, .Imported), "transport") {
+                fknip.plugins.note(mut vc, "pino.transport", local)
+            }
+        }
+    } else if kind == .VariableDeclarator {
+        let id = ast.child(n, .Id)
+        let init = ast.child(n, .Init)
+        if ast.kind(id) != .Identifier || ast.kind(init) != .CallExpression || !ast.is_ident(src, ast.child(init, .Callee), "require") {
+            return
+        }
+        // The first name a file gives the module stays.
+        if fknip.plugins.string_or_empty(file, fknip.plugins.argument(file, init, 0)) == "pino" && !fknip.plugins.noted(vc, "pino.found", "") {
+            note_name(mut vc, ast.name(src, id))
+        }
+    } else if kind == .CallExpression {
+        let options = fknip.plugins.argument(file, n, 0)
+        if ast.kind(options) != .ObjectExpression {
+            return
+        }
+        let callee = ast.child(n, .Callee)
+        if ast.kind(callee) == .MemberExpression {
+            let object = ast.child(callee, .Object)
+            if !ast.has_flag(callee, fknip.syntax.FLAG_COMPUTED) && ast.kind(object) == .Identifier && fknip.plugins.noted(vc, "pino.name", ast.name(src, object)) && ast.is_ident(src, ast.child(callee, .Property), "transport") {
+                collect_targets(file, options, 0, mut vc)
+            }
+        } else if ast.kind(callee) == .Identifier {
+            if fknip.plugins.noted(vc, "pino.transport", ast.name(src, callee)) {
+                collect_targets(file, options, 0, mut vc)
+            } else if fknip.plugins.noted(vc, "pino.name", ast.name(src, callee)) {
+                collect_options(file, options, 0, mut vc)
+            }
+        }
+    }
+}
+
+priv fn note_name(mut vc: fknip.extract.VisitContext, local: str) {
+    fknip.plugins.note(mut vc, "pino.name", local)
+    fknip.plugins.note(mut vc, "pino.found", "")
+}
+
+/// The key of `prop` when it is a plain name (`target: x`), else the empty text.
+priv fn plain_key(file: fknip.plugins.ConfigSource, prop: u32) -> str {
+    let key = file.ast.child(prop, .Key)
+    if file.ast.kind(prop) != .Property || file.ast.has_flag(prop, fknip.syntax.FLAG_COMPUTED) || file.ast.kind(key) != .Identifier {
+        return ""
+    }
+    "${file.ast.name(file.src, key)}"
+}
+
+/// knip's `collectTargets`: the `target` of a transport and of the ones in its `targets`
+/// and `pipeline` lists.
+priv fn collect_targets(file: fknip.plugins.ConfigSource, transport: u32, depth: u32, mut vc: fknip.extract.VisitContext) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    for prop in file.ast.list(transport, .Properties) {
+        let key = plain_key(file, prop)
+        let value = file.ast.child(prop, .Value)
+        if key == "target" {
+            if fknip.plugins.string_value(file, value) is .Some(specifier) {
+                vc.add_import(specifier, file.ast.start(value), if fknip.vfs.is_internal(specifier) { fknip.model.IMPORT_ENTRY } else { fknip.model.IMPORT_NONE })
+            }
+        } else if (key == "targets" || key == "pipeline") && file.ast.kind(value) == .ArrayExpression {
+            for element in file.ast.list(value, .Elements) {
+                if file.ast.kind(element) == .ObjectExpression {
+                    collect_targets(file, element, depth + 1, mut vc)
+                }
+            }
+        }
+    }
+}
+
+/// knip's `collectTransport`: the value of `transport`, or both sides of `a ? b : c`.
+priv fn collect_transport(file: fknip.plugins.ConfigSource, value: u32, depth: u32, mut vc: fknip.extract.VisitContext) {
+    if file.ast.kind(value) == .ObjectExpression {
+        collect_targets(file, value, depth, mut vc)
+    } else if file.ast.kind(value) == .ConditionalExpression && depth <= MAX_DEPTH {
+        collect_transport(file, file.ast.child(value, .Consequent), depth + 1, mut vc)
+        collect_transport(file, file.ast.child(value, .Alternate), depth + 1, mut vc)
+    }
+}
+
+/// knip's `collectOptions`: the options of `pino(...)`, with what is spread into them.
+priv fn collect_options(file: fknip.plugins.ConfigSource, options: u32, depth: u32, mut vc: fknip.extract.VisitContext) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    let node = fknip.plugins.unwrap_expression(file, options)
+    let kind = file.ast.kind(node)
+    if kind == .ObjectExpression {
+        for prop in file.ast.list(node, .Properties) {
+            if file.ast.kind(prop) == .SpreadElement {
+                collect_options(file, file.ast.child(prop, .Argument), depth + 1, mut vc)
+            } else if plain_key(file, prop) == "transport" {
+                collect_transport(file, file.ast.child(prop, .Value), depth + 1, mut vc)
+            }
+        }
+    } else if kind == .ConditionalExpression {
+        collect_options(file, file.ast.child(node, .Consequent), depth + 1, mut vc)
+        collect_options(file, file.ast.child(node, .Alternate), depth + 1, mut vc)
+    } else if kind == .LogicalExpression {
+        collect_options(file, file.ast.child(node, .Right), depth + 1, mut vc)
+    }
+}

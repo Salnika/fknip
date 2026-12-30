@@ -1,0 +1,53 @@
+namespace fknip.plugins.astro
+
+/// knip: `registerCompilers`: components, and MDX pages when an integration for them is
+/// installed.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    if setup.has_dependency("astro") {
+        setup.register(".astro", 0)
+    }
+    if setup.has_dependency("@astrojs/mdx") || setup.has_dependency("@astrojs/starlight") {
+        setup.register(".mdx", 1)
+    }
+}
+
+/// The two compilers: 0 for `.astro`, 1 for `.mdx`.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    if local == 0 { compile_astro(source) } else { compile_astro_mdx(source) }
+}
+
+/// Whether a package script runs `astro check` (knip's
+/// `/(?<=^|\s)astro(\s|\s.+\s)check(?=\s|$)/`).
+priv fn runs_astro_check(ctx: fknip.plugins.Ctx) -> bool {
+    let .Ok(command) = try fknip.text.JsRegex.compile("(?<=^|\\s)astro(\\s|\\s.+\\s)check(?=\\s|$$)", "") else {
+        return false
+    }
+    for script in ctx.values(ctx.get(ctx.manifest, "scripts")) {
+        let text = ctx.str(script)
+        if text.contains("astro") && command.test(text) {
+            return true
+        }
+    }
+    false
+}
+
+/// knip: `resolve`: `/x` in a page starts at the project's directory (the vite plugin
+/// says so when it is on), and `astro check` needs a package of its own.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    if !ctx.is_enabled("vite") {
+        out.push(fknip.plugins.vite.root_alias(ctx.cwd, ""))
+    }
+    if !ctx.is_production && runs_astro_check(ctx) {
+        out.dependency("@astrojs/check")
+    }
+}
+
+/// knip: `args.resolveInputs`: the file `--config` names; not looked for when `--root`
+/// changes the directory.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let files = fknip.plugins.arg_texts(parsed, "config")
+    if files.len() != 1 || files[0].len() == 0 || parsed.truthy("root") {
+        return []
+    }
+    [fknip.plugins.in_dir(fknip.model.to_config("astro", files[0]), cwd)]
+}

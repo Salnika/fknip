@@ -1,0 +1,8 @@
+/// `Doc`, a dynamic value tree in a flat arena, with JSON, JSONC, JSON5, YAML and TOML readers
+/// and a JSON writer that prints what `JSON.stringify` prints.
+Package {
+    name: "fknip.data"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "yaml", source: .Blood }, Dep { name: "toml", source: .Blood }]
+}

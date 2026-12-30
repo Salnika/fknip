@@ -1,0 +1,17 @@
+[
+  {"name":"10ten-ja-reader","files":369,"knip":3180,"fknip":134},
+  {"name":"DefinitelyTyped-tools","files":373,"knip":1360,"fknip":83},
+  {"name":"InvokeAI","files":1774,"knip":2980,"fknip":227},
+  {"name":"InvokeAI-prod","files":1774,"knip":2950,"fknip":165},
+  {"name":"TypeScript","files":39350,"knip":2510,"fknip":156},
+  {"name":"astro","files":3534,"knip":4910,"fknip":351},
+  {"name":"astro-prod","files":3534,"knip":3900,"fknip":275},
+  {"name":"create-typescript-app","files":304,"knip":1140,"fknip":37},
+  {"name":"mocha","files":487,"knip":1590,"fknip":42},
+  {"name":"prettier","files":6155,"knip":4160,"fknip":268},
+  {"name":"query","files":2267,"knip":6010,"fknip":468},
+  {"name":"query-strict","files":2267,"knip":5130,"fknip":373},
+  {"name":"rolldown","files":12961,"knip":4270,"fknip":381},
+  {"name":"sanity","files":7202,"knip":9460,"fknip":761},
+  {"name":"slonik","files":228,"knip":1170,"fknip":53}
+]

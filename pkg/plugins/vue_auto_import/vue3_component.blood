@@ -1,0 +1,595 @@
+namespace fknip.plugins.vue_auto_import
+
+// How Vue 3 reads a single file component (`parse` of `vue/compiler-sfc`), as far as auto
+// imports need it. The parser of Vue never fails: whatever it finds before a mistake
+// counts, so the scan below follows its tokenizer state by state.
+
+/// The elements without a closing tag.
+priv const VUE3_VOID: [str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+]
+
+priv const NS_HTML: u8 = 0
+priv const NS_SVG: u8 = 1
+priv const NS_MATHML: u8 = 2
+
+/// An element that is open while the scan goes on.
+priv struct OpenElement {
+    tag: str
+    ns: u8
+    /// An `<annotation-xml>` of MathML whose content is HTML.
+    holds_html: bool
+}
+
+/// An attribute as written. `value` is empty when there is none (`has_value` false).
+priv struct Attribute {
+    name: str
+    value: str
+    has_value: bool
+}
+
+/// The start of an element: `<tag a b="c">`.
+priv struct OpenTag {
+    tag: str
+    attributes: Vec<Attribute>
+    self_closing: bool
+    /// Where the content starts.
+    next: u64
+}
+
+@inline
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\t' || c == 12 || c == '\r'
+}
+
+@inline
+priv fn is_letter(c: u8) -> bool {
+    (c | 0x20) >= 'a' && (c | 0x20) <= 'z'
+}
+
+/// True for the characters that end a tag name, an attribute name.
+@inline
+priv fn ends_name(c: u8) -> bool {
+    c == '/' || c == '>' || is_space(c)
+}
+
+/// The offset of `needle` in `b` at or after `from`; the length of `b` when it is absent.
+priv fn find_bytes(b: [u8], needle: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let i = from
+    while i + needle.len() <= n {
+        if b[i] == needle[0] {
+            let k: u64 = 1
+            while k < needle.len() && b[i + k] == needle[k] {
+                k += 1
+            }
+            if k == needle.len() {
+                return i
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+/// The offset just behind the next `>` at or after `from`; the length of `b` without one.
+@inline
+priv fn after_gt(b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let i = from
+    while i < n && b[i] != '>' {
+        i += 1
+    }
+    if i < n { i + 1 } else { n }
+}
+
+/// Reads the tag whose name starts at `from`. `.None` when the file ends inside of it: an
+/// element that is not complete does not exist.
+priv fn read_open_tag(src: str, from: u64) -> Option<OpenTag> {
+    let b: [u8] = src
+    let n = b.len()
+    let i = from
+    while i < n && !ends_name(b[i]) {
+        i += 1
+    }
+    let out = OpenTag { tag: src[from..i].clone(), attributes: [], self_closing: false, next: n }
+    while i < n {
+        let c = b[i]
+        if c == '>' {
+            out.next = i + 1
+            return .Some(out)
+        }
+        if c == '/' {
+            i += 1
+            while i < n && is_space(b[i]) {
+                i += 1
+            }
+            if i < n && b[i] == '>' {
+                out.self_closing = true
+                out.next = i + 1
+                return .Some(out)
+            }
+            continue
+        }
+        if c == '<' && i + 1 < n && b[i + 1] == '/' {
+            out.next = i
+            return .Some(out)
+        }
+        if is_space(c) {
+            i += 1
+            continue
+        }
+        let name_from = i
+        i += 1
+        while i < n && b[i] != '=' && !ends_name(b[i]) {
+            i += 1
+        }
+        let name_to = i
+        while i < n && is_space(b[i]) {
+            i += 1
+        }
+        if i >= n {
+            return .None
+        }
+        if b[i] != '=' {
+            out.attributes.push(Attribute { name: src[name_from..name_to].clone(), value: "", has_value: false })
+            continue
+        }
+        i += 1
+        while i < n && is_space(b[i]) {
+            i += 1
+        }
+        if i >= n {
+            return .None
+        }
+        let quote = b[i]
+        let value_from = i
+        if quote == '"' || quote == '\'' {
+            value_from = i + 1
+            i += 1
+            while i < n && b[i] != quote {
+                i += 1
+            }
+        } else {
+            while i < n && b[i] != '>' && !is_space(b[i]) {
+                i += 1
+            }
+        }
+        if i >= n {
+            return .None
+        }
+        let raw: view str = src[value_from..i]
+        let value = if std.text.contains(raw, "&") { decode_references(raw, true) } else { raw.to_owned() }
+        out.attributes.push(Attribute { name: src[name_from..name_to].clone(), value, has_value: true })
+        if quote == '"' || quote == '\'' {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Where the text of an element without child elements ends: at its closing tag, which is
+/// `</` and `tag`, a space or `>` behind it. Vue compares the letters of the file in lower
+/// case with `tag` as written, so a tag with a capital never closes.
+///
+/// With `interpolations`, `{{ }}` counts inside (`<textarea>`, `<title>`) and is added to
+/// `expressions`.
+priv fn raw_text_end(src: str, from: u64, tag: str, interpolations: bool, recording: bool, mut expressions: Vec<str>) -> u64 {
+    let b: [u8] = src
+    let t: [u8] = tag
+    let n = b.len()
+    let i = from
+    while i < n {
+        if b[i] == '<' && i + 2 + t.len() < n && b[i + 1] == '/' {
+            let k: u64 = 0
+            while k < t.len() && (b[i + 2 + k] | 0x20) == t[k] {
+                k += 1
+            }
+            if k == t.len() && (b[i + 2 + k] == '>' || is_space(b[i + 2 + k])) {
+                return i
+            }
+        }
+        if interpolations && b[i] == '{' && i + 1 < n && b[i + 1] == '{' {
+            i = read_interpolation(src, i, recording, mut expressions)
+            continue
+        }
+        i += 1
+    }
+    n
+}
+
+/// Reads the `{{ expression }}` at `at`, adds the expression when `recording` and returns
+/// the offset behind it. Without `}}` the rest of the file is text.
+priv fn read_interpolation(src: str, at: u64, recording: bool, mut expressions: Vec<str>) -> u64 {
+    let b: [u8] = src
+    let close = find_bytes(b, "}}", at + 2)
+    if close >= b.len() {
+        return b.len()
+    }
+    if !recording {
+        return close + 2
+    }
+    let from = at + 2
+    let to = close
+    while from < to && is_space(b[from]) {
+        from += 1
+    }
+    while to > from && is_space(b[to - 1]) {
+        to -= 1
+    }
+    let text: view str = src[from..to]
+    expressions.push(if std.text.contains(text, "&") { decode_references(text, false) } else { text.to_owned() })
+    close + 2
+}
+
+/// A directive (`v-if`, `:a`, `@click`, `#item`) or, with an empty `name`, an attribute.
+priv struct Directive {
+    name: str
+    /// The expression between the brackets of `:[key]`; empty for a fixed argument.
+    dynamic_argument: str
+}
+
+@inline
+priv fn first_byte(name: str) -> u8 {
+    let b: [u8] = name
+    b[0]
+}
+
+/// Splits the name of an attribute as the tokenizer of Vue does: name, argument,
+/// modifiers.
+priv fn read_directive(name: str) -> Directive {
+    let b: [u8] = name
+    let n = b.len()
+    let out = Directive { name: "", dynamic_argument: "" }
+    let i: u64 = 0
+    let c = b[0]
+    if c == ':' || c == '.' {
+        out.name = "bind"
+        i = 1
+    } else if c == '@' {
+        out.name = "on"
+        i = 1
+    } else if c == '#' {
+        out.name = "slot"
+        i = 1
+    } else if n > 1 && c == 'v' && b[1] == '-' {
+        i = 2
+        while i < n && b[i] != ':' && b[i] != '.' {
+            i += 1
+        }
+        out.name = name[2..i].clone()
+        if i >= n || b[i] == '.' {
+            return out
+        }
+        i += 1
+    } else {
+        return out
+    }
+    // The argument goes on to the first `.` outside brackets.
+    let from = i
+    let closed = true
+    while i < n && (b[i] != '.' || !closed) {
+        if b[i] == '[' {
+            closed = false
+        } else if b[i] == ']' {
+            closed = true
+        }
+        i += 1
+    }
+    if i == from || b[from] != '[' {
+        return out
+    }
+    let to = if closed { i - 1 } else { i }
+    out.dynamic_argument = name[from + 1..(if to > from { to } else { from + 1 })].clone()
+    if out.name == "slot" {
+        // The modifiers of a slot name are part of the name.
+        out.dynamic_argument.push(name[i..])
+    }
+    out
+}
+
+/// The namespace of an element `tag` inside `parent` (Vue: `getNamespace`).
+priv fn namespace_of(tag: str, parent: Option<view OpenElement>) -> u8 {
+    let ns = NS_HTML
+    if parent is .Some(p) {
+        ns = p.ns
+        if ns == NS_MATHML {
+            if p.tag == "annotation-xml" {
+                if tag == "svg" {
+                    return NS_SVG
+                }
+                if p.holds_html {
+                    ns = NS_HTML
+                }
+            } else if fknip.plugins.is_one_of(p.tag, ["mi", "mo", "mn", "ms", "mtext"]) && tag != "mglyph" && tag != "malignmark" {
+                ns = NS_HTML
+            }
+        } else if ns == NS_SVG && (p.tag == "foreignObject" || p.tag == "desc" || p.tag == "title") {
+            ns = NS_HTML
+        }
+    }
+    if ns == NS_HTML {
+        if tag == "svg" {
+            return NS_SVG
+        }
+        if tag == "math" {
+            return NS_MATHML
+        }
+    }
+    ns
+}
+
+/// True when the content of `tag`, written in a template, is text. Vue looks at the first
+/// two letters as they are and at the others in lower case.
+priv fn is_text_element(tag: str) -> bool {
+    let t: [u8] = tag
+    for name in ["script", "style", "title", "textarea"] {
+        let expected: [u8] = name
+        if t.len() == expected.len() && t[0] == expected[0] && t[1] == expected[1] && fknip.text.to_lower_case(tag) == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The value of attribute `name` of a block, the last one when it is repeated; `.None`
+/// when the block does not have it.
+priv fn block_attribute(tag: OpenTag, name: str) -> Option<view str> from { tag } {
+    let i = tag.attributes.len()
+    while i > 0 {
+        i -= 1
+        if tag.attributes[i].name == name {
+            return .Some(tag.attributes[i].value)
+        }
+    }
+    .None
+}
+
+/// Reads a component as Vue 3 does.
+///
+/// The scripts are the first `<script>` and the first `<script setup>`. A blank block
+/// counts as absent, and so does a script with `src` next to a `<script setup>`. The tags
+/// and expressions are those of the first `<template>`, unless it has `src`.
+pub fn read_vue3_component(src: str) -> Component {
+    let b: [u8] = src
+    let n = b.len()
+    let out = Component {}
+    let has_script = false
+    let has_setup = false
+    let script_has_src = false
+    let setup_has_src = false
+    let has_template = false
+    // Whether the block being read is the template that counts.
+    let recording = false
+    let stack: Vec<OpenElement> = []
+    let in_xml = false
+    // The size of `stack` below the element with `v-pre`; no such element when it is -1.
+    let pre_depth: i64 = -1
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '{' && pre_depth < 0 && i + 1 < n && b[i + 1] == '{' {
+            i = read_interpolation(src, i, recording && stack.len() > 0, mut out.expressions)
+            continue
+        }
+        if c != '<' || i + 1 >= n {
+            i += 1
+            continue
+        }
+        let d = b[i + 1]
+        if d == '!' {
+            i = after_declaration(b, i + 2)
+            continue
+        }
+        if d == '?' {
+            i = after_gt(b, i + 2)
+            continue
+        }
+        if d == '/' {
+            let from = i + 2
+            while from < n && is_space(b[from]) {
+                from += 1
+            }
+            if from >= n {
+                break
+            }
+            if b[from] == '>' {
+                i = from + 1
+                continue
+            }
+            if !is_letter(b[from]) {
+                i = after_gt(b, from + 1)
+                continue
+            }
+            let to = from
+            while to < n && b[to] != '>' && !is_space(b[to]) {
+                to += 1
+            }
+            if to >= n {
+                break
+            }
+            let name = fknip.text.to_lower_case(src[from..to].clone())
+            if !fknip.plugins.is_one_of(src[from..to], VUE3_VOID) {
+                let k = stack.len()
+                while k > 0 && fknip.text.to_lower_case(stack[k - 1].tag) != name {
+                    k -= 1
+                }
+                if k > 0 {
+                    while stack.len() >= k {
+                        let _ = try stack.pop()
+                        if in_xml && (stack.len() == 0 || stack[stack.len() - 1].ns == NS_HTML) {
+                            in_xml = false
+                        }
+                    }
+                    if pre_depth >= stack.len().to_i64() {
+                        pre_depth = -1
+                    }
+                }
+            }
+            i = after_gt(b, to)
+            continue
+        }
+        if !is_letter(d) {
+            i += 1
+            continue
+        }
+        let .Some(tag) = read_open_tag(src, i + 1) else {
+            break
+        }
+        i = tag.next
+        let is_void = fknip.plugins.is_one_of(tag.tag, VUE3_VOID)
+        if stack.len() == 0 {
+            // A block of the component.
+            recording = false
+            let raw = tag.tag != "template"
+            if tag.tag == "template" {
+                let lang = block_attribute(tag, "lang") ?? ""
+                raw = lang.len() > 0 && lang != "html"
+                if !has_template {
+                    has_template = true
+                    recording = !raw && !(block_attribute(tag, "src") is .Some(_))
+                }
+            }
+            if raw && !tag.self_closing {
+                let from = i
+                i = raw_text_end(src, from, tag.tag, false, false, mut out.expressions)
+                if tag.tag == "script" {
+                    // A script that is never closed counts, without its text.
+                    let content: view str = src[from..(if i < n { i } else { from })]
+                    let src_value = block_attribute(tag, "src")
+                    let has_src = src_value is .Some(_)
+                    let names_file = (src_value ?? "").len() > 0
+                    if has_src || fknip.text.trim(src[from..i]).len() > 0 {
+                        if block_attribute(tag, "setup") is .Some(_) {
+                            if !has_setup {
+                                has_setup = true
+                                setup_has_src = names_file
+                                out.setup_script = content.to_owned()
+                            }
+                        } else if !has_script {
+                            has_script = true
+                            script_has_src = names_file
+                            out.script = content.to_owned()
+                        }
+                    }
+                }
+            } else if raw && tag.tag == "script" && block_attribute(tag, "src") is .Some(value) {
+                // `<script src="./a.js" />` is a block without content.
+                if block_attribute(tag, "setup") is .Some(_) {
+                    if !has_setup {
+                        has_setup = true
+                        setup_has_src = value.len() > 0
+                    }
+                } else if !has_script {
+                    has_script = true
+                    script_has_src = value.len() > 0
+                }
+            }
+            if !is_void && !tag.self_closing {
+                stack.push(OpenElement { tag: tag.tag.clone(), ns: namespace_of(tag.tag, .None), holds_html: false })
+                in_xml = stack[0].ns != NS_HTML
+                if !raw && read_directives(tag, false, mut out.expressions) {
+                    pre_depth = 0
+                }
+            }
+            continue
+        }
+        let ns = namespace_of(tag.tag, stack.get_view(stack.len() - 1))
+        let has_pre = false
+        if recording {
+            out.tags.push(tag.tag.clone())
+        }
+        if pre_depth < 0 {
+            has_pre = read_directives(tag, recording, mut out.expressions)
+        }
+        let holds_html = false
+        if tag.tag == "annotation-xml" {
+            let encoding = block_attribute(tag, "encoding") ?? ""
+            holds_html = encoding == "text/html" || encoding == "application/xhtml+xml"
+        }
+        if tag.self_closing || is_void {
+            if in_xml && stack[stack.len() - 1].ns == NS_HTML {
+                in_xml = false
+            }
+            continue
+        }
+        if has_pre {
+            pre_depth = stack.len().to_i64()
+        }
+        let is_text = !in_xml && is_text_element(tag.tag)
+        if is_text {
+            let interpolations = pre_depth < 0 && tag.tag.starts_with("t")
+            let end_tag = fknip.text.to_lower_case(tag.tag)
+            i = raw_text_end(src, i, end_tag, interpolations, recording, mut out.expressions)
+        }
+        if ns != NS_HTML {
+            in_xml = true
+        }
+        stack.push(OpenElement { tag: tag.tag.clone(), ns, holds_html })
+    }
+    if has_setup {
+        if script_has_src {
+            out.script = ""
+        }
+        if setup_has_src {
+            out.setup_script = ""
+        }
+    }
+    out
+}
+
+/// Adds the expressions of the directives of `tag`, when `recording`. True when the element
+/// has `v-pre`: its other directives are then attributes and count for nothing.
+priv fn read_directives(tag: OpenTag, recording: bool, mut expressions: Vec<str>) -> bool {
+    let before = expressions.len()
+    for attribute in tag.attributes {
+        let c = first_byte(attribute.name)
+        if c != ':' && c != '@' && c != '#' && c != '.' && c != 'v' {
+            continue
+        }
+        let directive = read_directive(attribute.name)
+        if directive.name == "pre" {
+            expressions.truncate(before)
+            return true
+        }
+        if directive.name.len() == 0 || !recording {
+            continue
+        }
+        if directive.dynamic_argument.len() > 0 {
+            expressions.push(directive.dynamic_argument.clone())
+        }
+        if attribute.value.len() > 0 {
+            expressions.push(attribute.value.clone())
+        }
+    }
+    false
+}
+
+/// The offset behind a declaration, a comment or a CDATA section, whose `<!` ends at `at`.
+priv fn after_declaration(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    if at >= n {
+        return n
+    }
+    if b[at] == '[' {
+        let cdata: [u8] = "CDATA["
+        let k: u64 = 0
+        while k < cdata.len() && at + 1 + k < n && b[at + 1 + k] == cdata[k] {
+            k += 1
+        }
+        if k == cdata.len() {
+            let close = find_bytes(b, "]]>", at + 1 + k)
+            return if close < n { close + 3 } else { n }
+        }
+        return after_gt(b, at + 1 + k)
+    }
+    if b[at] == '-' && at + 1 < n && b[at + 1] == '-' {
+        // `<!-->` is a whole comment.
+        let close = find_bytes(b, "-->", at)
+        return if close < n { close + 3 } else { n }
+    }
+    if b[at] == '-' {
+        return after_gt(b, at + 2)
+    }
+    after_gt(b, at + 1)
+}

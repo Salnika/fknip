@@ -1,0 +1,39 @@
+namespace fknip.plugins.pm2
+
+/// knip: `args.resolveInputs`: the ecosystem files among the arguments.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for v in parsed.positionals {
+        if v.kind == fknip.shell.ArgKind.Text && fknip.plugins.ends_with_any(v.text, [".json", ".yml", ".yaml", ".config.js", ".config.cjs", ".config.mjs"]) {
+            out.push(fknip.plugins.in_dir(fknip.model.to_config("pm2", v.text), cwd))
+        }
+    }
+    out
+}
+
+/// knip's `addApplicationEntry`: the script of an application, when it is a file and not
+/// a command.
+priv fn add_application(ctx: fknip.plugins.Ctx, application: u32, mut out: fknip.plugins.Inputs) {
+    let script = ctx.str(ctx.get(application, "script"))
+    if script.len() == 0 || (!script.contains("/") && fknip.vfs.extname(script).len() == 0) {
+        return
+    }
+    let own_dir = ctx.str(ctx.get(application, "cwd"))
+    let dir = if own_dir.len() > 0 && !fknip.vfs.is_absolute(own_dir) { fknip.vfs.join(ctx.cwd, own_dir) } else { ctx.cwd.clone() }
+    out.push(fknip.plugins.in_dir(fknip.model.to_entry_path(script), dir))
+}
+
+/// knip: `resolveConfig`: the scripts of the applications of an ecosystem file: a list,
+/// one application, or `{ apps }`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    if ctx.is_array(config) {
+        for application in ctx.items(config) {
+            add_application(ctx, application, mut out)
+        }
+        return
+    }
+    add_application(ctx, config, mut out)
+    for application in ctx.one_or_many(ctx.get(config, "apps")) {
+        add_application(ctx, application, mut out)
+    }
+}

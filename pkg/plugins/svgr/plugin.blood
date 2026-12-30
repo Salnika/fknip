@@ -1,0 +1,23 @@
+namespace fknip.plugins.svgr
+
+/// knip: `resolveConfig`: the plugins.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for plugin in ctx.items(ctx.get(config, "plugins")) {
+        if ctx.is_str(plugin) {
+            out.dependency(ctx.str(plugin))
+        }
+    }
+}
+
+/// knip: `args.resolveInputs`: the files of `--template` and `--index-template`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for option in ["template", "index-template"] {
+        for value in parsed.get(option) {
+            if fknip.plugins.arg_truthy(value) {
+                out.push(fknip.plugins.in_dir(fknip.model.to_entry_path(value.text), cwd))
+            }
+        }
+    }
+    out
+}

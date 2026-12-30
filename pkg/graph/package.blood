@@ -1,0 +1,22 @@
+/// The module graph: which files a project is made of, what each takes from the others
+/// and from packages, and the issues that follow from it (knip: `graph/build`,
+/// `graph/analyze`, `ProjectPrincipal`, `DependencyDeputy`, `CatalogCounselor`).
+Package {
+    name: "fknip.graph"
+    version: "0.1.0"
+    caps: [.Fs, .Process]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "fknip.text" },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.glob", caps: [.Fs] },
+        Dep { name: "fknip.syntax" },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.resolve", caps: [.Fs] },
+        Dep { name: "fknip.extract", caps: [.Fs] },
+        Dep { name: "fknip.shell", caps: [.Fs] },
+        Dep { name: "fknip.config", caps: [.Fs] },
+        Dep { name: "fknip.report", caps: [.Fs, .Process] },
+    ]
+}

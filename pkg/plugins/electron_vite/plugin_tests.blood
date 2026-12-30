@@ -1,0 +1,43 @@
+namespace fknip.plugins.electron_vite
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: entry points in every form" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"electron-vite":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/electron.vite.config.ts", r#"export default { main: { build: { rollupOptions: { input: { a: "src/a.ts", b: "src/b.ts" } } } }, preload: ({ command, mode }) => ({ build: { lib: { entry: ["src/" + command + mode + ".ts"] } } }), renderer: { build: { rolldownOptions: { input: "web/index.html" }, rollupOptions: { input: "no.html" } } } };"#)?
+        assert found("electron-vite", [])? == [
+            "deferResolveEntry:/p/src/a.ts production",
+            "deferResolveEntry:/p/src/b.ts production",
+            "deferResolveEntry:/p/src/buildproduction.ts production",
+            "deferResolveEntry:/p/web/index.html production",
+            "alias:/* dir=/p/web",
+            "entry:/p/electron.vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a function, default entry points, a missing part" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"electron-vite":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/electron.vite.config.ts", r#"export default async ({ mode }) => ({ main: {}, renderer: { build: { lib: { entry: "/abs/x.html" } } }, preload: null });"#)?
+        assert found("electron-vite", [])? == [
+            "entry:/p/src/main/{index,main}.{js,mjs,cjs,ts,mts,cts} production",
+            "deferResolveEntry:/abs/x.html production",
+            "alias:/* dir=/abs",
+            "entry:/p/electron.vite.config.ts",
+        ]
+    }
+}

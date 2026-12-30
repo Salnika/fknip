@@ -1,0 +1,94 @@
+namespace fknip.extract
+
+// The compilers, on the cases `tools/layers/extract/compilers-diff.cjs` checks against knip.
+
+test "compile scss: use, import lists, forward, load-css and url" {
+    let out = scss_import_specifiers("@use \"sass:math\";\n@import \"x\", 'y.css';\n@forward \"pkg:lib\";\n@use \"~pkg/z\";\n@use \"@scope/p\";\n.a { background: url(img.png?x#y) url(\"#frag\") url(/abs.png) }\n// @use \"no\";\n/* @import \"no2\" */\n@include meta.load-css(\"_theme\");\n@import \"a\" + \"b\";")
+    let want: Vec<str> = ["./x.scss", "./_x.scss", "./x.sass", "./_x.sass", "./x/_index.scss", "./x/index.scss", "./x/_index.sass", "./x/index.sass", "./y.css", "./_y.css", "lib", "pkg/z", "@scope/p", "./img.png", "./_theme.scss", "./_theme.sass", "./_theme/_index.scss", "./_theme/index.scss", "./_theme/_index.sass", "./_theme/index.sass"]
+    assert out.len() == want.len()
+    for i in 0..want.len() {
+        assert out[i] == want[i]
+    }
+    assert compile_scss("@use './a.scss';") == "import _$$0 from './a.scss';\nimport _$$1 from './_a.scss';"
+    assert compile_scss(".a { color: red }") == ""
+}
+
+test "compile less: imports with options, url, packages" {
+    assert compile_less("@import (reference) \"a\";\n@import url(b.less);\n@import \"~pkg/c\";\n@import '@s/p';\n// @import \"no\";\n@import \"https://x/y.css\"; @import \"d.css\";") == "import _$$0 from './a.less';\nimport _$$1 from './b.less';\nimport _$$2 from 'pkg/c';\nimport _$$3 from '@s/p';\nimport _$$4 from './d.css';"
+    assert compile_less("a { b: c }") == ""
+}
+
+test "compile stylus: import and require, no globs" {
+    assert compile_stylus("@import \"a\"\n@require 'b.styl'\n@import \"c/*\"\n@require \"~pkg\"\n@import \"@/alias/x\"") == "import _$$0 from './a.styl';\nimport _$$1 from './a/index.styl';\nimport _$$2 from './b.styl';\nimport _$$3 from 'pkg';\nimport _$$4 from '@/alias/x.styl';\nimport _$$5 from '@/alias/x/index.styl';"
+}
+
+test "compile mdx: imports outside front matter and code, re-exports as imports" {
+    assert compile_mdx("---\ntitle: x\n---\nimport A from \"./a\"\n\n```js\nimport B from \"./b\"\n```\n\n`import C from \"c\"`\n\nexport { default, x as y } from \"./d\"\n") == "import A from \"./a\"\nimport { default as _, x } from \"./d\""
+    assert compile_mdx("# Title") == ""
+}
+
+test "compile html: links, module scripts, classic scripts" {
+    assert compile_html("<link rel=\"stylesheet\" href=\"style.css?v=1\"><link href=\"https://x/y.css\"><!-- <script src=\"no.js\"></script> --><script type=\"module\" src=\"./main.ts\"></script><script type=module>import \"./inline.js\"</script><script src=\"classic.js\"></script><script vite-ignore src=\"ig.js\"></script>") == "import \"./style.css\";\nexport * from \"./main.ts\";\nimport \"./inline.js\";\nnew URL(\"./classic.js\", import.meta.url)"
+    assert compile_html("<SCRIPT TYPE=\"module\" SRC=\"a&amp;b&#46;js\"></SCRIPT>") == "export * from \"./a&b.js\""
+    assert compile_html("<link href=\"%E4%BD%A0.css\"><link href=\"%zz.css\"><link href=\"a%2Fb.css\">") == "import \"./你.css\";\nimport \"./a%2Fb.css\""
+}
+
+test "markup scan: scripts, their imports, style languages, front matter" {
+    let vue = "<script setup lang=\"ts\" generic=\"T extends F<X>\">\nimport a from \"a\"\n</script>\n<script>\n// import no from \"no\"\n/* import(\"no2\") */ import b from \"b\"; const c = import(\"c\")\n</script>"
+    assert imports_within_scripts(vue) == "import a from \"a\";\nimport b from \"b\";\nimport(\"c\")"
+    assert script_bodies("<script>one</script><script></script><script lang='ts'>two</script>") == "one;\ntwo"
+    assert collect_imports("import a from \"a\";\nx.import(\"no\"); import.meta.url; const b = import('b')") == "import a from \"a\"\nimport('b')"
+    assert style_lang(" LANG = 'SCSS' scoped") == "scss"
+    assert style_lang(" scoped") == ""
+    let keys: Vec<str> = ["layout", "missing"]
+    assert imports_within_frontmatter("---\ntitle: x\nlayout: '../layouts/Base.astro'\n---\n# Hi", keys) == "import layout from \"../layouts/Base.astro\";"
+    assert imports_within_frontmatter("# no front matter", keys) == ""
+}
+
+test "style preprocessors: one compiler per style language" {
+    assert style_preprocessor_imports("<style lang=\"scss\">@use \"pkg:a\";</style><style lang='less'>@import \"~b\";</style><style lang=\"stylus\">@require \"~c\"</style><style>@import \"plain\";</style>") == "import _$$0 from 'a';\nimport _$$0 from 'b';\nimport _$$0 from 'c';"
+}
+
+test "svelte template: dynamic imports in expressions only" {
+    assert dynamic_imports_within_template("<script>import x from \"x\"</script>{#await import(\"./A.svelte\") then m}{/await}<!-- {import(\"no\")} -->{\"import('no2')\"}{x.import(\"no3\")}") == "import(\"./A.svelte\")"
+}
+
+test "follow imports: the specifiers of the light path" {
+    let scratch = Scratch.new()
+    let out = extract_specifiers(mut scratch, "/p/a.ts", "import a from \"a\"; export {a}; export * from \"b\"; require(\"c\"); /** {import(\"d\")} */ import(`e`); import(x + 'f'); import q = require('g')")
+    let want: Vec<str> = ["a", "a", "b", "e", "c", "g", "d"]
+    assert out.len() == want.len()
+    for i in 0..want.len() {
+        assert out[i] == want[i]
+    }
+    let inside = extract_specifiers(mut scratch, "/p/node_modules/x/a.js", "require('c'); import('e')")
+    assert inside.len() == 1
+    assert inside[0] == "e"
+}
+
+test "host: a resolution table answers and remembers what it could not" {
+    let table = ResolutionTable.new()
+    table.add("./a", "/p/a.ts")
+    table.add_external("pkg", "/p/node_modules/pkg/index.js", "pkg")
+    let a = table.resolve("./a")
+    assert a.found
+    assert a.path == "/p/a.ts"
+    assert !a.is_external
+    let pkg = table.resolve("pkg")
+    assert pkg.is_external
+    assert pkg.package_name == "pkg"
+    assert !table.resolve("./gone").found
+    assert table.missing.len() == 1
+    assert table.missing[0] == "./gone"
+}
+
+test "ast read: numeric object keys" {
+    assert is_numeric_key("0")
+    assert is_numeric_key("42")
+    assert !is_numeric_key("")
+    assert !is_numeric_key("a1")
+}
+
+test "comment imports: the patterns compile" {
+    assert comment_patterns().list.len() == 5
+}

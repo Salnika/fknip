@@ -1,0 +1,24 @@
+/// The `fknip` command line tool: reads the command line, wires the layers together and
+/// prints the report.
+Package {
+    name: "fknip"
+    version: "0.1.0"
+    entry: "fknip.cli.main"
+    // The width of the terminal is asked from the C library.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "fknip.text" },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.glob", caps: [.Fs] },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.resolve", caps: [.Fs] },
+        Dep { name: "fknip.eval", caps: [.Fs, .Env] },
+        Dep { name: "fknip.extract", caps: [.Fs] },
+        Dep { name: "fknip.shell", caps: [.Fs] },
+        Dep { name: "fknip.config", caps: [.Fs] },
+        Dep { name: "fknip.report", caps: [.Fs, .Process] },
+        Dep { name: "fknip.plugins", caps: [.Fs] },
+        Dep { name: "fknip.graph", caps: [.Fs, .Process] },
+    ]
+}

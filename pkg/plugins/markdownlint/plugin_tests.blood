@@ -1,0 +1,41 @@
+namespace fknip.plugins.markdownlint
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("markdownlint ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: rules, plugins and formatters of markdownlint-cli2" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"markdownlint-cli2":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.markdownlint-cli2.jsonc", r#"{ "config": { "extends": "markdownlint/style/prettier" }, "extends": "./base.json", "customRules": ["rule-a", ["rule-b", "./rule-c.js", 1], {"names": []}], "markdownItPlugins": [["markdown-it-emoji", {}], "x"], "outputFormatters": [["markdownlint-cli2-formatter-default"], ["markdownlint-cli2-formatter-json", {}]] }"#)?
+        assert found()? == [
+            "markdownlint deferResolve:./base.json",
+            "markdownlint dependency:rule-a",
+            "markdownlint dependency:rule-b",
+            "markdownlint deferResolve:./rule-c.js",
+            "markdownlint dependency:markdown-it-emoji",
+            "markdownlint dependency:markdownlint-cli2-formatter-json",
+            "markdownlint entry:/p/.markdownlint-cli2.jsonc",
+        ]
+    }
+}
+
+test "resolve_config: an extended package" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"markdownlint-cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.markdownlint.json", r#"{"extends":"@scope/markdownlint-config"}"#)?
+        assert found()? == [
+            "markdownlint dependency:@scope/markdownlint-config",
+            "markdownlint entry:/p/.markdownlint.json",
+        ]
+    }
+}

@@ -1,0 +1,31 @@
+namespace fknip.plugins.astro_markdoc
+
+/// knip's `extractSpecifiers`: the component file a `render` value names: a path
+/// (`./Aside.astro#default`), or the object the `component()` helper returns. Empty when
+/// it names none (or names it with the empty text, see `resolve_config`).
+priv fn render_specifier(ctx: fknip.plugins.Ctx, render: u32) -> Option<str> {
+    let value = render
+    if !ctx.is_str(value) {
+        for key in ["Component", "file", "path"] {
+            if ctx.is_str(ctx.get(render, key)) {
+                value = ctx.get(render, key)
+                break
+            }
+        }
+    }
+    if !ctx.is_str(value) {
+        return .None
+    }
+    .Some(ctx.str(value).split("#")[0].clone())
+}
+
+/// knip: `resolveConfig`: the components that render the custom nodes and tags.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for section in ["nodes", "tags"] {
+        for item in ctx.values(ctx.get(config, section)) {
+            if ctx.is_object(item) && render_specifier(ctx, ctx.get(item, "render")) is .Some(id) {
+                out.production_entry(id)
+            }
+        }
+    }
+}

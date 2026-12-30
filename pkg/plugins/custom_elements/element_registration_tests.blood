@@ -1,0 +1,67 @@
+namespace fknip.plugins.custom_elements
+
+/// A host that runs the visitor alone, for a library `lib` with a decorator and a base
+/// class.
+priv struct ElementHost {}
+
+priv fn test_library() -> ElementLibrary {
+    ElementLibrary { key: "lib", decorator: "element", base_class: "Base" }
+}
+
+impl fknip.extract.Host for ElementHost {
+    fn wants(_h: Self, kind: fknip.syntax.Kind) -> bool {
+        registration_kinds(test_library()).contains(kind)
+    }
+    fn visit(_h: Self, ast: fknip.syntax.Ast, src: str, _path: str, n: u32, mut ctx: fknip.extract.VisitContext) {
+        visit_element_registration(ast, src, n, test_library(), { name => name == "lib" }, mut ctx)
+    }
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// The exports of `source` that count as registered, in order. The expected values below
+/// are the real knip's, with the names of FAST's decorator and base class.
+priv fn registered(source: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let scratch = fknip.extract.Scratch.new()
+        let facts = fknip.extract.analyze(mut scratch, ElementHost {}, "/p/a.ts", source, fknip.extract.Params {}) { _specifier, _from =>
+            fknip.model.Resolved {}
+        }
+        let names: Vec<str> = []
+        for e in facts.exports {
+            if e.is_registered {
+                names.push("${e.identifier}")
+            }
+        }
+        names
+    }
+}
+
+test "element registration: the decorator under every name an import gives it" {
+    assert registered("import { element, element as el } from 'lib'; import * as ns from 'lib';\n@element('a') export class A {}\n@element export class B {}\n@el('c') export class C {}\n@ns.element('d') export class D {}\n@ns.element export class E {}") == ["A", "B", "C", "D"]
+}
+
+test "element registration: other modules and other decorators" {
+    assert registered("import { element } from 'other'; import { x } from 'lib';\n@element('a') export class A {}\n@x('b') export class B {}\nexport class C {}") == []
+}
+
+test "element registration: a default export" {
+    assert registered("import { element } from 'lib';\n@element('a') export default class A {}") == ["default"]
+    assert registered("import { element } from 'lib';\n@element('a') export default class {}") == ["default"]
+}
+
+test "element registration: `define` on a class that extends the base class" {
+    assert registered("import { Base as B } from 'lib';\nexport class A extends B {}\nA.define({});\nexport class C extends mixin(B) {}\nC.defineAsync({});\nexport class D extends B {}\nD.other({});\nexport class E extends mixin(x) {}\nE.define({});\nexport class F extends B {}\nF['define']({});") == ["A", "C"]
+}
+
+test "element registration: `define` before the class, or in a nested call" {
+    assert registered("import { Base } from 'lib';\nA.define({});\nexport class A extends Base {}\nexport class B extends Base {}\nif (true) { B.define({}); }") == ["B"]
+}
+
+test "element registration: a class inside a block is not the export of that name" {
+    assert registered("import { element, Base } from 'lib';\nexport class A {}\nexport class B {}\nfunction f() { @element('a') class A {} class B extends Base {} B.define({}); }") == []
+}

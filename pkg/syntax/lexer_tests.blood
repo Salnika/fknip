@@ -1,0 +1,75 @@
+namespace fknip.syntax
+
+// Whole trees for small sources, in the dump format of dump.blood. The expected values
+// are what oxc-parser gives: `node tools/layers/syntax/diff.cjs --blood-tests FILE` prints such a
+// test for a source file.
+
+test "lexer: numbers" {
+    assert dump_of("0; 1.5; .5; 1e3; 1E-3; 0x1F; 0o17; 0b101; 1_000; 10n; 0xFFn; 017; 08; 1.; 1..toString()", .Js)
+        == "0 Program 0 87\n1 ExpressionStatement 0 2\n2 Literal 0 1 num=\"0\"\n1 ExpressionStatement 3 7\n2 Literal 3 6 num=\"1.5\"\n1 ExpressionStatement 8 11\n2 Literal 8 10 num=\".5\"\n1 ExpressionStatement 12 16\n2 Literal 12 15 num=\"1e3\"\n1 ExpressionStatement 17 22\n2 Literal 17 21 num=\"1E-3\"\n1 ExpressionStatement 23 28\n2 Literal 23 27 num=\"0x1F\"\n1 ExpressionStatement 29 34\n2 Literal 29 33 num=\"0o17\"\n1 ExpressionStatement 35 41\n2 Literal 35 40 num=\"0b101\"\n1 ExpressionStatement 42 48\n2 Literal 42 47 num=\"1_000\"\n1 ExpressionStatement 49 53\n2 Literal 49 52 bigint=\"10n\"\n1 ExpressionStatement 54 60\n2 Literal 54 59 bigint=\"0xFFn\"\n1 ExpressionStatement 61 65\n2 Literal 61 64 num=\"017\"\n1 ExpressionStatement 66 69\n2 Literal 66 68 num=\"08\"\n1 ExpressionStatement 70 73\n2 Literal 70 72 num=\"1.\"\n1 ExpressionStatement 74 87\n2 CallExpression 74 87\n3 MemberExpression 74 85\n4 Literal 74 76 num=\"1.\"\n4 Identifier 77 85 name=\"toString\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "lexer: strings and escapes" {
+    assert dump_of("\"a\"; 'b'; \"a\\nb\\t\\x41\\u0042\\u{1F600}\\0\"; 'it\\'s'; \"line\\ncontinuation\"; \"\\u2028\"", .Js)
+        == "0 Program 0 80\n1 ExpressionStatement 0 4 directive=\"a\"\n2 Literal 0 3 str=\"a\"\n1 ExpressionStatement 5 9 directive=\"b\"\n2 Literal 5 8 str=\"b\"\n1 ExpressionStatement 10 40 directive=\"a\\\\nb\\\\t\\\\x41\\\\u0042\\\\u{1F600}\\\\0\"\n2 Literal 10 39 str=\"a\\nb\\tAB😀\\u0000\"\n1 ExpressionStatement 41 49 directive=\"it\\\\'s\"\n2 Literal 41 48 str=\"it's\"\n1 ExpressionStatement 50 71 directive=\"line\\\\ncontinuation\"\n2 Literal 50 70 str=\"line\\ncontinuation\"\n1 ExpressionStatement 72 80 directive=\"\\\\u2028\"\n2 Literal 72 80 str=\" \"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "lexer: line continuation in string" {
+    assert dump_of("\"a\\\nb\"", .Js)
+        == "0 Program 0 6\n1 ExpressionStatement 0 6 directive=\"a\\\\\\nb\"\n2 Literal 0 6 str=\"ab\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "lexer: templates" {
+    assert dump_of("`a`; `a$${b}c`; `$${a}$${b}`; `a\n$${`nested $${x}`}`; tag`raw\n$${1}`; `\\u0041`", .Js)
+        == "0 Program 0 72\n1 ExpressionStatement 0 4\n2 TemplateLiteral 0 3\n3 TemplateElement 1 2 raw=\"a\" tail\n1 ExpressionStatement 5 14\n2 TemplateLiteral 5 13\n3 TemplateElement 6 7 raw=\"a\"\n3 TemplateElement 11 12 raw=\"c\" tail\n3 Identifier 9 10 name=\"b\"\n1 ExpressionStatement 15 26\n2 TemplateLiteral 15 25\n3 TemplateElement 16 16 raw=\"\"\n3 TemplateElement 20 20 raw=\"\"\n3 TemplateElement 24 24 raw=\"\" tail\n3 Identifier 18 19 name=\"a\"\n3 Identifier 22 23 name=\"b\"\n1 ExpressionStatement 27 48\n2 TemplateLiteral 27 47\n3 TemplateElement 28 30 raw=\"a\\n\"\n3 TemplateElement 46 46 raw=\"\" tail\n3 TemplateLiteral 32 45\n4 TemplateElement 33 40 raw=\"nested \"\n4 TemplateElement 44 44 raw=\"\" tail\n4 Identifier 42 43 name=\"x\"\n1 ExpressionStatement 49 63\n2 TaggedTemplateExpression 49 62\n3 Identifier 49 52 name=\"tag\"\n3 TemplateLiteral 52 62\n4 TemplateElement 53 57 raw=\"raw\\n\"\n4 TemplateElement 61 61 raw=\"\" tail\n4 Literal 59 60 num=\"1\"\n1 ExpressionStatement 64 72\n2 TemplateLiteral 64 72\n3 TemplateElement 65 71 raw=\"\\\\u0041\" tail\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "lexer: regex or division" {
+    assert dump_of("a / b / c; x = /re/g; y = a / 2 / /x/.test(s); if (a) /re/.exec(b); z = a++ / 2; w = [/[/]/, /\\//u]", .Js)
+        == "0 Program 0 99\n1 ExpressionStatement 0 10\n2 BinaryExpression 0 9 op=/\n3 BinaryExpression 0 5 op=/\n4 Identifier 0 1 name=\"a\"\n4 Identifier 4 5 name=\"b\"\n3 Identifier 8 9 name=\"c\"\n1 ExpressionStatement 11 21\n2 AssignmentExpression 11 20 op==\n3 Identifier 11 12 name=\"x\"\n3 Literal 15 20 regex=\"/re/g\"\n1 ExpressionStatement 22 46\n2 AssignmentExpression 22 45 op==\n3 Identifier 22 23 name=\"y\"\n3 BinaryExpression 26 45 op=/\n4 BinaryExpression 26 31 op=/\n5 Identifier 26 27 name=\"a\"\n5 Literal 30 31 num=\"2\"\n4 CallExpression 34 45\n5 MemberExpression 34 42\n6 Literal 34 37 regex=\"/x/\"\n6 Identifier 38 42 name=\"test\"\n5 Identifier 43 44 name=\"s\"\n1 IfStatement 47 67\n2 Identifier 51 52 name=\"a\"\n2 ExpressionStatement 54 67\n3 CallExpression 54 66\n4 MemberExpression 54 63\n5 Literal 54 58 regex=\"/re/\"\n5 Identifier 59 63 name=\"exec\"\n4 Identifier 64 65 name=\"b\"\n1 ExpressionStatement 68 80\n2 AssignmentExpression 68 79 op==\n3 Identifier 68 69 name=\"z\"\n3 BinaryExpression 72 79 op=/\n4 UpdateExpression 72 75 op=++\n5 Identifier 72 73 name=\"a\"\n4 Literal 78 79 num=\"2\"\n1 ExpressionStatement 81 99\n2 AssignmentExpression 81 99 op==\n3 Identifier 81 82 name=\"w\"\n3 ArrayExpression 85 99\n4 Literal 86 91 regex=\"/[/]/\"\n4 Literal 93 98 regex=\"/\\\\//u\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "lexer: comments" {
+    assert dump_of("// line\n/* block */ a /* inner */ + b // tail\n/** doc\n * more */\nc", .Js)
+        == "0 Program 0 66\n1 ExpressionStatement 20 37\n2 BinaryExpression 20 37 op=+\n3 Identifier 20 21 name=\"a\"\n3 Identifier 36 37 name=\"b\"\n1 ExpressionStatement 65 66\n2 Identifier 65 66 name=\"c\"\ncomments Line:0:7 Block:8:19 Block:22:33 Line:38:45 Block:46:64\nmodule false\nerrors 0\n"
+}
+
+test "lexer: hashbang in javascript" {
+    assert dump_of("#!/usr/bin/env node\nlet a", .Js)
+        == "0 Program 0 25\n1 VariableDeclaration 20 25 kind=let\n2 VariableDeclarator 24 25\n3 Identifier 24 25 name=\"a\"\ncomments Line:0:19\nmodule false\nerrors 0\n"
+}
+
+test "lexer: hashbang in typescript" {
+    assert dump_of("#!/usr/bin/env node\nlet a", .Ts)
+        == "0 Program 0 25\n1 VariableDeclaration 20 25 kind=let\n2 VariableDeclarator 24 25\n3 Identifier 24 25 name=\"a\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "lexer: html comments in a script" {
+    assert dump_of("a <!-- b\n--> c\nd", .Js)
+        == "0 Program 0 16\n1 ExpressionStatement 0 1\n2 Identifier 0 1 name=\"a\"\n1 ExpressionStatement 15 16\n2 Identifier 15 16 name=\"d\"\ncomments Line:2:8 Line:9:14\nmodule false\nerrors 0\n"
+}
+
+test "lexer: identifiers" {
+    assert dump_of("$$a; _b; ünï; \\u0061bc; a\\u{62}c; 日本語; #x in y", .Js)
+        == "0 Program 0 45\n1 ExpressionStatement 0 3\n2 Identifier 0 2 name=\"$$a\"\n1 ExpressionStatement 4 7\n2 Identifier 4 6 name=\"_b\"\n1 ExpressionStatement 8 12\n2 Identifier 8 11 name=\"ünï\"\n1 ExpressionStatement 13 22\n2 Identifier 13 21 name=\"abc\"\n1 ExpressionStatement 23 32\n2 Identifier 23 31 name=\"abc\"\n1 ExpressionStatement 33 37\n2 Identifier 33 36 name=\"日本語\"\n1 ExpressionStatement 38 45\n2 BinaryExpression 38 45 op=in\n3 PrivateIdentifier 38 40 name=\"x\"\n3 Identifier 44 45 name=\"y\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "lexer: keywords as property names" {
+    assert dump_of("a.class; a.if; ({ default: 1, new: 2, function() {} }); a?.delete", .Js)
+        == "0 Program 0 65\n1 ExpressionStatement 0 8\n2 MemberExpression 0 7\n3 Identifier 0 1 name=\"a\"\n3 Identifier 2 7 name=\"class\"\n1 ExpressionStatement 9 14\n2 MemberExpression 9 13\n3 Identifier 9 10 name=\"a\"\n3 Identifier 11 13 name=\"if\"\n1 ExpressionStatement 15 55\n2 ParenthesizedExpression 15 54\n3 ObjectExpression 16 53\n4 Property 18 28 kind=init\n5 Identifier 18 25 name=\"default\"\n5 Literal 27 28 num=\"1\"\n4 Property 30 36 kind=init\n5 Identifier 30 33 name=\"new\"\n5 Literal 35 36 num=\"2\"\n4 Property 38 51 kind=init method\n5 Identifier 38 46 name=\"function\"\n5 FunctionExpression 46 51\n6 BlockStatement 49 51\n1 ExpressionStatement 56 65\n2 ChainExpression 56 65\n3 MemberExpression 56 65 optional\n4 Identifier 56 57 name=\"a\"\n4 Identifier 59 65 name=\"delete\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "lexer: punctuators" {
+    assert dump_of("a >>>= b; c **= d; e ??= f; g ||= h; i &&= j; k >>> l; m >> n; o >= p; q ?? r; s?.t; u ? .5 : 1", .Js)
+        == "0 Program 0 95\n1 ExpressionStatement 0 9\n2 AssignmentExpression 0 8 op=>>>=\n3 Identifier 0 1 name=\"a\"\n3 Identifier 7 8 name=\"b\"\n1 ExpressionStatement 10 18\n2 AssignmentExpression 10 17 op=**=\n3 Identifier 10 11 name=\"c\"\n3 Identifier 16 17 name=\"d\"\n1 ExpressionStatement 19 27\n2 AssignmentExpression 19 26 op=??=\n3 Identifier 19 20 name=\"e\"\n3 Identifier 25 26 name=\"f\"\n1 ExpressionStatement 28 36\n2 AssignmentExpression 28 35 op=||=\n3 Identifier 28 29 name=\"g\"\n3 Identifier 34 35 name=\"h\"\n1 ExpressionStatement 37 45\n2 AssignmentExpression 37 44 op=&&=\n3 Identifier 37 38 name=\"i\"\n3 Identifier 43 44 name=\"j\"\n1 ExpressionStatement 46 54\n2 BinaryExpression 46 53 op=>>>\n3 Identifier 46 47 name=\"k\"\n3 Identifier 52 53 name=\"l\"\n1 ExpressionStatement 55 62\n2 BinaryExpression 55 61 op=>>\n3 Identifier 55 56 name=\"m\"\n3 Identifier 60 61 name=\"n\"\n1 ExpressionStatement 63 70\n2 BinaryExpression 63 69 op=>=\n3 Identifier 63 64 name=\"o\"\n3 Identifier 68 69 name=\"p\"\n1 ExpressionStatement 71 78\n2 LogicalExpression 71 77 op=??\n3 Identifier 71 72 name=\"q\"\n3 Identifier 76 77 name=\"r\"\n1 ExpressionStatement 79 84\n2 ChainExpression 79 83\n3 MemberExpression 79 83 optional\n4 Identifier 79 80 name=\"s\"\n4 Identifier 82 83 name=\"t\"\n1 ExpressionStatement 85 95\n2 ConditionalExpression 85 95\n3 Identifier 85 86 name=\"u\"\n3 Literal 89 91 num=\".5\"\n3 Literal 94 95 num=\"1\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "lexer: utf16 offsets" {
+    assert dump_of("\"é\"; \"😀\"; a", .Js)
+        == "0 Program 0 12\n1 ExpressionStatement 0 4 directive=\"é\"\n2 Literal 0 3 str=\"é\"\n1 ExpressionStatement 5 10 directive=\"😀\"\n2 Literal 5 9 str=\"😀\"\n1 ExpressionStatement 11 12\n2 Identifier 11 12 name=\"a\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "lexer: automatic semicolons" {
+    assert dump_of("a\nb\n++c\nd\n(e)\nreturn\nf", .Js)
+        == "0 Program 0 22\n1 ExpressionStatement 0 1\n2 Identifier 0 1 name=\"a\"\n1 ExpressionStatement 2 3\n2 Identifier 2 3 name=\"b\"\n1 ExpressionStatement 4 7\n2 UpdateExpression 4 7 op=++ prefix\n3 Identifier 6 7 name=\"c\"\n1 ExpressionStatement 8 13\n2 CallExpression 8 13\n3 Identifier 8 9 name=\"d\"\n3 Identifier 11 12 name=\"e\"\n1 ReturnStatement 14 20\n1 ExpressionStatement 21 22\n2 Identifier 21 22 name=\"f\"\ncomments\nmodule false\nerrors 1\n"
+}

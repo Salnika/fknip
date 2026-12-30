@@ -1,0 +1,91 @@
+namespace fknip.plugins.tsup
+
+/// A file that is built: its exports are the package's.
+priv fn built(input: fknip.model.Input) -> fknip.model.Input {
+    fknip.model.Input { production: true, allow_include_exports: true, ..input.clone() }
+}
+
+/// knip: `isLoadConfig`: only a JSON configuration is loaded, a module is read from its
+/// syntax tree.
+pub fn is_load_config(ctx: fknip.plugins.Ctx) -> bool {
+    ctx.config_file_name.ends_with(".json")
+}
+
+/// The inputs of the `onSuccess` commands, each command once.
+priv fn add_commands(mut ctx: fknip.plugins.Ctx, commands: [str], mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for input in ctx.inputs_from_scripts(commands, fknip.plugins.ScriptRun {}) {
+        out.push(if input.dir.len() > 0 { input.clone() } else { fknip.plugins.in_dir(input.clone(), ctx.cwd) })
+    }
+}
+
+/// knip: `resolveConfig`, for a configuration written in JSON.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let value = config
+    if ctx.is_func(value) {
+        let overrides = ctx.add_object([], [])
+        value = ctx.call(value, [overrides])
+    }
+    let commands: Vec<str> = []
+    for item in ctx.one_or_many(value) {
+        let entry = ctx.get(item, "entry")
+        if ctx.is_str(entry) {
+            // knip takes the values of a text with `Object.values`: its characters.
+            for c in ctx.str(entry).chars() {
+                let one = ""
+                one.push_char(c)
+                out.push(built(fknip.model.to_entry(one)))
+            }
+        }
+        for id in ctx.values(entry) {
+            if ctx.is_str(id) {
+                out.push(built(fknip.model.to_entry(ctx.str(id))))
+            }
+        }
+        let command = ctx.get(item, "onSuccess")
+        if ctx.is_str(command) && !commands.contains(ctx.str(command)) {
+            commands.push(ctx.str(command))
+        }
+    }
+    add_commands(mut ctx, commands, mut out)
+}
+
+/// knip: `resolveFromAST`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for id in fknip.plugins.collect_property_values(file, "entry") {
+        out.push(built(fknip.model.to_entry(id)))
+    }
+    add_commands(mut ctx, fknip.plugins.collect_property_values(file, "onSuccess"), mut out)
+}
+
+/// knip: `args.resolveInputs`: the positional arguments, or the files of `--entry a
+/// --entry b` and `--entry.name a`. A single `--entry a` does not count for knip.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    let files: Vec<str> = []
+    let is_object = fknip.plugins.arg_is_list(parsed, "entry")
+    if is_object {
+        files = fknip.plugins.arg_texts(parsed, "entry")
+    }
+    for i in 0..parsed.entries.len() {
+        let holder = parsed.entries[i]
+        if holder.parent != 0 || holder.name != "entry" || holder.list || holder.values.len() == 0 || holder.values[0].kind != .Object {
+            continue
+        }
+        is_object = true
+        for option in parsed.entries {
+            if option.parent.to_u64() == i + 1 && !option.list && option.values.len() == 1 && option.values[0].kind == .Text {
+                files.push(option.values[0].text.clone())
+            }
+        }
+    }
+    if !is_object {
+        for v in parsed.positionals {
+            out.push(built(fknip.model.to_entry(v.text)))
+        }
+        return out
+    }
+    for path in files {
+        out.push(built(fknip.plugins.in_dir(fknip.model.to_entry_path(path), cwd)))
+    }
+    out
+}

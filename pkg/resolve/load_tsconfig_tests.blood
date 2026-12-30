@@ -1,0 +1,75 @@
+namespace fknip.resolve
+
+test "load_tsconfig_for_knip: a missing file and a broken file" {
+    provide { std.sys.MemFs } {
+        write_file("/p/bad/tsconfig.json", "{ \"compilerOptions\": ")
+        write_file("/p/ext/tsconfig.json", "{\"extends\":\"./nope.json\",\"compilerOptions\":{\"paths\":{\"a\":[\"./a\"]}}}")
+        let r = Resolver.new()
+        let missing = load_tsconfig_for_knip(mut r, "/p/tsconfig.json")
+        assert !missing.is_file
+        assert fknip.data.to_json(missing.doc, missing.compiler_options) == "{}"
+        let bad = load_tsconfig_for_knip(mut r, "/p/bad/tsconfig.json")
+        assert bad.is_file && bad.path_keys.len() == 0
+        let ext = load_tsconfig_for_knip(mut r, "/p/ext/tsconfig.json")
+        assert ext.is_file && ext.path_keys.len() == 0
+        assert fknip.data.to_json(ext.doc, ext.compiler_options) == "{}"
+    }
+}
+
+test "load_tsconfig_for_knip: extends, paths, output directory, patterns" {
+    provide { std.sys.MemFs } {
+        write_file("/p/tsconfig.json", "{ /* c */ \"extends\": \"./configs/base\", \"compilerOptions\": { \"outDir\": \"dist\", \"paths\": { \"@/*\": [\"./src/*\"] }, \"strict\": true, }, \"include\": [\"src\", \"types/*.d.ts\"], \"files\": [\"env.d.ts\"] }")
+        write_file("/p/configs/base.json", "{\"compilerOptions\":{\"rootDir\":\"../src\",\"module\":\"NodeNext\",\"paths\":{\"base/*\":[\"./b/*\"]}},\"exclude\":[\"skip\"]}")
+        let r = Resolver.new()
+        let t = load_tsconfig_for_knip(mut r, "/p/tsconfig.json")
+        assert t.is_file
+        assert t.out_dir == "/p/dist" && t.root_dir == "/p/src"
+        assert t.path_keys == ["@/*"]
+        assert t.path_values[0] == ["/p/src/*"]
+        assert t.files == ["/p/env.d.ts"]
+        assert t.include == ["src/**/*", "types/*.d.ts"]
+        assert t.exclude == ["configs/skip/**/*"]
+        assert t.glob_patterns == ["src/**/*", "types/*.d.ts", "!configs/skip/**/*", "!node_modules/**", "!dist/**"]
+        let d = t.doc
+        let o = t.compiler_options
+        assert d.as_str(d.get(o, "module")) == "nodenext"
+        assert d.as_str(d.get(o, "moduleResolution")) == "nodenext"
+        assert d.as_str(d.get(o, "target")) == "esnext"
+        assert d.as_bool(d.get(o, "strictNullChecks"))
+        assert d.as_str(d.get(o, "outDir")) == "/p/dist"
+        assert d.as_str(d.get(o, "rootDir")) == "/p/src"
+    }
+}
+
+test "load_tsconfig_for_knip: paths without baseUrl in an extended file keep its directory" {
+    provide { std.sys.MemFs } {
+        write_file("/p/app/tsconfig.json", "{\"extends\":\"../shared/tsconfig.base.json\"}")
+        write_file("/p/shared/tsconfig.base.json", "{\"compilerOptions\":{\"paths\":{\"lib/*\":[\"./lib/*\"]}}}")
+        let r = Resolver.new()
+        let t = load_tsconfig_for_knip(mut r, "/p/app/tsconfig.json")
+        assert t.path_keys == ["lib/*"]
+        assert t.path_values[0] == ["/p/shared/lib/*"]
+        assert t.glob_patterns == ["**/*", "!node_modules/**"]
+    }
+}
+
+test "load_tsconfig_for_knip: references give paths and output directories" {
+    provide { std.sys.MemFs } {
+        write_file("/p/tsconfig.json", "{\"files\":[],\"references\":[{\"path\":\"./app\"},{\"path\":\"./gone\"}]}")
+        write_file("/p/app/tsconfig.json", "{\"compilerOptions\":{\"rootDir\":\"src\",\"outDir\":\"out\",\"paths\":{\"@app/*\":[\"./src/*\"]}}}")
+        let r = Resolver.new()
+        let t = load_tsconfig_for_knip(mut r, "/p/tsconfig.json")
+        assert t.path_keys == ["@app/*"]
+        assert t.path_values[0] == ["/p/app/src/*"]
+        assert t.source_map_pairs.len() == 1
+        assert t.source_map_pairs[0].src_dir == "/p/app/src" && t.source_map_pairs[0].out_dir == "/p/app/out"
+        assert t.out_dir == "/p/app/out" && t.root_dir == "/p/app/src"
+        assert t.references_below == ["/p/app/tsconfig.json"]
+        assert t.glob_patterns.len() == 0
+    }
+}
+
+test "is_ts_relevant keeps scripts and declarations" {
+    assert is_ts_relevant("/a/b.ts") && is_ts_relevant("/a/b.d.mts") && is_ts_relevant("/a/b.cjs")
+    assert !is_ts_relevant("/a/b.json") && !is_ts_relevant("/a/b.vue") && !is_ts_relevant("/a/ts")
+}

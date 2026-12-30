@@ -1,0 +1,320 @@
+namespace fknip.cli
+
+// The results of a run as the JavaScript object that preprocessors and reporters are given
+// (knip: `toReporterOptions`): the same properties, in the same order.
+
+/// What that object says besides the results and the options.
+pub struct RunFacts {
+    /// Names of the workspaces `--workspace` selected; `.None` without the flag.
+    pub selected_workspaces: Option<Vec<str>> = .None
+    /// Per workspace, the name of each plugin that is enabled in it.
+    pub enabled_plugins: Vec<(str, Vec<str>)> = []
+    /// Standard output is a terminal. Without one `isShowProgress` is `undefined` (Node has
+    /// no `isTTY` then), not `false`.
+    pub is_tty: bool = false
+}
+
+/// Makes the object from the results of a run.
+pub fn results_value(mut ev: fknip.eval.Evaluator, results: fknip.report.Results, options: fknip.model.Options, facts: RunFacts) -> u32 {
+    let issues = issues_value(mut ev, results.issues)
+    let suppressed = issues_value(mut ev, results.suppressed_issues)
+    let counters = counters_value(mut ev, results.counters)
+    let tag_hints: Vec<u32> = []
+    for hint in results.tag_hints {
+        ev.doc.begin_object()
+        ev.doc.entry_str("type", "tag")
+        ev.doc.entry_str("filePath", hint.file_path)
+        ev.doc.entry_str("identifier", hint.identifier)
+        ev.doc.entry_str("tagName", hint.tag_name)
+        tag_hints.push(ev.doc.end_object())
+    }
+    let tag_hint_set = ev.new_set(tag_hints)
+    let hints: Vec<u32> = []
+    for hint in results.configuration_hints {
+        hints.push(hint_value(mut ev, hint))
+    }
+    let hint_list = ev.doc.add_array(hints)
+    let selected: u32 = fknip.data.UNDEFINED
+    if facts.selected_workspaces is .Some(names) {
+        selected = ev.doc.add_str_array(names)
+    }
+    let dirs = ev.doc.add_str_array(results.included_workspace_dirs)
+    let plugins = enabled_plugins_value(mut ev, facts)
+    let suppressed_count = ev.doc.add_int(results.suppressed_count.to_i64())
+    ev.doc.begin_object()
+    for kind in fknip.report.REPORT_ORDER {
+        ev.doc.entry(kind.key(), truth(options.includes(kind)))
+    }
+    let report = ev.doc.end_object()
+    let shown_at_most: u32 = fknip.data.UNDEFINED
+    if options.max_show_issues is .Some(n) {
+        shown_at_most = ev.doc.add_int(n.to_i64())
+    }
+
+    ev.doc.begin_object()
+    ev.doc.entry("issues", issues)
+    ev.doc.entry("counters", counters)
+    ev.doc.entry("tagHints", tag_hint_set)
+    ev.doc.entry("configurationHints", hint_list)
+    ev.doc.entry("hasConfigLoadErrors", truth(results.has_config_load_errors))
+    ev.doc.entry("selectedWorkspaces", selected)
+    ev.doc.entry("includedWorkspaceDirs", dirs)
+    ev.doc.entry("enabledPlugins", plugins)
+    ev.doc.entry("suppressedIssues", suppressed)
+    ev.doc.entry("suppressedCount", suppressed_count)
+    ev.doc.entry("report", report)
+    ev.doc.entry_str("cwd", options.cwd)
+    optional_entry(mut ev, "configFilePath", options.config_file_path)
+    ev.doc.entry("isDisableConfigHints", truth(options.is_disable_config_hints))
+    ev.doc.entry("isDisableTagHints", truth(options.is_disable_tag_hints))
+    ev.doc.entry("isProduction", truth(options.is_production))
+    ev.doc.entry("isShowProgress", if !facts.is_tty && !options.is_debug { fknip.data.UNDEFINED } else { truth(options.is_show_progress) })
+    ev.doc.entry("isTreatConfigHintsAsErrors", truth(options.is_treat_config_hints_as_errors))
+    ev.doc.entry("isTreatTagHintsAsErrors", truth(options.is_treat_tag_hints_as_errors))
+    ev.doc.entry("maxShowIssues", shown_at_most)
+    ev.doc.entry_str("options", options.reporter_options)
+    ev.doc.entry_str("preprocessorOptions", options.preprocessor_options)
+    ev.doc.end_object()
+}
+
+priv fn truth(b: bool) -> u32 {
+    if b { fknip.data.TRUE } else { fknip.data.FALSE }
+}
+
+/// Adds the property `name` to the object being built: `undefined` for an empty text.
+priv fn optional_entry(mut ev: fknip.eval.Evaluator, name: str, text: str) {
+    if text.len() == 0 {
+        ev.doc.entry(name, fknip.data.UNDEFINED)
+    } else {
+        ev.doc.entry_str(name, text)
+    }
+}
+
+/// `{ workspace: [plugin, ...] }`.
+priv fn enabled_plugins_value(mut ev: fknip.eval.Evaluator, facts: RunFacts) -> u32 {
+    let lists: Vec<u32> = []
+    for workspace in facts.enabled_plugins {
+        lists.push(ev.doc.add_str_array(workspace.1))
+    }
+    let out = ev.doc.add_object([], [])
+    for i in 0..lists.len() {
+        ev.doc.set(out, facts.enabled_plugins[i].0, lists[i])
+    }
+    out
+}
+
+/// `{ files: 1, ..., processed: 10, total: 12 }`.
+priv fn counters_value(mut ev: fknip.eval.Evaluator, counters: fknip.report.Counters) -> u32 {
+    ev.doc.begin_object()
+    for kind in fknip.report.REPORT_ORDER {
+        ev.doc.entry(kind.key(), ev.doc.add_int(counters.of(kind).to_i64()))
+    }
+    ev.doc.entry("processed", ev.doc.add_int(counters.processed.to_i64()))
+    ev.doc.entry("total", ev.doc.add_int(counters.total.to_i64()))
+    ev.doc.end_object()
+}
+
+/// `issues[type][relative file][symbol]`. The records of the files are objects without a
+/// prototype, except those of unused files.
+pub fn issues_value(mut ev: fknip.eval.Evaluator, issues: fknip.report.Issues) -> u32 {
+    let kinds: Vec<u32> = []
+    for kind in fknip.report.REPORT_ORDER {
+        let records = issues.of(kind)
+        let files: Vec<u32> = []
+        for f in 0..records.files.len() {
+            let made: Vec<u32> = []
+            for issue in records.files[f].issues {
+                made.push(issue_value(mut ev, issue))
+            }
+            let record = ev.doc.add_object(records.files[f].names, made)
+            if kind != fknip.model.IssueType.Files {
+                ev.remove_prototype(record)
+            }
+            files.push(record)
+        }
+        ev.doc.begin_object()
+        for f in 0..files.len() {
+            ev.doc.entry(records.files[f].file, files[f])
+        }
+        kinds.push(ev.doc.end_object())
+    }
+    ev.doc.begin_object()
+    for i in 0..kinds.len() {
+        ev.doc.entry(fknip.report.REPORT_ORDER[i].key(), kinds[i])
+    }
+    ev.doc.end_object()
+}
+
+/// One issue. knip builds the issues of each kind in a place of its own, so the order of
+/// the properties differs from kind to kind.
+priv fn issue_value(mut ev: fknip.eval.Evaluator, issue: fknip.model.Issue) -> u32 {
+    let kind = issue.kind
+    let fixes: Vec<u32> = []
+    for fix in issue.fixes {
+        let parts = [ev.doc.add_int(fix.start.to_i64()), ev.doc.add_int(fix.end.to_i64()), ev.doc.add_int(fix.flags.to_i64())]
+        fixes.push(ev.doc.add_array(parts))
+    }
+    let fix_list = ev.doc.add_array(fixes)
+    let symbols: u32 = 0
+    if issue.symbols.len() > 0 {
+        symbols = symbols_value(mut ev, issue.symbols)
+    }
+    let is_file = kind == fknip.model.IssueType.Files
+    let is_export = kind == fknip.model.IssueType.Exports || kind == fknip.model.IssueType.Types || kind == fknip.model.IssueType.NsExports || kind == fknip.model.IssueType.NsTypes
+    let is_dependency = kind == fknip.model.IssueType.Dependencies
+    let is_member = kind == fknip.model.IssueType.EnumMembers || kind == fknip.model.IssueType.NamespaceMembers || kind == fknip.model.IssueType.Catalog || kind == fknip.model.IssueType.CatalogReferences
+    // The issues found in a manifest have their position after the fixes.
+    let position_last = is_dependency || kind == fknip.model.IssueType.DevDependencies || kind == fknip.model.IssueType.OptionalPeerDependencies || kind == fknip.model.IssueType.Catalog || kind == fknip.model.IssueType.CatalogReferences
+    let is_external = kind == fknip.model.IssueType.Unlisted || kind == fknip.model.IssueType.Binaries || kind == fknip.model.IssueType.Unresolved
+
+    ev.doc.begin_object()
+    ev.doc.entry_str("type", kind.key())
+    if is_dependency {
+        ev.doc.entry_str("workspace", issue.workspace)
+        ev.doc.entry_str("filePath", issue.file_path)
+    } else {
+        ev.doc.entry_str("filePath", issue.file_path)
+        if !is_file {
+            ev.doc.entry_str("workspace", issue.workspace)
+        }
+    }
+    ev.doc.entry_str("symbol", issue.symbol)
+    if is_file {
+        ev.doc.entry_str("workspace", "")
+        ev.doc.entry_str("severity", severity_word(issue.severity))
+    }
+    if is_export {
+        if issue.symbol_type is .Some(t) {
+            ev.doc.entry_str("symbolType", t.name())
+        } else {
+            ev.doc.entry("symbolType", fknip.data.UNDEFINED)
+        }
+        optional_entry(mut ev, "parentSymbol", issue.parent_symbol)
+    } else if is_member {
+        ev.doc.entry_str("parentSymbol", issue.parent_symbol)
+    }
+    if is_external && (kind == fknip.model.IssueType.Unlisted || !issue.at.is_set()) {
+        // What a script or a plugin asks for has no position; its specifier is its symbol.
+        ev.doc.entry_str("specifier", if issue.specifier.len() > 0 { issue.specifier } else { issue.symbol })
+    }
+    if symbols != 0 {
+        ev.doc.entry("symbols", symbols)
+    }
+    if position_last {
+        ev.doc.entry("fixes", fix_list)
+        if issue.at.is_set() {
+            ev.doc.entry("line", ev.doc.add_int(issue.at.line.to_i64()))
+            ev.doc.entry("col", ev.doc.add_int(issue.at.col.to_i64()))
+            if issue.at.has_offset() {
+                ev.doc.entry("pos", ev.doc.add_int(issue.at.pos.to_i64()))
+            }
+        }
+    } else {
+        if issue.at.is_set() {
+            if kind == fknip.model.IssueType.Subpaths {
+                ev.doc.entry("line", ev.doc.add_int(issue.at.line.to_i64()))
+                ev.doc.entry("col", ev.doc.add_int(issue.at.col.to_i64()))
+                ev.doc.entry("pos", ev.doc.add_int(issue.at.pos.to_i64()))
+            } else {
+                position_entries(mut ev, issue.at)
+            }
+        }
+        ev.doc.entry("fixes", fix_list)
+    }
+    if is_dependency && !issue.is_fixable {
+        ev.doc.entry("isFixable", fknip.data.FALSE)
+    }
+    if !is_file {
+        ev.doc.entry_str("severity", severity_word(issue.severity))
+    }
+    if issue.is_fixed {
+        ev.doc.entry("isFixed", fknip.data.TRUE)
+    }
+    ev.doc.end_object()
+}
+
+/// Adds `pos`, `line` and `col` to the object being built.
+priv fn position_entries(mut ev: fknip.eval.Evaluator, at: fknip.model.Pos) {
+    ev.doc.entry("pos", ev.doc.add_int(at.pos.to_i64()))
+    ev.doc.entry("line", ev.doc.add_int(at.line.to_i64()))
+    ev.doc.entry("col", ev.doc.add_int(at.col.to_i64()))
+}
+
+/// The members of a duplicate group or of a cycle.
+priv fn symbols_value(mut ev: fknip.eval.Evaluator, symbols: [fknip.model.IssueSymbol]) -> u32 {
+    let items: Vec<u32> = []
+    for s in symbols {
+        ev.doc.begin_object()
+        ev.doc.entry_str("symbol", s.symbol)
+        if s.kind.len() > 0 {
+            ev.doc.entry_str("kind", s.kind)
+            ev.doc.entry_str("specifier", s.specifier)
+        }
+        if s.at.is_set() {
+            position_entries(mut ev, s.at)
+        }
+        items.push(ev.doc.end_object())
+    }
+    ev.doc.add_array(items)
+}
+
+/// The word of a rule for a severity.
+priv fn severity_word(severity: fknip.model.Severity) -> str {
+    match severity {
+        .Error => "error",
+        .Warn => "warn",
+        .Off => "off",
+    }
+}
+
+priv fn reason_word(reason: fknip.model.IgnoreReason) -> str {
+    match reason {
+        .None => "",
+        .NoIssues => "no-issues",
+        .Gitignored => "gitignored",
+        .NoMatches => "no-matches",
+    }
+}
+
+/// One configuration hint, with the order of properties of the place that finds it in knip.
+pub fn hint_value(mut ev: fknip.eval.Evaluator, hint: fknip.model.ConfigurationHint) -> u32 {
+    let identifier = if hint.is_regex { ev.new_regexp(hint.identifier, hint.regex_flags) } else { ev.doc.add_str(hint.identifier) }
+    let kind = fknip.report.hint_type_name(hint.kind)
+    let ignores_name = hint.kind == fknip.model.HintType.IgnoreDependencies || hint.kind == fknip.model.HintType.IgnoreBinaries || hint.kind == fknip.model.HintType.IgnoreUnresolved
+    ev.doc.begin_object()
+    if ignores_name {
+        ev.doc.entry_str("workspaceName", hint.workspace_name)
+        ev.doc.entry("identifier", identifier)
+        ev.doc.entry_str("type", kind)
+    } else if hint.kind == fknip.model.HintType.PackageEntry {
+        ev.doc.entry_str("type", kind)
+        ev.doc.entry_str("filePath", hint.file_path)
+        ev.doc.entry("identifier", identifier)
+        ev.doc.entry_str("workspaceName", hint.workspace_name)
+    } else {
+        ev.doc.entry_str("type", kind)
+        if hint.kind == fknip.model.HintType.WorkspaceUnconfigured {
+            ev.doc.entry_str("workspaceName", hint.workspace_name)
+        }
+        ev.doc.entry("identifier", identifier)
+        if hint.workspace_name.len() > 0 && hint.kind != fknip.model.HintType.WorkspaceUnconfigured {
+            ev.doc.entry_str("workspaceName", hint.workspace_name)
+        } else if hint.kind == fknip.model.HintType.Ignore || hint.kind == fknip.model.HintType.IgnoreFiles {
+            // The pattern is not one of a workspace: knip says so with a property.
+            ev.doc.entry("workspaceName", fknip.data.UNDEFINED)
+        }
+    }
+    if hint.config_key.len() > 0 {
+        ev.doc.entry_str("configKey", hint.config_key)
+    }
+    if hint.reason != fknip.model.IgnoreReason.None {
+        ev.doc.entry_str("reason", reason_word(hint.reason))
+    }
+    if hint.kind == fknip.model.HintType.TopLevelUnconfigured || hint.kind == fknip.model.HintType.WorkspaceUnconfigured {
+        ev.doc.entry("size", ev.doc.add_int(hint.size.to_i64()))
+    }
+    if hint.file_path.len() > 0 && hint.kind != fknip.model.HintType.PackageEntry {
+        ev.doc.entry_str("filePath", hint.file_path)
+    }
+    ev.doc.end_object()
+}

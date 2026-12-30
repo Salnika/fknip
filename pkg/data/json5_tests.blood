@@ -1,0 +1,32 @@
+namespace fknip.data
+
+/// What `parse_json5` makes of `text`, printed as JSON; `ERROR` when it refuses.
+priv fn json5_again(text: str) -> str {
+    match try parse_json5(text) {
+        .Ok(d) => to_json(d, d.root),
+        .Err(_) => "ERROR",
+    }
+}
+
+test "json5: what JSON has not" {
+    assert json5_again("{\n  // c\n  unquoted: 'single', /* d */ trailing: [1, 2,],\n}") == "{\"unquoted\":\"single\",\"trailing\":[1,2]}"
+    assert json5_again("[0xdecaf, .5, 5., +1, -0x10, 1e3, Infinity, -Infinity, NaN]") == "[912559,0.5,5,1,-16,1000,null,null,null]"
+    assert json5_again("'a\\\nb\\x41\\v\\0\\q'") == "\"abA\\u000b\\u0000q\""
+    assert json5_again("{$$a_1: 1, \\u0061b: 2, é: 3, null: 4}") == "{\"$$a_1\":1,\"ab\":2,\"é\":3,\"null\":4}"
+    assert json5_again("\u{a0}\u{feff}1 // end") == "1"
+    assert json5_again("{a: 1, '2': 2, a: 3, '1': 4}") == "{\"1\":4,\"2\":2,\"a\":3}"
+    assert json5_again("'\\ud83d\\ude00 \\ud83d'") == "\"😀 \\ud83d\""
+}
+
+test "json5: numbers keep their kind" {
+    let d = parse_json5("[0x10, 2.5, -3]")?
+    assert d.as_i64(d.item(d.root, 0)) == 16
+    assert d.is_int(d.item(d.root, 2))
+    assert !d.is_int(d.item(d.root, 1))
+}
+
+test "json5: what it refuses" {
+    for text in ["", "// c", "/* c", "01", ".", "1e", "0x", "+ 1", "'a\nb'", "'\\1'", "'\\x4'", "[,]", "[1,,]", "{,}", "{a}", "{1: 1}", "{a-b: 1}", "1 2", "nul", "'a"] {
+        assert json5_again(text) == "ERROR"
+    }
+}

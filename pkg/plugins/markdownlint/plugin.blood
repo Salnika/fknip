@@ -1,0 +1,40 @@
+namespace fknip.plugins.markdownlint
+
+/// knip's `isBundled`: a style or formatter that comes with markdownlint.
+priv fn is_bundled(specifier: str) -> bool {
+    specifier.starts_with("markdownlint/style/") || specifier == "markdownlint-cli2-formatter-default"
+}
+
+/// knip: `resolveConfig`: the configurations extended, the custom rules (names, or lists
+/// of names), and the `[name, options]` items of the plugins and formatters.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let names: Vec<str> = []
+    for extends in [ctx.get(config, "extends"), ctx.get_path(config, ["config", "extends"])] {
+        let name = ctx.str(extends)
+        if name.len() > 0 {
+            names.push(name)
+        }
+    }
+    for rule in ctx.items(ctx.get(config, "customRules")) {
+        for name in ctx.strs(rule) {
+            names.push(name.clone())
+        }
+    }
+    for section in ["markdownItPlugins", "outputFormatters"] {
+        for item in ctx.items(ctx.get(config, section)) {
+            if ctx.is_str(ctx.item(item, 0)) {
+                names.push(ctx.str(ctx.item(item, 0)))
+            }
+        }
+    }
+    for name in names {
+        if is_bundled(name) {
+            continue
+        }
+        if fknip.vfs.is_internal(name) {
+            out.module(name)
+        } else {
+            out.dependency(name)
+        }
+    }
+}

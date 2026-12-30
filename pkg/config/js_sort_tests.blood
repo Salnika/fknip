@@ -1,0 +1,37 @@
+namespace fknip.config
+
+priv fn depth_sorted(names: [str]) -> str {
+    let items: Vec<str> = []
+    for n in names {
+        items.push("$n")
+    }
+    js_sort(mut items, { a, b => by_path_depth(a, b) })
+    std.text.join(items, " ")
+}
+
+test "js_sort: knip's workspace order, as V8 sorts with that comparator" {
+    // Expected values come from Node: names.sort(byPathDepth).
+    assert depth_sorted(["packages/shared", "packages/tools", "local/tsconfig", "apps/frontend", "apps/backend", "docs", "."]) == ". docs apps/backend apps/frontend packages/tools local/tsconfig packages/shared"
+    assert depth_sorted(["packages/*", "packages/a", "apps/*/x", ".", "packages/**", "libs/b", "a/b/c", "docs"]) == ". docs packages/** packages/* libs/b packages/a apps/*/x a/b/c"
+    assert depth_sorted([]) == ""
+    assert depth_sorted(["a"]) == "a"
+}
+
+test "js_sort: a consistent comparator sorts, and equal items keep their order" {
+    let items: Vec<str> = ["pear", "fig", "apple", "kiwi", "plum", "date"]
+    js_sort(mut items, { a, b => a.len().to_i64() - b.len().to_i64() })
+    assert items == ["fig", "pear", "kiwi", "plum", "date", "apple"]
+    let names: Vec<str> = ["b", "a", "é", "Z", "a/b", "😀", "\u{FB01}"]
+    js_sort(mut names, { a, b => by_code_units(a, b) })
+    // UTF-16 order: the emoji (surrogates D83D…) sorts before U+FB01.
+    assert names == ["Z", "a", "a/b", "b", "é", "😀", "\u{FB01}"]
+}
+
+test "by_code_units: prefixes and equal texts" {
+    assert by_code_units("a", "ab") < 0
+    assert by_code_units("ab", "a") > 0
+    assert by_code_units("x", "x") == 0
+    assert by_code_units("package.json", "packages/a/package.json") < 0
+    // Equal depth: the shorter name first, counted in UTF-16 code units.
+    assert by_path_depth("é😀", "abcd") < 0
+}

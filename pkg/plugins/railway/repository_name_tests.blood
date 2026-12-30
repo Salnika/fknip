@@ -1,0 +1,27 @@
+namespace fknip.plugins.railway
+
+test "remote_urls_of: only the addresses of remotes, without quotes and comments" {
+    // What `git config --local --get-regexp '^remote\..*\.url$'` prints for this file.
+    let config = "[remote \"origin\"]\n\turl = https://github.com/acme/app.git\n\tfetch = x\n[remote \"q\"]\n\turl = \"git@github.com:q/quoted.git\" ; note\n[Remote \"z\"]\n\tURL=x # y\n[branch \"m\"]\n\turl = https://github.com/who/ever\n"
+    assert remote_urls_of(config) == ["https://github.com/acme/app.git", "git@github.com:q/quoted.git", "x"]
+}
+
+test "github_repository: the forms of a GitHub address" {
+    for address in ["Acme/App", "github:acme/app", "git@github.com:acme/app.git", "git+https://github.com/acme/app.git/", "https://github.com/acme/app/", " ssh://git@github.com/Acme/app "] {
+        assert github_repository(address) == "acme/app"
+    }
+    for address in ["", "acme", "https://gitlab.com/acme/app", "https://github.com/acme/app/tree/main", "gist:acme/app"] {
+        assert github_repository(address) == ""
+    }
+}
+
+test "local_repositories: the remotes of a second worktree are those of the main one" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/main/.git/config", "[remote \"origin\"]\n\turl = https://github.com/acme/app.git\n")?
+        fknip.plugins.fixture_put("/main/.git/worktrees/second/commondir", "../..\n")?
+        fknip.plugins.fixture_put("/second/.git", "gitdir: /main/.git/worktrees/second\n")?
+        let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+        ctx.root_cwd = "/second/packages/a"
+        assert local_repositories(ctx) == ["acme/app"]
+    }
+}

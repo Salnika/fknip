@@ -1,0 +1,19 @@
+namespace fknip.plugins.pnpm
+
+/// knip: `isEnabled`: `packageManager` is pnpm, or a pnpm lock or workspace file exists.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool needs { std.sys.Fs } {
+    o.manifest.text("packageManager").starts_with("pnpm@") || o.is_file("pnpm-lock.yaml") || o.is_file("pnpm-workspace.yaml")
+}
+
+/// knip: `resolveConfig`: pnpm's hooks file, and the peer dependencies that
+/// `packageExtensions` add to packages.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    out.entries(meta().entry)
+    let nested = ctx.get_path(config, ["pnpm", "packageExtensions"])
+    let extensions = if ctx.truthy(nested) { nested } else { ctx.get(config, "packageExtensions") }
+    for extension in ctx.values(extensions) {
+        for name in ctx.keys(ctx.get(extension, "peerDependencies")) {
+            out.optional_dependency(name)
+        }
+    }
+}

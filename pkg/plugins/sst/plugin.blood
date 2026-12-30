@@ -1,0 +1,139 @@
+namespace fknip.plugins.sst
+
+/// knip: `args.fromArgs`: the command `sst bind|dev|env|shell` runs.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    let first = fknip.plugins.positional_text(parsed, 0)
+    if !fknip.plugins.is_one_of(first, ["bind", "dev", "env", "shell"]) {
+        return .Words([])
+    }
+    let command: Vec<str> = if parsed.positional_indices.len() > 1 {
+        let from = parsed.positional_indices[1]
+        if from < args.len() { fknip.plugins.copy_strs(args[from..]) } else { [] }
+    } else {
+        fknip.plugins.copy_strs(parsed.rest)
+    }
+    if first == "bind" || first == "env" {
+        return .Text(fknip.plugins.join_strs(command, " "))
+    }
+    .Words(command)
+}
+
+/// knip's `addHandler`: a handler is written `path/to/file.function`: the file without
+/// its extension, each once.
+priv fn add_handler(handler: str, mut files: Vec<str>) {
+    let b: [u8] = handler
+    let end = b.len()
+    while end > 0 && b[end - 1] != '.' {
+        end -= 1
+    }
+    let path = if end > 0 { "${handler[0..end - 1]}" } else { "" }
+    if !files.contains(path) {
+        files.push(path)
+    }
+}
+
+/// Every `handler` property of a file.
+priv fn add_handler_properties(file: fknip.plugins.ConfigSource, mut files: Vec<str>) {
+    for handler in fknip.plugins.collect_property_values(file, "handler") {
+        add_handler(handler, mut files)
+    }
+}
+
+/// The text of a string literal (not of a template).
+priv fn literal_text(file: fknip.plugins.ConfigSource, node: u32) -> Option<str> {
+    if file.ast.is_string(node) { fknip.plugins.string_value(file, node) } else { .None }
+}
+
+/// A file the configuration imports, read and parsed (knip's `parseImport`).
+priv struct ImportedFile {
+    ast: fknip.syntax.Ast
+    src: str
+    path: str
+}
+
+/// knip's `parseImport`: the file `specifier` names, seen from the configuration file.
+priv fn parse_import(mut ctx: fknip.plugins.Ctx, specifier: str) -> Option<ImportedFile> needs { std.sys.Fs } {
+    let dir = ctx.config_file_dir.clone()
+    let .Ok(id) = try ctx.resolver.resolve_from_dir(fknip.resolve.directory_options(), dir, specifier) else {
+        return .None
+    }
+    let path = ctx.resolver.full_path(id)
+    let src = ctx.read_file(path)
+    if src.len() == 0 {
+        return .None
+    }
+    let ast = fknip.syntax.Ast.new()
+    fknip.syntax.parse(src, fknip.syntax.Lang.of_path(path), mut ast)
+    .Some(ImportedFile { ast, src, path })
+}
+
+/// The handlers of the calls of a file: `app.stack(Stack)` stands for the handlers of the
+/// file `Stack` is imported from (by the configuration, whose imports are `imports`),
+/// `api.route("GET /", "src/a.handler")` and `topic.subscribe("name", "src/b.handler")`
+/// name one. `import("./infra/x")` specifiers are added to `dynamic_imports`.
+priv fn add_call_handlers(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, imports: [fknip.plugins.ImportedName], mut files: Vec<str>, mut dynamic_imports: Vec<str>) needs { std.sys.Fs } {
+    let a = file.ast
+    for node in fknip.plugins.nodes_in_visit_order(file, a.root) {
+        if a.kind(node) == .ImportExpression {
+            if literal_text(file, a.child(node, .Source)) is .Some(source) {
+                if source.starts_with(".") {
+                    dynamic_imports.push(source.clone())
+                }
+            }
+            continue
+        }
+        let callee = a.child(node, .Callee)
+        if a.kind(node) != .CallExpression || a.kind(callee) != .MemberExpression || a.has_flag(callee, fknip.syntax.FLAG_COMPUTED) {
+            continue
+        }
+        let method = a.name(file.src, a.child(callee, .Property)).to_owned()
+        let args = fknip.plugins.arguments(file, node)
+        let first = fknip.plugins.argument(file, node, 0)
+        let second = fknip.plugins.argument(file, node, 1)
+        if method == "stack" && a.kind(first) == .Identifier {
+            let source = ""
+            for binding in imports {
+                if binding.name == a.name(file.src, first) {
+                    source = binding.source.clone()
+                }
+            }
+            if source.len() > 0 && parse_import(mut ctx, source) is .Some(stack) {
+                add_handler_properties(fknip.plugins.ConfigSource { ast: stack.ast, src: stack.src, path: stack.path }, mut files)
+            }
+        } else if method == "route" && args.len() >= 2 {
+            if literal_text(file, second) is .Some(handler) {
+                add_handler(handler, mut files)
+            }
+        } else if method == "subscribe" {
+            let is_options = a.kind(second) == .ObjectExpression && fknip.plugins.find_property(file, second, "handler") == 0
+            let subscriber: u32 = if a.kind(second) == .Literal { second } else if second == 0 || is_options { first } else { 0 }
+            if literal_text(file, subscriber) is .Some(handler) {
+                if handler.contains(".") {
+                    add_handler(handler, mut files)
+                }
+            }
+        }
+    }
+}
+
+/// knip: `resolveFromAST`: the files of the function handlers the configuration, its
+/// stacks and the infrastructure files it imports with `import()` name.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let imports = fknip.plugins.import_map(file)
+    let dynamic_imports: Vec<str> = []
+    add_handler_properties(file, mut files)
+    add_call_handlers(mut ctx, file, imports, mut files, mut dynamic_imports)
+    // knip: what the infrastructure files import with `import()` is not followed.
+    let ignored: Vec<str> = []
+    for specifier in dynamic_imports {
+        if parse_import(mut ctx, specifier) is .Some(infra) {
+            let source = fknip.plugins.ConfigSource { ast: infra.ast, src: infra.src, path: infra.path }
+            add_handler_properties(source, mut files)
+            add_call_handlers(mut ctx, source, imports, mut files, mut ignored)
+        }
+    }
+    for path in files {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry_path(path)))
+    }
+}

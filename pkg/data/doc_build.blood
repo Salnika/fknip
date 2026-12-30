@@ -1,0 +1,586 @@
+namespace fknip.data
+
+/// Bit of a `Doc.frames` entry: the container being built is an object.
+priv const FRAME_OBJECT: u32 = 0x8000_0000
+/// Key length of an entry that lost to a later entry with the same key.
+priv const DROPPED: u32 = 0xffff_ffff
+/// Objects with more entries than this look for duplicate keys with a hash table.
+priv const SMALL_OBJECT: u64 = 16
+
+@inline
+priv fn add_node(mut d: Doc, kind: Kind, flags: u8, a: u32, b: u32) -> u32 {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(Node { kind, flags, a, b })
+    id
+}
+
+// --- Scalars.
+
+/// The id of `null`. It is the constant `NULL` in every document.
+@inline
+pub fn Doc.add_null(d: Doc) -> u32 {
+    if d.nodes.len() > 1 { NULL } else { UNDEFINED }
+}
+
+/// The id of `true` or `false`: the constants `TRUE` and `FALSE` in every document.
+@inline
+pub fn Doc.add_bool(d: Doc, value: bool) -> u32 {
+    if d.nodes.len() > 3 && value { TRUE } else { FALSE }
+}
+
+/// Adds a number.
+@inline
+pub fn Doc.add_num(mut d: Doc, x: f64) -> u32 {
+    let bits = x.to_bits()
+    add_node(mut d, .Num, 0, bits.to_u32(), (bits >> 32).to_u32())
+}
+
+/// Adds a number that `is_int` will report as written as an integer. Like every number it
+/// is kept as an `f64`, so it is exact up to 2^53.
+@inline
+pub fn Doc.add_int(mut d: Doc, x: i64) -> u32 {
+    let bits = x.to_f64().to_bits()
+    add_node(mut d, .Num, FLAG_INT, bits.to_u32(), (bits >> 32).to_u32())
+}
+
+/// Adds a number given as `f64` and marks it as written as an integer. For readers that
+/// have the value at hand and know how it was spelled.
+@inline
+priv fn add_int_f64(mut d: Doc, x: f64) -> u32 {
+    let bits = x.to_bits()
+    add_node(mut d, .Num, FLAG_INT, bits.to_u32(), (bits >> 32).to_u32())
+}
+
+/// Adds a string: its bytes are copied into the document.
+pub fn Doc.add_str(mut d: Doc, s: str) -> u32 {
+    let at = d.text.len()
+    d.text.push(s)
+    add_node(mut d, .Str, 0, at.to_u32(), s.len().to_u32())
+}
+
+/// Adds a function value that could not be called. `payload` is whatever its maker needs to
+/// find the function again (the static evaluator stores a node id of the syntax tree).
+pub fn Doc.add_func(mut d: Doc, payload: u32) -> u32 {
+    add_node(mut d, .Func, 0, payload, 0)
+}
+
+/// Adds a value that exists but could not be computed.
+pub fn Doc.add_opaque(mut d: Doc) -> u32 {
+    add_node(mut d, .Opaque, 0, 0, 0)
+}
+
+// --- Text shared by the readers: they append to `text` and then name spans of it.
+
+/// Where the next appended text will start.
+@inline
+priv fn text_end(d: Doc) -> u64 {
+    d.text.len()
+}
+
+/// Adds a string whose bytes already are in `text`, at `from..from + len`.
+@inline
+priv fn add_str_span(mut d: Doc, from: u64, len: u64) -> u32 {
+    add_node(mut d, .Str, 0, from.to_u32(), len.to_u32())
+}
+
+/// Names the key of the next entry of the object being built: bytes `from..from + len` of
+/// `text`.
+@inline
+priv fn field_span(mut d: Doc, from: u64, len: u64) {
+    d.stack.push(from.to_u32())
+    d.stack.push(len.to_u32())
+}
+
+/// Records that the U+FFFD at byte `at` of `text` stands for the lone surrogate `unit`.
+priv fn note_lone_surrogate(mut d: Doc, at: u64, unit: u32) {
+    d.lone.push(LoneSurrogate { at: at.to_u32(), unit })
+}
+
+// --- Arrays and objects, built one child at a time.
+
+/// Starts an array. Its items are the values given to `push` until the matching
+/// `end_array`; containers nest.
+@inline
+pub fn Doc.begin_array(mut d: Doc) {
+    d.frames.push(d.stack.len().to_u32())
+}
+
+/// Starts an object. Each entry is a `field(name)` followed by one `push(value)`, or one
+/// `entry(name, value)`, until the matching `end_object`.
+@inline
+pub fn Doc.begin_object(mut d: Doc) {
+    d.frames.push(d.stack.len().to_u32() | FRAME_OBJECT)
+}
+
+/// Gives the container being built its next item, or the value of the key named last.
+@inline
+pub fn Doc.push(mut d: Doc, v: u32) {
+    d.stack.push(v)
+}
+
+/// Names the key of the next entry of the object being built.
+pub fn Doc.field(mut d: Doc, name: str) {
+    let at = d.text.len()
+    d.text.push(name)
+    d.stack.push(at.to_u32())
+    d.stack.push(name.len().to_u32())
+}
+
+/// Adds the entry `name: v` to the object being built.
+pub fn Doc.entry(mut d: Doc, name: str, v: u32) {
+    d.field(name)
+    d.stack.push(v)
+}
+
+/// Adds a string item to the array being built, or the string value of the key named last.
+pub fn Doc.push_str(mut d: Doc, s: str) {
+    let v = d.add_str(s)
+    d.stack.push(v)
+}
+
+/// Adds the entry `name: s` to the object being built.
+pub fn Doc.entry_str(mut d: Doc, name: str, s: str) {
+    d.field(name)
+    let v = d.add_str(s)
+    d.stack.push(v)
+}
+
+/// True while a `begin_array` or `begin_object` waits for its `end_`.
+@inline
+pub fn Doc.is_building(d: Doc) -> bool {
+    d.frames.len() > 0
+}
+
+/// Takes the innermost frame off `frames` and returns where its children start in `stack`.
+priv fn close_frame(mut d: Doc, object: bool) -> u64 {
+    let top = d.frames.len()
+    assert top > 0
+    let frame = d.frames[top - 1]
+    assert ((frame & FRAME_OBJECT) != 0) == object
+    d.frames.truncate(top - 1)
+    (frame & ~FRAME_OBJECT).to_u64()
+}
+
+/// Ends the array started by the matching `begin_array` and returns its id.
+pub fn Doc.end_array(mut d: Doc) -> u32 {
+    let base = close_frame(mut d, false)
+    let end = d.stack.len()
+    let start = d.kids.len()
+    for i in base..end {
+        d.kids.push(d.stack[i])
+    }
+    d.stack.truncate(base)
+    add_node(mut d, .Array, 0, start.to_u32(), (end - base).to_u32())
+}
+
+/// Ends the object started by the matching `begin_object` and returns its id. When a key
+/// was given twice the last value wins and the key keeps its first place, as in JavaScript.
+pub fn Doc.end_object(mut d: Doc) -> u32 {
+    let base = close_frame(mut d, true)
+    let start = d.kids.len()
+    let count = close_entries(mut d, base)
+    d.stack.truncate(base)
+    add_node(mut d, .Object, 0, start.to_u32(), count)
+}
+
+/// Moves the entries waiting in `stack[base..]` to the end of `kids` the way a JavaScript
+/// object would keep them, and returns how many are left.
+priv fn close_entries(mut d: Doc, base: u64) -> u32 {
+    let end = d.stack.len()
+    assert (end - base) % 3 == 0
+    let n = (end - base) / 3
+    if n > 1 {
+        if n <= SMALL_OBJECT {
+            drop_duplicates(d.text, d.lone, mut d.stack, base, end)
+        } else {
+            drop_duplicates_hashed(d.text, d.lone, mut d.stack, mut d.slots, base, end)
+        }
+    }
+    let start = d.kids.len()
+    let text: [u8] = d.text
+    let count: u32 = 0
+    let digits = false
+    let at = base
+    while at < end {
+        let len = d.stack[at + 1]
+        if len != DROPPED {
+            let from = d.stack[at]
+            if len != 0 && text[from.to_u64()] <= '9' && text[from.to_u64()] >= '0' {
+                digits = true
+            }
+            d.kids.push(from)
+            d.kids.push(len)
+            d.kids.push(d.stack[at + 2])
+            count += 1
+        }
+        at += 3
+    }
+    if digits && count > 1 {
+        index_keys_first(d.text, mut d.kids, start)
+    }
+    count
+}
+
+/// True when the entries waiting at `stack[i]` and `stack[j]` have the same key.
+@inline
+priv fn same_key(text: [u8], lone: Vec<LoneSurrogate>, stack: Vec<u32>, i: u64, j: u64) -> bool {
+    let len = stack[i + 1]
+    if len != stack[j + 1] {
+        return false
+    }
+    let a = stack[i].to_u64()
+    let b = stack[j].to_u64()
+    std.bytes.eq(text[a..a + len.to_u64()], text[b..b + len.to_u64()]) && (lone.len() == 0 || same_lone(lone, a, lone, b, len.to_u64()))
+}
+
+/// For every key of `stack[base..end]` that appears again later: the first entry takes the
+/// last value and the later entries are marked `DROPPED`.
+priv fn drop_duplicates(text: [u8], lone: Vec<LoneSurrogate>, mut stack: Vec<u32>, base: u64, end: u64) {
+    let j = base + 3
+    while j < end {
+        let i = base
+        while i < j {
+            if same_key(text, lone, stack, i, j) {
+                stack[i + 2] = stack[j + 2]
+                stack[j + 1] = DROPPED
+                break
+            }
+            i += 3
+        }
+        j += 3
+    }
+}
+
+/// `drop_duplicates` for large objects: one pass with an open-addressing table in `slots`.
+priv fn drop_duplicates_hashed(text: [u8], lone: Vec<LoneSurrogate>, mut stack: Vec<u32>, mut slots: Vec<u32>, base: u64, end: u64) {
+    let n = (end - base) / 3
+    let cap: u64 = 64
+    while cap < n * 2 {
+        cap = cap * 2
+    }
+    slots.clear()
+    for _ in 0..cap {
+        slots.push(0)
+    }
+    let mask = cap - 1
+    let j = base
+    while j < end {
+        let from = stack[j].to_u64()
+        let h = std.hash.fnv1a(text[from..from + stack[j + 1].to_u64()]) & mask
+        loop {
+            let seen = slots[h]
+            if seen == 0 {
+                slots[h] = ((j - base) / 3 + 1).to_u32()
+                break
+            }
+            let i = base + (seen.to_u64() - 1) * 3
+            if same_key(text, lone, stack, i, j) {
+                stack[i + 2] = stack[j + 2]
+                stack[j + 1] = DROPPED
+                break
+            }
+            h = (h + 1) & mask
+        }
+        j += 3
+    }
+}
+
+/// Reorders the entries `kids[start..]` as JavaScript orders the properties of an object:
+/// the keys that are array indexes first, by number, then the others as they came.
+priv fn index_keys_first(text: [u8], mut kids: Vec<u32>, start: u64) {
+    let end = kids.len()
+    // index << 32 | entry number, for the entries whose key is an array index.
+    let indexed: Vec<u64> = []
+    let at = start
+    while at < end {
+        let from = kids[at].to_u64()
+        if array_index(text[from..from + kids[at + 1].to_u64()]) is .Some(index) {
+            indexed.push((index << 32) | ((at - start) / 3))
+        }
+        at += 3
+    }
+    if indexed.len() == 0 {
+        return
+    }
+    indexed.sort_u64()
+    let old: Vec<u32> = []
+    for i in start..end {
+        old.push(kids[i])
+    }
+    let to = start
+    for packed in indexed {
+        let e = (packed & 0xffff_ffff) * 3
+        kids[to] = old[e]
+        kids[to + 1] = old[e + 1]
+        kids[to + 2] = old[e + 2]
+        // An emptied key marks the entry as placed.
+        old[e + 1] = DROPPED
+        to += 3
+    }
+    let e: u64 = 0
+    while e < old.len() {
+        if old[e + 1] != DROPPED {
+            kids[to] = old[e]
+            kids[to + 1] = old[e + 1]
+            kids[to + 2] = old[e + 2]
+            to += 3
+        }
+        e += 3
+    }
+}
+
+// --- Arrays and objects, built from lists.
+
+/// Adds an array with the given items.
+pub fn Doc.add_array(mut d: Doc, items: [u32]) -> u32 {
+    let start = d.kids.len()
+    for v in items {
+        d.kids.push(v)
+    }
+    add_node(mut d, .Array, 0, start.to_u32(), items.len().to_u32())
+}
+
+/// Adds an object with the entries `keys[i]: values[i]`. A key without a value gets
+/// `undefined`.
+pub fn Doc.add_object(mut d: Doc, keys: [str], values: [u32]) -> u32 {
+    d.begin_object()
+    for i in 0..keys.len() {
+        d.field(keys[i])
+        d.stack.push(if i < values.len() { values[i] } else { UNDEFINED })
+    }
+    d.end_object()
+}
+
+/// Adds an array of strings.
+pub fn Doc.add_str_array(mut d: Doc, items: [str]) -> u32 {
+    d.begin_array()
+    for s in items {
+        d.push_str(s)
+    }
+    d.end_array()
+}
+
+// --- Changing what is there. Other holders of the same id see the change, as they would
+// --- see a JavaScript object change.
+
+/// `obj[key] = value`. Does nothing when `obj` is not an object.
+pub fn Doc.set(mut d: Doc, obj: u32, key: str, value: u32) {
+    let n = d.nodes[obj.to_u64()]
+    if n.kind != .Object {
+        return
+    }
+    if find_entry(d, n, key) is .Some(at) {
+        d.kids[at + 2] = value
+        return
+    }
+    let used = n.b.to_u64() * 3
+    let start = make_room(mut d, obj, used, 3)
+    let at = start + used
+    if array_index(key) is .Some(index) {
+        let place = index_key_place(d, start, at, index)
+        while at > place {
+            d.kids[at] = d.kids[at - 3]
+            d.kids[at + 1] = d.kids[at - 2]
+            d.kids[at + 2] = d.kids[at - 1]
+            at -= 3
+        }
+    }
+    d.kids[at] = d.text.len().to_u32()
+    d.kids[at + 1] = key.len().to_u32()
+    d.kids[at + 2] = value
+    d.text.push(key)
+    d.nodes[obj.to_u64()].b = n.b + 1
+}
+
+/// `delete obj[key]`. Does nothing when `obj` is not an object or has no such key.
+pub fn Doc.remove(mut d: Doc, obj: u32, key: str) {
+    let n = d.nodes[obj.to_u64()]
+    if n.kind != .Object {
+        return
+    }
+    let .Some(found) = find_entry(d, n, key) else { return }
+    let end = n.a.to_u64() + n.b.to_u64() * 3
+    let at = found
+    while at + 3 < end {
+        d.kids[at] = d.kids[at + 3]
+        d.kids[at + 1] = d.kids[at + 4]
+        d.kids[at + 2] = d.kids[at + 5]
+        at += 3
+    }
+    d.nodes[obj.to_u64()].b = n.b - 1
+    give_back(mut d, obj, end - 3, end)
+}
+
+/// `arr.push(item)`. Does nothing when `arr` is not an array.
+pub fn Doc.append(mut d: Doc, arr: u32, item: u32) {
+    let n = d.nodes[arr.to_u64()]
+    if n.kind != .Array {
+        return
+    }
+    let used = n.b.to_u64()
+    let start = make_room(mut d, arr, used, 1)
+    d.kids[start + used] = item
+    d.nodes[arr.to_u64()].b = n.b + 1
+}
+
+// --- Making a changed copy. The original keeps its id and its content; children are shared.
+
+/// `{ ...obj, [key]: value }` as a new object. Anything that is not an object spreads to
+/// nothing.
+pub fn Doc.with_entry(mut d: Doc, obj: u32, key: str, value: u32) -> u32 {
+    d.begin_object()
+    push_entries(mut d, obj)
+    d.field(key)
+    d.stack.push(value)
+    d.end_object()
+}
+
+/// `{ ...a, ...b }` as a new object: the entries of `a`, then those of `b`, which win.
+pub fn Doc.merged(mut d: Doc, a: u32, b: u32) -> u32 {
+    d.begin_object()
+    push_entries(mut d, a)
+    push_entries(mut d, b)
+    d.end_object()
+}
+
+/// `[...arr, item]` as a new array. Anything that is not an array spreads to nothing.
+pub fn Doc.with_item(mut d: Doc, arr: u32, item: u32) -> u32 {
+    d.begin_array()
+    push_items(mut d, arr)
+    d.stack.push(item)
+    d.end_array()
+}
+
+/// `[...a, ...b]` as a new array.
+pub fn Doc.concat(mut d: Doc, a: u32, b: u32) -> u32 {
+    d.begin_array()
+    push_items(mut d, a)
+    push_items(mut d, b)
+    d.end_array()
+}
+
+/// Gives the object being built the entries of object `obj`.
+priv fn push_entries(mut d: Doc, obj: u32) {
+    let n = d.nodes[obj.to_u64()]
+    if n.kind != .Object {
+        return
+    }
+    let from = n.a.to_u64()
+    for i in from..from + n.b.to_u64() * 3 {
+        d.stack.push(d.kids[i])
+    }
+}
+
+/// Gives the array being built the items of array `arr`.
+priv fn push_items(mut d: Doc, arr: u32) {
+    let n = d.nodes[arr.to_u64()]
+    if n.kind != .Array {
+        return
+    }
+    let from = n.a.to_u64()
+    for i in from..from + n.b.to_u64() {
+        d.stack.push(d.kids[i])
+    }
+}
+
+// --- Copying between documents.
+
+/// Appends bytes `from..from + len` of `other.text` to `d.text`, with what is known about
+/// lone surrogates in them, and returns where they start.
+priv fn copy_text(mut d: Doc, other: Doc, from: u64, len: u64) -> u64 {
+    let at = d.text.len()
+    let span: view str = other.text[from..from + len]
+    d.text.push(span)
+    if other.lone.len() > 0 {
+        let i = first_lone(other.lone, from)
+        while i < other.lone.len() && other.lone[i].at.to_u64() < from + len {
+            d.lone.push(LoneSurrogate { at: (at + other.lone[i].at.to_u64() - from).to_u32(), unit: other.lone[i].unit })
+            i += 1
+        }
+    }
+    at
+}
+
+/// Copies value `v` of `other`, with everything below it, into this document and returns
+/// its id here.
+pub fn Doc.copy_from(mut d: Doc, other: Doc, v: u32) -> u32 {
+    // Pairs: an array or object of `other` being copied, and its next child to copy.
+    let todo: Vec<u32> = []
+    let cur = v
+    let done: u32 = 0
+    let have = false
+    loop {
+        if !have {
+            let n = other.nodes[cur.to_u64()]
+            match n.kind {
+                .Array => {
+                    d.begin_array()
+                    todo.push(cur)
+                    todo.push(0)
+                },
+                .Object => {
+                    d.begin_object()
+                    todo.push(cur)
+                    todo.push(0)
+                },
+                .Str => {
+                    let at = copy_text(mut d, other, n.a.to_u64(), n.b.to_u64())
+                    done = add_str_span(mut d, at, n.b.to_u64())
+                    have = true
+                },
+                .Num => {
+                    done = add_node(mut d, .Num, n.flags, n.a, n.b)
+                    have = true
+                },
+                .Func => {
+                    done = add_node(mut d, .Func, 0, n.a, 0)
+                    have = true
+                },
+                .Opaque => {
+                    done = add_node(mut d, .Opaque, 0, 0, 0)
+                    have = true
+                },
+                // `undefined`, `null`, `false` and `true` have the same id everywhere.
+                .Undefined => {
+                    done = cur
+                    have = true
+                },
+                .Null => {
+                    done = cur
+                    have = true
+                },
+                .Bool => {
+                    done = cur
+                    have = true
+                },
+            }
+        }
+        if have {
+            if todo.len() == 0 {
+                return done
+            }
+            d.stack.push(done)
+            have = false
+        }
+        let top = todo.len()
+        let parent = todo[top - 2]
+        let i = todo[top - 1].to_u64()
+        let pn = other.nodes[parent.to_u64()]
+        if i < pn.b.to_u64() {
+            todo[top - 1] = (i + 1).to_u32()
+            if pn.kind == .Object {
+                let at = pn.a.to_u64() + i * 3
+                let len = other.kids[at + 1].to_u64()
+                let key_at = copy_text(mut d, other, other.kids[at].to_u64(), len)
+                field_span(mut d, key_at, len)
+                cur = other.kids[at + 2]
+            } else {
+                cur = other.kids[pn.a.to_u64() + i]
+            }
+        } else {
+            todo.truncate(top - 2)
+            done = if pn.kind == .Object { d.end_object() } else { d.end_array() }
+            have = true
+        }
+    }
+}

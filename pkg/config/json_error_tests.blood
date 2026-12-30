@@ -1,0 +1,38 @@
+namespace fknip.config
+
+priv fn said(text: str) -> str {
+    json_parse_error(text) ?? "valid"
+}
+
+test "json_parse_error: V8's wording (values from Node 24)" {
+    assert said("{\"a\": [1, 2.5e3, true, null, \"x\\n\"]}") == "valid"
+    assert said("") == "Unexpected end of JSON input"
+    assert said("{ nope") == "Expected property name or '}' in JSON at position 2 (line 1 column 3)"
+    assert said("{\n  \"name\": \"x\",\n}") == "Expected double-quoted property name in JSON at position 17 (line 3 column 1)"
+    assert said("{\"a\" 1}") == "Expected ':' after property name in JSON at position 5 (line 1 column 6)"
+    assert said("{\"a\":1 \"b\":2}") == "Expected ',' or '}' after property value in JSON at position 7 (line 1 column 8)"
+    assert said("[1 2]") == "Expected ',' or ']' after array element in JSON at position 3 (line 1 column 4)"
+    assert said("[1]x") == "Unexpected non-whitespace character after JSON at position 3 (line 1 column 4)"
+    assert said("\"abc") == "Unterminated string in JSON at position 4 (line 1 column 5)"
+    assert said("\"a\tb\"") == "Bad control character in string literal in JSON at position 2 (line 1 column 3)"
+    assert said("\"\\x\"") == "Bad escaped character in JSON at position 2 (line 1 column 3)"
+    assert said("\"\\u12G4\"") == "Bad Unicode escape in JSON at position 5 (line 1 column 6)"
+    assert said("-x") == "No number after minus sign in JSON at position 1 (line 1 column 2)"
+    assert said("1.") == "Unterminated fractional number in JSON at position 2 (line 1 column 3)"
+    assert said("1e") == "Exponent part is missing a number in JSON at position 2 (line 1 column 3)"
+    assert said("01") == "Unexpected number in JSON at position 1 (line 1 column 2)"
+    assert said("[\"a\" \"b\"]") == "Expected ',' or ']' after array element in JSON at position 5 (line 1 column 6)"
+}
+
+test "json_parse_error: an unexpected token is shown with the text around it" {
+    assert said("x") == "Unexpected token 'x', \"x\" is not valid JSON"
+    assert said("tru") == "Unexpected end of JSON input"
+    assert said("truE") == "Unexpected token 'E', \"truE\" is not valid JSON"
+    assert said("NaN") == "\"NaN\" is not valid JSON"
+    assert said("xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == "Unexpected token 'x', \"xaaaaaaaaa\"... is not valid JSON"
+    assert said("[123456789,x1234567890]") == "Unexpected token 'x', ...\"123456789,x123456789\"... is not valid JSON"
+    assert said("[1234567890,12345678,x]") == "Unexpected token 'x', ...\",12345678,x]\" is not valid JSON"
+    // Lines end at \n, \r and \r\n; columns count UTF-16 code units.
+    assert said("{\r\n  \"é😀\": x\r\n}") == "Unexpected token 'x', \"{\r\n  \"é😀\": x\r\n}\" is not valid JSON"
+    assert said("[\r\n\"😀\" 1]") == "Expected ',' or ']' after array element in JSON at position 8 (line 2 column 6)"
+}

@@ -1,0 +1,1109 @@
+namespace fknip.eval
+
+/// The value of expression node `n` of the current module.
+priv fn eval(mut ev: Evaluator, n: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    enter(mut ev)?
+    let v = eval_node(mut ev, n)?
+    ev.depth -= 1
+    v
+}
+
+priv fn eval_node(mut ev: Evaluator, n: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let node = nd(ev, n)
+    match node.kind {
+        .Identifier => {
+            let sym = node_sym(mut ev, n)
+            let v = find_var(ev, sym)
+            if v == 0 {
+                return global_value(mut ev, sym)?
+            }
+            read_var(mut ev, v)?
+        },
+        .Literal => eval_literal(mut ev, n, node),
+        .MemberExpression => eval_member(mut ev, n, node)?,
+        .CallExpression => eval_call(mut ev, n, node)?,
+        .ObjectExpression => eval_object(mut ev, n)?,
+        .ArrayExpression => {
+            let items = eval_list(mut ev, run(ev, n, .Elements))?
+            new_array(mut ev, items)
+        },
+        .ArrowFunctionExpression => make_function(mut ev, n, true),
+        .FunctionExpression => make_function(mut ev, n, false),
+        .TemplateLiteral => eval_template(mut ev, n)?,
+        .ParenthesizedExpression => eval(mut ev, kid(ev, n, .Expression))?,
+        .TSAsExpression => eval(mut ev, kid(ev, n, .Expression))?,
+        .TSSatisfiesExpression => eval(mut ev, kid(ev, n, .Expression))?,
+        .TSNonNullExpression => eval(mut ev, kid(ev, n, .Expression))?,
+        .TSTypeAssertion => eval(mut ev, kid(ev, n, .Expression))?,
+        .TSInstantiationExpression => eval(mut ev, kid(ev, n, .Expression))?,
+        .ChainExpression => {
+            let v = eval(mut ev, kid(ev, n, .Expression))?
+            ev.short = false
+            v
+        },
+        .BinaryExpression => {
+            if node.op == fknip.syntax.OP_IN && kind_at(ev, kid(ev, n, .Left)) == .PrivateIdentifier {
+                return opaque_why(mut ev, "private name check")
+            }
+            let a = eval(mut ev, kid(ev, n, .Left))?
+            let b = eval(mut ev, kid(ev, n, .Right))?
+            binary(mut ev, node.op, a, b)?
+        },
+        .LogicalExpression => {
+            let a = eval(mut ev, kid(ev, n, .Left))?
+            if logical_takes_right(mut ev, node.op, a) {
+                let unsure = is_unknown(ev, a)
+                if unsure {
+                    doubt_value(mut ev, a)
+                    ev.uncertain += 1
+                }
+                let b = eval(mut ev, kid(ev, n, .Right))?
+                if unsure {
+                    ev.uncertain -= 1
+                }
+                b
+            } else {
+                a
+            }
+        },
+        .ConditionalExpression => {
+            let cond = eval_test(mut ev, kid(ev, n, .Test))?
+            if is_unknown(ev, cond) {
+                doubt_value(mut ev, cond)
+                ev.uncertain += 1
+                let v = eval(mut ev, kid(ev, n, if is_unlikely(ev, cond) { .Alternate } else { .Consequent }))?
+                ev.uncertain -= 1
+                v
+            } else if is_truthy(ev, cond) {
+                eval(mut ev, kid(ev, n, .Consequent))?
+            } else {
+                eval(mut ev, kid(ev, n, .Alternate))?
+            }
+        },
+        .UnaryExpression => eval_unary(mut ev, n, node)?,
+        .UpdateExpression => {
+            let target = kid(ev, n, .Argument)
+            let old = eval(mut ev, target)?
+            if is_unknown(ev, old) {
+                return old
+            }
+            let x = to_number(mut ev, old)
+            let y = if node.op == fknip.syntax.OP_INC { x + 1.0 } else { x - 1.0 }
+            let fresh = num(mut ev, y)
+            assign_to(mut ev, target, fresh)?
+            if (node.flags & fknip.syntax.FLAG_PREFIX) != 0 { fresh } else { num(mut ev, x) }
+        },
+        .AssignmentExpression => eval_assignment(mut ev, n, node)?,
+        .SequenceExpression => {
+            let r = run(ev, n, .Expressions)
+            let v: u32 = 0
+            for i in 0..r.len {
+                v = eval(mut ev, at(ev, r, i))?
+            }
+            v
+        },
+        .NewExpression => {
+            let f = eval(mut ev, kid(ev, n, .Callee))?
+            let args = eval_list(mut ev, run(ev, n, .Arguments))?
+            construct(mut ev, f, args)?
+        },
+        .AwaitExpression => {
+            let was_early = ev.printed_early
+            let v = eval(mut ev, kid(ev, n, .Argument))?
+            ev.short = false
+            note_wait(mut ev, kid(ev, n, .Argument), was_early)
+            await_value(mut ev, v)?
+        },
+        .ThisExpression => {
+            let v = find_var(ev, S_THIS)
+            if v == 0 { 0 } else { ev.vars[v - 1].value }
+        },
+        .ClassExpression => make_class(mut ev, n)?,
+        .TaggedTemplateExpression => eval_tagged(mut ev, n)?,
+        .ImportExpression => {
+            let spec = eval(mut ev, kid(ev, n, .Source))?
+            if ev.doc.kind(spec) != .Str {
+                return opaque_why(mut ev, "import() of a computed specifier")
+            }
+            let owned: str = ""
+            owned.push(ev.doc.as_str(spec))
+            dynamic_import(mut ev, owned)?
+        },
+        .MetaProperty => {
+            let meta = node_sym(mut ev, kid(ev, n, .Meta))
+            if meta == S_IMPORT {
+                import_meta(mut ev)
+            } else {
+                0
+            }
+        },
+        .YieldExpression => {
+            let arg = kid(ev, n, .Argument)
+            let v = if arg != 0 { eval(mut ev, arg)? } else { 0 }
+            ev.short = false
+            if ev.yields.len() == 0 {
+                abort(mut ev, "yield outside a generator")?
+            }
+            let into = ev.yields[ev.yields.len() - 1]
+            if (node.flags & fknip.syntax.FLAG_DELEGATE) != 0 {
+                let items: Vec<u32> = []
+                iterate(mut ev, v, mut items)?
+                for item in items {
+                    ev.doc.append(into, item)
+                }
+                check_memory(mut ev)?
+                return ev.returns.lookup(v) ?? 0
+            }
+            ev.doc.append(into, v)
+            check_memory(mut ev)?
+            0
+        },
+        .Super => opaque_why(mut ev, "super"),
+        .JSXElement => opaque_why(mut ev, "JSX"),
+        .JSXFragment => opaque_why(mut ev, "JSX"),
+        .SpreadElement => eval(mut ev, kid(ev, n, .Argument))?,
+        .PrivateIdentifier => opaque_why(mut ev, "private name"),
+        _ => opaque_why(mut ev, "unsupported expression"),
+    }
+}
+
+priv fn eval_literal(mut ev: Evaluator, n: u32, node: fknip.syntax.Node) -> u32 {
+    let c = ev.cur
+    if node.op == fknip.syntax.LIT_STRING || node.op == fknip.syntax.LIT_NUMBER {
+        // One value serves every evaluation: strings and numbers do not change.
+        let known = ev.modules[c].literals[n]
+        if known != 0 {
+            return known
+        }
+        let v: u32 = if node.op == fknip.syntax.LIT_STRING {
+            ev.doc.add_str(ev.modules[c].ast.string_value(ev.modules[c].src, n))
+        } else {
+            num(mut ev, ev.modules[c].ast.number_value(ev.modules[c].src, n))
+        }
+        ev.modules[c].literals[n] = v
+        return v
+    }
+    if node.op == fknip.syntax.LIT_TRUE {
+        return fknip.data.TRUE
+    }
+    if node.op == fknip.syntax.LIT_FALSE {
+        return fknip.data.FALSE
+    }
+    if node.op == fknip.syntax.LIT_NULL {
+        return fknip.data.NULL
+    }
+    if node.op == fknip.syntax.LIT_REGEXP {
+        let source: str = ""
+        source.push(ev.modules[c].ast.regex_pattern(ev.modules[c].src, n))
+        let flags: str = ""
+        flags.push(ev.modules[c].ast.regex_flags(ev.modules[c].src, n))
+        return make_regexp(mut ev, source, flags)
+    }
+    // A BigInt: its digits without the `n`.
+    let digits: str = ""
+    let raw = ev.modules[c].ast.text(ev.modules[c].src, n)
+    if raw.len() > 0 {
+        // `1_000n` is written with separators.
+        for i in 0..raw.len() - 1 {
+            if raw[i..i + 1] != "_" {
+                digits.push(raw[i..i + 1])
+            }
+        }
+    }
+    let radix: u32 = if digits.starts_with("0x") || digits.starts_with("0X") { 16 } else if digits.starts_with("0o") || digits.starts_with("0O") { 8 } else if digits.starts_with("0b") || digits.starts_with("0B") { 2 } else { 10 }
+    if radix != 10 {
+        let n: Option<std.bigint.BigInt> = try std.bigint.BigInt.parse_radix(digits[2..], radix)
+        if n is .Some(whole) {
+            return add_big(mut ev, whole)
+        }
+    }
+    let d = ev.doc.add_str(digits)
+    ev.doc.add_tagged(TAG_BIGINT, d, 0)
+}
+
+/// A regular expression value.
+priv fn make_regexp(mut ev: Evaluator, source: str, flags: str) -> u32 {
+    ev.doc.begin_object()
+    ev.doc.entry_str("source", source)
+    ev.doc.entry_str("flags", flags)
+    let fields = ev.doc.end_object()
+    ev.doc.add_tagged(TAG_REGEXP, fields, 0)
+}
+
+/// The values of a list of expressions (call arguments, array elements): `...x` adds the
+/// items of `x`, a hole adds `undefined`.
+priv fn eval_list(mut ev: Evaluator, r: Run) -> Vec<u32> needs { std.sys.Fs } fails { Signal } {
+    let out: Vec<u32> = Vec.with_capacity(r.len)
+    for i in 0..r.len {
+        let item = at(ev, r, i)
+        if item == 0 {
+            out.push(0)
+            continue
+        }
+        if kind_at(ev, item) == .SpreadElement {
+            let v = eval(mut ev, kid(ev, item, .Argument))?
+            iterate(mut ev, v, mut out)?
+            continue
+        }
+        let v = eval(mut ev, item)?
+        out.push(v)
+    }
+    out
+}
+
+/// Adds what iterating `v` gives to `out`: the items of an array or a `Set`, the pairs of
+/// a `Map`, the characters of a string, what the iterator of an object gives. Anything else
+/// adds nothing.
+priv fn spread_into(mut ev: Evaluator, v: u32, mut out: Vec<u32>) needs { std.sys.Fs } fails { Signal } {
+    if ev.doc.kind(v) == .Object {
+        let start = get_member(mut ev, v, S_KEY_SYMBOL_ITERATOR)?
+        if is_callable(ev, start) {
+            drain_iterator(mut ev, call_value(mut ev, start, v, [])?, mut out)?
+        }
+        return
+    }
+    add_items(mut ev, v, mut out)
+}
+
+/// `spread_into` for a value that is not an object with an iterator of its own.
+priv fn add_items(mut ev: Evaluator, v: u32, mut out: Vec<u32>) {
+    let k = ev.doc.kind(v)
+    if k == .Array {
+        for i in 0..ev.doc.len(v) {
+            out.push(ev.doc.item(v, i))
+        }
+        return
+    }
+    if k == .Str {
+        let chars = string_chars(mut ev, v)
+        for c in chars {
+            out.push(c)
+        }
+        return
+    }
+    if k == .Opaque {
+        let tag = ev.doc.tag(v)
+        if tag == TAG_SET || tag == TAG_MAP {
+            let items = ev.doc.tag_a(v)
+            for i in 0..ev.doc.len(items) {
+                out.push(ev.doc.item(items, i))
+            }
+        } else {
+            doubt_if_unknown(mut ev, v)
+        }
+    }
+}
+
+/// Like `spread_into`, for the places where JavaScript refuses a value that cannot be
+/// iterated: `for...of`, `[...x]`, `f(...x)`.
+priv fn iterate(mut ev: Evaluator, v: u32, mut out: Vec<u32>) needs { std.sys.Fs } fails { Signal } {
+    let k = ev.doc.kind(v)
+    let refused = k == .Num || k == .Bool || k == .Undefined || k == .Null || (k == .Object && !is_callable(ev, get_member(mut ev, v, S_KEY_SYMBOL_ITERATOR)?))
+    if refused && ev.is_script {
+        let what = match k {
+            .Object => "object",
+            .Num => "number",
+            .Bool => "boolean",
+            .Null => "null",
+            _ => "undefined",
+        }
+        throw_error(mut ev, S_TYPE_ERROR, "$what is not iterable")?
+    }
+    spread_into(mut ev, v, mut out)?
+}
+
+/// Adds what iterator `it` gives until it is done.
+priv fn drain_iterator(mut ev: Evaluator, it: u32, mut out: Vec<u32>) needs { std.sys.Fs } fails { Signal } {
+    if ev.doc.kind(it) == .Array {
+        spread_into(mut ev, it, mut out)?
+        return
+    }
+    while true {
+        let step = call_member(mut ev, it, S_NEXT, [])?
+        if ev.doc.kind(step) != .Object {
+            doubt_why(mut ev, "an iterator")
+            return
+        }
+        if is_truthy(ev, get_member(mut ev, step, S_DONE)?) {
+            return
+        }
+        out.push(get_member(mut ev, step, S_VALUE)?)
+        check_memory(mut ev)?
+        charge(mut ev, 1)?
+    }
+}
+
+priv fn eval_template(mut ev: Evaluator, n: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let quasis = run(ev, n, .Quasis)
+    let exprs = run(ev, n, .Expressions)
+    let out: str = ""
+    let unknown: u32 = 0
+    for i in 0..quasis.len {
+        let q = at(ev, quasis, i)
+        out.push(ev.modules[ev.cur].ast.template_cooked(ev.modules[ev.cur].src, q))
+        if i < exprs.len {
+            let v = eval(mut ev, at(ev, exprs, i))?
+            let s = to_text(mut ev, v)?
+            if ev.doc.kind(s) == .Str {
+                out.push(ev.doc.as_str(s))
+            } else if unknown == 0 {
+                unknown = s
+            }
+        }
+    }
+    if unknown != 0 {
+        return unknown
+    }
+    text(mut ev, out)
+}
+
+priv fn eval_tagged(mut ev: Evaluator, n: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let tag_node = unwrap(ev, kid(ev, n, .Tag))
+    let quasi = kid(ev, n, .Quasi)
+    let quasis = run(ev, quasi, .Quasis)
+    let exprs = run(ev, quasi, .Expressions)
+    let cooked: Vec<u32> = []
+    let raw: Vec<u32> = []
+    for i in 0..quasis.len {
+        let q = at(ev, quasis, i)
+        let c = ev.cur
+        cooked.push(ev.doc.add_str(ev.modules[c].ast.template_cooked(ev.modules[c].src, q)))
+        raw.push(ev.doc.add_str(ev.modules[c].ast.template_raw(ev.modules[c].src, q)))
+    }
+    let args: Vec<u32> = []
+    args.push(0)
+    for i in 0..exprs.len {
+        let v = eval(mut ev, at(ev, exprs, i))?
+        args.push(v)
+    }
+    // `String.raw` is the one built-in tag.
+    if kind_at(ev, tag_node) == .MemberExpression {
+        let obj = eval(mut ev, kid(ev, tag_node, .Object))?
+        let key = node_sym(mut ev, kid(ev, tag_node, .Property))
+        if ev.doc.tag(obj) == TAG_NAMESPACE && ev.doc.tag_b(obj) == NS_STRING && key == S_RAW {
+            let out: str = ""
+            let unknown: u32 = 0
+            for i in 0..raw.len() {
+                out.push(ev.doc.as_str(raw[i]))
+                if i + 1 < args.len() && i + 1 < raw.len() {
+                    let s = to_str(mut ev, args[i + 1])
+                    if ev.doc.kind(s) == .Str {
+                        out.push(ev.doc.as_str(s))
+                    } else {
+                        unknown = s
+                    }
+                }
+            }
+            if unknown != 0 {
+                return unknown
+            }
+            return text(mut ev, out)
+        }
+        let strings = new_array(mut ev, cooked)
+        let raws = new_array(mut ev, raw)
+        ev.raw_strings.insert(strings, raws)
+        args[0] = strings
+        return call_member(mut ev, obj, key, args)?
+    }
+    let f = eval(mut ev, tag_node)?
+    let strings = new_array(mut ev, cooked)
+    let raws = new_array(mut ev, raw)
+    ev.raw_strings.insert(strings, raws)
+    args[0] = strings
+    call_value(mut ev, f, 0, args)?
+}
+
+priv fn eval_member(mut ev: Evaluator, n: u32, node: fknip.syntax.Node) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let obj_node = kid(ev, n, .Object)
+    let prop = kid(ev, n, .Property)
+    let computed = (node.flags & fknip.syntax.FLAG_COMPUTED) != 0
+    if kind_at(ev, obj_node) == .Super {
+        let key = if computed { let k = eval(mut ev, prop)?
+        to_key(mut ev, k) } else { node_sym(mut ev, prop) }
+        return super_member(mut ev, key)?
+    }
+    let obj = eval(mut ev, obj_node)?
+    if ev.short {
+        return 0
+    }
+    if (node.flags & fknip.syntax.FLAG_OPTIONAL) != 0 && ev.doc.is_nullish(obj) {
+        ev.short = true
+        return 0
+    }
+    if computed {
+        let k = eval(mut ev, prop)?
+        return get_index(mut ev, obj, k)?
+    }
+    let key = node_sym(mut ev, prop)
+    get_member(mut ev, obj, key)?
+}
+
+priv fn eval_call(mut ev: Evaluator, n: u32, node: fknip.syntax.Node) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let callee = unwrap(ev, kid(ev, n, .Callee))
+    let optional = (node.flags & fknip.syntax.FLAG_OPTIONAL) != 0
+    let ck = kind_at(ev, callee)
+    if ck == .MemberExpression {
+        let cnode = nd(ev, callee)
+        let obj_node = kid(ev, callee, .Object)
+        let prop = kid(ev, callee, .Property)
+        let computed = (cnode.flags & fknip.syntax.FLAG_COMPUTED) != 0
+        if kind_at(ev, obj_node) == .Super {
+            let key = if computed { let k = eval(mut ev, prop)?
+            to_key(mut ev, k) } else { node_sym(mut ev, prop) }
+            let f = super_member(mut ev, key)?
+            let args = eval_list(mut ev, run(ev, n, .Arguments))?
+            let this_var = find_var(ev, S_THIS)
+            let this_val = if this_var == 0 { 0 } else { ev.vars[this_var - 1].value }
+            return call_value(mut ev, f, this_val, args)?
+        }
+        let obj = eval(mut ev, obj_node)?
+        if ev.short {
+            return 0
+        }
+        if (cnode.flags & fknip.syntax.FLAG_OPTIONAL) != 0 && ev.doc.is_nullish(obj) {
+            ev.short = true
+            return 0
+        }
+        let key = if computed { let k = eval(mut ev, prop)?
+        to_key(mut ev, k) } else { node_sym(mut ev, prop) }
+        if optional && key != NO_KEY {
+            let f = get_member(mut ev, obj, key)?
+            if ev.doc.is_nullish(f) {
+                ev.short = true
+                return 0
+            }
+        }
+        let args = eval_list(mut ev, run(ev, n, .Arguments))?
+        if key == NO_KEY {
+            doubt_why(mut ev, "a call of a method whose name it does not know")
+            return opaque_why(mut ev, "call of a method with an unknown name")
+        }
+        ev.callee = callee
+        ev.callee_module = ev.cur
+        return call_member(mut ev, obj, key, args)?
+    }
+    if ck == .Super {
+        let args = eval_list(mut ev, run(ev, n, .Arguments))?
+        return super_call(mut ev, args)?
+    }
+    let f = eval(mut ev, callee)?
+    if ev.short {
+        return 0
+    }
+    if optional && ev.doc.is_nullish(f) {
+        ev.short = true
+        return 0
+    }
+    let args = eval_list(mut ev, run(ev, n, .Arguments))?
+    if ev.is_script && !is_callable(ev, f) && !is_unknown(ev, f) {
+        let what = callee_text(mut ev, callee, 0)
+        throw_error(mut ev, S_TYPE_ERROR, "$what is not a function")?
+    }
+    call_value(mut ev, f, 0, args)?
+}
+
+/// How error messages name expression `n`: the names and properties it is made of, with
+/// stand-ins for the rest.
+priv fn callee_text(mut ev: Evaluator, n: u32, level: u64) -> str {
+    let k = kind_at(ev, unwrap(ev, n))
+    let at = unwrap(ev, n)
+    if level > 30 {
+        return "(intermediate value)"
+    }
+    if k == .Identifier {
+        return ev.sym_names[node_sym(mut ev, at)].clone()
+    }
+    if k == .ThisExpression {
+        return "this"
+    }
+    if k == .CallExpression {
+        return "${callee_text(mut ev, kid(ev, at, .Callee), level + 1)}(...)"
+    }
+    if k == .MemberExpression {
+        let object = callee_text(mut ev, kid(ev, at, .Object), level + 1)
+        let prop = kid(ev, at, .Property)
+        if (nd(ev, at).flags & fknip.syntax.FLAG_COMPUTED) != 0 {
+            let inner = callee_text(mut ev, prop, level + 1)
+            return "$object[$inner]"
+        }
+        return "$object.${ev.sym_names[node_sym(mut ev, prop)]}"
+    }
+    if k == .Literal && nd(ev, at).op == fknip.syntax.LIT_NUMBER {
+        return node_text(ev, at)
+    }
+    "(intermediate value)"
+}
+
+/// An object literal. The values are computed first, then the object is built in one go.
+priv fn eval_object(mut ev: Evaluator, n: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let props = run(ev, n, .Properties)
+    // Triples: 0, key symbol, value; 1, spread object, 0; 2, key symbol, getter function.
+    // Then: 4, key symbol, setter function; 5, hidden key symbol, value.
+    let pending: Vec<u32> = Vec.with_capacity(props.len * 3)
+    let accessors = false
+    let index_keys = false
+    let proto: u32 = 0
+    for i in 0..props.len {
+        let p = at(ev, props, i)
+        let pnode = nd(ev, p)
+        if pnode.kind == .SpreadElement {
+            let v = eval(mut ev, kid(ev, p, .Argument))?
+            let vk = ev.doc.kind(v)
+            if vk == .Str || vk == .Func || (vk == .Object && ev.doc.is_marked(v)) {
+                // The characters of a string; properties read through their getters.
+                let names: Vec<u32> = []
+                own_keys(mut ev, v, mut names)
+                for name in names {
+                    let key = to_key(mut ev, name)
+                    let item = get_member(mut ev, v, key)?
+                    index_keys = index_keys || vk == .Str
+                    pending.push(0)
+                    pending.push(key)
+                    pending.push(item)
+                }
+                continue
+            }
+            index_keys = index_keys || vk == .Array || vk == .Object
+            pending.push(1)
+            pending.push(v)
+            pending.push(0)
+            continue
+        }
+        let key_node = kid(ev, p, .Key)
+        let key = if (pnode.flags & fknip.syntax.FLAG_COMPUTED) != 0 {
+            let k = eval(mut ev, key_node)?
+            to_key(mut ev, k)
+        } else {
+            node_sym(mut ev, key_node)
+        }
+        let value = eval(mut ev, kid(ev, p, .Value))?
+        if key == NO_KEY {
+            continue
+        }
+        if !index_keys && key != NO_KEY {
+            let kb: [u8] = ev.sym_names[key]
+            index_keys = kb.len() > 0 && kb[0] >= '0' && kb[0] <= '9'
+        }
+        if pnode.op == fknip.syntax.PROP_SET {
+            accessors = true
+            pending.push(4)
+            pending.push(key)
+            pending.push(value)
+            continue
+        }
+        if is_hidden_name(ev.sym_names[key]) {
+            // A symbol key: kept, but not listed.
+            accessors = true
+            pending.push(5)
+            pending.push(key)
+            pending.push(value)
+            continue
+        }
+        if key == S_UU_PROTO__ && (pnode.flags & (fknip.syntax.FLAG_COMPUTED | fknip.syntax.FLAG_SHORTHAND | fknip.syntax.FLAG_METHOD)) == 0 && pnode.op != fknip.syntax.PROP_GET {
+            // `{ __proto__: x }` sets the prototype: not a property of the object.
+            proto = value
+            continue
+        }
+        if pnode.op == fknip.syntax.PROP_GET {
+            accessors = true
+            pending.push(2)
+        } else {
+            name_by_place(mut ev, value, key, kid(ev, p, .Value))
+            pending.push(0)
+        }
+        pending.push(key)
+        pending.push(value)
+    }
+    ev.doc.begin_object()
+    let i: u64 = 0
+    while i < pending.len() {
+        if pending[i] == 1 {
+            let source = pending[i + 1]
+            if ev.doc.kind(source) == .Array {
+                for j in 0..ev.doc.len(source) {
+                    ev.doc.field(fknip.data.js_number_text(j.to_f64()))
+                    ev.doc.push(ev.doc.item(source, j))
+                }
+            } else {
+                ev.doc.spread_entries(source)
+            }
+        } else if pending[i] == 0 {
+            ev.doc.field(ev.sym_names[pending[i + 1]])
+            ev.doc.push(pending[i + 2])
+        } else if pending[i] != 5 {
+            // An accessor: the entry is there, its value comes from the getter.
+            ev.doc.field(ev.sym_names[pending[i + 1]])
+            ev.doc.push(0)
+        }
+        i += 3
+    }
+    let obj = ev.doc.end_object()
+    if index_keys {
+        order_index_keys(mut ev, obj)
+    }
+    if accessors {
+        let extra = Extra {}
+        for kind in [2u32, 4u32] {
+            let any = false
+            ev.doc.begin_object()
+            i = 0
+            while i < pending.len() {
+                if pending[i] == kind {
+                    any = true
+                    ev.doc.field(ev.sym_names[pending[i + 1]])
+                    ev.doc.push(pending[i + 2])
+                }
+                i += 3
+            }
+            let table = ev.doc.end_object()
+            if any && kind == 2 {
+                extra.getters = table
+                ev.getter_objects += 1
+            } else if any {
+                extra.setters = table
+            }
+        }
+        ev.doc.mark(obj)
+        ev.extras.insert(obj, extra)
+        i = 0
+        while i < pending.len() {
+            if pending[i] == 5 {
+                hide_property(mut ev, obj, pending[i + 1], pending[i + 2])
+            }
+            i += 3
+        }
+    }
+    if ev.doc.kind(proto) == .Object {
+        let extra = ev.extras.lookup(obj) ?? Extra {}
+        extra.proto = proto
+        ev.doc.mark(obj)
+        ev.extras.insert(obj, extra)
+    }
+    obj
+}
+
+/// Makes `v` plain data for whoever reads the document: in every object reachable from
+/// it, the getters of object literals run and what they return is stored as entries.
+priv fn finish(mut ev: Evaluator, v: u32) needs { std.sys.Fs } {
+    if ev.getter_objects == 0 {
+        return
+    }
+    let seen: Set<u32> = Set.new()
+    let work: Vec<u32> = [v]
+    while work.len() > 0 && seen.len() < 200_000 {
+        let at = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        let k = ev.doc.kind(at)
+        if (k != .Object && k != .Array) || seen.contains(at) {
+            continue
+        }
+        seen.insert(at)
+        if k == .Array {
+            for i in 0..ev.doc.len(at) {
+                work.push(ev.doc.item(at, i))
+            }
+            continue
+        }
+        settle_getters(mut ev, at)
+        for i in 0..ev.doc.len(at) {
+            work.push(ev.doc.value(at, i))
+        }
+    }
+}
+
+/// `String(v)` where the program may have a say: a class instance or an object with a
+/// `toString` method prints itself, an instance of a class that extends `Error` prints
+/// its name and message.
+priv fn to_text(mut ev: Evaluator, v: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if ev.doc.kind(v) != .Object {
+        return to_str(mut ev, v)
+    }
+    let own = ev.doc.get(v, "toString")
+    if ev.doc.kind(own) == .Func {
+        let r = call_value(mut ev, own, v, [])?
+        return to_str(mut ev, r)
+    }
+    if !ev.doc.is_marked(v) {
+        return to_str(mut ev, v)
+    }
+    let class = instance_class(ev, v)
+    if class == 0 {
+        return to_str(mut ev, v)
+    }
+    let method = class_lookup(ev, class, S_TO_STRING, 0)
+    if method != 0 {
+        let r = call_value(mut ev, method, v, [])?
+        return to_str(mut ev, r)
+    }
+    if ns_instance(ev, NS_ERROR, v) {
+        let name = get_member(mut ev, v, S_NAME)?
+        let message = get_member(mut ev, v, S_MESSAGE)?
+        let out: str = ""
+        if ev.doc.kind(name) == .Str {
+            out.push(ev.doc.as_str(name))
+        } else {
+            out.push("Error")
+        }
+        if ev.doc.kind(message) == .Str && ev.doc.as_str(message).len() > 0 {
+            out.push(": ")
+            out.push(ev.doc.as_str(message))
+        }
+        return text(mut ev, out)
+    }
+    ev.doc.add_str("[object Object]")
+}
+
+/// `v` as the primitive value `+` and the comparisons work with.
+priv fn primitive(mut ev: Evaluator, v: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if ev.doc.kind(v) == .Object {
+        return to_text(mut ev, v)?
+    }
+    to_primitive(mut ev, v)
+}
+
+priv fn eval_unary(mut ev: Evaluator, n: u32, node: fknip.syntax.Node) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let arg = kid(ev, n, .Argument)
+    if node.op == fknip.syntax.OP_TYPEOF {
+        let inner = unwrap(ev, arg)
+        if kind_at(ev, inner) == .Identifier {
+            let sym = node_sym(mut ev, inner)
+            if find_var(ev, sym) == 0 && !is_global(ev, sym) {
+                return sym_text(mut ev, S_UNDEFINED)
+            }
+        }
+        let v = eval(mut ev, arg)?
+        if is_unknown(ev, v) {
+            let hint = unknown_type(ev, v)
+            if hint.len() > 0 {
+                return ev.doc.add_str(hint)
+            }
+            return v
+        }
+        return ev.doc.add_str(type_name(ev, v))
+    }
+    if node.op == fknip.syntax.OP_DELETE {
+        let inner = unwrap(ev, arg)
+        if kind_at(ev, inner) == .MemberExpression {
+            let obj = eval(mut ev, kid(ev, inner, .Object))?
+            let prop = kid(ev, inner, .Property)
+            let key = if (nd(ev, inner).flags & fknip.syntax.FLAG_COMPUTED) != 0 {
+                let k = eval(mut ev, prop)?
+                to_key(mut ev, k)
+            } else {
+                node_sym(mut ev, prop)
+            }
+            ev.short = false
+            if key != NO_KEY {
+                delete_member(mut ev, obj, key)
+            }
+        }
+        return fknip.data.TRUE
+    }
+    let v = if node.op == fknip.syntax.OP_NOT { eval_test(mut ev, arg)? } else { eval(mut ev, arg)? }
+    if node.op == fknip.syntax.OP_VOID {
+        return 0
+    }
+    if is_unknown(ev, v) {
+        if node.op == fknip.syntax.OP_NOT && is_unlikely(ev, v) {
+            return opaque_why(mut ev, "negated comparison")
+        }
+        return v
+    }
+    if node.op == fknip.syntax.OP_NOT {
+        return boolean(!is_truthy(ev, v))
+    }
+    if ev.is_script && is_big(ev, v) {
+        if big_value(ev, v) is .Some(whole) {
+            if node.op == fknip.syntax.OP_SUB {
+                return add_big(mut ev, whole.neg())
+            }
+        }
+        doubt_why(mut ev, "an unusual operation on BigInt")
+    }
+    let x = to_number(mut ev, v)
+    if node.op == fknip.syntax.OP_SUB {
+        return num(mut ev, neg(x))
+    }
+    if node.op == fknip.syntax.OP_BIT_NOT {
+        return num(mut ev, (~to_int32(x)).to_f64())
+    }
+    num(mut ev, x)
+}
+
+/// True when `a op b` (`&&`, `||`, `??`) goes on to evaluate `b`. An unknown `a` is taken
+/// as truthy and not nullish.
+priv fn logical_takes_right(mut ev: Evaluator, op: u8, a: u32) -> bool {
+    if op == fknip.syntax.OP_NULLISH {
+        return ev.doc.is_nullish(a)
+    }
+    let holds = is_truthy(ev, a) && !(is_unknown(ev, a) && is_unlikely(ev, a))
+    if op == fknip.syntax.OP_AND { holds } else { !holds }
+}
+
+priv fn eval_assignment(mut ev: Evaluator, n: u32, node: fknip.syntax.Node) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let target = kid(ev, n, .Left)
+    let right = kid(ev, n, .Right)
+    let op = node.op - fknip.syntax.OP_ASSIGN
+    if op == 0 {
+        let v = eval(mut ev, right)?
+        let t = unwrap(ev, target)
+        if kind_at(ev, t) == .Identifier {
+            name_by_place(mut ev, v, node_sym(mut ev, t), right)
+        }
+        assign_to(mut ev, target, v)?
+        return v
+    }
+    let old = eval(mut ev, target)?
+    ev.short = false
+    if op == fknip.syntax.OP_AND || op == fknip.syntax.OP_OR || op == fknip.syntax.OP_NULLISH {
+        if !logical_takes_right(mut ev, op, old) {
+            return old
+        }
+        let v = eval(mut ev, right)?
+        assign_to(mut ev, target, v)?
+        return v
+    }
+    let b = eval(mut ev, right)?
+    let v = binary(mut ev, op, old, b)?
+    assign_to(mut ev, target, v)?
+    v
+}
+
+/// Stores `value` where target node `target` says: a variable, a property, or the parts
+/// of a destructuring pattern.
+priv fn assign_to(mut ev: Evaluator, target: u32, value: u32) needs { std.sys.Fs } fails { Signal } {
+    let t = unwrap(ev, target)
+    let k = kind_at(ev, t)
+    if k == .Identifier {
+        let sym = node_sym(mut ev, t)
+        assign_var(mut ev, sym, value)
+        return
+    }
+    if k == .MemberExpression {
+        let obj = eval(mut ev, kid(ev, t, .Object))?
+        ev.short = false
+        let prop = kid(ev, t, .Property)
+        if (nd(ev, t).flags & fknip.syntax.FLAG_COMPUTED) != 0 {
+            let kv = eval(mut ev, prop)?
+            if ev.doc.kind(kv) == .Num && ev.doc.kind(obj) == .Array {
+                if index_of_num(ev.doc.as_num(kv)) is .Some(i) {
+                    if i > ev.doc.len(obj) + 100_000 {
+                        abort(mut ev, "sparse array")?
+                    }
+                    ev.doc.set_item(obj, i, value)
+                    return
+                }
+            }
+            let key = to_key(mut ev, kv)
+            if key != NO_KEY {
+                set_member(mut ev, obj, key, value)?
+            }
+            return
+        }
+        let key = node_sym(mut ev, prop)
+        set_member(mut ev, obj, key, value)?
+        return
+    }
+    bind(mut ev, t, value, BIND_ASSIGN)?
+}
+
+/// Gives variable `sym` a new value; an unknown name becomes a variable of the module.
+priv fn assign_var(mut ev: Evaluator, sym: u32, value: u32) {
+    let v = find_var(ev, sym)
+    if v == 0 {
+        let s = ev.modules[ev.cur].scope
+        declare_in(mut ev, s, sym, value)
+        return
+    }
+    let link = ev.vars[v - 1].link
+    if (link & LINK_DEFERRED) == LINK_DEFERRED {
+        ev.vars[v - 1].link = 0
+        link = 0
+    }
+    if (link & LINK_IMPORT) != 0 {
+        return
+    }
+    ev.vars[v - 1].value = value
+    if (link & LINK_EXPORT) != 0 {
+        export_value(mut ev, link & LINK_MASK, value)
+    }
+}
+
+/// The value of variable `v` (index + 1 in `vars`).
+@inline
+priv fn read_var(mut ev: Evaluator, v: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let item = ev.vars[v - 1]
+    if (item.link & LINK_IMPORT) != 0 {
+        if (item.link & LINK_DEFERRED) == LINK_DEFERRED {
+            run_deferred(mut ev, item.link & LINK_MASK)?
+            return ev.vars[v - 1].value
+        }
+        return import_read(mut ev, item.value, item.link & LINK_MASK)?
+    }
+    item.value
+}
+
+/// `a op b` for the binary operators.
+priv fn binary(mut ev: Evaluator, op: u8, a: u32, b: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if op == fknip.syntax.OP_STRICT_EQ || op == fknip.syntax.OP_STRICT_NE || op == fknip.syntax.OP_EQ || op == fknip.syntax.OP_NE {
+        if is_unknown(ev, a) {
+            return a
+        }
+        if is_unknown(ev, b) {
+            return b
+        }
+        let same = if op == fknip.syntax.OP_STRICT_EQ || op == fknip.syntax.OP_STRICT_NE { strict_equals(ev, a, b) } else { loose_equals(mut ev, a, b) }
+        return boolean(same == (op == fknip.syntax.OP_STRICT_EQ || op == fknip.syntax.OP_EQ))
+    }
+    if op == fknip.syntax.OP_INSTANCEOF {
+        if is_unknown(ev, a) {
+            return a
+        }
+        if is_unknown(ev, b) {
+            return b
+        }
+        return boolean(instance_of(ev, a, b))
+    }
+    if op == fknip.syntax.OP_IN {
+        if is_unknown(ev, b) {
+            return b
+        }
+        let key = to_key(mut ev, a)
+        if key == NO_KEY {
+            return a
+        }
+        return boolean(has_member(mut ev, b, key))
+    }
+    if (is_unknown(ev, a) || is_unknown(ev, b)) && (op == fknip.syntax.OP_LT || op == fknip.syntax.OP_LE || op == fknip.syntax.OP_GT || op == fknip.syntax.OP_GE) {
+        if ev.is_script {
+            return if is_unknown(ev, a) { a } else { b }
+        }
+        return opaque(mut ev, 0, ev.unlikely)
+    }
+    if is_unknown(ev, a) {
+        return a
+    }
+    if is_unknown(ev, b) {
+        return b
+    }
+    if ev.is_script && (is_big(ev, a) || is_big(ev, b)) {
+        let r = big_binary(mut ev, op, a, b)?
+        if r != NO_METHOD {
+            return r
+        }
+    }
+    if op == fknip.syntax.OP_ADD {
+        let ka = ev.doc.kind(a)
+        let kb = ev.doc.kind(b)
+        if ka == .Num && kb == .Num {
+            return num(mut ev, ev.doc.as_num(a) + ev.doc.as_num(b))
+        }
+        if ka == .Str && kb == .Str {
+            return joined(mut ev, a, b)
+        }
+        let pa = primitive(mut ev, a)?
+        let pb = primitive(mut ev, b)?
+        if is_unknown(ev, pa) {
+            return pa
+        }
+        if is_unknown(ev, pb) {
+            return pb
+        }
+        if ev.doc.kind(pa) == .Str || ev.doc.kind(pb) == .Str {
+            let sa = to_str(mut ev, pa)
+            let sb = to_str(mut ev, pb)
+            if ev.doc.kind(sa) != .Str {
+                return sa
+            }
+            if ev.doc.kind(sb) != .Str {
+                return sb
+            }
+            return joined(mut ev, sa, sb)
+        }
+        return num(mut ev, to_number(mut ev, pa) + to_number(mut ev, pb))
+    }
+    if op == fknip.syntax.OP_LT || op == fknip.syntax.OP_LE || op == fknip.syntax.OP_GT || op == fknip.syntax.OP_GE {
+        let pa = primitive(mut ev, a)?
+        let pb = primitive(mut ev, b)?
+        if is_unknown(ev, pa) || is_unknown(ev, pb) {
+            return opaque(mut ev, 0, ev.unlikely)
+        }
+        if ev.doc.kind(pa) == .Str && ev.doc.kind(pb) == .Str {
+            let order = utf16_order(ev.doc.as_str(pa), ev.doc.as_str(pb))
+            let r = if op == fknip.syntax.OP_LT { order == .Less } else if op == fknip.syntax.OP_LE { order != .Greater } else if op == fknip.syntax.OP_GT { order == .Greater } else { order != .Less }
+            return boolean(r)
+        }
+        let x = to_number(mut ev, pa)
+        let y = to_number(mut ev, pb)
+        let r = if op == fknip.syntax.OP_LT { x < y } else if op == fknip.syntax.OP_LE { x <= y } else if op == fknip.syntax.OP_GT { x > y } else { x >= y }
+        return boolean(r)
+    }
+    let x = to_number(mut ev, a)
+    let y = to_number(mut ev, b)
+    let r = if op == fknip.syntax.OP_SUB {
+        x - y
+    } else if op == fknip.syntax.OP_MUL {
+        x * y
+    } else if op == fknip.syntax.OP_DIV {
+        x / y
+    } else if op == fknip.syntax.OP_MOD {
+        js_remainder(x, y)
+    } else if op == fknip.syntax.OP_EXP {
+        js_pow(x, y)
+    } else if op == fknip.syntax.OP_BIT_OR {
+        (to_int32(x) | to_int32(y)).to_f64()
+    } else if op == fknip.syntax.OP_BIT_AND {
+        (to_int32(x) & to_int32(y)).to_f64()
+    } else if op == fknip.syntax.OP_BIT_XOR {
+        (to_int32(x) ^ to_int32(y)).to_f64()
+    } else if op == fknip.syntax.OP_SHL {
+        let count = to_uint32(y) & 31
+        (to_uint32(x) << count).to_i32().to_f64()
+    } else if op == fknip.syntax.OP_SHR {
+        let count = (to_uint32(y) & 31).to_i32()
+        (to_int32(x) >> count).to_f64()
+    } else if op == fknip.syntax.OP_USHR {
+        let count = to_uint32(y) & 31
+        (to_uint32(x) >> count).to_f64()
+    } else {
+        std.f64.NAN
+    }
+    num(mut ev, r)
+}
+
+/// `x % y` as JavaScript computes it: the sign of `x`.
+priv fn js_remainder(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() || x.is_infinite() || y == 0.0 {
+        return std.f64.NAN
+    }
+    if y.is_infinite() {
+        return x
+    }
+    let q = std.f64.trunc(x / y)
+    let r = x - q * y
+    // Large quotients lose precision: fall back on the exact integer case.
+    if std.f64.abs(x) < 9007199254740992.0 && std.f64.abs(y) < 9007199254740992.0 && x == std.f64.trunc(x) && y == std.f64.trunc(y) {
+        let xi = x.to_i64()
+        let yi = y.to_i64()
+        let ri = xi % yi
+        if ri == 0 && x < 0.0 {
+            return 0.0 - 0.0
+        }
+        return ri.to_f64()
+    }
+    r
+}
+
+/// `x ** y`.
+priv fn js_pow(x: f64, y: f64) -> f64 {
+    if y.is_nan() {
+        return std.f64.NAN
+    }
+    if y == 0.0 {
+        return 1.0
+    }
+    if (x == 1.0 || x == 0.0 - 1.0) && y.is_infinite() {
+        return std.f64.NAN
+    }
+    std.f64.pow(x, y)
+}

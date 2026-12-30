@@ -1,0 +1,96 @@
+namespace fknip.plugins.capacitor
+
+/// Cordova plugins that Capacitor finds but does not install, on both platforms
+/// (https://github.com/ionic-team/capacitor/blob/9.2.1/cli/src/cordova.ts#L533-L548).
+priv const INCOMPATIBLE_PLUGINS: [str; 13] = [
+    "cordova-plugin-splashscreen",
+    "cordova-plugin-ionic-webview",
+    "cordova-plugin-crosswalk-webview",
+    "cordova-plugin-wkwebview-engine",
+    "cordova-plugin-console",
+    "cordova-plugin-music-controls",
+    "cordova-plugin-add-swift-support",
+    "cordova-plugin-ionic-keyboard",
+    "cordova-plugin-braintree",
+    "@ionic-enterprise/filesystem",
+    "@ionic-enterprise/keyboard",
+    "@ionic-enterprise/splashscreen",
+    "cordova-support-google-services",
+]
+
+/// The directory of the native project of `platform` (`android` or `ios`).
+priv fn platform_dir(ctx: fknip.plugins.Ctx, config: u32, platform: str) -> str {
+    let path = ctx.get_path(config, [platform.clone(), "path"])
+    fknip.vfs.to_absolute(ctx.str_or(path, platform), ctx.config_file_dir)
+}
+
+/// Whether the installed package `name` is a plugin that Capacitor adds by itself to one
+/// of `platforms`: it says so in its `package.json`, or it is a Cordova plugin.
+priv fn is_native_plugin(mut ctx: fknip.plugins.Ctx, name: str, platforms: [str]) -> bool needs { std.sys.Fs } {
+    let request = "$name/package.json"
+    let .Ok(found) = try ctx.resolver.resolve_from_dir(fknip.resolve.package_file_options(), ctx.cwd, request) else {
+        return false
+    }
+    let path = ctx.resolver.full_path(found)
+    let text = fknip.vfs.read_text(path) ?? ""
+    let manifest = fknip.data.parse_json_or_jsonc_into(mut ctx.ev.doc, fknip.vfs.strip_bom(text).to_owned()) ?? fknip.data.UNDEFINED
+    let capacitor = ctx.get(manifest, "capacitor")
+    if ctx.truthy(capacitor) {
+        for platform in platforms {
+            if ctx.truthy(ctx.get(capacitor, platform)) {
+                return true
+            }
+        }
+        return false
+    }
+    !fknip.plugins.is_one_of(name, INCOMPATIBLE_PLUGINS) && ctx.is_file(fknip.vfs.join(fknip.vfs.dirname(path), "plugin.xml"))
+}
+
+/// knip: `resolveConfig`: the native plugins and the platforms of the app. A platform
+/// without an `includePlugins` list takes every plugin the workspace depends on.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let platforms: Vec<str> = []
+    if ctx.is_file(fknip.vfs.join(platform_dir(ctx, config, "android"), "capacitor.settings.gradle")) {
+        platforms.push("android")
+    }
+    let ios_dir = platform_dir(ctx, config, "ios")
+    if ctx.is_file(fknip.vfs.join(ios_dir, "App/Podfile")) || ctx.is_file(fknip.vfs.join(ios_dir, "App/CapApp-SPM/Package.swift")) {
+        platforms.push("ios")
+    }
+
+    let listed = ctx.get(config, "includePlugins")
+    let plugins: Vec<str> = []
+    if platforms.len() == 0 {
+        plugins = ctx.strs(listed)
+    }
+    let automatic: Vec<str> = []
+    for platform in platforms {
+        let own = ctx.get_path(config, [platform.clone(), "includePlugins"])
+        let included = if ctx.is_nullish(own) { listed } else { own }
+        if ctx.truthy(included) {
+            for name in ctx.strs(included) {
+                plugins.push(name.clone())
+            }
+        } else {
+            automatic.push(platform.clone())
+        }
+    }
+    if automatic.len() > 0 {
+        for section in ["dependencies", "devDependencies"] {
+            for name in ctx.keys(ctx.get(ctx.manifest, section)) {
+                if is_native_plugin(mut ctx, name, automatic) {
+                    plugins.push(name.clone())
+                }
+            }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for name in plugins {
+        if seen.insert(name.clone()) {
+            out.push(fknip.plugins.in_production(fknip.model.to_dependency(name)))
+        }
+    }
+    for platform in platforms {
+        out.push(fknip.plugins.in_production(fknip.model.to_dependency("@capacitor/$platform")))
+    }
+}

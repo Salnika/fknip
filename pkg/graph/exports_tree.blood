@@ -1,0 +1,331 @@
+namespace fknip.graph
+
+/// How a file takes an export from another one (knip: `Via`).
+@derive(Copy, Eq)
+pub enum Via {
+    /// The root of a tree: the export itself.
+    Root,
+    Import,
+    ImportAs,
+    ImportNs,
+    ReExport,
+    ReExportAs,
+    ReExportNs,
+    ReExportStar,
+}
+
+/// The name knip prints for the way.
+pub fn Via.name(v: Via) -> str {
+    match v {
+        .Root => "",
+        .Import => "import",
+        .ImportAs => "importAs",
+        .ImportNs => "importNS",
+        .ReExport => "reExport",
+        .ReExportAs => "reExportAs",
+        .ReExportNs => "reExportNS",
+        .ReExportStar => "reExportStar",
+    }
+}
+
+/// One file that takes an export, in the tree of who uses it (knip: `ExportsTreeNode`).
+pub struct ExportsTreeNode {
+    pub file: u32
+    /// The name the export has in this file, dotted when it is reached through a
+    /// namespace: `NS.resolve`.
+    pub identifier: str
+    /// The name it was taken under when the file renames it; empty otherwise.
+    pub original_id: str = ""
+    pub via: Via = Via.Root
+    /// The references the file makes to it.
+    pub refs: Vec<str> = []
+    pub is_entry: bool = false
+    /// Positions in `ExportsTree.nodes`.
+    pub children: Vec<u32> = []
+}
+
+/// Who imports and re-exports one export, as a tree (knip: what `buildExportTree`
+/// returns). `nodes[0]` is the export itself; a node can be the child of several others.
+pub struct ExportsTree {
+    pub nodes: Vec<ExportsTreeNode> = []
+    /// knip's `nodeMap`: `file:identifier` keys in the order they were first set.
+    priv keys: Vec<str> = []
+    priv key_nodes: Vec<u32> = []
+    priv index: Map<str, u32> = Map.new()
+}
+
+/// The text before the first dot; all of it when there is none.
+priv fn before_dot(id: str) -> str {
+    let b: [u8] = id
+    for i in 0..b.len() {
+        if b[i] == '.' {
+            return "${id[..i]}"
+        }
+    }
+    id.clone()
+}
+
+/// knip's `filterRefs`: the references that are about `id`, a parent of it or a member.
+priv fn tree_filter_refs(refs: [str], id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in refs {
+        if r == id || id.starts_with("$r.") || r.starts_with("$id.") {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// True when `target` is `node` or below it.
+priv fn tree_reaches(t: ExportsTree, node: u32, target: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    let stack: Vec<u32> = [node]
+    while stack.len() > 0 {
+        let at = stack.pop() ?? 0
+        if at == target {
+            return true
+        }
+        if !seen.insert(at) {
+            continue
+        }
+        for child in t.nodes[at.to_u64()].children {
+            stack.push(child)
+        }
+    }
+    false
+}
+
+/// knip's visitor of `buildExportTree`: the file `importing` takes `source_id` of
+/// `source_file` as `id`, in the way `via`.
+priv fn tree_visit(g: ModuleGraph, entries: FileSet, mut t: ExportsTree, source_file: u32, source_id: str, importing: u32, id: str, via: Via) {
+    let ns = before_dot(id)
+    let refs: Vec<str> = []
+    let has_relevant_ref = false
+    let ns_re_exported = false
+    if g.at(importing) is .Some(at) {
+        let node: view Node = g.nodes[at]
+        if node.internal_at(source_file) is .Some(slot) {
+            let uses: view fknip.model.Uses = node.facts.internal[slot]
+            let all: Vec<str> = []
+            for r in uses.refs.items_view() {
+                if r == id || r.starts_with("$id.") {
+                    has_relevant_ref = true
+                }
+                all.push(r.clone())
+            }
+            refs = tree_filter_refs(all, id)
+            for p in uses.re_export_as {
+                if p.id == ns {
+                    ns_re_exported = true
+                }
+            }
+            for name in uses.re_export_ns {
+                if name == ns {
+                    ns_re_exported = true
+                }
+            }
+        }
+    }
+    if via == Via.ImportNs && !has_relevant_ref && !ns_re_exported {
+        return
+    }
+    let key = "$importing:$id"
+    let is_renamed = (via == Via.ImportAs || via == Via.ReExportAs) && source_id != ns
+    let existing: Option<u32> = t.index.lookup(key)
+    let child: u32 = match existing {
+        .Some(known) => known,
+        .None => {
+            let fresh = t.nodes.len().to_u32()
+            t.nodes.push(ExportsTreeNode {
+                file: importing,
+                identifier: id.clone(),
+                original_id: if is_renamed { source_id.clone() } else { "" },
+                via,
+                refs,
+                is_entry: entries.has(importing),
+            })
+            t.index.insert(key.clone(), fresh)
+            t.keys.push(key.clone())
+            t.key_nodes.push(fresh)
+            fresh
+        },
+    }
+    let parent_key = "$source_file:$source_id"
+    let parent: u32 = 0
+    match t.index.lookup(parent_key) {
+        .Some(found) => {
+            parent = found
+        },
+        .None => {
+            let prefix = "$parent_key."
+            for i in 0..t.keys.len() {
+                if t.keys[i].starts_with(prefix) {
+                    parent = t.key_nodes[i]
+                    break
+                }
+            }
+        },
+    }
+    if existing is .Some(_) && tree_reaches(t, child, parent) {
+        return
+    }
+    t.nodes[parent.to_u64()].children.push(child)
+}
+
+/// knip's `walkDown` with a visitor that never stops: every file that imports or
+/// re-exports `identifier` of `file`, and through the re-exports the files that take
+/// it from those.
+priv fn tree_walk(g: ModuleGraph, entries: FileSet, mut t: ExportsTree, mut visited: Set<str>, file: u32, identifier: str, depth: u32) {
+    if depth > 2000 || !visited.insert("$file:$identifier") {
+        return
+    }
+    let .Some(at) = g.at(file) else {
+        return
+    }
+    if !g.nodes[at].has_imported_by {
+        return
+    }
+    let id = before_dot(identifier)
+    if id.len() == 0 {
+        return
+    }
+    let rest: str = if id.len() < identifier.len() { "${identifier[id.len() + 1..]}" } else { "" }
+    let by: view ImportedBy = g.nodes[at].imported_by
+
+    if by.import.at(id) is .Some(i) {
+        for importing in by.import.files[i] {
+            tree_visit(g, entries, mut t, file, id, importing, id, Via.Import)
+        }
+    }
+    if by.import_as.at(id) is .Some(i) {
+        let aliases: view IdFiles = by.import_as.inner[i]
+        for k in 0..aliases.ids.len() {
+            for importing in aliases.files[k] {
+                tree_visit(g, entries, mut t, file, id, importing, aliases.ids[k], Via.ImportAs)
+            }
+        }
+    }
+    for k in 0..by.import_ns.ids.len() {
+        for importing in by.import_ns.files[k] {
+            tree_visit(g, entries, mut t, file, identifier, importing, "${by.import_ns.ids[k]}.$identifier", Via.ImportNs)
+        }
+    }
+    if by.re_export.at(id) is .Some(i) {
+        for source in by.re_export.files[i] {
+            tree_visit(g, entries, mut t, file, id, source, id, Via.ReExport)
+            tree_walk(g, entries, mut t, mut visited, source, identifier, depth + 1)
+        }
+    }
+    if by.re_export_as.at(id) is .Some(i) {
+        let aliases: view IdFiles = by.re_export_as.inner[i]
+        for k in 0..aliases.ids.len() {
+            for source in aliases.files[k] {
+                tree_visit(g, entries, mut t, file, id, source, aliases.ids[k], Via.ReExportAs)
+                tree_walk(g, entries, mut t, mut visited, source, dotted(aliases.ids[k], rest), depth + 1)
+            }
+        }
+    }
+    for k in 0..by.re_export_ns.ids.len() {
+        let through = "${by.re_export_ns.ids[k]}.$identifier"
+        for source in by.re_export_ns.files[k] {
+            tree_visit(g, entries, mut t, file, identifier, source, through, Via.ReExportNs)
+            tree_walk(g, entries, mut t, mut visited, source, through, depth + 1)
+        }
+    }
+    if by.re_export.at(fknip.model.IMPORT_STAR) is .Some(i) {
+        for source in by.re_export.files[i] {
+            tree_visit(g, entries, mut t, file, id, source, id, Via.ReExportStar)
+            tree_walk(g, entries, mut t, mut visited, source, identifier, depth + 1)
+        }
+    }
+}
+
+/// True when the node or something below it is more than an `export *` (knip:
+/// `hasNonReExportStar`).
+priv fn tree_has_use(t: ExportsTree, node: u32, depth: u32) -> bool {
+    let n: view ExportsTreeNode = t.nodes[node.to_u64()]
+    if n.via != Via.Root && n.via != Via.ReExportStar {
+        return true
+    }
+    if depth > 2000 {
+        return false
+    }
+    for child in n.children {
+        if tree_has_use(t, child, depth + 1) {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `pruneReExportStarOnlyBranches`: branches that are `export *` all the way
+/// down are dropped.
+priv fn tree_prune(mut t: ExportsTree, node: u32, mut done: Set<u32>, depth: u32) {
+    if depth > 2000 || !done.insert(node) {
+        return
+    }
+    let kept: Vec<u32> = []
+    for child in t.nodes[node.to_u64()].children {
+        if tree_has_use(t, child, 0) {
+            kept.push(child)
+        }
+    }
+    t.nodes[node.to_u64()].children = kept.clone()
+    for child in kept {
+        tree_prune(mut t, child, mut done, depth + 1)
+    }
+}
+
+/// The tree of the files that use the export `identifier` of `file` (knip:
+/// `buildExportTree`). Needs the forward imports in the graph.
+pub fn exports_tree(g: ModuleGraph, entries: FileSet, file: u32, identifier: str) -> ExportsTree {
+    let t = ExportsTree {}
+    let root = ExportsTreeNode { file, identifier: identifier.clone(), is_entry: entries.has(file) }
+    if g.at(file) is .Some(at) {
+        if g.nodes[at].has_imported_by {
+            let all: Vec<str> = []
+            for r in g.nodes[at].imported_by.refs.items_view() {
+                all.push(r.clone())
+            }
+            root.refs = tree_filter_refs(all, identifier)
+        }
+    }
+    t.nodes.push(root)
+    let key = "$file:$identifier"
+    t.index.insert(key.clone(), 0)
+    t.keys.push(key)
+    t.key_nodes.push(0)
+    let visited: Set<str> = Set.new()
+    tree_walk(g, entries, mut t, mut visited, file, identifier, 0)
+    let done: Set<u32> = Set.new()
+    tree_prune(mut t, 0, mut done, 0)
+    t
+}
+
+/// The trees of the export `identifier` of `file` (knip: `buildExportsTree`): with no
+/// file, of every file of the graph; with no identifier, of every export of the file.
+/// A named export that the file does not have gives no tree.
+pub fn exports_trees(g: ModuleGraph, entries: FileSet, file: Option<u32>, identifier: Option<str>) -> Vec<ExportsTree> {
+    let trees: Vec<ExportsTree> = []
+    for n in 0..g.nodes.len() {
+        let node: view Node = g.nodes[n]
+        if file is .Some(wanted) {
+            if node.file != wanted {
+                continue
+            }
+        }
+        match identifier {
+            .Some(id) => {
+                if node.export_at(id) is .Some(_) {
+                    trees.push(exports_tree(g, entries, node.file, id))
+                }
+            },
+            .None => {
+                for e in node.facts.exports {
+                    trees.push(exports_tree(g, entries, node.file, e.identifier))
+                }
+            },
+        }
+    }
+    trees
+}

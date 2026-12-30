@@ -1,0 +1,172 @@
+namespace fknip.shell
+
+// What a caller gives `inputs_from_scripts` besides the scripts, and what it keeps
+// between calls.
+
+/// The options of one `inputs_from_scripts` call (knip: `GetInputsFromScriptsOptions`).
+pub struct ScriptOptions {
+    /// The directory the scripts run in.
+    pub cwd: str
+    /// The directory of the root workspace (`pnpm -w`, `yarn --top-level`).
+    pub root_cwd: str
+    /// The file the scripts were found in. Inputs get a `dir` when the scripts do not
+    /// run in the directory of this file.
+    pub containing_file_path: str
+    /// Binaries may come from the `PATH` or a CI image: they are marked `optional`,
+    /// except those run through a package manager or a `node_modules/.bin` path.
+    pub optional_binaries: bool = false
+    /// Collect the parsed command lines of plugins with `ArgsSpec.pass_to_config` in
+    /// `Analyzer.config_args` (knip: `configArgsByPlugin` is given).
+    pub record_config_args: bool = false
+    /// The scripts are arguments forwarded to another command: binaries that no plugin
+    /// knows are not reported.
+    pub is_forwarded_args: bool = false
+    /// The directory package scripts run in when it is not `cwd`; empty when it is.
+    pub manifest_dir: str = ""
+}
+
+/// The parsed command line of a plugin's binary found in a script (knip:
+/// `PluginCommand`), for the plugin's configuration resolver.
+pub struct PluginCommand {
+    pub plugin: str
+    /// The directory the command runs in.
+    pub cwd: str
+    pub args: ParsedArgs
+}
+
+/// The `package.json` of each workspace, by workspace directory: what knip's
+/// `getManifest(dir)` answers from. Built once per run by the caller.
+pub struct ManifestTable {
+    /// Index + 1 into `manifests` by directory; 0 for a workspace without a manifest.
+    priv slots: Map<str, u32> = Map.new()
+    pub manifests: Vec<fknip.model.Manifest> = []
+}
+
+pub fn ManifestTable.new() -> ManifestTable {
+    ManifestTable {}
+}
+
+/// Records the manifest of the workspace in directory `dir` (an absolute path without
+/// a trailing slash).
+pub fn ManifestTable.add(mut t: ManifestTable, dir: str, move manifest: fknip.model.Manifest) {
+    t.manifests.push(manifest)
+    t.slots.insert(dir.clone(), t.manifests.len().to_u32())
+}
+
+/// Records a workspace whose `package.json` could not be read: directories below it
+/// have no manifest, also when a workspace above it has one.
+pub fn ManifestTable.add_missing(mut t: ManifestTable, dir: str) {
+    t.slots.insert(dir.clone(), 0)
+}
+
+/// The manifest of the workspace that contains `dir`: the nearest workspace directory
+/// at or above it. `None` when no workspace contains it or that workspace has no
+/// manifest. Costs one lookup per path segment, whatever the number of workspaces.
+pub fn ManifestTable.find(t: ManifestTable, dir: str) -> Option<u32> {
+    if t.slots.len() == 0 {
+        return .None
+    }
+    let b: [u8] = dir
+    let end = b.len()
+    while end > 0 {
+        if t.slots.get_view_str(dir[0..end]) is .Some(slot) {
+            if slot == 0 {
+                return .None
+            }
+            return .Some(slot - 1)
+        }
+        end -= 1
+        while end > 0 && b[end] != '/' {
+            end -= 1
+        }
+    }
+    .None
+}
+
+/// The parsed tree of a script that was seen before.
+priv struct CachedScript {
+    tree: Script
+    /// The tree is out, being walked.
+    busy: bool = false
+}
+
+/// What `inputs_from_scripts` keeps between calls: parsed scripts (monorepos repeat
+/// their scripts) and buffers. One per worker; nothing in it changes a result.
+pub struct Analyzer {
+    /// The command lines collected for `ScriptOptions.record_config_args`, in the order
+    /// they were met. The caller takes them (`std.mem.take`) when it wants them.
+    pub config_args: Vec<PluginCommand> = []
+    /// Set by a call in which knip itself fails with `TypeError: input.specifier.startsWith
+    /// is not a function`, which ends its run: an option that names a module or a
+    /// configuration file was given as `--name.key` or as a bare number. The call
+    /// returns no inputs. The caller clears it.
+    pub crashed: bool = false
+    priv cached: Map<str, u32> = Map.new()
+    priv trees: Vec<CachedScript> = []
+    priv spare: Vec<Script> = []
+    /// The sets of package script names being expanded (knip: `expandedScripts`), one
+    /// per chain of expansions; emptied by every call.
+    priv expanded: Vec<Vec<str>> = []
+    /// How many scripts are being analysed inside one another.
+    priv depth: u32 = 0
+    /// Set while `first_command_inputs` runs: the scripts a command hands on go to
+    /// `held` and are not analysed.
+    priv holds_scripts: bool = false
+    priv held: Vec<str> = []
+    /// The caller's resolver while a call runs.
+    priv resolver: fknip.resolve.Resolver
+}
+
+pub fn Analyzer.new() -> Analyzer {
+    Analyzer { resolver: fknip.resolve.Resolver.new() }
+}
+
+/// Scripts longer than this are parsed each time.
+priv const CACHE_MAX_SCRIPT: u64 = 1024
+/// At most this many parsed scripts are kept.
+priv const CACHE_MAX_TREES: u64 = 4096
+
+/// A handle on a parsed script: `slot` is where it goes back to.
+priv struct Borrowed {
+    tree: Script
+    /// Index into `Analyzer.trees`, or `std.u32.MAX` for a tree of the spare pool.
+    slot: u32
+}
+
+/// The parsed tree of `script`, taken out of the analyzer for the walk.
+priv fn take_tree(mut a: Analyzer, script: str) -> Borrowed {
+    if script.len() <= CACHE_MAX_SCRIPT {
+        if a.cached.get_view(script) is .Some(found) {
+            let slot = found
+            let i = slot.to_u64()
+            if !a.trees[i].busy {
+                a.trees[i].busy = true
+                return Borrowed { tree: std.mem.take(mut a.trees[i].tree), slot }
+            }
+        } else if a.trees.len() < CACHE_MAX_TREES {
+            let tree = Script.new()
+            parse(script, mut tree)
+            let slot = a.trees.len().to_u32()
+            let empty: Script = std.Default.default()
+            a.trees.push(CachedScript { tree: empty, busy: true })
+            a.cached.insert(script.clone(), slot)
+            return Borrowed { tree, slot }
+        }
+    }
+    let tree = if a.spare.len() > 0 { a.spare.pop() ?? Script.new() } else { Script.new() }
+    parse(script, mut tree)
+    Borrowed { tree, slot: std.u32.MAX }
+}
+
+/// Gives a tree back after the walk.
+priv fn give_tree(mut a: Analyzer, move b: Borrowed) {
+    if b.slot == std.u32.MAX {
+        if a.spare.len() < 16 {
+            a.spare.push(b.tree)
+        }
+        return
+    }
+    let i = b.slot.to_u64()
+    a.trees[i].tree = b.tree
+    a.trees[i].busy = false
+}

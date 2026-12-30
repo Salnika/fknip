@@ -1,0 +1,522 @@
+namespace fknip.report
+
+/// One glob of an `ignore` or `ignoreFiles` setting, as the collector takes it.
+pub struct IgnorePattern {
+    /// The glob relative to the run's directory (the workspace directory already put in front).
+    pub pattern: str
+    /// The glob as written in the configuration: what a hint about it shows.
+    pub id: str
+    /// The workspace whose configuration has the glob; empty for the top level.
+    pub workspace_name: str = ""
+    /// The `workspaces` key that configuration was found under; empty when none.
+    pub config_key: str = ""
+}
+
+/// The patterns of `ignoreIssues` that apply to one kind of issue.
+pub struct IgnoreIssuesRule {
+    /// A glob, relative to the run's directory.
+    pub pattern: str
+    /// The kinds of issue that are not reported for files the glob matches.
+    pub kinds: Vec<fknip.model.IssueType>
+}
+
+/// An `ignore` glob nobody has needed so far, with the hints to print if it stays so.
+priv struct TrackedPattern {
+    priv pattern: str
+    priv hints: Vec<fknip.model.ConfigurationHint>
+    priv matcher: fknip.glob.Pattern
+    /// False once an ignored issue matched the glob: it is no longer a candidate.
+    priv alive: bool
+    /// The glob matches a file of the project (it is unused because that file has no issues).
+    priv matches_file: bool
+}
+
+/// The globs of one setting (`ignore` or `ignoreFiles`), compiled, and those still unused.
+priv struct IgnoreSet {
+    priv seen: Set<str>
+    /// Globs without a leading `!`.
+    priv positive: Vec<fknip.glob.Pattern>
+    /// Globs with a leading `!`, compiled as written and without the `!`.
+    priv negated: Vec<fknip.glob.Pattern>
+    priv negated_bare: Vec<fknip.glob.Pattern>
+    priv tracked: Vec<TrackedPattern>
+    /// Glob to its slot in `tracked`, for the ones still alive.
+    priv tracked_index: Map<str, u32>
+}
+
+priv fn IgnoreSet.new() -> IgnoreSet {
+    IgnoreSet { seen: [], positive: [], negated: [], negated_bare: [], tracked: [], tracked_index: Map.new() }
+}
+
+/// What `picomatch(positive, { dot: true, ignore: negated })` answers (and
+/// `picomatch(negated)` when every glob is negated; false without globs).
+priv fn IgnoreSet.matches(s: IgnoreSet, path: str) -> bool {
+    if s.positive.len() == 0 {
+        for p in s.negated {
+            if p.matches(path) {
+                return true
+            }
+        }
+        return false
+    }
+    let hit = false
+    for p in s.positive {
+        if p.matches(path) {
+            hit = true
+            break
+        }
+    }
+    if !hit {
+        return false
+    }
+    for p in s.negated_bare {
+        if p.matches(path) {
+            return false
+        }
+    }
+    true
+}
+
+/// Forgets, among the globs still unused, those that match `path`.
+priv fn IgnoreSet.mark_used(mut s: IgnoreSet, path: str) {
+    if s.tracked_index.len() == 0 {
+        return
+    }
+    for i in 0..s.tracked.len() {
+        if s.tracked[i].alive && s.tracked[i].matcher.matches(path) {
+            s.tracked[i].alive = false
+            s.tracked_index.remove(s.tracked[i].pattern)
+        }
+    }
+}
+
+/// Collects the issues of a run and counts them; hands them out to the reporters
+/// (knip: `IssueCollector`).
+///
+/// An issue is dropped when its file is outside the selected workspaces, matches an
+/// `ignore` glob or an `ignoreIssues` glob for its kind, or when the rule of its kind is
+/// `off`. A second issue under the same file and symbol is dropped too.
+pub struct Collector {
+    priv cwd: str
+    /// `cwd` with a slash: the prefix of the paths whose key is the rest of the path.
+    priv cwd_slash: str
+    priv rules: Vec<fknip.model.Severity>
+    priv filter: WorkspaceFilter
+    pub issues: Issues
+    pub counters: Counters
+    priv referenced_files: Set<str>
+    /// Hint candidates by `workspace::type::identifier`, in the order they first came.
+    priv hint_keys: Map<str, u32>
+    priv hint_candidates: Vec<fknip.model.ConfigurationHint>
+    /// The hints that were settled on (see `settle_configuration_hints`).
+    pub configuration_hints: Vec<fknip.model.ConfigurationHint>
+    pub tag_hints: Vec<fknip.model.TagHint>
+    pub has_config_load_errors: bool
+    priv ignore: IgnoreSet
+    priv ignore_files: IgnoreSet
+    /// Per kind (by ordinal), the `ignoreIssues` globs for it; `.None` when there are none.
+    priv issue_matchers: Vec<Option<fknip.glob.Matcher>>
+    priv track_unused: bool
+    priv has_selection: bool
+    priv selected_workspaces: Set<str>
+    /// Issues kept between two analyses of a watch session (knip: `retainedIssues`).
+    pub retained_issues: Vec<fknip.model.Issue>
+}
+
+/// A collector for a run with these options: `cwd`, `rules` and whether configuration
+/// hints are wanted (unused `ignore` globs are only tracked when they are).
+pub fn Collector.new(options: fknip.model.Options) -> Collector {
+    let rules: Vec<fknip.model.Severity> = []
+    let matchers: Vec<Option<fknip.glob.Matcher>> = []
+    for i in 0..fknip.model.ISSUE_TYPE_COUNT {
+        rules.push(options.rule(std.arena.Ordinal.of<fknip.model.IssueType>(i)))
+        matchers.push(.None)
+    }
+    Collector {
+        cwd: options.cwd.clone(),
+        cwd_slash: "${options.cwd}/",
+        rules,
+        filter: WorkspaceFilter.all(),
+        issues: Issues.new(),
+        counters: Counters.new(),
+        referenced_files: [],
+        hint_keys: Map.new(),
+        hint_candidates: [],
+        configuration_hints: [],
+        tag_hints: [],
+        has_config_load_errors: false,
+        ignore: IgnoreSet.new(),
+        ignore_files: IgnoreSet.new(),
+        issue_matchers: matchers,
+        track_unused: !options.is_disable_config_hints,
+        has_selection: false,
+        selected_workspaces: [],
+        retained_issues: [],
+    }
+}
+
+/// The filter of the selected workspaces.
+pub fn Collector.workspace_filter(c: Collector) -> view WorkspaceFilter from { c } {
+    c.filter
+}
+
+/// Only issues in files the filter accepts are kept from now on.
+pub fn Collector.set_workspace_filter(mut c: Collector, move filter: WorkspaceFilter) {
+    c.filter = filter
+}
+
+/// The workspaces chosen with `--workspace`: hints about other workspaces, and about the
+/// root, are dropped from now on.
+pub fn Collector.set_selected_workspaces(mut c: Collector, selected: [str]) {
+    c.has_selection = true
+    c.selected_workspaces = []
+    for name in selected {
+        c.selected_workspaces.insert(name.clone())
+    }
+}
+
+/// Adds globs of `ignore`: issues in matching files are dropped.
+pub fn Collector.add_ignore_patterns(mut c: Collector, entries: [IgnorePattern]) {
+    collect_patterns(mut c.ignore, entries, c.track_unused, fknip.model.HintType.Ignore)
+}
+
+/// Adds globs of `ignoreFiles`: matching files are not reported as unused files.
+pub fn Collector.add_ignore_files_patterns(mut c: Collector, entries: [IgnorePattern]) {
+    collect_patterns(mut c.ignore_files, entries, c.track_unused, fknip.model.HintType.IgnoreFiles)
+}
+
+priv fn collect_patterns(mut set: IgnoreSet, entries: [IgnorePattern], track: bool, kind: fknip.model.HintType) {
+    let dot = fknip.glob.Options.dot()
+    for entry in entries {
+        let b: [u8] = entry.pattern
+        let negated = b.len() > 0 && b[0] == '!'
+        if set.seen.insert(entry.pattern.clone()) {
+            if negated {
+                set.negated.push(fknip.glob.Pattern.compile(entry.pattern, dot))
+                let bare = ""
+                bare.push(entry.pattern[1..])
+                set.negated_bare.push(fknip.glob.Pattern.compile(bare, dot))
+            } else {
+                set.positive.push(fknip.glob.Pattern.compile(entry.pattern, dot))
+            }
+        }
+        if !track || negated {
+            continue
+        }
+        let hint = fknip.model.ConfigurationHint {
+            kind,
+            identifier: entry.id.clone(),
+            workspace_name: entry.workspace_name.clone(),
+            config_key: entry.config_key.clone(),
+        }
+        if set.tracked_index.get_view(entry.pattern) is .Some(at) {
+            let slot = at.to_u64()
+            if entry.workspace_name != "" && entry.workspace_name != fknip.model.ROOT_WORKSPACE_NAME {
+                let known = false
+                for h in set.tracked[slot].hints {
+                    if h.workspace_name == entry.workspace_name {
+                        known = true
+                        break
+                    }
+                }
+                if !known {
+                    set.tracked[slot].hints.push(hint)
+                }
+            }
+            continue
+        }
+        set.tracked_index.insert(entry.pattern.clone(), set.tracked.len().to_u32())
+        set.tracked.push(TrackedPattern {
+            pattern: entry.pattern.clone(),
+            hints: [hint],
+            matcher: fknip.glob.Pattern.compile(entry.pattern, dot),
+            alive: true,
+            matches_file: false,
+        })
+    }
+}
+
+/// Sets the `ignoreIssues` configuration: per glob, the kinds of issue not to report for
+/// matching files. Rules are given in the order of the configuration object.
+pub fn Collector.set_ignore_issues(mut c: Collector, rules: [IgnoreIssuesRule]) {
+    let per_kind: Vec<Vec<str>> = []
+    for _ in 0..fknip.model.ISSUE_TYPE_COUNT {
+        per_kind.push([])
+    }
+    for rule in rules {
+        for kind in rule.kinds {
+            per_kind[std.arena.Ordinal.index(kind)].push(rule.pattern.clone())
+        }
+    }
+    for k in 0..per_kind.len() {
+        if per_kind[k].len() > 0 {
+            c.issue_matchers[k] = .Some(fknip.glob.Matcher.compile(per_kind[k], fknip.glob.Options.dot()))
+        }
+    }
+}
+
+priv fn Collector.ignores_kind(c: Collector, key: str, kind: fknip.model.IssueType) -> bool {
+    if c.issue_matchers[std.arena.Ordinal.index(kind)] is .Some(m) {
+        return m.matches(key)
+    }
+    false
+}
+
+/// True when an issue of `kind` in the file with the relative path `key` is not reported:
+/// the file matches an `ignore` glob (which then counts as used) or an `ignoreIssues` glob
+/// for that kind.
+pub fn Collector.is_ignored(mut c: Collector, key: str, kind: fknip.model.IssueType) -> bool {
+    if c.ignore.matches(key) {
+        c.ignore.mark_used(key)
+        return true
+    }
+    c.ignores_kind(key, kind)
+}
+
+/// Adds to the number of files looked at: `processed` analysed files and `unused` files
+/// nothing refers to.
+pub fn Collector.add_file_counts(mut c: Collector, processed: u64, unused: u64) {
+    c.counters.processed += processed
+    c.counters.total += processed + unused
+}
+
+/// Marks a file (absolute path) as referred to by a configuration: it is never reported
+/// as an unused file.
+pub fn Collector.add_referenced_file(mut c: Collector, path: str) {
+    let _ = c.referenced_files.insert(path.clone())
+}
+
+/// Reports the files at these absolute paths as unused, except those outside the selected
+/// workspaces, referred to by a configuration, or ignored.
+pub fn Collector.add_files_issues(mut c: Collector, paths: [str]) {
+    let severity = c.rules[std.arena.Ordinal.index(fknip.model.IssueType.Files)]
+    for path in paths {
+        if !c.filter.accepts(path) {
+            continue
+        }
+        if c.referenced_files.contains(path) {
+            continue
+        }
+        let key = relative_key(c.cwd, c.cwd_slash, path)
+        add_file_issue(mut c, path, key, severity)
+    }
+}
+
+/// knip's `relative(cwd, path)`: the key a file is stored under. `cwd_slash` is `cwd` with a
+/// slash after it.
+priv fn relative_key(cwd: str, cwd_slash: str, path: str) -> str {
+    if path.starts_with(cwd_slash) {
+        let key = ""
+        key.push(path[cwd_slash.len()..])
+        return key
+    }
+    fknip.vfs.relative(cwd, path)
+}
+
+priv fn add_file_issue(mut c: Collector, path: str, key: str, severity: fknip.model.Severity) {
+    if c.ignore.matches(key) {
+        c.ignore.mark_used(key)
+        return
+    }
+    if c.ignore_files.matches(key) {
+        c.ignore_files.mark_used(key)
+        return
+    }
+    if c.ignores_kind(key, fknip.model.IssueType.Files) {
+        return
+    }
+    let issue = fknip.model.Issue {
+        kind: fknip.model.IssueType.Files,
+        file_path: path.clone(),
+        workspace: "",
+        symbol: key.clone(),
+        severity,
+    }
+    // knip replaces the record of the file; it keeps its place among the files.
+    c.issues.clear_file(fknip.model.IssueType.Files, key)
+    c.issues.put(fknip.model.IssueType.Files, key, key, move issue)
+    c.counters.kinds[std.arena.Ordinal.index(fknip.model.IssueType.Files)] += 1
+    c.counters.processed += 1
+}
+
+/// Adds an issue. Returns false when it is dropped because of the workspace selection, an
+/// ignore glob or a rule that is `off`; true otherwise, also when an issue with the same
+/// file and symbol was there already (the first one stays).
+pub fn Collector.add_issue(mut c: Collector, move issue: fknip.model.Issue) -> bool {
+    if !c.filter.accepts(issue.file_path) {
+        return false
+    }
+    let key = relative_key(c.cwd, c.cwd_slash, issue.file_path)
+    add_keyed(mut c, key, move issue)
+}
+
+priv fn add_keyed(mut c: Collector, key: str, move issue: fknip.model.Issue) -> bool {
+    let kind = issue.kind
+    if c.is_ignored(key, kind) {
+        return false
+    }
+    let k = std.arena.Ordinal.index(kind)
+    if c.rules[k] == fknip.model.Severity.Off {
+        return false
+    }
+    issue.severity = c.rules[k]
+    if issue.parent_symbol != "" {
+        let name = "${issue.parent_symbol}.${issue.symbol}"
+        if c.issues.add(kind, key, name, move issue) {
+            c.counters.kinds[k] += 1
+        }
+        return true
+    }
+    let name = issue.symbol.clone()
+    if c.issues.add(kind, key, name, move issue) {
+        c.counters.kinds[k] += 1
+    }
+    true
+}
+
+/// Takes one issue out again and lowers its counter (knip's dependency bookkeeping does
+/// this for ignored dependencies and binaries). `file` and `name` are the keys the issue is
+/// stored under. Returns true when there was such an issue.
+pub fn Collector.remove_issue(mut c: Collector, kind: fknip.model.IssueType, file: str, name: str) -> bool {
+    if !c.issues.remove(kind, file, name) {
+        return false
+    }
+    let k = std.arena.Ordinal.index(kind)
+    if c.counters.kinds[k] > 0 {
+        c.counters.kinds[k] -= 1
+    }
+    true
+}
+
+/// Proposes a configuration hint. With a workspace selection, hints for the root and for
+/// workspaces that are not selected are dropped. A later hint with the same workspace,
+/// type and identifier replaces the earlier one and keeps its place.
+pub fn Collector.add_configuration_hint(mut c: Collector, move hint: fknip.model.ConfigurationHint) {
+    if c.has_selection {
+        if hint.workspace_name == "" || hint.workspace_name == fknip.model.ROOT_WORKSPACE_NAME {
+            return
+        }
+        if !c.selected_workspaces.contains(hint.workspace_name) {
+            return
+        }
+    }
+    let workspace = if hint.workspace_name == "" { "undefined" } else { hint.workspace_name.clone() }
+    let key = "${workspace}::${hint_type_name(hint.kind)}::${hint_identifier_text(hint)}"
+    if c.hint_keys.get_view(key) is .Some(at) {
+        let i = at.to_u64()
+        c.hint_candidates[i] = hint
+        return
+    }
+    c.hint_keys.insert(key, c.hint_candidates.len().to_u32())
+    c.hint_candidates.push(hint)
+}
+
+/// The hints proposed so far, in the order they first came.
+pub fn Collector.configuration_hint_candidates(c: Collector) -> [fknip.model.ConfigurationHint] from { c } {
+    c.hint_candidates
+}
+
+/// Records the hints to report.
+pub fn Collector.set_configuration_hints(mut c: Collector, move hints: Vec<fknip.model.ConfigurationHint>) {
+    c.configuration_hints = hints
+}
+
+/// Settles the candidates (see `settle_configuration_hints`) and records the result.
+/// `count_workspaces(config_key)` says how many workspaces a `workspaces` key covers.
+pub fn Collector.settle_hints(mut c: Collector, count_workspaces: str -> u64) {
+    c.configuration_hints = settle_configuration_hints(c.hint_candidates, count_workspaces)
+}
+
+pub fn Collector.add_tag_hint(mut c: Collector, move hint: fknip.model.TagHint) {
+    c.tag_hints.push(hint)
+}
+
+pub fn Collector.add_config_load_error(mut c: Collector) {
+    c.has_config_load_errors = true
+}
+
+/// Forgets the issues, the counters and the tag hints: a watch session analyses again.
+pub fn Collector.purge(mut c: Collector) {
+    c.issues = Issues.new()
+    c.counters = Counters.new()
+    c.tag_hints = []
+}
+
+/// Keeps an issue for the next analysis of a watch session.
+pub fn Collector.retain_issue(mut c: Collector, move issue: fknip.model.Issue) {
+    c.retained_issues.push(issue)
+}
+
+/// True while some `ignore` or `ignoreFiles` glob has not been needed.
+pub fn Collector.has_unused_ignore_patterns(c: Collector) -> bool {
+    c.ignore.tracked_index.len() > 0 || c.ignore_files.tracked_index.len() > 0
+}
+
+/// Tells the unused `ignore` globs about files of the project (absolute paths): a glob
+/// that matches one of them is unused because the file has no issues, not because the glob
+/// matches nothing. Call it with the analysed files, then with the unreferenced ones.
+pub fn Collector.note_project_files(mut c: Collector, paths: [str]) {
+    let pending = pending_count(c.ignore) + pending_count(c.ignore_files)
+    if pending == 0 {
+        return
+    }
+    for path in paths {
+        if pending == 0 {
+            break
+        }
+        let key = relative_key(c.cwd, c.cwd_slash, path)
+        pending -= note_file(mut c.ignore, key)
+        pending -= note_file(mut c.ignore_files, key)
+    }
+}
+
+priv fn pending_count(set: IgnoreSet) -> u64 {
+    let n: u64 = 0
+    for t in set.tracked {
+        if t.alive && !t.matches_file {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn note_file(mut set: IgnoreSet, key: str) -> u64 {
+    let settled: u64 = 0
+    for i in 0..set.tracked.len() {
+        if set.tracked[i].alive && !set.tracked[i].matches_file && set.tracked[i].matcher.matches(key) {
+            set.tracked[i].matches_file = true
+            settled += 1
+        }
+    }
+    settled
+}
+
+/// The hints for the `ignore` and `ignoreFiles` globs nothing needed, each with the reason
+/// (knip: `getUnusedIgnorePatternHints`): the glob matches files without issues (after
+/// `note_project_files`), what it names is git-ignored, or it matches nothing.
+/// `is_git_ignored(path)` answers for an absolute path.
+pub fn Collector.unused_ignore_pattern_hints(c: Collector, is_git_ignored: str -> bool) -> Vec<fknip.model.ConfigurationHint> {
+    let hints: Vec<fknip.model.ConfigurationHint> = []
+    unused_hints_of(c.ignore, c.cwd, is_git_ignored, mut hints)
+    unused_hints_of(c.ignore_files, c.cwd, is_git_ignored, mut hints)
+    hints
+}
+
+priv fn unused_hints_of(set: IgnoreSet, cwd: str, is_git_ignored: str -> bool, mut hints: Vec<fknip.model.ConfigurationHint>) {
+    for t in set.tracked {
+        if !t.alive {
+            continue
+        }
+        for hint in t.hints {
+            let reason = fknip.model.IgnoreReason.NoIssues
+            if !t.matches_file {
+                let base = fknip.glob.scan(hint.identifier).base
+                let ignored = base != "" && is_git_ignored(fknip.vfs.join3(cwd, hint.workspace_name, base))
+                reason = if ignored { fknip.model.IgnoreReason.Gitignored } else { fknip.model.IgnoreReason.NoMatches }
+            }
+            let with_reason = hint.clone()
+            with_reason.reason = reason
+            hints.push(with_reason)
+        }
+    }
+}

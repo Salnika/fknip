@@ -1,0 +1,216 @@
+namespace fknip_graph
+
+// The facts of a file as the probe prints knip's `FileNode` (the `node` of a `file`
+// event), read back into `fknip.model.FileFacts`.
+
+/// The items of `{"$set":[...]}` or of a plain array.
+priv fn set_items(doc: fknip.data.Doc, v: u32) -> Vec<u32> {
+    let inner = if doc.is_object(v) { doc.get(v, "$$set") } else { v }
+    let out: Vec<u32> = []
+    for item in doc.items(inner) {
+        out.push(item)
+    }
+    out
+}
+
+/// The `[key, value]` pairs of `{"$map":[...]}`.
+priv fn map_pairs(doc: fknip.data.Doc, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for pair in doc.items(doc.get(v, "$$map")) {
+        out.push(pair)
+    }
+    out
+}
+
+priv fn strings_in(doc: fknip.data.Doc, v: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in set_items(doc, v) {
+        out.push(doc.as_str(item).to_owned())
+    }
+    out
+}
+
+priv fn number_at(doc: fknip.data.Doc, v: u32, key: str) -> u32 {
+    let n = doc.as_i64(doc.get(v, key))
+    if n < 0 { 0 } else { n.to_u32() }
+}
+
+priv fn pos_in(doc: fknip.data.Doc, v: u32) -> fknip.model.Pos {
+    fknip.model.Pos { pos: number_at(doc, v, "pos"), line: number_at(doc, v, "line"), col: number_at(doc, v, "col") }
+}
+
+priv fn symbol_type_named(name: str) -> fknip.model.SymbolType {
+    for i in 0..fknip.model.SYMBOL_TYPE_NAMES.len() {
+        if fknip.model.SYMBOL_TYPE_NAMES[i] == name {
+            return std.arena.Ordinal.of<fknip.model.SymbolType>(i)
+        }
+    }
+    fknip.model.SymbolType.Unknown
+}
+
+priv fn fix_in(doc: fknip.data.Doc, v: u32) -> fknip.model.Fix {
+    let at = doc.items(v)
+    let n: Vec<u32> = []
+    for item in at {
+        let x = doc.as_i64(item)
+        n.push(if x < 0 { 0 } else { x.to_u32() })
+    }
+    while n.len() < 3 {
+        n.push(0)
+    }
+    fknip.model.Fix { start: n[0], end: n[1], flags: n[2] }
+}
+
+priv fn import_in(doc: fknip.data.Doc, v: u32) -> fknip.model.Import {
+    fknip.model.Import {
+        specifier: doc.as_str(doc.get(v, "specifier")).to_owned(),
+        file_path: doc.as_str(doc.get(v, "filePath")).to_owned(),
+        identifier: doc.as_str(doc.get(v, "identifier")).to_owned(),
+        alias: doc.as_str(doc.get(v, "alias")).to_owned(),
+        at: pos_in(doc, v),
+        is_type_only: doc.truthy(doc.get(v, "isTypeOnly")),
+        modifiers: number_at(doc, v, "modifiers"),
+        tags: strings_in(doc, doc.get(v, "jsDocTags")),
+    }
+}
+
+priv fn imports_in(doc: fknip.data.Doc, v: u32) -> Vec<fknip.model.Import> {
+    let out: Vec<fknip.model.Import> = []
+    for item in set_items(doc, v) {
+        out.push(import_in(doc, item))
+    }
+    out
+}
+
+/// The keys of `{"$map":[[id, files]...]}`.
+priv fn ids_in(doc: fknip.data.Doc, v: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if !doc.is_object(v) {
+        return out
+    }
+    for pair in map_pairs(doc, v) {
+        out.push(doc.as_str(doc.item(pair, 0)).to_owned())
+    }
+    out
+}
+
+/// The `id`, `alias` pairs of `{"$map":[[id, {"$map":[[alias, files]...]}]...]}`.
+priv fn renamed_in(doc: fknip.data.Doc, v: u32) -> Vec<fknip.model.Renamed> {
+    let out: Vec<fknip.model.Renamed> = []
+    if !doc.is_object(v) {
+        return out
+    }
+    for pair in map_pairs(doc, v) {
+        let id = doc.as_str(doc.item(pair, 0)).to_owned()
+        for inner in map_pairs(doc, doc.item(pair, 1)) {
+            out.push(fknip.model.Renamed { id: id.clone(), alias: doc.as_str(doc.item(inner, 0)).to_owned() })
+        }
+    }
+    out
+}
+
+priv fn uses_in(doc: fknip.data.Doc, path: str, v: u32) -> fknip.model.Uses {
+    let uses = fknip.model.Uses { path: path.clone() }
+    for r in strings_in(doc, doc.get(v, "refs")) {
+        let _ = uses.refs.insert(r.clone())
+    }
+    uses.enumerated = strings_in(doc, doc.get(v, "enumerated"))
+    uses.import = ids_in(doc, doc.get(v, "import"))
+    uses.import_as = renamed_in(doc, doc.get(v, "importAs"))
+    uses.import_ns = ids_in(doc, doc.get(v, "importNs"))
+    uses.re_export = ids_in(doc, doc.get(v, "reExport"))
+    uses.re_export_as = renamed_in(doc, doc.get(v, "reExportAs"))
+    uses.re_export_ns = ids_in(doc, doc.get(v, "reExportNs"))
+    uses
+}
+
+priv fn member_in(doc: fknip.data.Doc, v: u32) -> fknip.model.ExportMember {
+    let member = fknip.model.ExportMember {
+        identifier: doc.as_str(doc.get(v, "identifier")).to_owned(),
+        kind: symbol_type_named(doc.as_str(doc.get(v, "type")).to_owned()),
+        at: pos_in(doc, v),
+        tags: strings_in(doc, doc.get(v, "jsDocTags")),
+        flags: number_at(doc, v, "flags"),
+        has_refs_in_file: doc.truthy(doc.get(v, "hasRefsInFile")),
+    }
+    let fix = doc.get(v, "fix")
+    if doc.is_array(fix) {
+        member.fix = .Some(fix_in(doc, fix))
+    }
+    member
+}
+
+priv fn export_in(doc: fknip.data.Doc, v: u32) -> fknip.model.Export {
+    let export = fknip.model.Export {
+        identifier: doc.as_str(doc.get(v, "identifier")).to_owned(),
+        binding: doc.as_str(doc.get(v, "binding")).to_owned(),
+        kind: symbol_type_named(doc.as_str(doc.get(v, "type")).to_owned()),
+        at: pos_in(doc, v),
+        tags: strings_in(doc, doc.get(v, "jsDocTags")),
+        has_refs_in_file: doc.truthy(doc.get(v, "hasRefsInFile")),
+        is_registered: doc.truthy(doc.get(v, "isRegistered")),
+        is_re_export: doc.truthy(doc.get(v, "isReExport")),
+        is_binding_re_export: doc.truthy(doc.get(v, "isBindingReExport")),
+    }
+    for member in doc.items(doc.get(v, "members")) {
+        export.members.push(member_in(doc, member))
+    }
+    let referenced_in = doc.get(v, "referencedIn")
+    if doc.is_object(referenced_in) {
+        export.referenced_in = strings_in(doc, referenced_in)
+    }
+    for fix in doc.items(doc.get(v, "fixes")) {
+        export.fixes.push(fix_in(doc, fix))
+    }
+    export
+}
+
+/// The facts of one file from the `node` of a `file` event.
+pub fn facts_of(doc: fknip.data.Doc, node: u32) -> fknip.model.FileFacts {
+    let facts = fknip.model.FileFacts { skip_exports: doc.truthy(doc.get(node, "skipExports")) }
+    let imports = doc.get(node, "imports")
+    for pair in map_pairs(doc, doc.get(imports, "internal")) {
+        facts.internal.push(uses_in(doc, doc.as_str(doc.item(pair, 0)).to_owned(), doc.item(pair, 1)))
+    }
+    facts.external = imports_in(doc, doc.get(imports, "external"))
+    facts.unresolved = imports_in(doc, doc.get(imports, "unresolved"))
+    facts.imports = imports_in(doc, doc.get(imports, "imports"))
+    facts.program_files = strings_in(doc, doc.get(imports, "programFiles"))
+    facts.entry_files = strings_in(doc, doc.get(imports, "entryFiles"))
+    let subpath_imports = doc.get(imports, "subpathImports")
+    if doc.is_object(subpath_imports) {
+        facts.has_subpath_imports = true
+        for pair in map_pairs(doc, subpath_imports) {
+            let target = doc.item(pair, 1)
+            facts.subpath_imports.push(fknip.model.Renamed {
+                id: doc.as_str(doc.item(pair, 0)).to_owned(),
+                alias: if doc.is_str(target) { doc.as_str(target).to_owned() } else { "" },
+            })
+        }
+    }
+    for pair in map_pairs(doc, doc.get(node, "exports")) {
+        facts.exports.push(export_in(doc, doc.item(pair, 1)))
+    }
+    for group in set_items(doc, doc.get(node, "duplicates")) {
+        let symbols: Vec<fknip.model.IssueSymbol> = []
+        for item in doc.items(group) {
+            symbols.push(fknip.model.IssueSymbol { symbol: doc.as_str(doc.get(item, "symbol")).to_owned(), at: pos_in(doc, item) })
+        }
+        facts.duplicates.push(symbols)
+    }
+    facts.scripts = strings_in(doc, doc.get(node, "scripts"))
+    for item in doc.items(doc.get(node, "importGlobs")) {
+        let glob = fknip.model.ImportGlob { patterns: doc.str_items(doc.get(item, "patterns")) }
+        glob.base = doc.as_str(doc.get(item, "base")).to_owned()
+        glob.cwd = doc.as_str(doc.get(item, "cwd")).to_owned()
+        glob.analyze_exports = doc.truthy(doc.get(item, "analyzeExports"))
+        let filter = doc.get(item, "filter")
+        if doc.is_object(filter) {
+            let source = doc.as_str(doc.get(filter, "$$regexp")).to_owned()
+            let flags = doc.as_str(doc.get(filter, "flags")).to_owned()
+            glob.filter = if flags.len() > 0 { "/$source/$flags" } else { source }
+        }
+        facts.import_globs.push(glob)
+    }
+    facts
+}

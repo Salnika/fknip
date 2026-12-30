@@ -1,0 +1,60 @@
+namespace fknip.plugins.docusaurus
+
+// The short names of plugins, themes and presets (`classic`, `@acme/search`), as
+// Docusaurus expands them.
+
+/// The packages of Docusaurus itself, without `@docusaurus/plugin-`, `-theme-` or
+/// `-preset-`.
+priv const FIRST_PARTY_MODULES: [str; 17] = [
+    "content-docs", "content-blog", "content-pages", "debug", "sitemap", "svgr", "rsdoctor",
+    "pwa", "client-redirects", "ideal-image", "google-analytics", "google-gtag",
+    "google-tag-manager", "classic", "live-codeblock", "search-algolia", "mermaid",
+]
+
+/// A name with a scope, in two parts: `@acme` and `search/web`. The second part is empty
+/// for a scope alone.
+priv struct ScopedName {
+    scope: str
+    rest: str
+}
+
+/// Splits a name that starts with `@`.
+priv fn split_scope(name: str) -> ScopedName {
+    let .Ok(at) = try name.find("/") else {
+        return ScopedName { scope: name.clone(), rest: "" }
+    }
+    ScopedName { scope: "${name[0..at]}", rest: "${name[at + 1..]}" }
+}
+
+/// knip's `getNamePatterns`: the packages that `name` may stand for, the likeliest first.
+/// `kind` is `plugin`, `theme` or `preset`.
+priv fn candidates(name: str, kind: str) -> Vec<str> {
+    if !name.starts_with("@") {
+        return [name.clone(), "@docusaurus/$kind-$name", "docusaurus-$kind-$name"]
+    }
+    if !name.contains("/") {
+        return ["$name/docusaurus-$kind"]
+    }
+    let parts = split_scope(name)
+    [name.clone(), "${parts.scope}/docusaurus-$kind-${parts.rest}"]
+}
+
+/// knip's `resolveModuleName`: the package that `name` stands for: the first candidate
+/// that `package.json` lists, else what the name looks like.
+pub fn module_name(ctx: fknip.plugins.Ctx, name: str, kind: str) -> str {
+    for candidate in candidates(name, kind) {
+        let package_name = fknip.resolve.package_name_from_specifier(candidate).to_owned()
+        if package_name.len() > 0 && ctx.has_dependency(package_name) {
+            return candidate.clone()
+        }
+    }
+    if name.contains("$kind-") {
+        return name.clone()
+    }
+    if !name.starts_with("@") {
+        let prefix = if fknip.plugins.is_one_of(name, FIRST_PARTY_MODULES) { "@docusaurus/" } else { "docusaurus-" }
+        return "$prefix$kind-$name"
+    }
+    let parts = split_scope(name)
+    if name.contains("/") { "${parts.scope}/docusaurus-$kind-${parts.rest}" } else { "$name/docusaurus-$kind" }
+}

@@ -1,0 +1,61 @@
+namespace fknip.plugins.ladle
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: stories and the Vite configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@ladle/react":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.ladle/config.mjs", r#"export default { stories: ["a/*.tsx", "b/*.tsx"], viteConfig: "v.config.ts" };"#)?
+        fknip.plugins.fixture_put("/p/v.config.ts", "export default { resolve: { alias: { '@': './src' } }, test: { setupFiles: './s.ts' } };")?
+        assert found("ladle", [])? == [
+            "entry:.ladle/components.{js,jsx,ts,tsx}",
+            "entry:a/*.tsx",
+            "entry:b/*.tsx",
+            "entry:/p/v.config.ts",
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "alias:@/* dir=/p",
+            "deferResolve:./s.ts dir=/p",
+            "entry:/p/.ladle/config.mjs",
+        ]
+    }
+}
+
+test "resolve_config: one pattern of stories" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@ladle/react":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.ladle/config.mjs", r#"export default { stories: "a/*.tsx" };"#)?
+        assert found("ladle", [])? == [
+            "entry:.ladle/components.{js,jsx,ts,tsx}",
+            "entry:a/*.tsx",
+            "entry:/p/.ladle/config.mjs",
+        ]
+    }
+}
+
+test "resolve_config: the default stories" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@ladle/react":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.ladle/config.mjs", "export default {};")?
+        assert found("ladle", [])? == [
+            "entry:.ladle/components.{js,jsx,ts,tsx}",
+            "entry:src/**/*.stories.{js,jsx,ts,tsx,mdx}",
+            "entry:/p/.ladle/config.mjs",
+        ]
+    }
+}

@@ -1,0 +1,7 @@
+namespace fknip.config
+
+test "shown_cause: the first line, without the directory of the run" {
+    assert shown_cause("boom", "/p") == "boom"
+    assert shown_cause("cannot read /p/src/a.ts\nstack", "/p") == "cannot read src/a.ts"
+    assert shown_cause("/p/a and /p/b", "/p") == "a and /p/b"
+}

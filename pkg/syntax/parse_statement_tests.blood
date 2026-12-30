@@ -1,0 +1,40 @@
+namespace fknip.syntax
+
+// Whole trees for small sources, in the dump format of dump.blood. The expected values
+// are what oxc-parser gives: `node tools/layers/syntax/diff.cjs --blood-tests FILE` prints such a
+// test for a source file.
+
+test "statement: control flow" {
+    assert dump_of("if (a) b; else c; while (a) b; do a; while (b); for (;;) {} for (a in b) c; for (a of b) c; for (var a = 1; a < 2; a++) {} switch (a) { case 1: b; break; default: c } a: for (;;) { continue a } throw a; try { a } catch (b) { c } finally { d } debugger; with (a) b; ;{}", .Js)
+        == "0 Program 0 268\n1 IfStatement 0 17\n2 Identifier 4 5 name=\"a\"\n2 ExpressionStatement 7 9\n3 Identifier 7 8 name=\"b\"\n2 ExpressionStatement 15 17\n3 Identifier 15 16 name=\"c\"\n1 WhileStatement 18 30\n2 Identifier 25 26 name=\"a\"\n2 ExpressionStatement 28 30\n3 Identifier 28 29 name=\"b\"\n1 DoWhileStatement 31 47\n2 ExpressionStatement 34 36\n3 Identifier 34 35 name=\"a\"\n2 Identifier 44 45 name=\"b\"\n1 ForStatement 48 59\n2 BlockStatement 57 59\n1 ForInStatement 60 75\n2 Identifier 65 66 name=\"a\"\n2 Identifier 70 71 name=\"b\"\n2 ExpressionStatement 73 75\n3 Identifier 73 74 name=\"c\"\n1 ForOfStatement 76 91\n2 Identifier 81 82 name=\"a\"\n2 Identifier 86 87 name=\"b\"\n2 ExpressionStatement 89 91\n3 Identifier 89 90 name=\"c\"\n1 ForStatement 92 122\n2 VariableDeclaration 97 106 kind=var\n3 VariableDeclarator 101 106\n4 Identifier 101 102 name=\"a\"\n4 Literal 105 106 num=\"1\"\n2 BinaryExpression 108 113 op=<\n3 Identifier 108 109 name=\"a\"\n3 Literal 112 113 num=\"2\"\n2 UpdateExpression 115 118 op=++\n3 Identifier 115 116 name=\"a\"\n2 BlockStatement 120 122\n1 SwitchStatement 123 166\n2 Identifier 131 132 name=\"a\"\n2 SwitchCase 136 153\n3 Literal 141 142 num=\"1\"\n3 ExpressionStatement 144 146\n4 Identifier 144 145 name=\"b\"\n3 BreakStatement 147 153\n2 SwitchCase 154 164\n3 ExpressionStatement 163 164\n4 Identifier 163 164 name=\"c\"\n1 LabeledStatement 167 193\n2 Identifier 167 168 name=\"a\"\n2 ForStatement 170 193\n3 BlockStatement 179 193\n4 ContinueStatement 181 191\n5 Identifier 190 191 name=\"a\"\n1 ThrowStatement 194 202\n2 Identifier 200 201 name=\"a\"\n1 TryStatement 203 242\n2 BlockStatement 207 212\n3 ExpressionStatement 209 210\n4 Identifier 209 210 name=\"a\"\n2 CatchClause 213 228\n3 Identifier 220 221 name=\"b\"\n3 BlockStatement 223 228\n4 ExpressionStatement 225 226\n5 Identifier 225 226 name=\"c\"\n2 BlockStatement 237 242\n3 ExpressionStatement 239 240\n4 Identifier 239 240 name=\"d\"\n1 DebuggerStatement 243 252\n1 WithStatement 253 264\n2 Identifier 259 260 name=\"a\"\n2 ExpressionStatement 262 264\n3 Identifier 262 263 name=\"b\"\n1 EmptyStatement 265 266\n1 BlockStatement 266 268\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "statement: declarations" {
+    assert dump_of("var a; let b = 1, c; const d = 2; class E {} function f() {} using g = h; { let i }", .Js)
+        == "0 Program 0 83\n1 VariableDeclaration 0 6 kind=var\n2 VariableDeclarator 4 5\n3 Identifier 4 5 name=\"a\"\n1 VariableDeclaration 7 20 kind=let\n2 VariableDeclarator 11 16\n3 Identifier 11 12 name=\"b\"\n3 Literal 15 16 num=\"1\"\n2 VariableDeclarator 18 19\n3 Identifier 18 19 name=\"c\"\n1 VariableDeclaration 21 33 kind=const\n2 VariableDeclarator 27 32\n3 Identifier 27 28 name=\"d\"\n3 Literal 31 32 num=\"2\"\n1 ClassDeclaration 34 44\n2 Identifier 40 41 name=\"E\"\n2 ClassBody 42 44\n1 FunctionDeclaration 45 60\n2 Identifier 54 55 name=\"f\"\n2 BlockStatement 58 60\n1 VariableDeclaration 61 73 kind=using\n2 VariableDeclarator 67 72\n3 Identifier 67 68 name=\"g\"\n3 Identifier 71 72 name=\"h\"\n1 BlockStatement 74 83\n2 VariableDeclaration 76 81 kind=let\n3 VariableDeclarator 80 81\n4 Identifier 80 81 name=\"i\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "statement: let as identifier" {
+    assert dump_of("let; let = 1; let\na; var let; l\net", .Js)
+        == "0 Program 0 34\n1 ExpressionStatement 0 4\n2 Identifier 0 3 name=\"let\"\n1 ExpressionStatement 5 13\n2 AssignmentExpression 5 12 op==\n3 Identifier 5 8 name=\"let\"\n3 Literal 11 12 num=\"1\"\n1 VariableDeclaration 14 20 kind=let\n2 VariableDeclarator 18 19\n3 Identifier 18 19 name=\"a\"\n1 VariableDeclaration 21 29 kind=var\n2 VariableDeclarator 25 28\n3 Identifier 25 28 name=\"let\"\n1 ExpressionStatement 30 31\n2 Identifier 30 31 name=\"l\"\n1 ExpressionStatement 32 34\n2 Identifier 32 34 name=\"et\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "statement: labels and blocks" {
+    assert dump_of("a: b: c; a: { break a } if (a) function f() {}", .Js)
+        == "0 Program 0 46\n1 LabeledStatement 0 8\n2 Identifier 0 1 name=\"a\"\n2 LabeledStatement 3 8\n3 Identifier 3 4 name=\"b\"\n3 ExpressionStatement 6 8\n4 Identifier 6 7 name=\"c\"\n1 LabeledStatement 9 23\n2 Identifier 9 10 name=\"a\"\n2 BlockStatement 12 23\n3 BreakStatement 14 21\n4 Identifier 20 21 name=\"a\"\n1 IfStatement 24 46\n2 Identifier 28 29 name=\"a\"\n2 FunctionDeclaration 31 46\n3 Identifier 40 41 name=\"f\"\n3 BlockStatement 44 46\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "statement: for await and using" {
+    assert dump_of("async function f() { for await (using a of b) {} await using c = d; for (await using e of f) {} }", .Js)
+        == "0 Program 0 97\n1 FunctionDeclaration 0 97 async\n2 Identifier 15 16 name=\"f\"\n2 BlockStatement 19 97\n3 ForOfStatement 21 48 await\n4 VariableDeclaration 32 39 kind=using\n5 VariableDeclarator 38 39\n6 Identifier 38 39 name=\"a\"\n4 Identifier 43 44 name=\"b\"\n4 BlockStatement 46 48\n3 VariableDeclaration 49 67 kind=await using\n4 VariableDeclarator 61 66\n5 Identifier 61 62 name=\"c\"\n5 Identifier 65 66 name=\"d\"\n3 ForOfStatement 68 95\n4 VariableDeclaration 73 86 kind=await using\n5 VariableDeclarator 85 86\n6 Identifier 85 86 name=\"e\"\n4 Identifier 90 91 name=\"f\"\n4 BlockStatement 93 95\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "statement: using needs an initializer" {
+    assert dump_of("{ using a; }", .Js)
+        == "0 Program 0 12\n1 BlockStatement 0 12\n2 VariableDeclaration 2 10 kind=using\n3 VariableDeclarator 8 9\n4 Identifier 8 9 name=\"a\"\ncomments\nmodule false\nerrors 1\n"
+}
+
+test "statement: for heads" {
+    assert dump_of("for (const a of b) {} for (const c in d) {} for (let e, f; ;) {} for (const g = 1; ;) {}", .Js)
+        == "0 Program 0 88\n1 ForOfStatement 0 21\n2 VariableDeclaration 5 12 kind=const\n3 VariableDeclarator 11 12\n4 Identifier 11 12 name=\"a\"\n2 Identifier 16 17 name=\"b\"\n2 BlockStatement 19 21\n1 ForInStatement 22 43\n2 VariableDeclaration 27 34 kind=const\n3 VariableDeclarator 33 34\n4 Identifier 33 34 name=\"c\"\n2 Identifier 38 39 name=\"d\"\n2 BlockStatement 41 43\n1 ForStatement 44 64\n2 VariableDeclaration 49 57 kind=let\n3 VariableDeclarator 53 54\n4 Identifier 53 54 name=\"e\"\n3 VariableDeclarator 56 57\n4 Identifier 56 57 name=\"f\"\n2 BlockStatement 62 64\n1 ForStatement 65 88\n2 VariableDeclaration 70 81 kind=const\n3 VariableDeclarator 76 81\n4 Identifier 76 77 name=\"g\"\n4 Literal 80 81 num=\"1\"\n2 BlockStatement 86 88\ncomments\nmodule false\nerrors 0\n"
+}

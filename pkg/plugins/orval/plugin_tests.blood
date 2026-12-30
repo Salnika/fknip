@@ -1,0 +1,32 @@
+namespace fknip.plugins.orval
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("orval ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: mutators and transformers, also below a workspace" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"orval":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/orval.config.ts", "export default defineConfig({a:{input:{override:{transformer:'./t.js'}},output:{workspace:'src/',override:{mutator:{path:'./m.ts',name:'x'}}}},b:{output:{workspace:'/abs',override:{mutator:{path:'./m.ts'},transformer:'./m.ts'}}}})")?
+        assert found([])? == [
+            "orval entry:./m.ts dir=/p",
+            "orval entry:./t.js dir=/p",
+            "orval entry:./m.ts dir=/p",
+            "orval entry:./m.ts dir=/p/src/",
+            "orval entry:./t.js dir=/p/src/",
+            "orval entry:./m.ts dir=/p/src/",
+            "orval entry:./m.ts dir=/abs",
+            "orval entry:./t.js dir=/abs",
+            "orval entry:./m.ts dir=/abs",
+            "orval entry:/p/orval.config.ts",
+        ]
+    }
+}

@@ -1,0 +1,22 @@
+namespace fknip.glob
+
+/// Directory entries a glob walk or a gitignore engine leaves out by name, whatever the
+/// rules say. knip only ever excludes by these names (its `exclude(dir, name)` callbacks).
+@derive(Copy, Eq)
+pub enum Exclude {
+    /// Nothing is left out.
+    None,
+    /// Entries called `node_modules`.
+    NodeModules,
+    /// Entries called `node_modules` or `.git`.
+    NodeModulesAndGit,
+}
+
+/// True when an entry called `name` is left out.
+pub fn Exclude.excludes(e: Exclude, name: str) -> bool {
+    match e {
+        .None => false,
+        .NodeModules => name == "node_modules",
+        .NodeModulesAndGit => name == "node_modules" || name == ".git",
+    }
+}

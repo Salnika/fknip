@@ -1,0 +1,40 @@
+namespace fknip.syntax
+
+// Whole trees for small sources, in the dump format of dump.blood. The expected values
+// are what oxc-parser gives: `node tools/layers/syntax/diff.cjs --blood-tests FILE` prints such a
+// test for a source file.
+
+test "jsx: elements and attributes" {
+    assert dump_of("a = <div className=\"b\" id={c} {...d} e data-f=\"g\" h:i=\"j\" k=<l/> />;", .Jsx)
+        == "0 Program 0 68\n1 ExpressionStatement 0 68\n2 AssignmentExpression 0 67 op==\n3 Identifier 0 1 name=\"a\"\n3 JSXElement 4 67\n4 JSXOpeningElement 4 67\n5 JSXIdentifier 5 8 name=\"div\"\n5 JSXAttribute 9 22\n6 JSXIdentifier 9 18 name=\"className\"\n6 Literal 19 22 str=\"b\"\n5 JSXAttribute 23 29\n6 JSXIdentifier 23 25 name=\"id\"\n6 JSXExpressionContainer 26 29\n7 Identifier 27 28 name=\"c\"\n5 JSXSpreadAttribute 30 36\n6 Identifier 34 35 name=\"d\"\n5 JSXAttribute 37 38\n6 JSXIdentifier 37 38 name=\"e\"\n5 JSXAttribute 39 49\n6 JSXIdentifier 39 45 name=\"data-f\"\n6 Literal 46 49 str=\"g\"\n5 JSXAttribute 50 57\n6 JSXNamespacedName 50 53\n7 JSXIdentifier 50 51 name=\"h\"\n7 JSXIdentifier 52 53 name=\"i\"\n6 Literal 54 57 str=\"j\"\n5 JSXAttribute 58 64\n6 JSXIdentifier 58 59 name=\"k\"\n6 JSXElement 60 64\n7 JSXOpeningElement 60 64\n8 JSXIdentifier 61 62 name=\"l\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "jsx: children" {
+    assert dump_of("a = <b>text {c} <d/> &amp; {/* e */}{...f}<></></b>;", .Jsx)
+        == "0 Program 0 52\n1 ExpressionStatement 0 52\n2 AssignmentExpression 0 51 op==\n3 Identifier 0 1 name=\"a\"\n3 JSXElement 4 51\n4 JSXOpeningElement 4 7\n5 JSXIdentifier 5 6 name=\"b\"\n4 JSXText 7 12 raw=\"text \"\n4 JSXExpressionContainer 12 15\n5 Identifier 13 14 name=\"c\"\n4 JSXText 15 16 raw=\" \"\n4 JSXElement 16 20\n5 JSXOpeningElement 16 20\n6 JSXIdentifier 17 18 name=\"d\"\n4 JSXText 20 27 raw=\" &amp; \"\n4 JSXExpressionContainer 27 36\n5 JSXEmptyExpression 28 35\n4 JSXSpreadChild 36 42\n5 Identifier 40 41 name=\"f\"\n4 JSXFragment 42 47\n5 JSXOpeningFragment 42 44\n5 JSXClosingFragment 44 47\n4 JSXClosingElement 47 51\n5 JSXIdentifier 49 50 name=\"b\"\ncomments Block:28:35\nmodule false\nerrors 0\n"
+}
+
+test "jsx: names" {
+    assert dump_of("a = <A.B.C/>; b = <d:e/>; c = <f-g/>; d = <this.h/>; e = <></>;", .Jsx)
+        == "0 Program 0 63\n1 ExpressionStatement 0 13\n2 AssignmentExpression 0 12 op==\n3 Identifier 0 1 name=\"a\"\n3 JSXElement 4 12\n4 JSXOpeningElement 4 12\n5 JSXMemberExpression 5 10\n6 JSXMemberExpression 5 8\n7 JSXIdentifier 5 6 name=\"A\"\n7 JSXIdentifier 7 8 name=\"B\"\n6 JSXIdentifier 9 10 name=\"C\"\n1 ExpressionStatement 14 25\n2 AssignmentExpression 14 24 op==\n3 Identifier 14 15 name=\"b\"\n3 JSXElement 18 24\n4 JSXOpeningElement 18 24\n5 JSXNamespacedName 19 22\n6 JSXIdentifier 19 20 name=\"d\"\n6 JSXIdentifier 21 22 name=\"e\"\n1 ExpressionStatement 26 37\n2 AssignmentExpression 26 36 op==\n3 Identifier 26 27 name=\"c\"\n3 JSXElement 30 36\n4 JSXOpeningElement 30 36\n5 JSXIdentifier 31 34 name=\"f-g\"\n1 ExpressionStatement 38 52\n2 AssignmentExpression 38 51 op==\n3 Identifier 38 39 name=\"d\"\n3 JSXElement 42 51\n4 JSXOpeningElement 42 51\n5 JSXMemberExpression 43 49\n6 JSXIdentifier 43 47 name=\"this\"\n6 JSXIdentifier 48 49 name=\"h\"\n1 ExpressionStatement 53 63\n2 AssignmentExpression 53 62 op==\n3 Identifier 53 54 name=\"e\"\n3 JSXFragment 57 62\n4 JSXOpeningFragment 57 59\n4 JSXClosingFragment 59 62\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "jsx: text spans in utf16" {
+    assert dump_of("a = <b>é😀</b>;", .Jsx)
+        == "0 Program 0 15\n1 ExpressionStatement 0 15\n2 AssignmentExpression 0 14 op==\n3 Identifier 0 1 name=\"a\"\n3 JSXElement 4 14\n4 JSXOpeningElement 4 7\n5 JSXIdentifier 5 6 name=\"b\"\n4 JSXText 7 10 raw=\"é😀\"\n4 JSXClosingElement 10 14\n5 JSXIdentifier 12 13 name=\"b\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "jsx: tsx type arguments" {
+    assert dump_of("a = <B<C> d={e as F}>{g!}</B>;", .Tsx)
+        == "0 Program 0 30\n1 ExpressionStatement 0 30\n2 AssignmentExpression 0 29 op==\n3 Identifier 0 1 name=\"a\"\n3 JSXElement 4 29\n4 JSXOpeningElement 4 21\n5 JSXIdentifier 5 6 name=\"B\"\n5 TSTypeParameterInstantiation 6 9\n6 TSTypeReference 7 8\n7 Identifier 7 8 name=\"C\"\n5 JSXAttribute 10 20\n6 JSXIdentifier 10 11 name=\"d\"\n6 JSXExpressionContainer 12 20\n7 TSAsExpression 13 19\n8 Identifier 13 14 name=\"e\"\n8 TSTypeReference 18 19\n9 Identifier 18 19 name=\"F\"\n4 JSXExpressionContainer 21 25\n5 TSNonNullExpression 22 24\n6 Identifier 22 23 name=\"g\"\n4 JSXClosingElement 25 29\n5 JSXIdentifier 27 28 name=\"B\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "jsx: not jsx in typescript" {
+    assert dump_of("a = <B>c; d = e < f", .Ts)
+        == "0 Program 0 19\n1 ExpressionStatement 0 9\n2 AssignmentExpression 0 8 op==\n3 Identifier 0 1 name=\"a\"\n3 TSTypeAssertion 4 8\n4 TSTypeReference 5 6\n5 Identifier 5 6 name=\"B\"\n4 Identifier 7 8 name=\"c\"\n1 ExpressionStatement 10 19\n2 AssignmentExpression 10 19 op==\n3 Identifier 10 11 name=\"d\"\n3 BinaryExpression 14 19 op=<\n4 Identifier 14 15 name=\"e\"\n4 Identifier 18 19 name=\"f\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "jsx: multi line attribute string" {
+    assert dump_of("a = <b c=\"d\ne\" />;", .Jsx)
+        == "0 Program 0 18\n1 ExpressionStatement 0 18\n2 AssignmentExpression 0 17 op==\n3 Identifier 0 1 name=\"a\"\n3 JSXElement 4 17\n4 JSXOpeningElement 4 17\n5 JSXIdentifier 5 6 name=\"b\"\n5 JSXAttribute 7 14\n6 JSXIdentifier 7 8 name=\"c\"\n6 Literal 9 14 str=\"d\\ne\"\ncomments\nmodule false\nerrors 0\n"
+}

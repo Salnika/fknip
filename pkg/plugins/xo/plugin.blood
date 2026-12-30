@@ -1,0 +1,28 @@
+namespace fknip.plugins.xo
+
+/// knip's `isFlatConfig`: since version 1, XO reads ESLint's flat configuration.
+priv fn has_flat_config(ctx: fknip.plugins.Ctx) -> bool {
+    (ctx.major("xo") ?? 1) >= 1
+}
+
+/// knip: `isLoadConfig`: a flat configuration is read from its syntax tree.
+pub fn is_load_config(ctx: fknip.plugins.Ctx) -> bool {
+    !has_flat_config(ctx)
+}
+
+/// knip: `resolveConfig`: the eslintrc-style options of XO 0.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    fknip.plugins.eslint.resolve_config(mut ctx, config, mut out)
+}
+
+/// knip: `resolveFromAST`: what an ESLint flat configuration refers to.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if !has_flat_config(ctx) {
+        return
+    }
+    // The ESLint plugin tells a flat configuration by its file name.
+    let file_name = ctx.config_file_name.clone()
+    ctx.config_file_name = "eslint.config.js"
+    let _ = fknip.plugins.eslint.resolve_from_ast(mut ctx, file, mut out)
+    ctx.config_file_name = file_name
+}

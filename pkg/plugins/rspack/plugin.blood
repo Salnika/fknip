@@ -1,0 +1,23 @@
+namespace fknip.plugins.rspack
+
+/// knip: `resolveConfig`: a Rspack configuration is a webpack configuration; the loaders
+/// Rspack has built in are nobody's package. The rsbuild plugin calls it too.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let found = fknip.plugins.Inputs.new()
+    fknip.plugins.webpack.config_inputs(mut ctx, config, mut found)
+    for input in move found.items {
+        if !input.specifier.starts_with("builtin:") {
+            out.push(input)
+        }
+    }
+}
+
+/// knip: `registerVisitors`: webpack's `require.context` visitor.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    fknip.plugins.webpack.visitor_kinds()
+}
+
+/// webpack's visitor.
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    fknip.plugins.webpack.visit(ast, src, path, n, mut vc)
+}

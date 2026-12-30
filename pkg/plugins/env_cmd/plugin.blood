@@ -1,0 +1,10 @@
+namespace fknip.plugins.env_cmd
+
+/// knip: `args.fromArgs`: the command env-cmd runs, as shell text with `--use-shell`.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    let command = fknip.plugins.spawning_args(parsed, args)
+    if parsed.truthy("use-shell") {
+        return .Text(fknip.plugins.join_strs(command, " "))
+    }
+    .Words(command)
+}

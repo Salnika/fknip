@@ -1,0 +1,415 @@
+namespace fknip.text
+
+// knip sorts what it reports with `new Intl.Collator().compare` and `localeCompare`. In an
+// English locale that is the root order of the Unicode collation algorithm: punctuation
+// and symbols first, then digits, then letters, where `a`, `A` and `á` are the same letter
+// until everything else is equal. The tables are in `collate_table.blood`; how they were
+// worked out from Node's answers is told in `tools/generate/collate-table.cjs`.
+//
+// A character is one to three "elements"; an element has a primary, a secondary and a
+// tertiary weight. `é` is the element of `e` and the element of the acute accent, `æ` is
+// `a`, a joining element, `e`. Two texts are compared by the primaries of their elements,
+// then by the secondaries, then by the tertiaries, each time leaving out the zero weights.
+
+/// Where a reader of collation elements stands in a text.
+priv struct ElementCursor {
+    /// Offset of the next byte to read.
+    priv at: u64 = 0
+    /// Index in `COLLATE_POOL` of the next element of the character being read.
+    priv pool: u64 = 0
+    /// How many elements of that character are still to come.
+    priv left: u64 = 0
+    /// Second level only: the marks before this offset are known to be in canonical order.
+    priv sorted_until: u64 = 0
+    /// Second level only, while a run of marks is handed out in canonical order: the
+    /// marks of the run that come from `COLLATE_POOL` (index and count), the bytes of the
+    /// text that hold the rest of the run, how many marks are still to come, and the
+    /// key (`class << 32 | place in the run`) of the mark handed out last.
+    priv run_pool: u64 = 0
+    priv run_pool_len: u64 = 0
+    priv run_from: u64 = 0
+    priv run_to: u64 = 0
+    priv run_left: u64 = 0
+    priv run_last: u64 = 0
+}
+
+/// The order of `a` and `b` as JavaScript's `new Intl.Collator('en-US').compare(a, b)`
+/// gives it (`.Less` where JavaScript returns a negative number), which is also
+/// `a.localeCompare(b)`. Allocates nothing.
+///
+/// Exact, checked against Node on random texts, for texts made of
+/// - ASCII, control characters included;
+/// - Latin-1 Supplement and Latin Extended-A (U+0080..U+017F): accented letters, `ß`,
+///   `æ`, `œ`, `ø`, `đ`, `ĳ`, the symbols and fractions;
+/// - the combining marks U+0300..U+0362: `e` + U+0301 is `é`;
+/// - the precomposed Latin letters elsewhere in Unicode that are such a letter with such
+///   marks (`ǎ`, `ế`: Latin Extended-B, Latin Extended Additional), the Kelvin and Angstrom
+///   signs, and U+2044.
+/// Canonically equivalent texts compare equal, as they do in JavaScript: the marks may
+/// come in any order and a letter may be precomposed or not.
+///
+/// Approximate for every other character. Those have no table: letters and digits sort
+/// after the letters above, by the code point of their lowercase form, the uppercase form
+/// after the lowercase one; all other characters sort between the symbols above and the
+/// digit 0, by code point. Zero-width and directional format characters and variation
+/// selectors are ignored, as the collator ignores them. So Greek, Cyrillic, Chinese,
+/// Japanese or Korean names come after Latin ones and in a stable, sensible order, but
+/// not always the order of JavaScript (Cyrillic `ё` sorts after `я`; a Hangul name after a
+/// Kana one).
+pub fn compare(a: str, b: str) -> Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let nx = x.len()
+    let ny = y.len()
+    let i: u64 = 0
+    let j: u64 = 0
+    // What the first pair of letters that differ in case only says: it decides when
+    // nothing else differs.
+    let by_case = Ordering.Equal
+    // ASCII texts: every character is one element with the common secondary weight, so
+    // one walk over the ranks is enough. A character outside ASCII ends the shortcut.
+    loop {
+        let rx: u8 = 0
+        while i < nx {
+            let c = x[i]
+            if c >= 0x80 {
+                return compare_elements(x, y)
+            }
+            rx = COLLATE_ASCII_RANK[c.to_u64()]
+            if rx != 0 {
+                break
+            }
+            i += 1
+        }
+        let ry: u8 = 0
+        while j < ny {
+            let c = y[j]
+            if c >= 0x80 {
+                return compare_elements(x, y)
+            }
+            ry = COLLATE_ASCII_RANK[c.to_u64()]
+            if ry != 0 {
+                break
+            }
+            j += 1
+        }
+        if rx != ry {
+            // Also when one text has ended (rank 0) and the other has not.
+            return if rx < ry { .Less } else { .Greater }
+        }
+        if rx == 0 {
+            return by_case
+        }
+        let cx = x[i]
+        let cy = y[j]
+        if cx != cy && by_case == .Equal {
+            // Same rank, different bytes: one letter in its two cases. Lowercase is first.
+            by_case = if cx > cy { .Less } else { .Greater }
+        }
+        i += 1
+        j += 1
+    }
+}
+
+/// Compares two texts level by level through their elements.
+priv fn compare_elements(x: [u8], y: [u8]) -> Ordering {
+    let primary = compare_level(x, y, 16, 0xFFFF_FFFF)
+    if primary != .Equal {
+        return primary
+    }
+    let secondary = compare_secondary(x, y)
+    if secondary != .Equal {
+        return secondary
+    }
+    // The order of the marks does not matter here: they all have the same tertiary weight.
+    compare_level(x, y, 0, 0x0F)
+}
+
+/// Compares the secondary weights, the marks after each letter in canonical order.
+priv fn compare_secondary(x: [u8], y: [u8]) -> Ordering {
+    let cx = ElementCursor {}
+    let cy = ElementCursor {}
+    loop {
+        let wx = next_secondary(x, mut cx)
+        let wy = next_secondary(y, mut cy)
+        if wx != wy {
+            return if wx < wy { .Less } else { .Greater }
+        }
+        if wx == 0 {
+            return .Equal
+        }
+    }
+}
+
+/// The next secondary weight, or 0 at the end of the text. Every element has one.
+priv fn next_secondary(b: [u8], mut c: ElementCursor) -> u64 {
+    if c.run_left > 0 {
+        return next_of_run(b, mut c)
+    }
+    let e = next_element(b, mut c)
+    if e == 0 {
+        return 0
+    }
+    // The first mark after a letter: look at all the marks up to the next letter.
+    if (e & 0xF0) != 0 && c.at > c.sorted_until && !begin_run(b, mut c) {
+        return next_of_run(b, mut c)
+    }
+    (e >> 8) & 0xFF
+}
+
+/// The entry of the combining mark at `b[at]`, or 0 when there is no mark of the tables
+/// there (the end, another character, or a mark that is ignored or has no entry).
+priv fn mark_entry_at(b: [u8], at: u64) -> u16 {
+    if at + 1 >= b.len() || (b[at] != 0xCC && b[at] != 0xCD) {
+        return 0
+    }
+    let cp = ((b[at] & 0x1F).to_u64() << 6) | (b[at + 1] & 0x3F).to_u64()
+    if cp >= 0x370 {
+        return 0
+    }
+    let entry = COLLATE_MARK[cp - 0x300]
+    if entry == COLLATE_NO_ENTRY { 0 } else { entry }
+}
+
+/// Called when the reader has just handed out the first mark of a run: that mark is
+/// `COLLATE_POOL[c.pool - 1]`, the other marks of its character are pending, more may
+/// follow in the text. Returns true when the run is in canonical order (classes do not
+/// go down) and can be read as it is; otherwise sets the cursor up for `next_of_run`,
+/// which then hands out every mark of the run, the first one included.
+priv fn begin_run(b: [u8], mut c: ElementCursor) -> bool {
+    let in_order = true
+    let count: u64 = 0
+    let last: u64 = 0
+    for k in 0..c.left + 1 {
+        let class = (COLLATE_POOL[c.pool - 1 + k] >> 4) & 0x0F
+        if class < last {
+            in_order = false
+        }
+        last = class
+        count += 1
+    }
+    let at = c.at
+    loop {
+        let entry = mark_entry_at(b, at).to_u64()
+        if entry == 0 {
+            break
+        }
+        let start = entry >> COLLATE_COUNT_BITS
+        for k in 0..(entry & ((1 << COLLATE_COUNT_BITS) - 1)) {
+            let class = (COLLATE_POOL[start + k] >> 4) & 0x0F
+            if class < last {
+                in_order = false
+            }
+            last = class
+            count += 1
+        }
+        at += 2
+    }
+    c.sorted_until = at
+    if in_order {
+        return true
+    }
+    c.run_pool = c.pool - 1
+    c.run_pool_len = c.left + 1
+    c.run_from = c.at
+    c.run_to = at
+    c.run_left = count
+    c.run_last = 0
+    c.left = 0
+    c.at = at
+    false
+}
+
+/// The secondary weight of the next mark of a run that is not in canonical order: the
+/// mark with the lowest class, and of those the first written, that was not handed out
+/// yet. Reads the whole run each time; runs are a few marks long.
+priv fn next_of_run(b: [u8], mut c: ElementCursor) -> u64 {
+    let best_key: u64 = 0xFFFF_FFFF_FFFF
+    let best: u64 = 0
+    let place: u64 = 1
+    for k in 0..c.run_pool_len {
+        let e = COLLATE_POOL[c.run_pool + k]
+        let key = (((e >> 4) & 0x0F) << 32) | place
+        if key > c.run_last && key < best_key {
+            best_key = key
+            best = (e >> 8) & 0xFF
+        }
+        place += 1
+    }
+    let at = c.run_from
+    while at < c.run_to {
+        let entry = mark_entry_at(b, at).to_u64()
+        let start = entry >> COLLATE_COUNT_BITS
+        for k in 0..(entry & ((1 << COLLATE_COUNT_BITS) - 1)) {
+            let e = COLLATE_POOL[start + k]
+            let key = (((e >> 4) & 0x0F) << 32) | place
+            if key > c.run_last && key < best_key {
+                best_key = key
+                best = (e >> 8) & 0xFF
+            }
+            place += 1
+        }
+        at += 2
+    }
+    c.run_last = best_key
+    c.run_left -= 1
+    best
+}
+
+/// Compares the weights of one level: the bits of each element selected by `shift` and
+/// `mask`, zero weights left out.
+priv fn compare_level(x: [u8], y: [u8], shift: u64, mask: u64) -> Ordering {
+    let cx = ElementCursor {}
+    let cy = ElementCursor {}
+    loop {
+        let wx = next_weight(x, mut cx, shift, mask)
+        let wy = next_weight(y, mut cy, shift, mask)
+        if wx != wy {
+            return if wx < wy { .Less } else { .Greater }
+        }
+        if wx == 0 {
+            return .Equal
+        }
+    }
+}
+
+/// The next weight of the level that is not zero, or 0 at the end of the text.
+priv fn next_weight(b: [u8], mut c: ElementCursor, shift: u64, mask: u64) -> u64 {
+    loop {
+        let e = next_element(b, mut c)
+        if e == 0 {
+            return 0
+        }
+        let w = (e >> shift) & mask
+        if w != 0 {
+            return w
+        }
+    }
+}
+
+/// The next element of the text, or 0 at its end. Ignored characters are skipped.
+priv fn next_element(b: [u8], mut c: ElementCursor) -> u64 {
+    if c.left > 0 {
+        let e = COLLATE_POOL[c.pool]
+        c.pool += 1
+        c.left -= 1
+        return e
+    }
+    let n = b.len()
+    while c.at < n {
+        let lead = b[c.at]
+        if lead < 0x80 {
+            c.at += 1
+            let e = COLLATE_ASCII_ELEMENT[lead.to_u64()]
+            if e == 0 {
+                continue
+            }
+            // The one pair of characters that is read as a unit: `l·` is `ŀ`.
+            if (lead | 0x20) == 'l' && c.at + 1 < n && is_middle_dot(b[c.at], b[c.at + 1]) {
+                c.at += 2
+                let dotted = (if lead == 'l' { COLLATE_L_DOT_LOWER } else { COLLATE_L_DOT_UPPER }).to_u64()
+                let first = dotted >> COLLATE_COUNT_BITS
+                c.pool = first + 1
+                c.left = (dotted & ((1 << COLLATE_COUNT_BITS) - 1)) - 1
+                return COLLATE_POOL[first]
+            }
+            return e
+        }
+        let cp: u32 = 0
+        if lead < 0xE0 {
+            cp = ((lead & 0x1F).to_u32() << 6) | (b[c.at + 1] & 0x3F).to_u32()
+            c.at += 2
+        } else if lead < 0xF0 {
+            cp = ((lead & 0x0F).to_u32() << 12) | ((b[c.at + 1] & 0x3F).to_u32() << 6) | (b[c.at + 2] & 0x3F).to_u32()
+            c.at += 3
+        } else {
+            cp = ((lead & 0x07).to_u32() << 18) | ((b[c.at + 1] & 0x3F).to_u32() << 12) | ((b[c.at + 2] & 0x3F).to_u32() << 6) | (b[c.at + 3] & 0x3F).to_u32()
+            c.at += 4
+        }
+        let entry = entry_of(cp)
+        if entry == COLLATE_NO_ENTRY {
+            let e = other_element(cp)
+            if e == 0 {
+                continue
+            }
+            return e
+        }
+        let count = entry.to_u64() & ((1 << COLLATE_COUNT_BITS) - 1)
+        if count == 0 {
+            continue
+        }
+        let start = entry.to_u64() >> COLLATE_COUNT_BITS
+        c.pool = start + 1
+        c.left = count - 1
+        return COLLATE_POOL[start]
+    }
+    0
+}
+
+/// True for the two bytes of U+00B7 MIDDLE DOT or of U+0387, its canonical twin.
+priv fn is_middle_dot(b0: u8, b1: u8) -> bool {
+    (b0 == 0xC2 && b1 == 0xB7) || (b0 == 0xCE && b1 == 0x87)
+}
+
+/// The table entry of a character outside ASCII: 0 when it is ignored, `COLLATE_NO_ENTRY`
+/// when the tables do not have it.
+priv fn entry_of(cp: u32) -> u16 {
+    if cp < 0x180 {
+        return COLLATE_LATIN[(cp - 0x80).to_u64()]
+    }
+    if cp >= 0x300 && cp < 0x370 {
+        return COLLATE_MARK[(cp - 0x300).to_u64()]
+    }
+    let lo: u64 = 0
+    let hi = COLLATE_EXTRA.len()
+    if cp > (COLLATE_EXTRA[hi - 1] >> 16) {
+        return COLLATE_NO_ENTRY
+    }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = COLLATE_EXTRA[mid] >> 16
+        if at == cp {
+            return (COLLATE_EXTRA[mid] & 0xFFFF).to_u16()
+        }
+        if at < cp {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    COLLATE_NO_ENTRY
+}
+
+/// The element of a character the tables do not have, or 0 when it is ignored. This is
+/// the approximate part of `compare`: see there.
+priv fn other_element(cp: u32) -> u64 {
+    if is_ignored_format(cp) {
+        return 0
+    }
+    let c = std.text.Char(cp)
+    if std.text.is_alphanumeric(c) {
+        let lower = std.text.lower_char(c)
+        let tertiary = if lower == c { COLLATE_TERTIARY_COMMON } else { COLLATE_TERTIARY_UPPER }
+        return ((COLLATE_LETTER_OTHER + lower.to_u64()) << 16) | (COLLATE_SECONDARY_COMMON << 8) | tertiary
+    }
+    ((COLLATE_SYMBOL_OTHER + cp.to_u64()) << 16) | (COLLATE_SECONDARY_COMMON << 8) | COLLATE_TERTIARY_COMMON
+}
+
+/// True for the invisible characters outside the tables that the collator ignores:
+/// zero-width spaces and joiners, directional marks, variation selectors, the byte order
+/// mark, tag characters.
+priv fn is_ignored_format(cp: u32) -> bool {
+    if cp < 0x200B {
+        return false
+    }
+    if cp <= 0x206F {
+        return cp <= 0x200F || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x2064) || cp >= 0x2066
+    }
+    if cp < 0xFE00 {
+        return false
+    }
+    if cp <= 0xFFFB {
+        return cp <= 0xFE0F || cp == 0xFEFF || cp >= 0xFFF9
+    }
+    cp == 0xE0001 || (cp >= 0xE0020 && cp <= 0xE007F) || (cp >= 0xE0100 && cp <= 0xE01EF)
+}

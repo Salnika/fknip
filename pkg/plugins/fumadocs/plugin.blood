@@ -1,0 +1,13 @@
+namespace fknip.plugins.fumadocs
+
+/// knip: `registerCompilers`: the content is MDX.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    if setup.has_dependency("fumadocs-mdx") {
+        setup.register(".mdx", 0)
+    }
+}
+
+/// The MDX compiler.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_mdx(source)
+}

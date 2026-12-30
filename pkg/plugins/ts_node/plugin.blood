@@ -1,0 +1,26 @@
+namespace fknip.plugins.ts_node
+
+/// knip: `args.positional`: the script, unless `--eval` is given.
+pub fn positionals(parsed: fknip.shell.ParsedArgs) -> Vec<fknip.shell.ArgValue> {
+    let out: Vec<fknip.shell.ArgValue> = []
+    if fknip.plugins.arg_is_undefined(parsed, "eval") && parsed.positionals.len() > 0 {
+        out.push(parsed.positionals[0].clone())
+    }
+    out
+}
+
+/// knip's `resolveTsNodeConfig`: the modules the `ts-node` section of a tsconfig names.
+pub fn ts_node_config_inputs(ctx: fknip.plugins.Ctx, options: u32, mut out: fknip.plugins.Inputs) {
+    for id in ctx.items(ctx.get(options, "require")) {
+        out.module(ctx.str(id))
+    }
+    let compiler = ctx.get(options, "compiler")
+    if ctx.truthy(compiler) {
+        out.module(ctx.str(compiler))
+    }
+    let raw = ctx.get(options, "transpiler")
+    let transpiler = if ctx.is_array(raw) { ctx.item(raw, 0) } else { raw }
+    if ctx.truthy(transpiler) {
+        out.module(ctx.str(transpiler))
+    }
+}

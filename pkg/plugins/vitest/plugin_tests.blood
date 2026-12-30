@@ -1,0 +1,627 @@
+namespace fknip.plugins.vitest
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: every module a `test` section names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", "export default { test: {\n    environment: \"edge-runtime\", reporters: [\"default\", [\"@org/reporter\", {}], \"./my-reporter.ts\", \"html\"],\n    coverage: { provider: \"custom\", customProviderModule: \"./cov.ts\" }, setupFiles: \"./setup.ts\",\n    snapshotEnvironment: \"./snap.ts\", snapshotSerializers: [\"ser-a\", \"./ser.ts\"], globalSetup: [\"./g1.ts\", \"g2\"],\n    runner: \"./runner.ts\", diff: \"./diff.ts\", typecheck: { checker: \"vue-tsc\" } } };")?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "dependency:@edge-runtime/vm",
+            "dependency:@org/reporter",
+            "deferResolve:./my-reporter.ts dir=/p",
+            "deferResolve:./cov.ts dir=/p",
+            "deferResolve:./setup.ts dir=/p",
+            "deferResolve:./snap.ts dir=/p",
+            "deferResolve:ser-a dir=/p",
+            "deferResolve:./ser.ts dir=/p",
+            "deferResolve:./g1.ts dir=/p",
+            "deferResolve:g2 dir=/p",
+            "deferResolve:./runner.ts dir=/p",
+            "deferResolve:./diff.ts dir=/p",
+            "dependency:vue-tsc",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: an environment with a package of its own name" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { test: { environment: "nuxt", reporters: "junit", coverage: { enabled: false } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "dependency:vitest-environment-nuxt optional",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: an environment that is a file, coverage that is off" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { test: { environment: "./env.ts", reporters: "@org/r", coverage: { enabled: false, provider: "istanbul" }, diff: { a: 1 }, typecheck: { checker: "tsc" } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:./env.ts",
+            "dependency:@org/r",
+            "dependency:@vitest/coverage-istanbul",
+            "dependency:typescript",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a type checker that is a file, custom coverage without a module" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { test: { environment: "happy-dom", coverage: { provider: "custom" }, typecheck: { checker: "./check.js" } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "dependency:happy-dom",
+            "deferResolve:./check.js dir=/p",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: `include` and `dir`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { test: { include: ["src/**/*.spec.ts", "!src/skip/**"], dir: "tests", benchmark: { include: ["b/**", "!c"] } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/tests/src/**/*.spec.ts",
+            "entry:/p/tests/b/**",
+            "entry:/p/tests/**/*.{test,spec}-d.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: `typecheck.include`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { test: { include: ["a/*.ts"], typecheck: { include: ["t/*.ts"] } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/a/*.ts",
+            "entry:/p/**/*.{bench,benchmark}.?(c|m)[jt]s?(x)",
+            "entry:/p/t/*.ts",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: an `include` that is not a list falls apart into characters" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { test: { include: "ab" } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/a",
+            "entry:/p/b",
+            "entry:/p/**/*.{bench,benchmark}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/*.{test,spec}-d.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: `test.root` and `root`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { root: "app", test: { root: "t", setupFiles: ["./s.ts"] } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/app/index.html production",
+            "alias:/* dir=/p/app",
+            "entry:/p/t/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/t/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:./s.ts dir=/p/t",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: no public directory" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { root: "app", publicDir: false, test: {} };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/app/index.html production",
+            "alias:/* dir=/p/app",
+            "entry:/p/app/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/app/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: aliases as an object" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { resolve: { alias: { "@": "./src", "~": "/abs/lib", "@x/": "./x/", "a*": "./b/*", none: "" } }, test: { alias: { short: "./long" } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "alias:short dir=/p",
+            "alias:short/* dir=/p",
+            "alias:@/* dir=/p",
+            "alias:~/* dir=/p",
+            "alias:@x/ dir=/p",
+            "alias:@x/* dir=/p",
+            "alias:a* dir=/p",
+            "alias:a* dir=/p",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: aliases as a list" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { resolve: { alias: [{ find: "@", replacement: "./src" }, { find: /^x/, replacement: "./y" }, { find: "lib", replacement: "./lib" }] } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "alias:@/* dir=/p",
+            "alias:lib dir=/p",
+            "alias:lib/* dir=/p",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: the pages of browser tests" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { root: "app", test: { root: "t", browser: { enabled: true, testerHtmlPath: "./a.html", instances: [{ testerHtmlPath: "./b.html" }, {}, { testerHtmlPath: "./b.html" }] } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/app/index.html production",
+            "alias:/* dir=/p/app",
+            "entry:/p/t/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/t/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:./b.html dir=/p/t",
+            "deferResolveEntry:./a.html dir=/p/t",
+            "alias:/* dir=/p/t",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: browser tests that are off" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { test: { browser: { enabled: false, testerHtmlPath: "./a.html" } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: SCSS put in front of every style sheet" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { resolve: { alias: { "@": "./src" } }, css: { preprocessorOptions: { scss: { additionalData: '@use "@/styles/vars" as *; @import "./mixins"; @use "bulma/sass";', loadPaths: ["styles"] } } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "alias:@/* dir=/p",
+            "deferResolve:./src/styles/vars.scss optional production dir=/p",
+            "deferResolve:./src/styles/_vars.scss optional production dir=/p",
+            "deferResolve:./src/styles/vars.sass optional production dir=/p",
+            "deferResolve:./src/styles/_vars.sass optional production dir=/p",
+            "deferResolve:./src/styles/vars/_index.scss optional production dir=/p",
+            "deferResolve:./src/styles/vars/index.scss optional production dir=/p",
+            "deferResolve:./src/styles/vars/_index.sass optional production dir=/p",
+            "deferResolve:./src/styles/vars/index.sass optional production dir=/p",
+            "deferResolve:./mixins.scss optional production dir=/p",
+            "deferResolve:./mixins.scss optional production dir=/p/styles",
+            "deferResolve:./_mixins.scss optional production dir=/p",
+            "deferResolve:./_mixins.scss optional production dir=/p/styles",
+            "deferResolve:./mixins.sass optional production dir=/p",
+            "deferResolve:./mixins.sass optional production dir=/p/styles",
+            "deferResolve:./_mixins.sass optional production dir=/p",
+            "deferResolve:./_mixins.sass optional production dir=/p/styles",
+            "deferResolve:./mixins/_index.scss optional production dir=/p",
+            "deferResolve:./mixins/_index.scss optional production dir=/p/styles",
+            "deferResolve:./mixins/index.scss optional production dir=/p",
+            "deferResolve:./mixins/index.scss optional production dir=/p/styles",
+            "deferResolve:./mixins/_index.sass optional production dir=/p",
+            "deferResolve:./mixins/_index.sass optional production dir=/p/styles",
+            "deferResolve:./mixins/index.sass optional production dir=/p",
+            "deferResolve:./mixins/index.sass optional production dir=/p/styles",
+            "deferResolve:./bulma/sass.scss optional production dir=/p",
+            "deferResolve:./bulma/sass.scss optional production dir=/p/styles",
+            "deferResolve:./bulma/_sass.scss optional production dir=/p",
+            "deferResolve:./bulma/_sass.scss optional production dir=/p/styles",
+            "deferResolve:./bulma/sass.sass optional production dir=/p",
+            "deferResolve:./bulma/sass.sass optional production dir=/p/styles",
+            "deferResolve:./bulma/_sass.sass optional production dir=/p",
+            "deferResolve:./bulma/_sass.sass optional production dir=/p/styles",
+            "deferResolve:./bulma/sass/_index.scss optional production dir=/p",
+            "deferResolve:./bulma/sass/_index.scss optional production dir=/p/styles",
+            "deferResolve:./bulma/sass/index.scss optional production dir=/p",
+            "deferResolve:./bulma/sass/index.scss optional production dir=/p/styles",
+            "deferResolve:./bulma/sass/_index.sass optional production dir=/p",
+            "deferResolve:./bulma/sass/_index.sass optional production dir=/p/styles",
+            "deferResolve:./bulma/sass/index.sass optional production dir=/p",
+            "deferResolve:./bulma/sass/index.sass optional production dir=/p/styles",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: `ssr` and library entries" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { ssr: { external: ["a", /b/, "c"] }, build: { ssr: "src/server.ts", lib: { entry: { a: "src/a.ts", b: ["src/b.ts", "src/c.ts"] } } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "dependency:a optional",
+            "dependency:c optional",
+            "deferResolveEntry:/p/src/a.ts production",
+            "deferResolveEntry:/p/src/b.ts production",
+            "deferResolveEntry:/p/src/c.ts production",
+            "deferResolveEntry:/p/src/server.ts production",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: the pages and scripts of a build" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { root: "app", input: ["one.html"], build: { rollupOptions: { input: { main: "index.html", nested: ["n1.html", "/abs/n2.html"] } }, lib: { entry: ["l1.ts"] } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/app/index.html production",
+            "alias:/* dir=/p/app",
+            "entry:/p/app/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/app/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:/p/app/one.html production",
+            "deferResolveEntry:/p/app/index.html production",
+            "deferResolveEntry:/p/app/n1.html production",
+            "deferResolveEntry:/abs/n2.html production",
+            "deferResolveEntry:/p/app/l1.ts production",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: packages named in `resolve`, `optimizeDeps` and `environments`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { resolve: { dedupe: ["vue"], external: ["e1"], extensions: [".js", ".vue", "x", ".mdx"] }, optimizeDeps: { include: ["a > b", "@s/p/sub", "./local", " c/d "] }, environments: { ssr: { resolve: { dedupe: ["d2"], external: ["e2"] }, optimizeDeps: { include: ["o2"] }, build: { rollupOptions: { input: "srv.ts" } } }, w: { input: "w.ts" } } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:src/**/*.vue",
+            "entry:src/**/*.mdx",
+            "dependency:vue optional",
+            "dependency:e1 optional",
+            "dependency:a optional",
+            "dependency:@s/p optional",
+            "dependency:c optional",
+            "dependency:d2 optional",
+            "dependency:e2 optional",
+            "dependency:o2 optional",
+            "deferResolveEntry:/p/srv.ts production",
+            "deferResolveEntry:/p/w.ts production",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a function is called for each environment" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default ({ command, mode, isSsrBuild, isPreview, ssrBuild }) => ({ root: [command, mode, String(isSsrBuild), String(isPreview), String(ssrBuild)].join("-") });"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/serve-development-undefined-undefined-undefined/index.html production",
+            "alias:/* dir=/p/serve-development-undefined-undefined-undefined",
+            "entry:/p/serve-development-undefined-undefined-undefined/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/serve-development-undefined-undefined-undefined/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:/p/serve-production-undefined-undefined-undefined/index.html production",
+            "alias:/* dir=/p/serve-production-undefined-undefined-undefined",
+            "entry:/p/serve-production-undefined-undefined-undefined/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/serve-production-undefined-undefined-undefined/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:/p/build-development-undefined-undefined-undefined/index.html production",
+            "alias:/* dir=/p/build-development-undefined-undefined-undefined",
+            "entry:/p/build-development-undefined-undefined-undefined/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/build-development-undefined-undefined-undefined/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:/p/build-development-false-undefined-false/index.html production",
+            "alias:/* dir=/p/build-development-false-undefined-false",
+            "entry:/p/build-development-false-undefined-false/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/build-development-false-undefined-false/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:/p/build-development-true-undefined-true/index.html production",
+            "alias:/* dir=/p/build-development-true-undefined-true",
+            "entry:/p/build-development-true-undefined-true/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/build-development-true-undefined-true/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:/p/build-production-undefined-undefined-undefined/index.html production",
+            "alias:/* dir=/p/build-production-undefined-undefined-undefined",
+            "entry:/p/build-production-undefined-undefined-undefined/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/build-production-undefined-undefined-undefined/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:/p/build-production-false-undefined-false/index.html production",
+            "alias:/* dir=/p/build-production-false-undefined-false",
+            "entry:/p/build-production-false-undefined-false/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/build-production-false-undefined-false/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:/p/build-production-true-undefined-true/index.html production",
+            "alias:/* dir=/p/build-production-true-undefined-true",
+            "entry:/p/build-production-true-undefined-true/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/build-production-true-undefined-true/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a function that throws" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default () => { throw new Error("no config for you"); };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/vitest.config.ts",
+            "error Error loading vitest.config.ts (no config for you)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: a function that returns nothing" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", "export default () => {};")?
+        assert found("vitest", [])? == [
+            "entry:/p/vitest.config.ts",
+            "error Error loading vitest.config.ts (Cannot read properties of undefined (reading 'test'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: projects written inside the configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { root: "r", test: { projects: [{ extends: true, test: { name: "a", setupFiles: ["./a.ts"] } }, { root: "pb", test: { include: ["b/*.ts"], setupFiles: ["./b.ts"] } }, { extends: "./vite.base.ts", test: { root: "pc", setupFiles: ["./c.ts"] } }, env => ({ test: { setupFiles: ["./" + env.mode + ".ts"] } })] } };"#)?
+        fknip.plugins.fixture_put("/p/vite.base.ts", "export default { test: { setupFiles: ['./base.ts'] } };")?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/r/index.html production",
+            "alias:/* dir=/p/r",
+            "entry:/p/r/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/r/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/r/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/r/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:./a.ts dir=/p/r",
+            "deferResolveEntry:/p/pb/index.html production",
+            "alias:/* dir=/p/pb",
+            "entry:/p/pb/b/*.ts",
+            "entry:/p/pb/**/*.{bench,benchmark}.?(c|m)[jt]s?(x)",
+            "entry:/p/pb/**/*.{test,spec}-d.?(c|m)[jt]s?(x)",
+            "entry:/p/pb/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:./b.ts dir=/p/pb",
+            "entry:/p/pc/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/pc/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:./c.ts dir=/p/pc",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:./test.ts dir=/p",
+            "entry:/p/vitest.config.ts",
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:./base.ts dir=/p",
+            "entry:/p/vite.base.ts",
+        ]
+    }
+}
+
+test "resolve_config: projects given as patterns" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { test: { projects: ["packages/*", "apps/*/vitest.config.ts", "!packages/skip", "other/vitest.unit.config.ts", "other/jest.config.ts"] } };"#)?
+        fknip.plugins.fixture_put("/p/packages/a/vitest.config.ts", "export default { test: { setupFiles: ['./a.ts'] } };")?
+        fknip.plugins.fixture_put("/p/packages/b/vite.config.js", "export default { root: 'x', test: { setupFiles: ['./b.ts'], root: 'y' } };")?
+        fknip.plugins.fixture_put("/p/packages/c/readme.md", "")?
+        fknip.plugins.fixture_put("/p/packages/skip/vitest.config.ts", "export default {}")?
+        fknip.plugins.fixture_put("/p/apps/x/vitest.config.ts", "export default { test: { setupFiles: ['./x.ts'], dir: 'd' } };")?
+        fknip.plugins.fixture_put("/p/other/vitest.unit.config.ts", "export default { test: { environment: 'jsdom' } };")?
+        fknip.plugins.fixture_put("/p/other/jest.config.ts", "export default {}")?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: `projects` that is not a list" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", "export default { test: { projects: 42 } };")?
+        assert found("vitest", [])? == [
+            "entry:/p/vitest.config.ts",
+            "error Error loading vitest.config.ts (config.test.projects is not iterable)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: a project that is `null`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", "export default { test: { projects: [null] } };")?
+        assert found("vitest", [])? == [
+            "entry:/p/vitest.config.ts",
+            "error Error loading vitest.config.ts (Cannot read properties of null (reading 'extends'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: projects under their old name" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", r#"export default { test: { workspace: [{ test: { setupFiles: ["./w.ts"], environment: "jsdom" } }, "packages/*"] } };"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "dependency:jsdom",
+            "deferResolve:./w.ts dir=/p",
+            "entry:/p/vitest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a workspace file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.workspace.ts", r#"import { defineWorkspace } from "vitest/config"; export default ["packages/*", { test: { name: "a", setupFiles: ["./a.ts"] } }, { root: "b", test: { include: ["x/*.ts"] } }];"#)?
+        assert found("vitest", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:./a.ts dir=/p",
+            "deferResolveEntry:/p/b/index.html production",
+            "alias:/* dir=/p/b",
+            "entry:/p/b/x/*.ts",
+            "entry:/p/b/**/*.{bench,benchmark}.?(c|m)[jt]s?(x)",
+            "entry:/p/b/**/*.{test,spec}-d.?(c|m)[jt]s?(x)",
+            "entry:/p/b/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:/p/vitest.workspace.ts",
+        ]
+    }
+}
+
+test "resolve_config: no test files when the knip configuration sets the entries" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vitest":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/knip.json", r#"{"vitest":{"entry":["t/*.ts"]}}"#)?
+        fknip.plugins.fixture_put("/p/vitest.config.ts", "export default { test: { dir: 'd' } };")?
+        fknip.plugins.fixture_put("/p/vite.config.ts", "export default { test: { include: ['i/*.ts'] } };")?
+        assert found("vitest", [])? == [
+            "entry:t/*.ts",
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/d/t/*.ts",
+            "entry:/p/vitest.config.ts",
+        ]
+        assert found("vite", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "entry:/p/i/*.ts",
+            "entry:/p/**/*.{bench,benchmark}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/*.{test,spec}-d.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:/p/vite.config.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve_inputs: reporters, coverage, environment and type checker" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1"},"gitHooks":{"h0":"vitest --ui --coverage.provider=istanbul","h1":"vitest --coverage","h2":"vitest -r pkg --reporter=junit --reporter ./r.ts --reporter @o/r --environment jsdom","h3":"vitest --root pkg --environment ./env.ts --typecheck.checker tsc --coverage.provider custom --coverage.customProviderModule ./c.ts","h4":"vitest --environment node --typecheck.checker=./chk.js --reporter verbose","h5":"vitest --environment nuxt --coverage --coverage.enabled","h6":"vitest --coverage.provider v8 run"}}"#)?
+        assert found("yorkie", [])? == [
+            "dependency:yorkie",
+            "binary:vitest",
+            "dependency:@vitest/ui optional",
+            "dependency:@vitest/coverage-istanbul",
+            "binary:vitest",
+            "dependency:@vitest/coverage-v8 optional",
+            "binary:vitest",
+            "deferResolve:./r.ts dir=/p/pkg",
+            "dependency:@o/r",
+            "dependency:jsdom",
+            "binary:vitest",
+            "deferResolve:./c.ts dir=/p/pkg",
+            "deferResolve:./env.ts dir=/p/pkg",
+            "dependency:typescript",
+            "binary:vitest",
+            "deferResolve:./chk.js dir=/p",
+            "binary:vitest",
+            "dependency:@vitest/coverage-v8 optional",
+            "dependency:vitest-environment-nuxt optional",
+            "binary:vitest",
+            "dependency:@vitest/coverage-v8",
+        ]
+    }
+}

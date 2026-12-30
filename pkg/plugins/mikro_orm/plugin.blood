@@ -1,0 +1,74 @@
+namespace fknip.plugins.mikro_orm
+
+/// `/[*?{}[]/`: the text is a pattern already.
+priv fn is_pattern(text: str) -> bool {
+    for mark in ["*", "?", "{", "}", "["] {
+        if text.contains(mark) {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `toEntityEntry`: a file, a pattern, or a directory that stands for the source
+/// files below it.
+priv fn entity_entry(path: str, base_dir: str) -> fknip.model.Input {
+    let is_file = fknip.plugins.ends_with_any(path, [".js", ".cjs", ".mjs", ".ts", ".cts", ".mts"])
+    let pattern = if is_file || is_pattern(path) { path.clone() } else { fknip.vfs.join(path, "**/*.{js,cjs,mjs,ts,cts,mts}") }
+    fknip.model.to_production_entry(fknip.vfs.to_absolute(pattern, base_dir))
+}
+
+/// The files of the directories that the `pathTs`, else the `path`, of `section` names
+/// (else of `default_dir`), by its `glob` (else `default_glob`).
+priv fn folder_entries(ctx: fknip.plugins.Ctx, section: u32, default_dir: str, default_glob: str, base_dir: str, mut out: fknip.plugins.Inputs) {
+    let dirs = ctx.strs(ctx.get(section, "pathTs"))
+    if dirs.len() == 0 {
+        dirs = ctx.strs(ctx.get(section, "path"))
+    }
+    if dirs.len() == 0 {
+        dirs.push(default_dir.clone())
+    }
+    let pattern = ctx.str_or(ctx.get(section, "glob"), default_glob)
+    for dir in dirs {
+        out.production_entry(fknip.vfs.to_absolute(fknip.vfs.join(dir, pattern), base_dir))
+    }
+}
+
+/// The entities, migrations and seeders of one ORM configuration object.
+priv fn orm_inputs(ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let configured = ctx.get(config, "baseDir")
+    let base_dir = if ctx.is_str(configured) { fknip.vfs.to_absolute(ctx.str(configured), ctx.cwd) } else { ctx.cwd.clone() }
+    for key in ["entities", "entitiesTs"] {
+        for path in ctx.strs(ctx.get(config, key)) {
+            out.push(entity_entry(path, base_dir))
+        }
+    }
+    let migrations = ctx.get(config, "migrations")
+    if ctx.is_undefined(ctx.get(migrations, "migrationsList")) {
+        folder_entries(ctx, migrations, "./migrations", "!(*.d).{js,ts,cjs}", base_dir, mut out)
+    }
+    folder_entries(ctx, ctx.get(config, "seeder"), "./seeders", "!(*.d).{js,ts}", base_dir, mut out)
+}
+
+/// knip: `resolveConfig`: `package.json` names configuration files; a configuration file
+/// holds one configuration or several, or functions that make them.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    if ctx.config_file_name == "package.json" {
+        for path in ctx.strs(ctx.get(config, "configPaths")) {
+            out.push(fknip.plugins.in_dir(fknip.model.to_config("mikro-orm", path), ctx.cwd))
+        }
+        return
+    }
+    for item in ctx.one_or_many(config) {
+        let resolved = item
+        if ctx.is_func(item) {
+            let context_name = ctx.add_str("default")
+            resolved = fknip.plugins.eleventy.call_config_function(mut ctx, item, 0, [context_name])?
+        }
+        for options in ctx.one_or_many(resolved) {
+            if ctx.is_object(options) {
+                orm_inputs(ctx, options, mut out)
+            }
+        }
+    }
+}

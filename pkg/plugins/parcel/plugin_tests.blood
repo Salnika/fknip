@@ -1,0 +1,82 @@
+namespace fknip.plugins.parcel
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: every section of `.parcelrc`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"parcel":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/.parcelrc", "{ // c\n \"extends\": [\"@parcel/config-default\", \"./x.json\", \"...\"], \"resolvers\": [\"r1\", \"...\"], \"transformers\": { \"*.ts\": [\"t1\", \"...\"], \"*.js\": \"t2\" }, \"bundler\": \"b1\", \"namers\": \"n1\", \"runtimes\": {\"browser\": [\"rt1\"]}, \"packagers\": { \"*.p\": \"p1\" }, \"optimizers\": { \"*.o\": [\"o1\"] }, \"compressors\": { \"*.c\": [\"c1\"] }, \"reporters\": [\"...\", \"rep1\"], \"validators\": { \"*.v\": [\"v1\", \"./v2.js\"] }, }")?
+        assert found("parcel", [])? == [
+            "parcel deferResolve:@parcel/config-default",
+            "parcel deferResolve:./x.json",
+            "parcel deferResolve:r1",
+            "parcel deferResolve:t1",
+            "parcel deferResolve:t2",
+            "parcel deferResolve:b1",
+            "parcel deferResolve:n1",
+            "parcel deferResolve:rt1",
+            "parcel deferResolve:p1",
+            "parcel deferResolve:o1",
+            "parcel deferResolve:c1",
+            "parcel deferResolve:rep1",
+            "parcel deferResolve:v1",
+            "parcel deferResolve:./v2.js",
+            "parcel alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve_config: names that are not in a list" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"parcel":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/.parcelrc", r#"{"extends":"@parcel/config-default","resolvers":"","reporters":"solo"}"#)?
+        assert found("parcel", [])? == [
+            "parcel deferResolve:@parcel/config-default",
+            "parcel deferResolve:solo",
+            "parcel alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve_config: sources of `package.json` and of its targets" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"parcel":"1.0.0"},"source":"src/index.html","targets":{"main":{"source":["a.ts","b.ts",4]},"x":false,"y":null,"z":{}},"scripts":{"a":"parcel build index.html other.html --config @x/conf --reporter r1 --reporter ./r2.js","b":"parcel serve a.html","c":"parcel z.html --config ./my.parcelrc","d":"parcel watch --config ./other.json","e":"parcel"}}"#)?
+        fknip.plugins.fixture_put("/p/index.html", "<script type=module src='./a.ts'></script><script src='/b.ts'></script>")?
+        fknip.plugins.fixture_put("/p/a.ts", "")?
+        fknip.plugins.fixture_put("/p/b.ts", "")?
+        assert found("parcel", [])? == [
+            "parcel alias:/* dir=/p",
+            "parcel entry:src/index.html production",
+            "parcel entry:a.ts production",
+            "parcel entry:b.ts production",
+        ]
+    }
+}
+
+test "resolve_inputs: entry files, configuration and reporters" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0","parcel":"1.0.0"},"gitHooks":{"h0":"parcel build index.html other.html --config @x/conf --reporter r1 --reporter ./r2.js","h1":"parcel z.html --config ./my.parcelrc","h2":"parcel watch --config ./other.json"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:parcel",
+            "yorkie entry:index.html production",
+            "yorkie entry:other.html production",
+            "yorkie dependency:@x/conf",
+            "yorkie deferResolve:r1 dir=/p",
+            "yorkie deferResolve:./r2.js dir=/p",
+            "yorkie binary:parcel",
+            "yorkie entry:z.html production",
+            "yorkie binary:parcel",
+        ]
+    }
+}

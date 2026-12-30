@@ -1,0 +1,40 @@
+namespace fknip.plugins.cloudflare
+
+/// Whether an import has the attribute `type: "cf-worker"`.
+priv fn is_worker_import(file: fknip.plugins.ConfigSource, node: u32) -> bool {
+    for attribute in file.ast.list(node, .Attributes) {
+        if fknip.plugins.property_is(file, attribute, "type") && fknip.plugins.string_or_empty(file, file.ast.child(attribute, .Value)) == "cf-worker" {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `getEntrypoint`: the `entrypoint` given to `defineWorker({ entrypoint })` or
+/// `defineConfig({ worker: { entrypoint } })`; empty when there is none.
+priv fn entrypoint(file: fknip.plugins.ConfigSource, call: u32) -> str {
+    let callee = file.ast.child(call, .Callee)
+    let options = fknip.plugins.resolve_object_arg(file, fknip.plugins.argument(file, call, 0))
+    if file.ast.is_ident(file.src, callee, "defineConfig") {
+        options = fknip.plugins.find_property(file, options, "worker")
+    } else if !file.ast.is_ident(file.src, callee, "defineWorker") {
+        return ""
+    }
+    fknip.plugins.string_or_empty(file, fknip.plugins.find_property(file, options, "entrypoint"))
+}
+
+/// knip: `resolveFromAST`: the Workers a `cloudflare.config.ts` imports or names.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    for node in fknip.plugins.program_body(file) {
+        if file.ast.kind(node) == .ImportDeclaration && is_worker_import(file, node) {
+            let source = fknip.plugins.string_or_empty(file, file.ast.child(node, .Source))
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(source)))
+        }
+    }
+    for call in fknip.plugins.find_imported_calls(file, ["cf/config"]) {
+        let specifier = entrypoint(file, call)
+        if specifier.len() > 0 {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(specifier)))
+        }
+    }
+}

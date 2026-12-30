@@ -1,0 +1,206 @@
+namespace fknip.resolve
+
+/// The search for the tsconfig that governs one file, carried from the nearest
+/// `tsconfig.json` upwards.
+priv struct OwnerSearch {
+    /// Also note the tsconfigs that list the file only by directory layout. Only the
+    /// nearest tsconfig and its references are searched this way.
+    priv relaxed: bool
+    priv searched: Vec<u32>
+    /// `SLOT_NONE` or a tsconfig that lists the file, as do projects it references.
+    priv fallback: u32
+    priv relaxed_owner: u32
+    priv relaxed_fallback: u32
+}
+
+/// True when a project that `start` references, directly or not, lists `path` at least
+/// as firmly as `level`.
+priv fn reference_lists(r: Resolver, start: u32, path: str, relaxed: bool, level: u8) -> bool {
+    let seen: Vec<u32> = [start]
+    let next: u64 = 0
+    while next < seen.len() {
+        let current = seen[next].to_u64()
+        next += 1
+        for i in 0..r.tsconfigs[current].references.len() {
+            let reference = r.tsconfigs[current].references[i]
+            if seen.contains(reference) {
+                continue
+            }
+            if tsconfig_file_match(r.tsconfigs[reference.to_u64()], path, relaxed) >= level {
+                return true
+            }
+            seen.push(reference)
+        }
+    }
+    false
+}
+
+/// Looks at `start` and the projects it references, breadth first. Returns the tsconfig
+/// that lists `path` while none of its own references does; `SLOT_NONE` otherwise, with
+/// the next best choices noted in `s`.
+priv fn search_owner(r: Resolver, mut s: OwnerSearch, start: u32, path: str) -> u32 {
+    let fallback = SLOT_NONE
+    let queue: Vec<u32> = []
+    let next: u64 = 0
+    let current = start
+    loop {
+        if !s.searched.contains(current) {
+            let listed = tsconfig_file_match(r.tsconfigs[current.to_u64()], path, s.relaxed)
+            if listed == MATCH_EXACT {
+                if !reference_lists(r, current, path, false, MATCH_EXACT) {
+                    return current + SLOT_FIRST
+                }
+                if fallback == SLOT_NONE {
+                    fallback = current + SLOT_FIRST
+                }
+            } else if listed == MATCH_RELAXED && s.relaxed_owner == SLOT_NONE {
+                if !reference_lists(r, current, path, true, MATCH_RELAXED) {
+                    s.relaxed_owner = current + SLOT_FIRST
+                } else if s.relaxed_fallback == SLOT_NONE {
+                    s.relaxed_fallback = current + SLOT_FIRST
+                }
+            }
+            s.searched.push(current)
+            for i in 0..r.tsconfigs[current.to_u64()].references.len() {
+                queue.push(r.tsconfigs[current.to_u64()].references[i])
+            }
+        }
+        if next >= queue.len() {
+            break
+        }
+        current = queue[next]
+        next += 1
+    }
+    if fallback != SLOT_NONE {
+        s.fallback = fallback
+    }
+    s.relaxed = false
+    SLOT_NONE
+}
+
+/// The tsconfig at `file` as a slot: `SLOT_NONE` when there is no such file.
+priv fn tsconfig_slot_of_file(mut r: Resolver, file: u32) -> u32 needs { std.sys.Fs } {
+    if !r.paths.is_file(file) {
+        return SLOT_NONE
+    }
+    match try load_tsconfig(mut r, file) {
+        .Ok(index) => index + SLOT_FIRST,
+        .Err(why) => if why == Failure.NotFound { SLOT_NONE } else { SLOT_BROKEN },
+    }
+}
+
+/// The tsconfig of a directory: `tsconfig.json`, or else `jsconfig.json`.
+priv fn tsconfig_slot_of_dir(mut r: Resolver, dir: u32) -> u32 needs { std.sys.Fs } {
+    let known = r.paths.tsconfig_slot(dir)
+    if known != SLOT_UNKNOWN {
+        return known
+    }
+    let slot = tsconfig_slot_of_file(mut r, r.paths.child(dir, "tsconfig.json"))
+    if slot == SLOT_NONE {
+        slot = tsconfig_slot_of_file(mut r, r.paths.child(dir, "jsconfig.json"))
+    }
+    r.paths.set_tsconfig_slot(dir, slot)
+    slot
+}
+
+/// The tsconfig whose `paths` apply to imports written in `file`, as a slot.
+priv fn governing_tsconfig(mut r: Resolver, o: Options, file: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    if o.tsconfig == TsconfigMode.Off || r.paths.in_node_modules(file) {
+        return SLOT_NONE
+    }
+    let manual = o.tsconfig == TsconfigMode.Manual
+    if manual {
+        let configured = r.paths.intern(o.tsconfig_file)
+        if configured != r.manual_file {
+            r.paths.clear_manual_owners()
+            r.manual_file = configured
+        }
+    }
+    let known = r.paths.owner_slot(file, manual)
+    if known == SLOT_BROKEN {
+        fail .BadTsconfig
+    }
+    if known != SLOT_UNKNOWN {
+        return known
+    }
+    let found = SLOT_BROKEN
+    match try find_owner(mut r, file, manual) {
+        .Ok(slot) => {
+            found = slot
+        },
+        .Err(_) => {},
+    }
+    r.paths.set_owner_slot(file, manual, found)
+    if found == SLOT_BROKEN {
+        fail .BadTsconfig
+    }
+    found
+}
+
+priv fn find_owner(mut r: Resolver, file: u32, manual: bool) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let path: str = r.paths.text(file).to_owned()
+    let search = OwnerSearch { relaxed: !manual, searched: [], fallback: SLOT_NONE, relaxed_owner: SLOT_NONE, relaxed_fallback: SLOT_NONE }
+    if manual {
+        let root = load_tsconfig(mut r, r.manual_file)?
+        let owner = search_owner(r, mut search, root, path)
+        if owner != SLOT_NONE {
+            return owner
+        }
+        if search.fallback != SLOT_NONE {
+            return search.fallback
+        }
+        return root + SLOT_FIRST
+    }
+    let nearest = SLOT_NONE
+    let at = if r.paths.is_dir(file) { file } else { r.paths.parent(file) }
+    while at != NO_PATH {
+        let slot = tsconfig_slot_of_dir(mut r, at)
+        let beside = true
+        loop {
+            if slot == SLOT_NONE {
+                break
+            }
+            if slot == SLOT_BROKEN {
+                if nearest != SLOT_NONE {
+                    break
+                }
+                fail .BadTsconfig
+            }
+            let index = slot - SLOT_FIRST
+            let owner = search_owner(r, mut search, index, path)
+            if owner != SLOT_NONE {
+                return owner
+            }
+            beside = beside && r.paths.name(r.tsconfigs[index.to_u64()].path) == "tsconfig.json"
+            if nearest == SLOT_NONE {
+                nearest = slot
+            }
+            if !beside {
+                break
+            }
+            beside = false
+            slot = tsconfig_slot_of_file(mut r, r.paths.child(at, "jsconfig.json"))
+        }
+        at = r.paths.parent(at)
+    }
+    if search.fallback != SLOT_NONE {
+        return search.fallback
+    }
+    if search.relaxed_owner != SLOT_NONE {
+        return search.relaxed_owner
+    }
+    if search.relaxed_fallback != SLOT_NONE {
+        return search.relaxed_fallback
+    }
+    nearest
+}
+
+/// The path of the tsconfig that governs imports written in `file` under the options
+/// `o` (oxc-resolver's `findTsconfigSync`); empty when there is none or it is broken.
+pub fn Resolver.tsconfig_of(mut r: Resolver, o: Options, file: str) -> str needs { std.sys.Fs } {
+    let id = r.paths.intern(file)
+    match try governing_tsconfig(mut r, o, id) {
+        .Ok(slot) => if slot >= SLOT_FIRST { r.paths.text(r.tsconfigs[(slot - SLOT_FIRST).to_u64()].path).to_owned() } else { "" },
+        .Err(_) => "",
+    }
+}

@@ -1,0 +1,85 @@
+namespace fknip.vfs
+
+// The table of expectations computed by Node is in `path_oracle_tests.blood`. The tests
+// here cover what Node cannot answer for: ownership, and the cases this package defines
+// for itself.
+
+test "path: dirname, basename and extname lend a slice of the argument" {
+    // Longer than the 23 bytes a string keeps inline, so a copy would allocate.
+    let p = "/a/long/enough/path/to/leave/the/inline/buffer/of/a/string/file.name.d.ts"
+    let before = std.perf.heap_allocs()
+    let d: view str = dirname(p)
+    let b: view str = basename(p)
+    let e: view str = extname(p)
+    let w: view str = basename_without(p, ".d.ts")
+    let same = is_same_or_ancestor(d, p) && is_absolute(p) && !is_in_node_modules(p) && is_internal(p)
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert d == "/a/long/enough/path/to/leave/the/inline/buffer/of/a/string"
+    assert b == "file.name.d.ts"
+    assert e == ".ts"
+    assert w == "file.name"
+    assert same
+}
+
+test "path: resolve without an absolute part stays relative" {
+    assert resolve("a", "b") == "a/b"
+    assert resolve("a/b", "../c") == "a/c"
+    assert resolve("a/b/", "c/") == "a/b/c"
+    assert resolve("a", "../..") == ".."
+    assert resolve("", "") == "."
+    assert resolve("", "a/") == "a"
+    assert resolve("a", "") == "a"
+    assert resolve("./a", "./b") == "a/b"
+    assert resolve("a", "..") == "."
+    // An absolute second part wins, as in Node.
+    assert resolve("a", "/x/../y/") == "/y"
+    assert resolve("", "/") == "/"
+}
+
+test "path: join_all takes any number of parts" {
+    let parts: Vec<str> = ["/a", "b", "", "../c", "d/"]
+    assert join_all(parts) == "/a/c/d/"
+    let none: Vec<str> = []
+    assert join_all(none) == "."
+    let empty: Vec<str> = ["", ""]
+    assert join_all(empty) == "."
+    let one: Vec<str> = ["x//y/"]
+    assert join_all(one) == "x/y/"
+    let up: Vec<str> = ["a", "..", "..", "b"]
+    assert join_all(up) == "../b"
+}
+
+test "path: join with already normalized parts is the plain concatenation" {
+    assert join("/repo/packages/app", "src/index.ts") == "/repo/packages/app/src/index.ts"
+    assert join("/repo", "node_modules") == "/repo/node_modules"
+    assert join("/", "a") == "/a"
+    assert join3("/repo", "node_modules", ".cache") == "/repo/node_modules/.cache"
+}
+
+test "path: relative is what gets from one absolute path to another" {
+    assert relative("/repo", "/repo/src/index.ts") == "src/index.ts"
+    assert relative("/repo", "/repo") == "."
+    assert relative("/repo/packages/a", "/repo/packages/b/src") == "../b/src"
+    assert relative("/repo/packages/a", "/repo") == "../.."
+    assert relative("/repo", "/repository/x") == "../repository/x"
+    assert relative("/", "/a/b") == "a/b"
+    assert relative("/a/b", "/") == "../.."
+    assert to_relative("/repo/src/a.ts", "/repo") == "src/a.ts"
+    assert to_relative("./a.ts", "/repo") == "./a.ts"
+    assert to_absolute("src/a.ts", "/repo") == "/repo/src/a.ts"
+    assert to_absolute("/abs/a.ts", "/repo") == "/abs/a.ts"
+}
+
+test "path: entry_path puts one slash between a directory and a name" {
+    assert entry_path("/repo/src", "index.ts") == "/repo/src/index.ts"
+    assert entry_path("/", "repo") == "/repo"
+    assert entry_path("/repo/", "src") == "/repo/src"
+    assert entry_path("", "src") == "src"
+    assert entry_path("src", "a/b.ts") == "src/a/b.ts"
+    assert entry_path(".", "a.ts") == "./a.ts"
+    // Where both parts are normalized it is `join`.
+    assert entry_path("/repo/packages/app", "src/index.ts") == join("/repo/packages/app", "src/index.ts")
+    assert entry_path("/", "a") == join("/", "a")
+    assert entry_path("packages/app", "é.ts") == join("packages/app", "é.ts")
+}

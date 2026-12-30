@@ -1,0 +1,142 @@
+namespace fknip.config
+
+/// What a `--workspace` value selects by.
+@derive(Copy, Eq)
+priv enum SelectorKind {
+    /// A package name or a glob of package names: `@scope/*`.
+    PkgName,
+    /// The directory of a workspace: `packages/a`.
+    DirPath,
+    /// A glob of workspace directories, written with a leading `./`.
+    DirGlob,
+}
+
+priv struct Selector {
+    kind: SelectorKind
+    pattern: str
+    is_negated: bool
+}
+
+/// True when `pattern` has a glob character.
+priv fn has_glob_chars(pattern: str) -> bool {
+    let b: [u8] = pattern
+    for c in b {
+        if c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `parseWorkspaceSelector`: a leading `!` negates; `./x` is a directory glob; a
+/// path with a slash that is no scoped name and no glob is a directory, and so is the
+/// name of an existing directory with a `package.json`; anything else is a package name.
+priv fn parse_selector(mut tree: fknip.vfs.Tree, token: str, cwd: str) -> Selector needs { std.sys.Fs } {
+    let trimmed = fknip.text.trim(token)
+    let is_negated = trimmed.starts_with("!")
+    let pattern = if is_negated { "${trimmed[1..]}" } else { "$trimmed" }
+    if pattern.starts_with("./") {
+        return Selector { kind: .DirGlob, pattern: "${pattern[2..]}", is_negated: is_negated }
+    }
+    if pattern.contains("/") && !pattern.starts_with("@") && !has_glob_chars(pattern) {
+        return Selector { kind: .DirPath, pattern: pattern, is_negated: is_negated }
+    }
+    let dir = fknip.vfs.join(cwd, pattern)
+    if tree.is_dir(dir) && tree.is_file(fknip.vfs.join(dir, "package.json")) {
+        return Selector { kind: .DirPath, pattern: pattern, is_negated: is_negated }
+    }
+    Selector { kind: .PkgName, pattern: pattern, is_negated: is_negated }
+}
+
+/// The workspace names one selector stands for, or knip's error when a selector that
+/// has to match something matches nothing.
+priv fn apply_selector(selector: Selector, packages: Vec<WorkspacePackage>, available: Vec<str>) -> Vec<str> fails { Error } {
+    let matches: Vec<str> = []
+    let pattern = selector.pattern
+    match selector.kind {
+        .PkgName => {
+            // Each package name once, in the order first seen, leading to the last
+            // workspace that has it.
+            let glob = fknip.glob.Pattern.compile(pattern, fknip.glob.Options.new())
+            let names: Vec<str> = []
+            let targets: Vec<u64> = []
+            for i in 0..packages.len() {
+                let known = for k in 0..names.len() {
+                    if names[k] == packages[i].pkg_name {
+                        targets[k] = i
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !known {
+                    names.push(packages[i].pkg_name.clone())
+                    targets.push(i)
+                }
+            }
+            for k in 0..names.len() {
+                if glob.matches(names[k]) {
+                    matches.push(packages[targets[k]].name.clone())
+                }
+            }
+            if matches.len() == 0 && !selector.is_negated && !has_glob_chars(pattern) {
+                fail Error.configuration("Workspace package name \"$pattern\" did not match any workspaces.")
+            }
+        },
+        .DirPath => {
+            if available.contains(pattern) {
+                matches.push("$pattern")
+            } else if !selector.is_negated {
+                fail Error.configuration("Workspace directory \"$pattern\" not found.")
+            }
+        },
+        .DirGlob => {
+            let glob = fknip.glob.Pattern.compile(pattern, fknip.glob.Options.new())
+            for name in available {
+                if glob.matches(name) {
+                    matches.push("$name")
+                }
+            }
+            if matches.len() == 0 && !selector.is_negated {
+                fail Error.configuration("Workspace directory pattern \"$pattern\" did not match any workspaces.")
+            }
+        },
+    }
+    matches
+}
+
+/// The workspaces the `--workspace` values select (knip's `selectWorkspaces`), in the
+/// order they are selected: what the positive selectors match (every available workspace
+/// when there is none) without what the negated ones match. `packages` are all the
+/// manifests found, `available` the names of the workspaces that are not ignored.
+pub fn select_workspaces(mut tree: fknip.vfs.Tree, selectors: [str], cwd: str, packages: Vec<WorkspacePackage>, available: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let parsed: Vec<Selector> = []
+    let any_positive = false
+    for token in selectors {
+        let s = parse_selector(mut tree, token, cwd)
+        if !s.is_negated {
+            any_positive = true
+        }
+        parsed.push(s)
+    }
+    let selected: Vec<str> = if any_positive { [] } else { available.clone() }
+    for s in parsed {
+        if s.is_negated {
+            continue
+        }
+        for name in apply_selector(s, packages, available)? {
+            if !selected.contains(name) {
+                selected.push("$name")
+            }
+        }
+    }
+    for s in parsed {
+        if !s.is_negated {
+            continue
+        }
+        for name in apply_selector(s, packages, available)? {
+            selected.retain { kept => kept != name }
+        }
+    }
+    selected
+}

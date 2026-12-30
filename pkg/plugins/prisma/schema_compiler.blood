@@ -1,0 +1,53 @@
+namespace fknip.plugins.prisma
+
+/// knip: `registerCompilers`: `.prisma` files, when Prisma is a dependency. What the
+/// compiler needs to know is whether the project lists `@prisma/client`.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    if setup.has_dependency("prisma") {
+        setup.register_with(".prisma", 0, if setup.all_dependencies.contains("@prisma/client") { "client" } else { "" })
+    }
+}
+
+/// knip's schema compiler: the packages and commands the `generator` blocks of a schema
+/// name, as JavaScript. The `prisma-client-js` provider makes `@prisma/client`, which
+/// only counts when `data` says the project lists it; a provider with a space in it is a
+/// command.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    if !source.contains("generator") {
+        return ""
+    }
+    let .Ok(generator) = try fknip.text.JsRegex.compile("^[ \\t]*generator\\s+\\w+\\s*\\{([^}]*)\\}", "gm") else {
+        return ""
+    }
+    let .Ok(provider_line) = try fknip.text.JsRegex.compile("^\\s*provider\\s*=\\s*\"([^\"]+)\"", "m") else {
+        return ""
+    }
+    let imports: Vec<str> = []
+    let from: u64 = 0
+    while generator.captures(source, from) is .Some(groups) {
+        let .Some(block) = groups[0] else {
+            break
+        }
+        from = block.end
+        let body = if groups[1] is .Some(inside) { "${source[inside.start..inside.end]}" } else { "" }
+        let provider = ""
+        if provider_line.captures(body, 0) is .Some(found) {
+            if found[1] is .Some(name) {
+                provider = "${body[name.start..name.end]}"
+            }
+        }
+        if provider.len() == 0 || provider == "prisma-client" {
+            continue
+        }
+        if provider == "prisma-client-js" {
+            if data == "client" {
+                imports.push("import '@prisma/client';")
+            }
+        } else if provider.contains(" ") {
+            imports.push("$$`$provider`;")
+        } else {
+            imports.push("import '$provider';")
+        }
+    }
+    fknip.plugins.join_strs(imports, "\n")
+}

@@ -1,0 +1,283 @@
+namespace fknip.graph
+
+// The deputy as the probe's `state` event shows it (tools/probe/README.md): the same
+// keys in the same order as knip's object, with the probe's markers for maps, sets and
+// regular expressions.
+
+priv fn deputy_json_key(mut out: std.bytes.Bytes, mut first: bool, name: str) {
+    if !first {
+        out.push_byte(',')
+    }
+    first = false
+    fknip.data.write_json_string(mut out, name)
+    out.push_byte(':')
+}
+
+priv fn deputy_json_bool(mut out: std.bytes.Bytes, value: bool) {
+    out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn deputy_json_strs(mut out: std.bytes.Bytes, values: [str]) {
+    out.push_byte('[')
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        fknip.data.write_json_string(mut out, values[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn deputy_json_set(mut out: std.bytes.Bytes, values: [str]) {
+    out.push_str("{\"$$set\":")
+    deputy_json_strs(mut out, values)
+    out.push_byte('}')
+}
+
+/// A pattern as knip holds it: a string, or a regular expression.
+priv fn deputy_json_pattern(mut out: std.bytes.Bytes, p: fknip.config.IgnorePattern) {
+    if p.kind == fknip.config.PatternKind.Regex || p.is_regexp_value {
+        out.push_str("{\"$$regexp\":")
+        fknip.data.write_json_string(mut out, p.source())
+        out.push_str(",\"flags\":")
+        fknip.data.write_json_string(mut out, p.flags)
+        out.push_byte('}')
+    } else {
+        fknip.data.write_json_string(mut out, p.text)
+    }
+}
+
+priv fn deputy_json_patterns(mut out: std.bytes.Bytes, list: DeputyIgnores) {
+    out.push_byte('[')
+    for i in 0..list.items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        deputy_json_pattern(mut out, list.items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn deputy_json_unused(mut out: std.bytes.Bytes, list: DeputyIgnores) {
+    out.push_str("{\"$$set\":[")
+    let first = true
+    for i in 0..list.unused.len() {
+        if !list.unused[i] {
+            continue
+        }
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        deputy_json_pattern(mut out, list.items[i])
+    }
+    out.push_str("]}")
+}
+
+priv fn deputy_json_config_keys(mut out: std.bytes.Bytes, list: DeputyIgnores) {
+    out.push_str("{\"$$map\":[")
+    for i in 0..list.keys.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        deputy_json_pattern(mut out, list.items[i])
+        out.push_byte(',')
+        match list.keys[i] {
+            .Some(key) => fknip.data.write_json_string(mut out, key),
+            .None => out.push_str("{\"$$undefined\":true}"),
+        }
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+}
+
+/// The seven keys of knip's `WorkspaceIgnores`, without braces.
+priv fn deputy_json_ignores(mut out: std.bytes.Bytes, mut first: bool, set: DeputyIgnoreSet) {
+    deputy_json_key(mut out, mut first, "ignoreDependencies")
+    deputy_json_patterns(mut out, set.dependencies)
+    deputy_json_key(mut out, mut first, "ignoreBinaries")
+    deputy_json_patterns(mut out, set.binaries)
+    deputy_json_key(mut out, mut first, "ignoreUnresolved")
+    deputy_json_patterns(mut out, set.unresolved)
+    deputy_json_key(mut out, mut first, "unusedIgnoreDependencies")
+    deputy_json_unused(mut out, set.dependencies)
+    deputy_json_key(mut out, mut first, "unusedIgnoreBinaries")
+    deputy_json_unused(mut out, set.binaries)
+    deputy_json_key(mut out, mut first, "unusedIgnoreUnresolved")
+    deputy_json_unused(mut out, set.unresolved)
+    deputy_json_key(mut out, mut first, "ignoreConfigKeys")
+    out.push_str("{\"ignoreDependencies\":")
+    deputy_json_config_keys(mut out, set.dependencies)
+    out.push_str(",\"ignoreBinaries\":")
+    deputy_json_config_keys(mut out, set.binaries)
+    out.push_str(",\"ignoreUnresolved\":")
+    deputy_json_config_keys(mut out, set.unresolved)
+    out.push_byte('}')
+}
+
+priv fn deputy_json_manifest(mut out: std.bytes.Bytes, m: DeputyManifest) {
+    out.push_byte('{')
+    let first = true
+    deputy_json_ignores(mut out, mut first, m.ignores)
+    deputy_json_key(mut out, mut first, "workspaceDir")
+    fknip.data.write_json_string(mut out, m.workspace_dir)
+    deputy_json_key(mut out, mut first, "manifestPath")
+    fknip.data.write_json_string(mut out, m.manifest_path)
+    deputy_json_key(mut out, mut first, "manifestStr")
+    fknip.data.write_json_string(mut out, m.manifest_text)
+    deputy_json_key(mut out, mut first, "dependencies")
+    deputy_json_strs(mut out, m.dependencies)
+    deputy_json_key(mut out, mut first, "devDependencies")
+    deputy_json_strs(mut out, m.dev_dependencies)
+    deputy_json_key(mut out, mut first, "peerDependencies")
+    deputy_json_set(mut out, m.peer_dependencies)
+    deputy_json_key(mut out, mut first, "optionalPeerDependencies")
+    deputy_json_set(mut out, m.optional_peer_dependencies.items_view())
+    deputy_json_key(mut out, mut first, "requiredPeerDependencies")
+    deputy_json_strs(mut out, m.required_peer_dependencies)
+    deputy_json_key(mut out, mut first, "uninstalledOptionalDependencies")
+    deputy_json_set(mut out, m.uninstalled_optional_dependencies)
+    deputy_json_key(mut out, mut first, "allDependencies")
+    deputy_json_set(mut out, m.all_dependencies.items_view())
+    deputy_json_key(mut out, mut first, "engines")
+    out.push_str(m.engines_json)
+    deputy_json_key(mut out, mut first, "isPrivate")
+    deputy_json_bool(mut out, m.is_private)
+    if m.has_type_references {
+        deputy_json_key(mut out, mut first, "typeReferences")
+        deputy_json_set(mut out, m.type_references.items_view())
+    }
+    out.push_byte('}')
+}
+
+/// Appends the deputy as the `deputy` object of the probe's `state` event: knip's
+/// `DependencyDeputy` instance, key for key and item for item.
+pub fn Deputy.state_json(d: Deputy, mut out: std.bytes.Bytes) {
+    out.push_str("{\"isProduction\":")
+    deputy_json_bool(mut out, d.is_production)
+    out.push_str(",\"isStrict\":")
+    deputy_json_bool(mut out, d.is_strict)
+    out.push_str(",\"isReportDependencies\":")
+    deputy_json_bool(mut out, d.is_report_dependencies)
+    out.push_str(",\"protectTypeDependencies\":")
+    deputy_json_bool(mut out, d.protect_type_dependencies)
+    out.push_str(",\"_manifests\":{\"$$map\":[")
+    for i in 0..d.manifests.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        fknip.data.write_json_string(mut out, d.manifests[i].name)
+        out.push_byte(',')
+        deputy_json_manifest(mut out, d.manifests[i])
+        out.push_byte(']')
+    }
+    out.push_str("]},\"workspacePkgNames\":")
+    deputy_json_set(mut out, d.workspace_pkg_names.items_view())
+    out.push_str(",\"referencedDependencies\":{\"$$map\":[")
+    for i in 0..d.ref_names.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        fknip.data.write_json_string(mut out, d.ref_names[i])
+        out.push_byte(',')
+        deputy_json_set(mut out, d.ref_sets[i].items_view())
+        out.push_byte(']')
+    }
+    out.push_str("]},\"hostDependencies\":{\"$$map\":[")
+    let first = true
+    for m in d.manifests {
+        let .Some(meta) = m.meta else {
+            continue
+        }
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_byte('[')
+        fknip.data.write_json_string(mut out, m.name)
+        out.push_str(",{\"$$map\":[")
+        for k in 0..meta.host_keys.len() {
+            if k > 0 {
+                out.push_byte(',')
+            }
+            out.push_byte('[')
+            fknip.data.write_json_string(mut out, meta.host_keys[k])
+            out.push_str(",[")
+            for h in 0..meta.hosts[k].len() {
+                if h > 0 {
+                    out.push_byte(',')
+                }
+                out.push_str("{\"name\":")
+                fknip.data.write_json_string(mut out, meta.hosts[k][h].name)
+                out.push_str(",\"isPeerOptional\":")
+                deputy_json_bool(mut out, meta.hosts[k][h].is_peer_optional)
+                out.push_byte('}')
+            }
+            out.push_str("]]")
+        }
+        out.push_str("]}]")
+    }
+    out.push_str("]},\"installedBinaries\":{\"$$map\":[")
+    first = true
+    for m in d.manifests {
+        let .Some(meta) = m.meta else {
+            continue
+        }
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_byte('[')
+        fknip.data.write_json_string(mut out, m.name)
+        out.push_str(",{\"$$map\":[")
+        for k in 0..meta.binary_keys.len() {
+            if k > 0 {
+                out.push_byte(',')
+            }
+            out.push_byte('[')
+            fknip.data.write_json_string(mut out, meta.binary_keys[k])
+            out.push_byte(',')
+            deputy_json_set(mut out, meta.binaries[k])
+            out.push_byte(']')
+        }
+        out.push_str("]}]")
+    }
+    out.push_str("]},\"hasTypesIncluded\":{\"$$map\":[")
+    first = true
+    for m in d.manifests {
+        let .Some(meta) = m.meta else {
+            continue
+        }
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_byte('[')
+        fknip.data.write_json_string(mut out, m.name)
+        out.push_byte(',')
+        deputy_json_set(mut out, meta.types_included.items_view())
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+    if d.root_ignores is .Some(set) {
+        out.push_str(",\"rootIgnores\":{")
+        let f = true
+        deputy_json_ignores(mut out, mut f, set)
+        out.push_byte('}')
+    }
+    out.push_str(",\"dependencyCache\":{\"$$map\":[")
+    for i in 0..d.cache_names.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        fknip.data.write_json_string(mut out, d.cache_names[i])
+        out.push_byte(',')
+        deputy_json_set(mut out, d.cache_sets[i].items_view())
+        out.push_byte(']')
+    }
+    out.push_str("]}}")
+}

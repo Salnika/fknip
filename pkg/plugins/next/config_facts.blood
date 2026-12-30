@@ -1,0 +1,77 @@
+namespace fknip.plugins.next
+
+/// An alias with a list of local files, which Turbopack tries in order.
+priv struct AliasList {
+    alias: str
+    paths: Vec<str>
+}
+
+/// What a Next.js configuration says that matters here, read from its value or from its
+/// source. Each list holds a text once, in the order found.
+priv struct ConfigFacts {
+    page_extensions: Vec<str> = []
+    /// Turbopack loaders.
+    loaders: Vec<str> = []
+    /// What the aliases of Turbopack stand for.
+    alias_targets: Vec<str> = []
+    alias_lists: Vec<AliasList> = []
+    /// The image loader and the cache handlers.
+    files: Vec<str> = []
+}
+
+/// Adds `value` to a list that holds each text once.
+priv fn add_once(value: str, mut list: Vec<str>) {
+    if !list.contains(value) {
+        list.push(value.clone())
+    }
+}
+
+/// knip's `addSpecifier`: adds a specifier; a path inside `node_modules` comes from
+/// `require.resolve()`, which is counted where it is written.
+priv fn add_specifier(value: str, mut list: Vec<str>) {
+    if !fknip.vfs.is_in_node_modules(value) {
+        add_once(value, mut list)
+    }
+}
+
+/// knip's `addAliasListItem`: one item of the list an alias stands for. `alias` is
+/// empty when the name is not known.
+priv fn add_alias_item(alias: str, value: str, mut facts: ConfigFacts) {
+    if alias.len() == 0 || !fknip.vfs.is_internal(value) {
+        add_specifier(value, mut facts.alias_targets)
+        return
+    }
+    for entry in mut facts.alias_lists {
+        if entry.alias == alias {
+            entry.paths.push(value.clone())
+            return
+        }
+    }
+    facts.alias_lists.push(AliasList { alias: alias.clone(), paths: [value.clone()] })
+}
+
+/// knip's `getInputs`: the entry files of the application the configuration file is in,
+/// and what the configuration names.
+priv fn add_config_inputs(mut ctx: fknip.plugins.Ctx, facts: ConfigFacts, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let dir = ctx.config_file_dir.clone()
+    let patterns = entry_patterns(mut ctx, facts.page_extensions, dir)
+    patterns.push("next-env.d.ts")
+    for pattern in patterns {
+        out.production_entry(fknip.vfs.join(dir, pattern))
+    }
+    for loader in facts.loaders {
+        out.module(loader)
+    }
+    for target in facts.alias_targets {
+        let is_local_pattern = target.contains("*") && fknip.resolve.package_name_from_specifier(target).len() == 0
+        if !target.starts_with("@vercel/turbopack-next/") && !is_local_pattern {
+            out.push(fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_module(target), dir)))
+        }
+    }
+    for entry in facts.alias_lists {
+        out.push(fknip.plugins.in_dir(fknip.model.to_alias(entry.alias, entry.paths), dir))
+    }
+    for path in facts.files {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.to_absolute(path, dir))))
+    }
+}

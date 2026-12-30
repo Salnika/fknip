@@ -1,0 +1,155 @@
+namespace fknip.plugins.semantic_release
+
+/// knip: `args.resolveInputs`: the shareable configurations of `--extends`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    let values = parsed.get("extends")
+    if values.len() == 1 && values[0].kind == fknip.shell.ArgKind.Text && values[0].text == "false" && !fknip.plugins.arg_is_list(parsed, "extends") {
+        return out
+    }
+    for v in values {
+        for part in v.text.split(",") {
+            let id = "${part.trim()}"
+            if fknip.vfs.is_internal(id) {
+                out.push(fknip.plugins.in_dir(fknip.model.to_config("semantic-release", id), cwd))
+            } else {
+                out.push(fknip.model.to_dependency(id))
+            }
+        }
+    }
+    out
+}
+
+/// What semantic-release and its default plugins bring themselves.
+priv const BUNDLED: [str; 5] = ["@semantic-release/commit-analyzer", "@semantic-release/github", "@semantic-release/npm", "@semantic-release/release-notes-generator", "conventional-changelog-angular"]
+
+priv const ANALYZER: str = "@semantic-release/commit-analyzer"
+priv const NOTES_GENERATOR: str = "@semantic-release/release-notes-generator"
+
+/// The steps of a release: each may name plugins of its own, and
+/// `@semantic-release/exec` has a `<step>Cmd` option for each.
+priv const STEPS: [str; 9] = ["verifyConditions", "analyzeCommits", "verifyRelease", "generateNotes", "prepare", "publish", "addChannel", "success", "fail"]
+
+/// A plugin of the configuration: its name and its options (`undefined` when it has none).
+priv struct ReleasePlugin {
+    id: str
+    options: u32
+}
+
+/// Adds the plugin a value stands for: `"name"`, `["name", options]` or
+/// `{ path: "name", ...options }`; other values name none.
+priv fn add_plugin(ctx: fknip.plugins.Ctx, value: u32, mut plugins: Vec<ReleasePlugin>) {
+    if ctx.is_array(value) {
+        if ctx.is_str(ctx.item(value, 0)) {
+            plugins.push(ReleasePlugin { id: ctx.str(ctx.item(value, 0)), options: ctx.item(value, 1) })
+        }
+    } else if ctx.is_str(value) {
+        plugins.push(ReleasePlugin { id: ctx.str(value), options: fknip.data.UNDEFINED })
+    } else if ctx.is_str(ctx.get(value, "path")) {
+        plugins.push(ReleasePlugin { id: ctx.str(ctx.get(value, "path")), options: value })
+    }
+}
+
+/// The plugins of `plugins` (or the default ones), those of the steps, and the commit
+/// analyzer, which always runs.
+priv fn release_plugins(ctx: fknip.plugins.Ctx, config: u32) -> Vec<ReleasePlugin> {
+    let plugins: Vec<ReleasePlugin> = []
+    let listed = ctx.get(config, "plugins")
+    if ctx.is_nullish(listed) {
+        for id in [ANALYZER, NOTES_GENERATOR, "@semantic-release/npm", "@semantic-release/github"] {
+            plugins.push(ReleasePlugin { id: id.clone(), options: fknip.data.UNDEFINED })
+        }
+    }
+    for value in ctx.items(listed) {
+        add_plugin(ctx, value, mut plugins)
+    }
+    for step in STEPS {
+        for value in ctx.one_or_many(ctx.get(config, step)) {
+            add_plugin(ctx, value, mut plugins)
+        }
+    }
+    for plugin in plugins {
+        if plugin.id == ANALYZER {
+            return plugins
+        }
+    }
+    plugins.push(ReleasePlugin { id: ANALYZER.clone(), options: fknip.data.UNDEFINED })
+    plugins
+}
+
+/// The value of `key` in the last of `layers` that has it (JavaScript: `{...a, ...b}[key]`).
+priv fn layered(ctx: fknip.plugins.Ctx, layers: [u32], key: str) -> u32 {
+    let found = fknip.data.UNDEFINED
+    for layer in layers {
+        if ctx.has(layer, key) {
+            found = ctx.get(layer, key)
+        }
+    }
+    found
+}
+
+/// The commands `@semantic-release/exec` runs: one per step, and `cmd` for the steps
+/// without one, in `execCwd`.
+priv fn add_exec_commands(mut ctx: fknip.plugins.Ctx, layers: [u32], mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let exec_cwd = layered(ctx, layers, "execCwd")
+    let cwd = if ctx.truthy(exec_cwd) { fknip.vfs.to_absolute(ctx.string_of(exec_cwd), ctx.cwd) } else { ctx.cwd.clone() }
+    let commands: Vec<u32> = []
+    let has_gap = false
+    for step in STEPS {
+        let command = layered(ctx, layers, "${step}Cmd")
+        commands.push(command)
+        if !ctx.truthy(command) {
+            has_gap = true
+        }
+    }
+    if has_gap {
+        commands.push(layered(ctx, layers, "cmd"))
+    }
+    let scripts: Vec<str> = []
+    for command in commands {
+        if ctx.is_str(command) {
+            scripts.push(ctx.str(command))
+        }
+    }
+    fknip.plugins.nodemon.add_script_inputs(mut ctx, scripts, fknip.plugins.ScriptRun { cwd: cwd.clone(), optional_binaries: true }, cwd, mut out)
+}
+
+/// The changelog preset of the commit analyzer or of the notes generator, from the
+/// configuration, the options of the plugin and those of its step.
+priv fn add_changelog_preset(ctx: fknip.plugins.Ctx, config: u32, plugin: ReleasePlugin, mut out: fknip.plugins.Inputs) {
+    let step = ctx.get(config, if plugin.id == ANALYZER { "analyzeCommits" } else { "generateNotes" })
+    // A step's options without `path` go to the plugins that provide the step.
+    let step_options = if ctx.is_object(step) && !ctx.truthy(ctx.get(step, "path")) { step } else { fknip.data.UNDEFINED }
+    let preset = layered(ctx, [config, plugin.options, step_options], "preset")
+    let changelog_config = layered(ctx, [config, plugin.options, step_options], "config")
+    if ctx.truthy(preset) {
+        let name = "conventional-changelog-${fknip.text.to_lower_case(ctx.string_of(preset))}"
+        if !fknip.plugins.is_one_of(name, BUNDLED) {
+            out.dependency(name)
+        }
+    } else if ctx.is_str(changelog_config) && ctx.truthy(changelog_config) {
+        out.push(fknip.plugins.in_dir(fknip.model.to_module(ctx.str(changelog_config)), ctx.cwd))
+    }
+}
+
+/// knip: `resolveConfig`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for id in ctx.strs(ctx.get(config, "extends")) {
+        if fknip.vfs.is_internal(id) {
+            out.config("semantic-release", id)
+        } else {
+            out.dependency(id)
+        }
+    }
+    for plugin in release_plugins(ctx, config) {
+        if !fknip.plugins.is_one_of(plugin.id, BUNDLED) {
+            out.module(plugin.id)
+        }
+        if plugin.id == "@semantic-release/exec" {
+            add_exec_commands(mut ctx, [config, plugin.options], mut out)
+        }
+        if plugin.id == ANALYZER || plugin.id == NOTES_GENERATOR {
+            add_changelog_preset(ctx, config, plugin, mut out)
+        }
+    }
+}

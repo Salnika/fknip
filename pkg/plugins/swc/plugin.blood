@@ -1,0 +1,27 @@
+namespace fknip.plugins.swc
+
+/// knip: `parseConfig`: `.swcrc` is JSON with comments, whatever its name says.
+pub fn parse_config(mut ctx: fknip.plugins.Ctx, source: str) -> u32 fails { fknip.plugins.LoadFailure } {
+    fknip.plugins.parse_jsonc(mut ctx, source)?
+}
+
+/// knip: `resolveConfig`: the experimental plugins, and the helpers package when
+/// `externalHelpers` is on.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let plugins: Vec<str> = []
+    for item in ctx.one_or_many(config) {
+        for plugin in ctx.items(ctx.get_path(item, ["jsc", "experimental", "plugins"])) {
+            let id = ctx.str(ctx.item(plugin, 0))
+            if id.len() > 0 && !plugins.contains(id) {
+                plugins.push(id)
+            }
+        }
+        if ctx.truthy(ctx.get_path(item, ["jsc", "externalHelpers"])) {
+            out.push(fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_dependency("@swc/helpers"), ctx.cwd)))
+        }
+    }
+    for id in plugins {
+        let input = if fknip.vfs.is_internal(id) { fknip.model.to_module(id) } else { fknip.model.to_dependency(id) }
+        out.push(fknip.plugins.in_dir(move input, ctx.cwd))
+    }
+}

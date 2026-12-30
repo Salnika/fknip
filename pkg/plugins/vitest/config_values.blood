@@ -1,0 +1,132 @@
+namespace fknip.plugins.vitest
+
+// knip's `vitest/helpers.ts`: pieces of a Vite or Vitest configuration that several
+// plugins read.
+
+/// knip's `toEnvDependency`: the package of a test environment (`jsdom`,
+/// `edge-runtime`, or `vitest-environment-<name>`).
+pub fn env_dependency(env: str) -> fknip.model.Input {
+    let specifier = if env == "jsdom" || env == "happy-dom" { env.clone() } else if env == "edge-runtime" { "@edge-runtime/vm" } else { "vitest-environment-$env" }
+    fknip.model.Input { optional: env == "nuxt", ..fknip.model.to_dependency(specifier) }
+}
+
+/// The reporters Vitest brings itself.
+priv const BUILT_IN_REPORTERS: [str; 15] = ["agent", "basic", "blob", "default", "dot", "github-actions", "hanging-process", "html", "json", "junit", "minimal", "tap", "tap-flat", "tree", "verbose"]
+
+/// Whether a reporter is a package or a file, not one Vitest brings itself.
+pub fn is_external_reporter(name: str) -> bool {
+    !fknip.plugins.is_one_of(name, BUILT_IN_REPORTERS)
+}
+
+/// knip's `getExternalReporters`: the reporters of `test.reporters` that are packages
+/// or files.
+pub fn external_reporters(ctx: fknip.plugins.Ctx, reporters: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if !ctx.truthy(reporters) {
+        return out
+    }
+    // `[reporters].flat()`, then knip's `getSpecifiers`: a name, or the first item of
+    // `[name, options]`.
+    let names: Vec<str> = if ctx.is_array(reporters) { ctx.specifiers(reporters) } else { ctx.strs(reporters) }
+    for name in names {
+        if is_external_reporter(name) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// One alias of a Vite configuration: what is replaced and the value it is replaced
+/// with (a value of the configuration: a string or a list of strings).
+pub struct AliasEntry {
+    pub find: str
+    pub replacement: u32
+}
+
+/// knip's `getAliasEntries`: the aliases of `resolve.alias`, written as an object
+/// (`{ '@': './src' }`) or as a list (`[{ find: '@', replacement: './src' }]`).
+pub fn alias_entries(ctx: fknip.plugins.Ctx, alias_options: u32) -> Vec<AliasEntry> {
+    let out: Vec<AliasEntry> = []
+    if !ctx.is_array(alias_options) {
+        for key in ctx.keys(alias_options) {
+            out.push(AliasEntry { find: key.clone(), replacement: ctx.get(alias_options, key) })
+        }
+        return out
+    }
+    for item in ctx.items(alias_options) {
+        let find = ctx.get(item, "find")
+        if ctx.is_str(find) {
+            out.push(AliasEntry { find: ctx.str(find), replacement: ctx.get(item, "replacement") })
+        }
+    }
+    out
+}
+
+/// knip's `addStar`: the pattern for everything below a path.
+priv fn add_star(value: str) -> str {
+    if value.ends_with("*") {
+        return value.clone()
+    }
+    let joined = fknip.vfs.join(value, "*")
+    if joined.ends_with("/**") {
+        return "${joined[0..joined.len() - 1]}"
+    }
+    joined
+}
+
+/// The alias inputs of one alias and its replacement paths (the body of knip's
+/// `getAliasInputs`): the alias itself when it is longer than one character, and the
+/// alias for what is below it.
+pub fn alias_inputs_of(find: str, prefixes: [str], cwd: str, mut out: fknip.plugins.Inputs) {
+    if find.len() > 1 {
+        out.push(fknip.plugins.in_dir(fknip.model.to_alias(find, prefixes), cwd))
+    }
+    let starred: Vec<str> = []
+    for prefix in prefixes {
+        starred.push(add_star(prefix))
+    }
+    out.push(fknip.plugins.in_dir(fknip.model.to_alias(add_star(find), starred), cwd))
+}
+
+/// knip's `getAliasInputs`: the aliases of a `resolve.alias` value.
+pub fn alias_inputs(ctx: fknip.plugins.Ctx, alias_options: u32, cwd: str, mut out: fknip.plugins.Inputs) {
+    for entry in alias_entries(ctx, alias_options) {
+        // A value fknip could not compute says nothing about where the alias leads.
+        if !ctx.truthy(entry.replacement) || ctx.ev.doc.is_opaque(entry.replacement) {
+            continue
+        }
+        alias_inputs_of(entry.find, ctx.strs(entry.replacement), cwd, mut out)
+    }
+}
+
+/// knip's `getScssAdditionalDataInputs`: what the Sass text in
+/// `css.preprocessorOptions.scss.additionalData` loads.
+pub fn scss_additional_data_inputs(ctx: fknip.plugins.Ctx, config: u32, cwd: str, mut out: fknip.plugins.Inputs) {
+    let scss = ctx.get_path(config, ["css", "preprocessorOptions", "scss"])
+    let additional_data = ctx.get(scss, "additionalData")
+    if !ctx.is_str(additional_data) {
+        return
+    }
+    let alias_options = ctx.get_path(config, ["resolve", "alias"])
+    let aliases: Vec<AliasEntry> = if ctx.truthy(alias_options) { alias_entries(ctx, alias_options) } else { [] }
+    for specifier in fknip.extract.scss_import_specifiers(ctx.str(additional_data)) {
+        if specifier.starts_with(".") {
+            let dirs: Vec<str> = [cwd.clone()]
+            for dir in ctx.strs(ctx.get(scss, "loadPaths")) {
+                dirs.push(dir.clone())
+            }
+            for dir in dirs {
+                out.push(fknip.model.Input { optional: true, production: true, dir: fknip.vfs.to_absolute(dir, cwd), ..fknip.model.to_module(specifier) })
+            }
+            continue
+        }
+        let resolved = specifier.clone()
+        for alias in aliases {
+            if specifier.starts_with("${alias.find}/") {
+                resolved = "${ctx.string_of(alias.replacement)}${specifier[alias.find.len()..]}"
+                break
+            }
+        }
+        out.push(fknip.model.Input { optional: true, production: true, dir: cwd.clone(), ..fknip.model.to_module(resolved) })
+    }
+}

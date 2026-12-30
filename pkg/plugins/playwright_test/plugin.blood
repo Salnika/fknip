@@ -1,0 +1,12 @@
+namespace fknip.plugins.playwright_test
+
+/// knip: `args.args`: the arguments without the commands `install` and `test`.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        if arg != "install" && arg != "test" {
+            out.push(arg.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,67 @@
+namespace fknip.plugins.tsx
+
+/// knip: `args.args`: `tsx watch x` is read as `tsx x`.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    if args.len() > 0 && args[0] == "watch" { fknip.plugins.copy_strs(args[1..]) } else { fknip.plugins.copy_strs(args) }
+}
+
+/// knip: `args.positional`, the one of the node plugin.
+pub fn positionals(parsed: fknip.shell.ParsedArgs) -> Vec<fknip.shell.ArgValue> {
+    fknip.plugins.node.scripts_to_run(parsed)
+}
+
+/// knip: `args.resolveInputs`, the one of the node plugin.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    fknip.plugins.node.test_reporters(parsed)
+}
+
+/// knip: `isEnabled`: `tsx` is a dependency.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool {
+    o.has_dependency("tsx")
+}
+
+/// knip: `packageJsonPath` as a function: the whole manifest is the configuration.
+pub fn package_json_path(mut ctx: fknip.plugins.Ctx) -> u32 {
+    ctx.manifest
+}
+
+/// `/(?<=^|\s)tsx\s(.*)--test/`: the script runs `tsx` with `--test` after it.
+priv fn runs_tsx_test(script: str) -> bool {
+    let b: [u8] = script
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        let at_word = i == 0 || is_space(b[i - 1])
+        if at_word && b[i] == 't' && b[i + 1] == 's' && b[i + 2] == 'x' && is_space(b[i + 3]) {
+            // `(.*)` does not cross a line end.
+            let rest = script[i + 4..]
+            let line_end = match try rest.find("\n") {
+                .Ok(at) => at,
+                .Err(_) => rest.len(),
+            }
+            if rest[0..line_end].contains("--test") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12
+}
+
+/// knip: `resolveConfig`: the test files `tsx --test` runs by default, when a script
+/// runs it.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let scripts = ctx.get(config, "scripts")
+    if !ctx.truthy(scripts) {
+        return
+    }
+    for script in ctx.values(scripts) {
+        if runs_tsx_test(ctx.str(script)) {
+            out.entries(["**/*{.,-,_}test.?(c|m)(j|t)s", "**/test-*.?(c|m)(j|t)s", "**/test.?(c|m)(j|t)s", "**/test/**/*.?(c|m)(j|t)s"])
+            return
+        }
+    }
+}

@@ -1,0 +1,146 @@
+namespace fknip.plugins.mise
+
+/// knip: `isEnabled`: a `mise.toml` or `.mise.toml` in the root workspace.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool needs { std.sys.Fs } {
+    o.cwd == o.root_cwd && (o.is_file("mise.toml") || o.is_file(".mise.toml"))
+}
+
+/// The directory the paths of a configuration are relative to: the one that holds
+/// `mise/config.toml`, `.mise/conf.d/x.toml`, `.config/mise.toml` and the like (knip:
+/// `getConfigRoot`).
+priv fn config_root(file_dir: str, file_name: str) -> str {
+    let is_fragment = fknip.vfs.basename(file_dir) == "conf.d"
+    let grouped = if is_fragment { "${fknip.vfs.dirname(file_dir)}" } else { file_dir.clone() }
+    let name = "${fknip.vfs.basename(grouped)}"
+    let is_grouped = (is_fragment || file_name.starts_with("config.")) && (name == "mise" || name == ".mise")
+    let root = if is_grouped { "${fknip.vfs.dirname(grouped)}" } else { file_dir.clone() }
+    if fknip.vfs.basename(root) == ".config" { "${fknip.vfs.dirname(root)}" } else { root }
+}
+
+/// Whether a text has parts mise fills in when it runs.
+priv fn has_template(value: str) -> bool {
+    value.contains("{{") || value.contains("{%")
+}
+
+/// `value` with each `{{ config_root }}` replaced by `root`.
+priv fn fill_config_root(value: str, root: str) -> str {
+    let b: [u8] = value
+    let word: [u8] = "config_root"
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        if b[i] == '{' && b[i + 1] == '{' {
+            let at = after_space(b, i + 2)
+            if at + word.len() <= b.len() && b[at..at + word.len()].eq(word) {
+                let close = after_space(b, at + word.len())
+                if close + 1 < b.len() && b[close] == '}' && b[close + 1] == '}' {
+                    out.push(value[copied..i])
+                    out.push(root)
+                    copied = close + 2
+                    i = copied
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(value[copied..])
+    out
+}
+
+/// The offset after the white space at `b[i]`.
+priv fn after_space(b: [u8], i: u64) -> u64 {
+    let at = i
+    while at < b.len() {
+        let width = fknip.text.space_len(b, at)
+        if width == 0 {
+            break
+        }
+        at += width
+    }
+    at
+}
+
+/// A path of the configuration made absolute (knip: `resolvePath`); empty when it
+/// depends on the machine or on values mise fills in.
+priv fn resolve_path(value: str, root: str) -> str {
+    let expanded = fill_config_root(value, root)
+    if has_template(expanded) || expanded.starts_with("~") || expanded.contains("$$") {
+        return ""
+    }
+    fknip.vfs.join(fknip.vfs.to_absolute(expanded, root), ".")
+}
+
+/// `value` unless JavaScript's `value?.length` is falsy.
+priv fn unless_empty(ctx: fknip.plugins.Ctx, value: u32, fallback: u32) -> u32 {
+    let is_filled = if ctx.is_str(value) { ctx.str(value).len() > 0 } else { ctx.is_array(value) && ctx.len(value) > 0 }
+    if is_filled { value } else { fallback }
+}
+
+/// Whether the last of `envs` that touches the `PATH` puts `bin` in it.
+priv fn has_path_entry(ctx: fknip.plugins.Ctx, envs: [u32], bin: str, root: str) -> bool {
+    let found = false
+    for env in envs {
+        if ctx.has(env, "PATH") {
+            found = false
+        }
+        for path in ctx.strs(ctx.get_path(env, ["_", "path"])) {
+            if resolve_path(path, root) == bin {
+                found = true
+            }
+        }
+    }
+    found
+}
+
+/// knip: `resolveConfig`: what the scripts of the tasks use.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let root = config_root(ctx.config_file_dir, ctx.config_file_name)
+    for task in ctx.values(ctx.get(config, "tasks")) {
+        let is_run = ctx.is_str(task) || ctx.is_array(task)
+        let own = if is_run { fknip.data.UNDEFINED } else { task }
+        let parent = ctx.str(ctx.get(own, "extends"))
+        let template = if parent.len() > 0 { ctx.get(ctx.get(config, "task_templates"), parent) } else { fknip.data.UNDEFINED }
+
+        let dir_value = ctx.get(own, "dir")
+        for fallback in [ctx.get(template, "dir"), ctx.get_path(config, ["task_config", "dir"])] {
+            if ctx.is_nullish(dir_value) {
+                dir_value = fallback
+            }
+        }
+        let dir = resolve_path(if ctx.is_nullish(dir_value) { "." } else { ctx.str(dir_value) }, root)
+        if dir.len() == 0 {
+            continue
+        }
+
+        let envs: Vec<u32> = []
+        for value in [ctx.get(config, "env"), ctx.get(template, "env"), ctx.get(own, "env")] {
+            for env in ctx.one_or_many(value) {
+                envs.push(env)
+            }
+        }
+        let run = TaskScripts {
+            dir: dir.clone(),
+            manifest_of: if ctx.manifests.find(dir) is .Some(_) { dir.clone() } else { "" },
+            has_local_bin_path: has_path_entry(ctx, envs, fknip.vfs.join(dir, "node_modules/.bin"), root),
+        }
+        let scripts: Vec<u32> = ctx.one_or_many(unless_empty(ctx, if is_run { task } else { ctx.get(own, "run") }, ctx.get(template, "run")))
+        for script in ctx.one_or_many(unless_empty(ctx, ctx.get(own, "run_windows"), ctx.get(template, "run_windows"))) {
+            scripts.push(script)
+        }
+        for value in scripts {
+            let script = ctx.str(value)
+            if script.len() == 0 || has_template(script) {
+                continue
+            }
+            for found in task_script_inputs(mut ctx, script, run, run.has_local_bin_path, 0) {
+                let input = if found.dir.len() > 0 { found.clone() } else { fknip.plugins.in_dir(found.clone(), dir) }
+                if ctx.is_production {
+                    input.optional = true
+                }
+                out.push(input)
+            }
+        }
+    }
+}

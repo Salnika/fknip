@@ -1,0 +1,25 @@
+namespace fknip.plugins.playwright_test
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "args: the command is taken off" {
+    provide { std.sys.MemFs } {
+        assert used_by("playwright-test test tests/a.js --config config/a.js") == [
+            "binary:playwright-test",
+            "deferResolveEntry:tests/a.js optional",
+            "config:config/a.js plugin=playwright-test",
+        ]
+        assert used_by("playwright-test install") == [
+            "binary:playwright-test",
+        ]
+    }
+}

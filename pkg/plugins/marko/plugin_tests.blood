@@ -1,0 +1,38 @@
+namespace fknip.plugins.marko
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("marko ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: the modules of a marko-tag.json, the directories of a marko.json" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"marko":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/components/a/marko-tag.json", r#"{"template":"./t.marko","transform":["./x.js","y"],"parse":5}"#)?
+        fknip.plugins.fixture_put("/p/lib/marko.json", r#"{"x":1}"#)?
+        assert found([])? == [
+            "marko entry:**/{components,tags}/**/*.marko production",
+            "marko entry:**/{components,tags}/**/{component,component-browser}.{js,jsx,ts,tsx,mjs,cjs,mts,cts} production",
+            "marko entry:**/{components,tags}/**/*.{component,component-browser}.{js,jsx,ts,tsx,mjs,cjs,mts,cts} production",
+            "marko entry:**/{components,tags}/**/style.{css,less,scss,sass,styl,stylus} production",
+            "marko entry:**/{components,tags}/**/*.style.{css,less,scss,sass,styl,stylus} production",
+            "marko deferResolve:./t.marko",
+            "marko deferResolve:./x.js",
+            "marko deferResolve:y",
+            "marko entry:/p/components/a/marko-tag.json",
+            "marko entry:/p/lib/**/{components,tags}/**/*.marko production",
+            "marko entry:/p/lib/**/{components,tags}/**/{component,component-browser}.{js,jsx,ts,tsx,mjs,cjs,mts,cts} production",
+            "marko entry:/p/lib/**/{components,tags}/**/*.{component,component-browser}.{js,jsx,ts,tsx,mjs,cjs,mts,cts} production",
+            "marko entry:/p/lib/**/{components,tags}/**/style.{css,less,scss,sass,styl,stylus} production",
+            "marko entry:/p/lib/**/{components,tags}/**/*.style.{css,less,scss,sass,styl,stylus} production",
+            "marko entry:/p/lib/marko.json",
+        ]
+    }
+}

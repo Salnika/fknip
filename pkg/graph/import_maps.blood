@@ -1,0 +1,144 @@
+namespace fknip.graph
+
+/// An ordered map from a name to the files that use it (knip: `IdToFileMap`, a `Map`
+/// of `Set`s): names and files both in first-seen order.
+pub struct IdFiles {
+    pub ids: Vec<str> = []
+    /// `files[i]` are the files for `ids[i]`, each once.
+    pub files: Vec<Vec<u32>> = []
+    priv index: Map<str, u32> = Map.new()
+}
+
+pub fn IdFiles.len(m: IdFiles) -> u64 {
+    m.ids.len()
+}
+
+/// The position of `id`.
+pub fn IdFiles.at(m: IdFiles, id: str) -> Option<u64> {
+    match m.index.get_view_str(id) {
+        .Some(i) => .Some(i.to_u64()),
+        .None => .None,
+    }
+}
+
+pub fn IdFiles.has(m: IdFiles, id: str) -> bool {
+    m.index.get_view_str(id) is .Some(_)
+}
+
+/// Records that `file` uses `id`.
+pub fn IdFiles.add(mut m: IdFiles, id: str, file: u32) {
+    let at: u64 = match m.index.get_view_str(id) {
+        .Some(i) => i.to_u64(),
+        .None => {
+            let i = m.ids.len()
+            m.ids.push("$id")
+            m.files.push([])
+            m.index.insert("$id", i.to_u32())
+            i
+        },
+    }
+    for f in m.files[at] {
+        if f == file {
+            return
+        }
+    }
+    m.files[at].push(file)
+}
+
+/// An ordered map from a name to the aliases (or namespaces) it is known under, each
+/// with the files that use it that way (knip: `IdToNsToFileMap`).
+pub struct IdNsFiles {
+    pub ids: Vec<str> = []
+    pub inner: Vec<IdFiles> = []
+    priv index: Map<str, u32> = Map.new()
+}
+
+pub fn IdNsFiles.len(m: IdNsFiles) -> u64 {
+    m.ids.len()
+}
+
+pub fn IdNsFiles.at(m: IdNsFiles, id: str) -> Option<u64> {
+    match m.index.get_view_str(id) {
+        .Some(i) => .Some(i.to_u64()),
+        .None => .None,
+    }
+}
+
+pub fn IdNsFiles.has(m: IdNsFiles, id: str) -> bool {
+    m.index.get_view_str(id) is .Some(_)
+}
+
+/// Records that `file` uses `id` under the name `alias`.
+pub fn IdNsFiles.add(mut m: IdNsFiles, id: str, alias: str, file: u32) {
+    let at: u64 = match m.index.get_view_str(id) {
+        .Some(i) => i.to_u64(),
+        .None => {
+            let i = m.ids.len()
+            m.ids.push("$id")
+            m.inner.push(IdFiles {})
+            m.index.insert("$id", i.to_u32())
+            i
+        },
+    }
+    m.inner[at].add(alias, file)
+}
+
+/// Everything the other files take from one file (knip: `FileNode.importedBy`, an
+/// `ImportMaps` folded over all importers).
+pub struct ImportedBy {
+    /// Reference patterns: "name", "ns.member", "alias.sub.member".
+    pub refs: Set<str> = Set.new()
+    /// Names consumed whole (`Object.keys(x)`, `for (k in x)`).
+    pub enumerated: Set<str> = Set.new()
+    pub import: IdFiles = IdFiles {}
+    pub import_as: IdNsFiles = IdNsFiles {}
+    pub import_ns: IdFiles = IdFiles {}
+    pub re_export: IdFiles = IdFiles {}
+    pub re_export_as: IdNsFiles = IdNsFiles {}
+    pub re_export_ns: IdFiles = IdFiles {}
+}
+
+/// Folds what `importer` takes (`uses`) into the record of the imported file (knip:
+/// `updateImportMaps`).
+pub fn ImportedBy.merge(mut b: ImportedBy, uses: fknip.model.Uses, importer: u32) {
+    for r in uses.refs.items_view() {
+        if !b.refs.contains(r) {
+            let _ = b.refs.insert(r.clone())
+        }
+    }
+    for e in uses.enumerated {
+        if !b.enumerated.contains(e) {
+            let _ = b.enumerated.insert(e.clone())
+        }
+    }
+    for id in uses.import {
+        b.import.add(id, importer)
+    }
+    for p in uses.import_as {
+        b.import_as.add(p.id, p.alias, importer)
+    }
+    for id in uses.import_ns {
+        b.import_ns.add(id, importer)
+    }
+    for id in uses.re_export {
+        b.re_export.add(id, importer)
+    }
+    for p in uses.re_export_as {
+        b.re_export_as.add(p.id, p.alias, importer)
+    }
+    for id in uses.re_export_ns {
+        b.re_export_ns.add(id, importer)
+    }
+}
+
+/// True when some ref starts with `prefix` followed by a dot (knip: the
+/// `ref.startsWith(`${ns}.`)` scans).
+pub fn ImportedBy.has_member_ref(b: ImportedBy, prefix: str) -> bool {
+    for r in b.refs.items_view() {
+        let rb: [u8] = r
+        if rb.len() > prefix.len() && rb[prefix.len()] == '.' && r.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}

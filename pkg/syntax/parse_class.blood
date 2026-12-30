@@ -1,0 +1,283 @@
+namespace fknip.syntax
+
+// Classes and their members.
+
+/// Parses a class declaration or expression; the current token is `class`. The node
+/// starts at `start` (a decorator, `abstract`, `declare`, or `class` itself) and gets
+/// `decorators` and the extra `flags` (`FLAG_ABSTRACT`, `FLAG_DECLARE`).
+priv fn parse_class(mut p: Parser, start: u32, decorators: List, declaration: bool, flags: u16) -> u32 {
+    next(mut p)
+    let id: u32 = 0
+    if p.tok.is_ident() && !(p.tok == .Implements && implements_clause_ahead(mut p)) {
+        id = parse_binding_ident(mut p)
+    }
+    let type_params: u32 = 0
+    if p.tok == .Lt && p.ts {
+        type_params = parse_type_parameters(mut p)
+    }
+    let super_class: u32 = 0
+    let super_type_args: u32 = 0
+    if p.tok == .Extends {
+        next(mut p)
+        super_class = parse_lhs(mut p)
+        // `extends Base<T>` reads as an instantiation expression: take it apart.
+        let node = p.ast.nodes[super_class]
+        if node.kind == .TSInstantiationExpression {
+            super_class = p.ast.extra[node.data]
+            super_type_args = p.ast.extra[node.data.to_u64() + 1]
+        } else if p.ts && (p.tok == .Lt || p.tok == .Shl) {
+            super_type_args = parse_type_arguments(mut p)
+        }
+    }
+    let implements = List { from: 0, len: 0 }
+    if p.tok == .Implements {
+        typescript_only(mut p, p.start, "'implements' clauses can only be used in TypeScript files.")
+        next(mut p)
+        let mark = p.scratch.len()
+        while true {
+            let from = p.start
+            let expr = parse_heritage_name(mut p)
+            let targs: u32 = 0
+            if p.tok == .Lt || p.tok == .Shl {
+                targs = parse_type_arguments(mut p)
+            }
+            let n = node2(mut p, .TSClassImplements, from, p.prev_end, expr, targs)
+            p.scratch.push(n)
+            if p.tok != .Comma {
+                break
+            }
+            next(mut p)
+        }
+        implements = take_list(mut p, mark)
+        if !p.ts {
+            // Reported above, and left out of the tree of a JavaScript file.
+            implements = List { from: 0, len: 0 }
+        }
+    }
+    let body = parse_class_body(mut p)
+    let kind = if declaration { Kind.ClassDeclaration } else { Kind.ClassExpression }
+    let n = p.ast.begin(kind, start, p.prev_end, 0, flags)
+    p.ast.put_list(decorators)
+    p.ast.put(id)
+    p.ast.put(type_params)
+    p.ast.put(super_class)
+    p.ast.put(super_type_args)
+    p.ast.put_list(implements)
+    p.ast.put(body)
+    n
+}
+
+/// At `implements` right after `class`: true when it starts the implements clause of a
+/// class without name, and is not the name of the class.
+priv fn implements_clause_ahead(mut p: Parser) -> bool {
+    peek(mut p).is_word()
+}
+
+/// Parses `{ members }` of a class.
+priv fn parse_class_body(mut p: Parser) -> u32 {
+    let start = p.start
+    if p.tok != .LBrace {
+        unexpected(mut p)
+        return 0
+    }
+    next(mut p)
+    let saved = open_context(mut p)
+    let mark = p.scratch.len()
+    while p.tok != .RBrace && p.tok != .Eof {
+        if p.tok == .Semi {
+            next(mut p)
+            continue
+        }
+        let member = parse_class_member(mut p)
+        p.scratch.push(member)
+    }
+    p.ctx = saved
+    expect(mut p, .RBrace)
+    let members = take_list(mut p, mark)
+    node_list(mut p, .ClassBody, start, p.prev_end, members)
+}
+
+/// True when the current token, a modifier word, is used as a modifier: a member name
+/// (or another modifier) follows, on the same line when `same_line` is set.
+priv fn modifier_ahead(mut p: Parser, same_line: bool) -> bool {
+    let s = lex_state(p)
+    next(mut p)
+    let t = p.tok
+    let nl = nl_before(p)
+    lex_restore(mut p, s)
+    if same_line && nl {
+        return false
+    }
+    t.is_word() || t == .String || t == .Number || t == .BigInt || t == .LBracket || t == .PrivateName || t == .Star || t == .LBrace
+}
+
+/// Ends a class property or a signature: a `;`, or a line break or `}` in its place.
+priv fn member_end(mut p: Parser) {
+    if p.tok == .Semi {
+        next(mut p)
+    } else if p.tok != .RBrace && !nl_before(p) && p.tok != .Eof {
+        fail_at(mut p, p.prev_end, "Expected a semicolon or an implicit semicolon after a statement, but found none")
+    }
+}
+
+/// Parses one class member: a method, an accessor, a field, a static block or an
+/// index signature.
+priv fn parse_class_member(mut p: Parser) -> u32 {
+    let start = p.start
+    let decorators = List { from: 0, len: 0 }
+    if p.tok == .At {
+        decorators = parse_decorators(mut p)
+    }
+    let flags: u16 = 0
+    let is_abstract = false
+    while true {
+        let t = p.tok
+        if t == .Static {
+            if (flags & FLAG_STATIC) != 0 || !modifier_ahead(mut p, false) {
+                break
+            }
+            next(mut p)
+            if p.tok == .LBrace {
+                return parse_static_block(mut p, start)
+            }
+            flags = flags | FLAG_STATIC
+        } else if t == .Public || t == .Private || t == .Protected || t == .Readonly || t == .Declare || t == .Abstract || t == .Override {
+            if !modifier_ahead(mut p, true) {
+                break
+            }
+            typescript_only(mut p, p.start, "This modifier can only be used in TypeScript files.")
+            if t == .Public {
+                flags = flags | (ACCESS_PUBLIC << FLAG_ACCESS_SHIFT)
+            } else if t == .Protected {
+                flags = flags | (ACCESS_PROTECTED << FLAG_ACCESS_SHIFT)
+            } else if t == .Private {
+                flags = flags | (ACCESS_PRIVATE << FLAG_ACCESS_SHIFT)
+            } else if t == .Readonly {
+                flags = flags | FLAG_READONLY
+            } else if t == .Declare {
+                flags = flags | FLAG_DECLARE
+            } else if t == .Override {
+                flags = flags | FLAG_OVERRIDE
+            } else {
+                is_abstract = true
+            }
+            next(mut p)
+        } else {
+            break
+        }
+    }
+    if !p.ts {
+        // The TypeScript modifiers were reported; a JavaScript tree does not have them.
+        flags = flags & FLAG_STATIC
+    }
+    let is_accessor = false
+    if p.tok == .Accessor && modifier_ahead(mut p, true) {
+        is_accessor = true
+        next(mut p)
+    }
+    let is_async = false
+    let generator = false
+    let kind = METHOD_METHOD
+    if p.tok == .Async && modifier_ahead(mut p, true) {
+        is_async = true
+        next(mut p)
+    }
+    if p.tok == .Star {
+        generator = true
+        next(mut p)
+    }
+    if (p.tok == .Get || p.tok == .Set) && !is_async && !generator && modifier_ahead(mut p, false) {
+        kind = if p.tok == .Get { METHOD_GET } else { METHOD_SET }
+        next(mut p)
+    }
+    if p.tok == .LBracket && p.ts && index_signature_ahead(mut p) {
+        let n = parse_index_signature(mut p, start, flags & (FLAG_STATIC | FLAG_READONLY))
+        member_end(mut p)
+        p.ast.nodes[n].end = p.prev_end
+        return n
+    }
+    let key_tok = p.tok
+    let key_start = p.start
+    let key_end = p.end
+    let computed = false
+    let key = parse_property_key(mut p, mut computed, true)
+    if computed {
+        flags = flags | FLAG_COMPUTED
+    }
+    if p.tok == .Question {
+        typescript_only(mut p, p.start, "Optional class members can only be used in TypeScript files.")
+        if p.ts {
+            flags = flags | FLAG_OPTIONAL
+        }
+        next(mut p)
+    } else if p.tok == .Bang && !nl_before(p) {
+        typescript_only(mut p, p.start, "Declarations with definite assignment assertions must also have type annotations.")
+        if p.ts {
+            flags = flags | FLAG_DEFINITE
+        }
+        next(mut p)
+    }
+    let t = p.tok
+    if t == .LParen || t == .Lt || is_async || generator || kind != METHOD_METHOD {
+        if kind == METHOD_METHOD && (flags & FLAG_STATIC) == 0 {
+            if key_tok == .Constructor || (key_tok == .String && p.ast.string_value(p.text, key) == "constructor") {
+                kind = METHOD_CONSTRUCTOR
+            }
+        }
+        let value_start = p.start
+        let value = parse_function_rest(mut p, value_start, FN_METHOD, 0, is_async, generator, 0)
+        if is_abstract {
+            let n = p.ast.begin(.TSAbstractMethodDefinition, start, p.prev_end, kind, flags)
+            p.ast.put(key)
+            p.ast.put(value)
+            return n
+        }
+        let n = p.ast.begin(.MethodDefinition, start, p.prev_end, kind, flags)
+        p.ast.put_list(decorators)
+        p.ast.put(key)
+        p.ast.put(value)
+        return n
+    }
+    let annotation: u32 = 0
+    if t == .Colon && p.ts {
+        annotation = parse_type_annotation(mut p)
+    }
+    let value: u32 = 0
+    if p.tok == .Eq {
+        next(mut p)
+        // An initializer runs as a method of its own: no `await`, no `yield`.
+        let saved = p.ctx
+        p.ctx = (saved & CTX_AMBIENT) | CTX_FUNCTION
+        value = parse_assign(mut p)
+        p.ctx = saved
+    }
+    member_end(mut p)
+    let node_kind = if is_accessor {
+        if is_abstract { Kind.TSAbstractAccessorProperty } else { Kind.AccessorProperty }
+    } else if is_abstract {
+        Kind.TSAbstractPropertyDefinition
+    } else {
+        Kind.PropertyDefinition
+    }
+    let n = p.ast.begin(node_kind, start, p.prev_end, 0, flags)
+    p.ast.put_list(decorators)
+    p.ast.put(key)
+    p.ast.put(annotation)
+    if !is_abstract {
+        p.ast.put(value)
+    }
+    n
+}
+
+/// Parses the block of `static { ... }`; `start` is where `static` is.
+priv fn parse_static_block(mut p: Parser, start: u32) -> u32 {
+    next(mut p)
+    let saved = p.ctx
+    p.ctx = (saved & CTX_AMBIENT) | CTX_FUNCTION | CTX_STATIC_BLOCK
+    let mark = p.scratch.len()
+    parse_statement_list(mut p, .RBrace, false)
+    p.ctx = saved
+    expect(mut p, .RBrace)
+    let body = take_list(mut p, mark)
+    node_list(mut p, .StaticBlock, start, p.prev_end, body)
+}

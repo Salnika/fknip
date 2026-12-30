@@ -1,0 +1,263 @@
+namespace fknip.resolve
+
+priv const PART_LITERAL: u8 = 0
+priv const PART_WILDCARD: u8 = 1
+priv const PART_RECURSIVE: u8 = 2
+
+/// One `include` or `exclude` pattern of a tsconfig, split at the slashes.
+priv struct FilePattern {
+    priv names: Vec<str>
+    /// For each name: a plain name, one with `*` or `?`, or `**`.
+    priv kinds: Vec<u8>
+    /// The pattern says which extension it wants (`src/*.vue`), so it lists files that
+    /// TypeScript does not compile by itself.
+    priv names_extension: bool
+}
+
+/// How a tsconfig lists a file.
+priv const MATCH_NONE: u8 = 0
+/// Only when the rules about hidden folders, package folders and file kinds are dropped.
+priv const MATCH_RELAXED: u8 = 1
+priv const MATCH_EXACT: u8 = 2
+
+priv const USE_FILES: u8 = 0
+priv const USE_RELAXED: u8 = 1
+priv const USE_EXCLUDE: u8 = 2
+
+priv fn has_wildcard(name: str) -> bool {
+    has_byte(name, '*') || has_byte(name, '?')
+}
+
+/// Compiles an absolute `include`/`exclude` pattern the way TypeScript reads it: a last
+/// name without `.`, `*` or `?` is a directory and stands for everything below it.
+priv fn compile_file_pattern(spec: str, exclude: bool) -> Option<FilePattern> {
+    if dot_dot_after_recursive(spec) || !spec.starts_with("/") {
+        return .None
+    }
+    let names: Vec<str> = []
+    let b: [u8] = spec
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && b[i] == '/' {
+            i += 1
+        }
+        let from = i
+        while i < n && b[i] != '/' {
+            i += 1
+        }
+        if i == from {
+            break
+        }
+        let name: view str = spec[from..i]
+        if name == "." {
+            continue
+        }
+        if name == ".." {
+            if names.len() > 0 {
+                names.truncate(names.len() - 1)
+            }
+            continue
+        }
+        names.push(name.to_owned())
+    }
+    if names.len() == 0 {
+        return .None
+    }
+    let last: str = names[names.len() - 1].clone()
+    if last == "**" && !exclude {
+        return .None
+    }
+    if !has_byte(last, '.') && !has_wildcard(last) {
+        names.push("**")
+        names.push("*")
+    }
+    let kept: Vec<str> = []
+    let kinds: Vec<u8> = []
+    for k in 0..names.len() {
+        if names[k] == "**" {
+            if kinds.len() > 0 && kinds[kinds.len() - 1] == PART_RECURSIVE {
+                continue
+            }
+            kinds.push(PART_RECURSIVE)
+        } else if has_wildcard(names[k]) {
+            kinds.push(PART_WILDCARD)
+        } else {
+            kinds.push(PART_LITERAL)
+        }
+        kept.push(names[k].clone())
+    }
+    let last_kind = kinds[kinds.len() - 1]
+    let names_extension = last_kind == PART_LITERAL
+    if last_kind == PART_WILDCARD {
+        let lb: [u8] = kept[kept.len() - 1]
+        let end = lb[lb.len() - 1]
+        names_extension = end != '*' && end != '?'
+    }
+    .Some(FilePattern { names: kept, kinds, names_extension })
+}
+
+priv fn is_package_folder(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "node_modules") || std.text.eq_ignore_ascii_case(name, "bower_components") || std.text.eq_ignore_ascii_case(name, "jspm_packages")
+}
+
+/// Matches one path segment against a name with `*` (any run of characters) and `?`
+/// (one character).
+priv fn wildcard_matches(pattern: str, name: str) -> bool {
+    let p: [u8] = pattern
+    let s: [u8] = name
+    let pi: u64 = 0
+    let si: u64 = 0
+    let star = p.len()
+    let mark: u64 = 0
+    while si < s.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star = pi
+            mark = si
+            pi += 1
+            continue
+        }
+        if pi < p.len() && p[pi] == '?' {
+            pi += 1
+            si += 1
+            while si < s.len() && s[si] & 192 == 128 {
+                si += 1
+            }
+            continue
+        }
+        if pi < p.len() && p[pi] == s[si] {
+            pi += 1
+            si += 1
+            continue
+        }
+        if star == p.len() {
+            return false
+        }
+        mark += 1
+        while mark < s.len() && s[mark] & 192 == 128 {
+            mark += 1
+        }
+        si = mark
+        pi = star + 1
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1
+    }
+    pi == p.len()
+}
+
+/// Matches the absolute path `path` from byte `offset` against the pattern from its part
+/// `index`. For `USE_FILES`, `**` and wildcards stay out of hidden and package folders
+/// and skip `.min.js` files; for `USE_EXCLUDE` everything below a match matches too.
+priv fn pattern_matches(p: FilePattern, path: str, offset_in: u64, index_in: u64, usage: u8) -> bool {
+    let b: [u8] = path
+    let offset = offset_in
+    let index = index_in
+    loop {
+        while offset < b.len() && b[offset] == '/' {
+            offset += 1
+        }
+        if offset >= b.len() {
+            for k in index..p.kinds.len() {
+                if p.kinds[k] != PART_RECURSIVE {
+                    return false
+                }
+            }
+            return true
+        }
+        let end = offset
+        while end < b.len() && b[end] != '/' {
+            end += 1
+        }
+        if index >= p.kinds.len() {
+            return usage == USE_EXCLUDE
+        }
+        let name: view str = path[offset..end]
+        let kind = p.kinds[index]
+        if kind == PART_RECURSIVE {
+            if pattern_matches(p, path, offset, index + 1, usage) {
+                return true
+            }
+            if usage == USE_FILES && (name.starts_with(".") || is_package_folder(name)) {
+                return false
+            }
+            offset = end
+            continue
+        }
+        let part: view str = p.names[index]
+        if kind == PART_LITERAL {
+            if part != name {
+                return false
+            }
+        } else {
+            if usage == USE_FILES {
+                let leading = part.starts_with("*") || part.starts_with("?")
+                if is_package_folder(name) || (leading && name.starts_with(".")) {
+                    return false
+                }
+            }
+            if !wildcard_matches(part, name) {
+                return false
+            }
+            if usage == USE_FILES && name.ends_with(".min.js") && !has_text(part, ".min.") {
+                return false
+            }
+        }
+        offset = end
+        index += 1
+    }
+}
+
+priv const FILE_COMPILED: u8 = 0
+priv const FILE_NOT_COMPILED: u8 = 1
+priv const FILE_OTHER: u8 = 2
+
+priv fn file_kind(path: str, allow_js: bool) -> u8 {
+    let name: view str = fknip.vfs.basename(path)
+    let len = extension_len(name)
+    if len == 0 {
+        return FILE_NOT_COMPILED
+    }
+    let ext: view str = name[name.len() - len..]
+    if ext == "ts" || ext == "tsx" || ext == "mts" || ext == "cts" {
+        return FILE_COMPILED
+    }
+    if ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" {
+        return if allow_js { FILE_COMPILED } else { FILE_NOT_COMPILED }
+    }
+    FILE_OTHER
+}
+
+/// Says whether the built tsconfig `cfg` lists the file `path`: through `files`, or
+/// through `include` minus `exclude`. `relaxed` also reports the files that only the
+/// directory layout puts in the project (a `.js` file without `allowJs`, a hidden folder).
+priv fn tsconfig_file_match(cfg: Tsconfig, path: str, relaxed: bool) -> u8 {
+    for i in 0..cfg.files.len() {
+        if cfg.files[i] == path {
+            return MATCH_EXACT
+        }
+    }
+    let kind = file_kind(path, cfg.has & T_ALLOW_JS != 0 && cfg.allow_js)
+    if kind == FILE_NOT_COMPILED && !relaxed {
+        return MATCH_NONE
+    }
+    let included = MATCH_NONE
+    for i in 0..cfg.match_include.len() {
+        let listed = kind == FILE_COMPILED || (kind == FILE_OTHER && cfg.match_include[i].names_extension)
+        if listed && pattern_matches(cfg.match_include[i], path, 0, 0, USE_FILES) {
+            included = MATCH_EXACT
+            break
+        }
+        if relaxed && included == MATCH_NONE && pattern_matches(cfg.match_include[i], path, 0, 0, USE_RELAXED) {
+            included = MATCH_RELAXED
+        }
+    }
+    if included != MATCH_NONE {
+        for i in 0..cfg.match_exclude.len() {
+            if pattern_matches(cfg.match_exclude[i], path, 0, 0, USE_EXCLUDE) {
+                return MATCH_NONE
+            }
+        }
+    }
+    included
+}

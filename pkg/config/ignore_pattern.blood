@@ -1,0 +1,142 @@
+namespace fknip.config
+
+/// How an `IgnorePattern` matches.
+@derive(Copy, Eq)
+pub enum PatternKind {
+    /// The name has to equal the text.
+    Literal,
+    /// The name is tested with a regular expression.
+    Regex,
+}
+
+/// One entry of `ignoreDependencies`, `ignoreBinaries`, `ignoreUnresolved` or
+/// `ignoreMembers`: a name, or a regular expression that names are tested with (knip's
+/// `string | RegExp` after `toRegexOrString`).
+pub struct IgnorePattern {
+    pub kind: PatternKind
+    /// The entry as configured: the name, or the source of the regular expression.
+    pub text: str
+    /// The flags of a regular expression that a JavaScript configuration wrote as one
+    /// (`/^@org/i`); empty for an entry written as a string.
+    pub flags: str = ""
+    /// True when the configuration held a regular expression value, not a string.
+    pub is_regexp_value: bool = false
+    /// The compiled expression of a `Regex` pattern: one item, none for a `Literal`.
+    priv compiled: Vec<fknip.text.JsRegex> = []
+}
+
+/// True when `text` has a character that makes knip try it as a regular expression.
+priv fn is_regex_like(text: str) -> bool {
+    let b: [u8] = text
+    for c in b {
+        if c == '*' || c == '+' || c == '\\' || c == '(' || c == '|' || c == '{' || c == '^' || c == '$' {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `toRegexOrString` for a string: a text with one of `* + \ ( | { ^ $` becomes a
+/// regular expression when JavaScript accepts it as one (`"@org/.*"`); any other text,
+/// and one JavaScript refuses (`"g++"`), is matched literally.
+pub fn IgnorePattern.of(text: str) -> IgnorePattern {
+    if is_regex_like(text) {
+        if (try fknip.text.JsRegex.compile(text, "")) is .Ok(re) {
+            return IgnorePattern { kind: .Regex, text: "$text", compiled: [re] }
+        }
+    }
+    IgnorePattern { kind: .Literal, text: "$text" }
+}
+
+/// The pattern for a regular expression value of a JavaScript configuration.
+pub fn IgnorePattern.of_regexp(source: str, flags: str) -> IgnorePattern {
+    if (try fknip.text.JsRegex.compile(source, flags)) is .Ok(re) {
+        return IgnorePattern { kind: .Regex, text: "$source", flags: "$flags", is_regexp_value: true, compiled: [re] }
+    }
+    IgnorePattern { kind: .Literal, text: "$source", flags: "$flags", is_regexp_value: true }
+}
+
+/// The pattern for value `v` of a configuration: a string or a regular expression.
+/// `.None` for anything else.
+pub fn IgnorePattern.of_value(doc: fknip.data.Doc, v: u32) -> Option<IgnorePattern> {
+    if doc.is_str(v) {
+        return .Some(IgnorePattern.of(doc.as_str(v)))
+    }
+    if regex_of(doc, v) is .Some(parts) {
+        return .Some(IgnorePattern.of_regexp(parts.0, parts.1))
+    }
+    .None
+}
+
+/// True when the pattern covers `name`: equal for a literal, `regex.test(name)` otherwise.
+pub fn IgnorePattern.matches(p: IgnorePattern, name: str) -> bool {
+    if p.kind == .Regex {
+        return p.compiled[0].test(name)
+    }
+    p.text == name
+}
+
+/// knip's `findMatch`: the position of the first pattern of `patterns` that covers `name`.
+pub fn find_match(patterns: [IgnorePattern], name: str) -> Option<u64> {
+    for i in 0..patterns.len() {
+        if patterns[i].matches(name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The text of the pattern as JavaScript shows it: the entry itself for a literal, and
+/// for a regular expression its `source`, in which JavaScript writes a `/` outside a
+/// character class as `\/` and a line break as `\n` (knip prints hints with it).
+pub fn IgnorePattern.source(p: IgnorePattern) -> str {
+    if p.kind != .Regex || p.is_regexp_value {
+        return p.text.clone()
+    }
+    if p.text.len() == 0 {
+        return "(?:)"
+    }
+    let b: [u8] = p.text
+    let out = ""
+    let in_class = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        // U+2028 and U+2029 are E2 80 A8 and E2 80 A9.
+        let is_separator = c == 0xE2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] == 0xA8 || b[i + 2] == 0xA9)
+        if c == '\\' && i + 1 < b.len() && b[i + 1] != '\n' && b[i + 1] != '\r' {
+            // An escaped character stays as it is.
+            i += 2
+            continue
+        }
+        let special = (c == '/' && !in_class) || c == '\n' || c == '\r' || is_separator
+        if !special {
+            if c == '[' {
+                in_class = true
+            } else if c == ']' {
+                in_class = false
+            }
+            i += 1
+            continue
+        }
+        // A backslash right before a line break is dropped: the break gets its own.
+        let upto = if c != '/' && i > from && b[i - 1] == '\\' { i - 1 } else { i }
+        out.push(p.text[from..upto])
+        if c == '/' {
+            out.push("\\/")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if b[i + 2] == 0xA8 {
+            out.push("\\u2028")
+        } else {
+            out.push("\\u2029")
+        }
+        i += if is_separator { 3 } else { 1 }
+        from = i
+    }
+    out.push(p.text[from..])
+    out
+}

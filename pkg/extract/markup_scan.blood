@@ -1,0 +1,144 @@
+namespace fknip.extract
+
+// Scanners that the compilers of markup formats share (knip's `compilers/compilers.ts`):
+// they find the JavaScript inside `.vue`, `.svelte`, `.astro`, `.mdx`... files with
+// regular expressions and return it as text for the parser.
+
+/// Where the search goes on after match `m`: behind it, and one further when it is empty.
+@inline
+priv fn after_match(m: fknip.text.Match) -> u64 {
+    if m.end > m.start { m.end } else { m.end + 1 }
+}
+
+/// The text group `k` of `caps` took from `s`; empty when the group took no part.
+priv fn group_text(s: str, caps: Vec<Option<fknip.text.Match>>, k: u64) -> view str from { s } {
+    if caps[k] is .Some(m) {
+        return s[m.start..m.end]
+    }
+    s[0..0]
+}
+
+/// True when group `k` of `caps` took part in the match.
+@inline
+priv fn group_matched(caps: Vec<Option<fknip.text.Match>>, k: u64) -> bool {
+    caps[k] is .Some(_)
+}
+
+/// Appends to `out` every `import` declaration and `import()` call that
+/// `IMPORT_STATEMENT` finds in `text`, each followed by `separator` except the last.
+priv fn push_import_statements(mut out: str, text: str, separator: str) {
+    let .Some(re) = compiled(IMPORT_STATEMENT) else {
+        return
+    }
+    let at: u64 = 0
+    while re.find(text, at) is .Some(m) {
+        if out.len() > 0 {
+            out.push(separator)
+        }
+        out.push(text[m.start..m.end])
+        at = after_match(m)
+    }
+}
+
+/// knip's `collectImports`: the imports found anywhere in `text`, one per line.
+pub fn collect_imports(text: str) -> str {
+    let out = ""
+    if std.text.contains(text, "import") {
+        push_import_statements(mut out, text, "\n")
+    }
+    out
+}
+
+/// knip's `importsWithinScripts`: the imports found in the `<script>` blocks of `text`,
+/// comments left out, joined with `;\n`.
+pub fn imports_within_scripts(text: str) -> str {
+    let out = ""
+    let .Some(scripts) = compiled(SCRIPT_BLOCK) else {
+        return out
+    }
+    let .Some(block_comment) = compiled(BLOCK_COMMENT) else {
+        return out
+    }
+    let .Some(line_comment) = compiled(LINE_COMMENT) else {
+        return out
+    }
+    let at: u64 = 0
+    while scripts.captures(text, at) is .Some(caps) {
+        let .Some(whole) = caps[0] else {
+            break
+        }
+        let body = line_comment.replace(block_comment.replace(group_text(text, caps, 2).to_owned(), ""), "")
+        push_import_statements(mut out, body, ";\n")
+        at = after_match(whole)
+    }
+    out
+}
+
+/// knip's `scriptBodies`: what is inside the `<script>` blocks of `text`, joined with
+/// `;\n`.
+pub fn script_bodies(text: str) -> str {
+    let out = ""
+    let .Some(scripts) = compiled(SCRIPT_BLOCK) else {
+        return out
+    }
+    let first = true
+    let at: u64 = 0
+    while scripts.captures(text, at) is .Some(caps) {
+        let .Some(whole) = caps[0] else {
+            break
+        }
+        let body = group_text(text, caps, 2)
+        if body.len() > 0 {
+            if !first {
+                out.push(";\n")
+            }
+            first = false
+            out.push(body)
+        }
+        at = after_match(whole)
+    }
+    out
+}
+
+/// knip's `getStyleLang`: the value of the `lang` attribute in the attributes of a tag,
+/// in lower case; empty when there is none.
+pub fn style_lang(attributes: str) -> str {
+    let .Some(re) = compiled(LANG_ATTRIBUTE) else {
+        return ""
+    }
+    if re.captures(attributes, 0) is .Some(caps) {
+        return fknip.text.to_lower_case(group_text(attributes, caps, 1).to_owned())
+    }
+    ""
+}
+
+/// knip's `importsWithinFrontmatter`: for each of `keys` that the front matter of `text`
+/// gives a quoted value (`layout: "../x.astro"`), an `import key from "value";` line.
+pub fn imports_within_frontmatter(text: str, keys: [str]) -> str {
+    let out = ""
+    let .Some(frontmatter_re) = compiled(FRONTMATTER) else {
+        return out
+    }
+    let .Some(caps) = frontmatter_re.captures(text, 0) else {
+        return out
+    }
+    let frontmatter = group_text(text, caps, 1).to_owned()
+    if frontmatter.len() == 0 {
+        return out
+    }
+    for key in keys {
+        let source = "$key:\\s*[\"']([^\"']+)[\"']"
+        if (try fknip.text.JsRegex.compile(source, "i")) is .Ok(re) {
+            if re.captures(frontmatter, 0) is .Some(found) {
+                let value = group_text(frontmatter, found, 1)
+                if value.len() > 0 {
+                    if out.len() > 0 {
+                        out.push("\n")
+                    }
+                    out.push("import $key from \"$value\";")
+                }
+            }
+        }
+    }
+    out
+}

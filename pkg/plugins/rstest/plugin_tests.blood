@@ -1,0 +1,183 @@
+namespace fknip.plugins.rstest
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: every module a configuration names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rstest/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rstest.config.ts", r#"export default { root: "r", testEnvironment: { name: "jsdom" }, setupFiles: ["./s.ts", "<rootDir>/t.ts", "pkg"], globalSetup: "./g.ts", browser: { enabled: true }, coverage: { provider: "v8" }, resolve: { alias: { "@": "./src", "x$": ["./x", "/abs/y", false], z: "react" } } };"#)?
+        assert found("rstest", [])? == [
+            "entry:/p/r/**/*.{test,spec}.?(c|m)[jt]s?(x)",
+            "entry:/p/r/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "dependency:jsdom",
+            "deferResolve:./s.ts dir=/p/r",
+            "deferResolve:/p/r/t.ts dir=/p/r",
+            "deferResolve:pkg dir=/p/r",
+            "deferResolve:./g.ts dir=/p/r",
+            "dependency:@rstest/browser",
+            "dependency:playwright",
+            "alias:@",
+            "alias:@/*",
+            "alias:x",
+            "alias:z",
+            "alias:z/*",
+            "dependency:@rstest/coverage-v8 optional",
+            "entry:/p/rstest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: with `exclude` the test files are looked up, git-ignored ones left out" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rstest/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rstest.config.ts", r#"export default { include: ["src/**/*.test.ts", "!src/skip/**", "<rootDir>/more/*.ts"], exclude: ["src/no/**"] };"#)?
+        fknip.plugins.fixture_put("/p/src/a.test.ts", "")?
+        fknip.plugins.fixture_put("/p/src/skip/b.test.ts", "")?
+        fknip.plugins.fixture_put("/p/src/no/c.test.ts", "")?
+        fknip.plugins.fixture_put("/p/more/d.ts", "")?
+        fknip.plugins.fixture_put("/p/src/dist/e.test.ts", "")?
+        fknip.plugins.fixture_put("/p/.gitignore", "dist\n")?
+        fknip.plugins.fixture_put("/p/src/__mocks__/m.ts", "")?
+        fknip.plugins.fixture_put("/p/src/.hidden/f.test.ts", "")?
+        assert found("rstest", [])? == [
+            "deferResolveEntry:/p/src/.hidden/f.test.ts",
+            "deferResolveEntry:/p/src/a.test.ts",
+            "deferResolveEntry:/p/more/d.ts",
+            "deferResolveEntry:/p/src/__mocks__/m.ts",
+            "dependency:@rstest/coverage-istanbul optional",
+            "entry:/p/rstest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: `exclude.patterns`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rstest/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rstest.config.ts", r#"export default { exclude: { patterns: ["b/**"] } };"#)?
+        fknip.plugins.fixture_put("/p/a/x.test.ts", "")?
+        fknip.plugins.fixture_put("/p/b/y.test.ts", "")?
+        assert found("rstest", [])? == [
+            "deferResolveEntry:/p/a/x.test.ts",
+            "dependency:@rstest/coverage-istanbul optional",
+            "entry:/p/rstest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a function" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rstest/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rstest.config.ts", r#"export default ({ env, command, envMode }) => ({ setupFiles: [env + command + envMode], testEnvironment: "node" });"#)?
+        assert found("rstest", [])? == [
+            "entry:/p/**/*.{test,spec}.?(c|m)[jt]s?(x)",
+            "entry:/p/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:testruntest dir=/p",
+            "dependency:@rstest/coverage-istanbul optional",
+            "entry:/p/rstest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a function that returns nothing" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rstest/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rstest.config.ts", "export default () => undefined;")?
+        assert found("rstest", [])? == [
+            "entry:/p/rstest.config.ts",
+            "error Error loading rstest.config.ts (Cannot read properties of undefined (reading 'root'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: projects as objects, directories and files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rstest/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rstest.config.ts", r#"export default { root: "r", projects: ["<rootDir>/a", "b/*", "c/rstest.config.ts", "d/one.config.ts", { root: "<rootDir>/e", testEnvironment: "happy-dom" }, { root: "f" }, { setupFiles: "./same.ts" }] };"#)?
+        fknip.plugins.fixture_put("/p/r/a/rstest.config.js", "export default { setupFiles: './sa.ts' };")?
+        fknip.plugins.fixture_put("/p/r/b/x/rstest.config.mts", "export default { root: 'q', setupFiles: './sx.ts' };")?
+        fknip.plugins.fixture_put("/p/r/b/y/readme.md", "")?
+        fknip.plugins.fixture_put("/p/r/c/rstest.config.ts", "export default { projects: ['n/*', { root: 'm' }] };")?
+        fknip.plugins.fixture_put("/p/r/c/n/z/a.ts", "")?
+        fknip.plugins.fixture_put("/p/r/d/one.config.ts", "export default () => { throw new Error('x') };")?
+        assert found("rstest", [])? == [
+            "entry:/p/r/e/**/*.{test,spec}.?(c|m)[jt]s?(x)",
+            "entry:/p/r/e/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "dependency:happy-dom",
+            "entry:/p/r/f/**/*.{test,spec}.?(c|m)[jt]s?(x)",
+            "entry:/p/r/f/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:/p/r/**/*.{test,spec}.?(c|m)[jt]s?(x)",
+            "entry:/p/r/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:./same.ts dir=/p/r",
+            "entry:/p/r/b/y/**/*.{test,spec}.?(c|m)[jt]s?(x)",
+            "entry:/p/r/b/y/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:/p/r/c/rstest.config.ts",
+            "entry:/p/r/m/**/*.{test,spec}.?(c|m)[jt]s?(x)",
+            "entry:/p/r/m/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "entry:/p/r/c/n/z/**/*.{test,spec}.?(c|m)[jt]s?(x)",
+            "entry:/p/r/c/n/z/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolveEntry:/p/r/a/rstest.config.js",
+            "entry:/p/r/a/**/*.{test,spec}.?(c|m)[jt]s?(x)",
+            "entry:/p/r/a/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:./sa.ts dir=/p/r/a",
+            "deferResolveEntry:/p/r/b/x/rstest.config.mts",
+            "entry:/p/r/q/**/*.{test,spec}.?(c|m)[jt]s?(x)",
+            "entry:/p/r/q/**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+            "deferResolve:./sx.ts dir=/p/r/q",
+            "dependency:@rstest/coverage-istanbul optional",
+            "entry:/p/rstest.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: no test files when the knip configuration sets the entries" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rstest/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rstest.config.ts", r#"export default { testEnvironment: "jsdom", exclude: ["x"] };"#)?
+        fknip.plugins.fixture_put("/p/knip.json", r#"{"rstest":{"entry":["t/*.ts"]}}"#)?
+        assert found("rstest", [])? == [
+            "entry:t/*.ts",
+            "dependency:jsdom",
+            "dependency:@rstest/coverage-istanbul optional",
+            "entry:/p/rstest.config.ts",
+        ]
+    }
+}
+
+test "resolve_inputs: the package of the test environment" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1"},"gitHooks":{"h0":"rstest --testEnvironment jsdom","h1":"rstest run --testEnvironment node","h2":"rstest --testEnvironment=happy-dom -c x.ts"}}"#)?
+        assert found("yorkie", [])? == [
+            "dependency:yorkie",
+            "binary:rstest",
+            "dependency:jsdom",
+            "binary:rstest",
+            "binary:rstest",
+            "dependency:happy-dom",
+        ]
+    }
+}
+
+test "alias_inputs: relative targets start at the root of the runner" {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    let project = ctx.json(r#"{"resolve":{"alias":{"@":"./src","x$":["./x","/abs/y",false],"z":"react"}}}"#)
+    let found = fknip.plugins.Inputs.new()
+    alias_inputs(ctx, project, "/p/r", mut found)
+    let lines: Vec<str> = []
+    for input in found.items {
+        lines.push("${input.specifier} ${fknip.plugins.join_strs(input.prefixes, ",")}")
+    }
+    assert lines == ["@ /p/r/src", "@/* /p/r/src/*", "x /p/r/x,/abs/y", "z react", "z/* react/*"]
+}

@@ -1,0 +1,51 @@
+namespace fknip.plugins.nodemon
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("nodemon ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: exec, execMap and events" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"nodemon":"3"}}"#)?
+        fknip.plugins.fixture_put("/p/nodemon.json", r#"{"exec":"node ./src/a.js","execMap":{"ts":"tsx","py":1},"events":{"restart":"notify-send hi","start":"node b.js"}}"#)?
+        fknip.plugins.fixture_put("/p/src/a.js", "")?
+        fknip.plugins.fixture_put("/p/b.js", "")?
+        assert found()? == [
+            "nodemon binary:node optional dir=/p",
+            "nodemon deferResolveEntry:./src/a.js optional dir=/p",
+            "nodemon binary:tsx optional dir=/p",
+            "nodemon binary:notify-send optional dir=/p",
+            "nodemon binary:node optional dir=/p",
+            "nodemon deferResolveEntry:b.js optional dir=/p",
+            "nodemon entry:/p/nodemon.json",
+        ]
+    }
+}
+
+test "resolve_config: the nodemonConfig section of package.json" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"nodemon":"3"},"nodemonConfig":{"execMap":{"js":"esmo"}}}"#)?
+        assert found()? == [
+            "nodemon binary:esmo optional dir=/p",
+        ]
+    }
+}
+
+test "resolve_config: a configuration without commands" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"nodemon":"3"}}"#)?
+        fknip.plugins.fixture_put("/p/nodemon.json", r#"{"watch":["src"]}"#)?
+        assert found()? == [
+            "nodemon entry:/p/nodemon.json",
+        ]
+    }
+}

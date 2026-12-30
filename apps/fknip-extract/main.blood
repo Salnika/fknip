@@ -1,0 +1,607 @@
+namespace fknip_extract
+
+priv const USAGE: str = "usage: fknip-extract JOBS\nJOBS holds one JSON object per line; one line of JSON facts is printed for each:\n  {\"file\":PATH, \"text\":SOURCE (optional: analysed instead of the file's content),\n   \"options\":{\"isFixExports\":B,\"isFixTypes\":B,\"isReportExports\":B,\"tags\":[[..],[..]]},\n   \"ignoreExportsUsedInFile\":B or {\"type\":B,...}, \"skipExportsForFile\":B, \"plugins\":B,\n   \"resolve\":[[SPECIFIER, null or {\"resolvedFileName\":PATH,\"isExternalLibraryImport\":B,\"isDeclarationOnly\":B,\"packageName\":NAME}],...]}\n  {\"op\":\"compile\",\"file\":PATH,\"compiler\":\"mdx|scss|less|stylus|tsrx|html|scripts|script-imports|styles|svelte-template\"}: prints {\"text\":...} (what that compiler makes of the file)\n  {\"op\":\"specifiers\",\"file\":PATH,\"text\":SOURCE}: prints the specifiers of the light path\nfknip-extract --bench ROUNDS LIST   analyses every file named in LIST (one path per line) ROUNDS times and prints MB/s\nfknip-extract --threads N ROUNDS LIST   the same on N threads\nfknip-extract --robust LIST         analyses every file named in LIST once with every option on; prints a count\n"
+
+priv fn bool_at(q: fknip.data.Doc, v: u32, key: str, default: bool) -> bool {
+    let x = q.get(v, key)
+    if q.is_bool(x) { q.as_bool(x) } else { default }
+}
+
+/// Reads the `Params` of a job.
+priv fn params_of(q: fknip.data.Doc) -> fknip.extract.Params {
+    let root = q.root
+    let options = q.get(root, "options")
+    let p = fknip.extract.Params {
+        is_fix_exports: bool_at(q, options, "isFixExports", false),
+        is_fix_types: bool_at(q, options, "isFixTypes", false),
+        is_report_exports: bool_at(q, options, "isReportExports", true),
+        skip_exports_for_file: bool_at(q, root, "skipExportsForFile", false),
+        plugins: bool_at(q, root, "plugins", true),
+    }
+    let tags = q.get(options, "tags")
+    if q.is_array(tags) && q.len(tags) == 2 {
+        p.tags_include = q.str_items(q.item(tags, 0))
+        p.tags_exclude = q.str_items(q.item(tags, 1))
+    }
+    let used = q.get(root, "ignoreExportsUsedInFile")
+    if q.is_bool(used) {
+        p.used_in_file.on = q.as_bool(used)
+        p.used_in_file.all = q.as_bool(used)
+    } else if q.is_object(used) {
+        p.used_in_file.on = true
+        let one: u32 = 1
+        for i in 0..fknip.model.SYMBOL_TYPE_NAMES.len() {
+            if q.truthy(q.get(used, fknip.model.SYMBOL_TYPE_NAMES[i])) {
+                p.used_in_file.kinds = p.used_in_file.kinds | (one << i.to_u32())
+            }
+        }
+    }
+    p
+}
+
+priv fn table_of(q: fknip.data.Doc) -> fknip.extract.ResolutionTable {
+    let table = fknip.extract.ResolutionTable.new()
+    let list = q.get(q.root, "resolve")
+    if !q.is_array(list) {
+        return table
+    }
+    for i in 0..q.len(list) {
+        let pair = q.item(list, i)
+        let specifier: str = q.as_str(q.item(pair, 0)).to_owned()
+        let r = q.item(pair, 1)
+        if !q.is_object(r) {
+            table.set(specifier, fknip.model.Resolved {})
+            continue
+        }
+        table.set(specifier, fknip.model.Resolved {
+            found: true,
+            path: q.as_str(q.get(r, "resolvedFileName")).to_owned(),
+            is_external: bool_at(q, r, "isExternalLibraryImport", false),
+            is_declaration_only: bool_at(q, r, "isDeclarationOnly", false),
+            package_name: q.as_str(q.get(r, "packageName")).to_owned(),
+        })
+    }
+    table
+}
+
+priv fn key(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+priv fn text(mut out: std.bytes.Bytes, s: str) {
+    fknip.data.write_json_string(mut out, s)
+}
+
+priv fn number(mut out: std.bytes.Bytes, n: u32) {
+    out.push_str("${n}")
+}
+
+priv fn boolean(mut out: std.bytes.Bytes, b: bool) {
+    out.push_str(if b { "true" } else { "false" })
+}
+
+priv fn texts(mut out: std.bytes.Bytes, list: [str]) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        text(mut out, list[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn pairs(mut out: std.bytes.Bytes, list: [fknip.model.Renamed]) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        text(mut out, list[i].id)
+        out.push_byte(',')
+        text(mut out, list[i].alias)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+priv fn position(mut out: std.bytes.Bytes, at: fknip.model.Pos) {
+    key(mut out, "pos")
+    number(mut out, at.pos)
+    out.push_byte(',')
+    key(mut out, "line")
+    number(mut out, at.line)
+    out.push_byte(',')
+    key(mut out, "col")
+    number(mut out, at.col)
+}
+
+priv fn imports(mut out: std.bytes.Bytes, list: [fknip.model.Import]) {
+    out.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        key(mut out, "specifier")
+        text(mut out, list[i].specifier)
+        out.push_byte(',')
+        key(mut out, "filePath")
+        text(mut out, list[i].file_path)
+        out.push_byte(',')
+        key(mut out, "identifier")
+        text(mut out, list[i].identifier)
+        out.push_byte(',')
+        key(mut out, "alias")
+        text(mut out, list[i].alias)
+        out.push_byte(',')
+        position(mut out, list[i].at)
+        out.push_byte(',')
+        key(mut out, "isTypeOnly")
+        boolean(mut out, list[i].is_type_only)
+        out.push_byte(',')
+        key(mut out, "modifiers")
+        number(mut out, list[i].modifiers)
+        out.push_byte(',')
+        key(mut out, "jsDocTags")
+        texts(mut out, list[i].tags)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn fix(mut out: std.bytes.Bytes, f: fknip.model.Fix) {
+    out.push_str("[${f.start},${f.end},${f.flags}]")
+}
+
+/// Appends the facts of one file as one JSON object (without the closing brace, so the
+/// caller can add fields).
+priv fn facts_json(mut out: std.bytes.Bytes, f: fknip.model.FileFacts) {
+    out.push_byte('{')
+    key(mut out, "skipExports")
+    boolean(mut out, f.skip_exports)
+    out.push_byte(',')
+    key(mut out, "internal")
+    out.push_byte('[')
+    for i in 0..f.internal.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        key(mut out, "path")
+        text(mut out, f.internal[i].path)
+        out.push_byte(',')
+        key(mut out, "refs")
+        out.push_byte('[')
+        let first = true
+        for r in f.internal[i].refs.items_view() {
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            text(mut out, r)
+        }
+        out.push_str("],")
+        key(mut out, "enumerated")
+        texts(mut out, f.internal[i].enumerated)
+        out.push_byte(',')
+        key(mut out, "import")
+        texts(mut out, f.internal[i].import)
+        out.push_byte(',')
+        key(mut out, "importAs")
+        pairs(mut out, f.internal[i].import_as)
+        out.push_byte(',')
+        key(mut out, "importNs")
+        texts(mut out, f.internal[i].import_ns)
+        out.push_byte(',')
+        key(mut out, "reExport")
+        texts(mut out, f.internal[i].re_export)
+        out.push_byte(',')
+        key(mut out, "reExportAs")
+        pairs(mut out, f.internal[i].re_export_as)
+        out.push_byte(',')
+        key(mut out, "reExportNs")
+        texts(mut out, f.internal[i].re_export_ns)
+        out.push_byte('}')
+    }
+    out.push_str("],")
+    key(mut out, "external")
+    imports(mut out, f.external)
+    out.push_byte(',')
+    key(mut out, "unresolved")
+    imports(mut out, f.unresolved)
+    out.push_byte(',')
+    key(mut out, "imports")
+    imports(mut out, f.imports)
+    out.push_byte(',')
+    key(mut out, "programFiles")
+    texts(mut out, f.program_files)
+    out.push_byte(',')
+    key(mut out, "entryFiles")
+    texts(mut out, f.entry_files)
+    out.push_byte(',')
+    if f.has_subpath_imports {
+        key(mut out, "subpathImports")
+        pairs(mut out, f.subpath_imports)
+        out.push_byte(',')
+    }
+    key(mut out, "exports")
+    out.push_byte('[')
+    for i in 0..f.exports.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        key(mut out, "identifier")
+        text(mut out, f.exports[i].identifier)
+        out.push_byte(',')
+        key(mut out, "binding")
+        text(mut out, f.exports[i].binding)
+        out.push_byte(',')
+        key(mut out, "type")
+        text(mut out, f.exports[i].kind.name())
+        out.push_byte(',')
+        key(mut out, "members")
+        out.push_byte('[')
+        for m in 0..f.exports[i].members.len() {
+            if m > 0 {
+                out.push_byte(',')
+            }
+            out.push_byte('{')
+            key(mut out, "identifier")
+            text(mut out, f.exports[i].members[m].identifier)
+            out.push_byte(',')
+            key(mut out, "type")
+            text(mut out, f.exports[i].members[m].kind.name())
+            out.push_byte(',')
+            position(mut out, f.exports[i].members[m].at)
+            out.push_byte(',')
+            key(mut out, "fix")
+            if f.exports[i].members[m].fix is .Some(x) {
+                fix(mut out, x)
+            } else {
+                out.push_str("null")
+            }
+            out.push_byte(',')
+            key(mut out, "jsDocTags")
+            texts(mut out, f.exports[i].members[m].tags)
+            out.push_byte(',')
+            key(mut out, "flags")
+            number(mut out, f.exports[i].members[m].flags)
+            out.push_byte(',')
+            key(mut out, "hasRefsInFile")
+            boolean(mut out, f.exports[i].members[m].has_refs_in_file)
+            out.push_byte('}')
+        }
+        out.push_str("],")
+        key(mut out, "jsDocTags")
+        texts(mut out, f.exports[i].tags)
+        out.push_byte(',')
+        position(mut out, f.exports[i].at)
+        out.push_byte(',')
+        key(mut out, "hasRefsInFile")
+        boolean(mut out, f.exports[i].has_refs_in_file)
+        out.push_byte(',')
+        key(mut out, "isRegistered")
+        boolean(mut out, f.exports[i].is_registered)
+        out.push_byte(',')
+        key(mut out, "referencedIn")
+        texts(mut out, f.exports[i].referenced_in)
+        out.push_byte(',')
+        key(mut out, "fixes")
+        out.push_byte('[')
+        for x in 0..f.exports[i].fixes.len() {
+            if x > 0 {
+                out.push_byte(',')
+            }
+            fix(mut out, f.exports[i].fixes[x])
+        }
+        out.push_str("],")
+        key(mut out, "isReExport")
+        boolean(mut out, f.exports[i].is_re_export)
+        out.push_byte(',')
+        key(mut out, "isBindingReExport")
+        boolean(mut out, f.exports[i].is_binding_re_export)
+        out.push_byte('}')
+    }
+    out.push_str("],")
+    key(mut out, "duplicates")
+    out.push_byte('[')
+    for g in 0..f.duplicates.len() {
+        if g > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        for i in 0..f.duplicates[g].len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            out.push_byte('{')
+            key(mut out, "symbol")
+            text(mut out, f.duplicates[g][i].symbol)
+            out.push_byte(',')
+            position(mut out, f.duplicates[g][i].at)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    out.push_str("],")
+    key(mut out, "scripts")
+    texts(mut out, f.scripts)
+    out.push_byte(',')
+    key(mut out, "importGlobs")
+    out.push_byte('[')
+    for i in 0..f.import_globs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        key(mut out, "patterns")
+        texts(mut out, f.import_globs[i].patterns)
+        out.push_byte(',')
+        key(mut out, "base")
+        text(mut out, f.import_globs[i].base)
+        out.push_byte(',')
+        key(mut out, "cwd")
+        text(mut out, f.import_globs[i].cwd)
+        out.push_byte(',')
+        key(mut out, "filter")
+        text(mut out, f.import_globs[i].filter)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// What the compiler called `name` makes of `source`; `None` for an unknown name.
+priv fn compile_with(name: str, source: str) -> Option<str> {
+    if name == "mdx" {
+        return .Some(fknip.extract.Builtin.Mdx.compile(source))
+    }
+    if name == "scss" {
+        return .Some(fknip.extract.Builtin.Scss.compile(source))
+    }
+    if name == "less" {
+        return .Some(fknip.extract.Builtin.Less.compile(source))
+    }
+    if name == "stylus" {
+        return .Some(fknip.extract.Builtin.Stylus.compile(source))
+    }
+    if name == "tsrx" {
+        return .Some(fknip.extract.Builtin.Tsrx.compile(source))
+    }
+    if name == "html" {
+        return .Some(fknip.extract.compile_html(source))
+    }
+    if name == "scripts" {
+        return .Some(fknip.extract.script_bodies(source))
+    }
+    if name == "script-imports" {
+        return .Some(fknip.extract.imports_within_scripts(source))
+    }
+    if name == "styles" {
+        return .Some(fknip.extract.style_preprocessor_imports(source))
+    }
+    if name == "svelte-template" {
+        return .Some(fknip.extract.dynamic_imports_within_template(source))
+    }
+    .None
+}
+
+/// Answers one job line.
+priv fn answer(mut scratch: fknip.extract.Scratch, q: fknip.data.Doc, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let root = q.root
+    let file: str = q.as_str(q.get(root, "file")).to_owned()
+    let given = q.get(root, "text")
+    let source: str = if q.is_str(given) { q.as_str(given).to_owned() } else { fknip.vfs.read_text(file) ?? "" }
+    let op_node = q.get(root, "op")
+    if q.is_str(op_node) {
+        let op: str = q.as_str(op_node).to_owned()
+        out.push_byte('{')
+        if op == "compile" {
+            let name: str = q.as_str(q.get(root, "compiler")).to_owned()
+            if compile_with(name, source) is .Some(compiled) {
+                key(mut out, "text")
+                text(mut out, compiled)
+            }
+        } else if op == "specifiers" {
+            key(mut out, "specifiers")
+            texts(mut out, fknip.extract.extract_specifiers(mut scratch, file, source))
+        }
+        out.push_byte('}')
+        return
+    }
+    let params = params_of(q)
+    let table = table_of(q)
+    let host = fknip.extract.NoHost {}
+    let facts = fknip.extract.analyze(mut scratch, host, file, source, params) { specifier, _from =>
+        table.resolve("$specifier")
+    }
+    facts_json(mut out, facts)
+    out.push_byte(',')
+    key(mut out, "missing")
+    texts(mut out, table.missing)
+    out.push_byte('}')
+}
+
+/// The paths listed in the file `list`, one per line.
+priv fn listed_files(list: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let text = fknip.vfs.read_text(list) ?? ""
+    for line in text.lines() {
+        if line.len() > 0 {
+            out.push("$line")
+        }
+    }
+    out
+}
+
+priv fn bench(rounds: u64, list: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let paths = listed_files(list)
+    let sources: Vec<str> = []
+    let bytes: u64 = 0
+    for p in paths {
+        let text = fknip.vfs.read_text(p) ?? ""
+        bytes += text.len()
+        sources.push(text)
+    }
+    let scratch = fknip.extract.Scratch.new()
+    let host = fknip.extract.NoHost {}
+    let params = fknip.extract.Params {}
+    let exports: u64 = 0
+    let started = std.sys.Clock.now()
+    for _ in 0..rounds {
+        for i in 0..paths.len() {
+            let facts = fknip.extract.analyze(mut scratch, host, paths[i], sources[i], params) { _specifier, _from =>
+                fknip.model.Resolved {}
+            }
+            exports += facts.exports.len()
+        }
+    }
+    let nanos = std.sys.Clock.now() - started
+    let total = bytes * rounds
+    // Tenths of a megabyte per second.
+    let micros = nanos / 1000
+    let rate = if micros > 0 { total * 10 * 1000000 / micros / 1048576 } else { 0u64 }
+    std.sys.Stdio.write_out("files ${paths.len()} bytes ${bytes} rounds ${rounds} exports ${exports} ms ${nanos / 1000000} MB/s ${rate / 10}.${rate % 10}\n") ?? ()
+}
+
+/// Like `bench`, on `width` threads: each worker has its own scratch and takes the next
+/// file from a shared counter.
+priv fn bench_threads(width: u64, rounds: u64, list: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let paths = listed_files(list)
+    let sources: Vec<str> = []
+    let bytes: u64 = 0
+    for p in paths {
+        let text = fknip.vfs.read_text(p) ?? ""
+        bytes += text.len()
+        sources.push(text)
+    }
+    let next = std.sync.Atomic<u64>.new(0)
+    let count = paths.len() * rounds
+    let started = std.sys.Clock.now()
+    let exports: u64 = 0
+    {
+        let found = std.tasks.run_workers(width, { _w =>
+            let scratch = fknip.extract.Scratch.new()
+            let host = fknip.extract.NoHost {}
+            let params = fknip.extract.Params {}
+            let total: u64 = 0
+            loop {
+                let job = next.fetch_add(1, std.sync.Ordering.AcqRel)
+                if job >= count {
+                    break
+                }
+                let i = job % paths.len()
+                let facts = fknip.extract.analyze(mut scratch, host, paths[i], sources[i], params) { _specifier, _from =>
+                    fknip.model.Resolved {}
+                }
+                total += facts.exports.len()
+            }
+            total
+        })
+        for n in found {
+            exports += n
+        }
+    }
+    let micros = (std.sys.Clock.now() - started) / 1000
+    let rate = if micros > 0 { bytes * rounds * 10 * 1000000 / micros / 1048576 } else { 0u64 }
+    std.sys.Stdio.write_out("threads ${width} files ${paths.len()} rounds ${rounds} exports ${exports} ms ${micros / 1000} MB/s ${rate / 10}.${rate % 10}\n") ?? ()
+}
+
+/// Analyses every listed file three ways (nothing resolves, everything is a project
+/// file, everything is a package), then cut short at eight places, and runs the light
+/// path on it: whatever the input, the analysis must end without a trap.
+priv fn robust(list: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let paths = listed_files(list)
+    let scratch = fknip.extract.Scratch.new()
+    let host = fknip.extract.NoHost {}
+    let params = fknip.extract.Params {
+        is_fix_exports: true,
+        is_fix_types: true,
+        used_in_file: fknip.extract.UsedInFile { on: true, all: true },
+    }
+    let done: u64 = 0
+    let items: u64 = 0
+    for p in paths {
+        let text = fknip.vfs.read_text(p) ?? ""
+        let facts = fknip.extract.analyze(mut scratch, host, p, text, params) { _specifier, _from =>
+            fknip.model.Resolved {}
+        }
+        items += facts.exports.len() + facts.unresolved.len()
+        let inside = fknip.extract.analyze(mut scratch, host, p, text, params) { specifier, _from =>
+            fknip.model.Resolved { found: true, path: "/project/$specifier.ts" }
+        }
+        items += inside.internal.len()
+        let outside = fknip.extract.analyze(mut scratch, host, p, text, params) { specifier, _from =>
+            fknip.model.Resolved { found: true, path: "/project/node_modules/$specifier/index.js", is_external: true, package_name: "$specifier" }
+        }
+        items += outside.external.len()
+        items += fknip.extract.extract_specifiers(mut scratch, p, text).len()
+        let b: [u8] = text
+        for k in 1..9 {
+            let cut = b.len() * k / 9
+            while cut > 0 && cut < b.len() && (b[cut] & 0xC0) == 0x80 {
+                cut -= 1
+            }
+            let part = ""
+            part.push(text[0..cut])
+            let partial = fknip.extract.analyze(mut scratch, host, p, part, params) { specifier, _from =>
+                fknip.model.Resolved { found: true, path: "/project/$specifier.ts" }
+            }
+            items += partial.imports.len()
+        }
+        done += 1
+    }
+    std.sys.Stdio.write_out("analysed ${done} files, ${items} items\n") ?? ()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        run()
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 2
+    }
+    if args[0] == "--bench" && args.len() == 3 {
+        bench(std.num.parse_u64(args[1]) ?? 1, args[2])
+        return 0
+    }
+    if args[0] == "--threads" && args.len() == 4 {
+        bench_threads(std.num.parse_u64(args[1]) ?? 1, std.num.parse_u64(args[2]) ?? 1, args[3])
+        return 0
+    }
+    if args[0] == "--robust" && args.len() == 2 {
+        robust(args[1])
+        return 0
+    }
+    let .Some(jobs) = fknip.vfs.read_text(args[args.len() - 1]) else {
+        std.sys.Stdio.write_err_bytes("fknip-extract: cannot read the job file\n") ?? ()
+        return 2
+    }
+    let scratch = fknip.extract.Scratch.new()
+    let out = std.bytes.Bytes.new()
+    for line in jobs.lines() {
+        if line.len() == 0 {
+            continue
+        }
+        match try fknip.data.parse_json(line) {
+            .Ok(q) => answer(mut scratch, q, mut out),
+            .Err(_) => out.push_str("?"),
+        }
+        out.push_byte('\n')
+        if out.len() > 65536 {
+            std.sys.Stdio.write_out(out) ?? ()
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}

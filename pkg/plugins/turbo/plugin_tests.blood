@@ -1,0 +1,53 @@
+namespace fknip.plugins.turbo
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("turbo ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: root and workspace" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"turbo":"1"},"workspaces":["packages/*"],"scripts":{"gen":"turbo gen --config ./gen.ts"}}"#)?
+        fknip.plugins.fixture_put("/p/packages/a/package.json", r#"{"name":"a","devDependencies":{"@turbo/gen":"1"},"scripts":{"gen":"turbo gen --config ./gen.ts"}}"#)?
+        fknip.plugins.fixture_put("/p/gen.ts", "")?
+        fknip.plugins.fixture_put("/p/packages/a/gen.ts", "")?
+        assert found()? == [
+            "turbo entry:turbo/generators/config.{ts,js,cjs,mts,mjs}",
+            "turbo entry:plopfile.{ts,js,cjs,mts,mjs}",
+            "turbo entry:turbo/generators/config.{ts,js,cjs,mts,mjs}",
+        ]
+    }
+}
+
+test "args: what the command line names" {
+    provide { std.sys.MemFs } {
+        assert used_by("turbo gen --config turbo/x.ts") == [
+            "binary:turbo",
+            "deferResolveEntry:turbo/x.ts dir=/p",
+        ]
+        assert used_by("turbo generate workspace --config ./gen.ts") == [
+            "binary:turbo",
+            "deferResolveEntry:./gen.ts dir=/p",
+        ]
+        assert used_by("turbo run build --config x") == [
+            "binary:turbo",
+        ]
+    }
+}

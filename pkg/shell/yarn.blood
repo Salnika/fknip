@@ -1,0 +1,152 @@
+namespace fknip.shell
+
+// `yarn` (knip: `binaries/resolvers/yarn.ts`).
+
+/// The commands of yarn itself: anything else is a package script or a binary to run.
+priv const YARN_COMMANDS: [str; 32] = [
+    "add", "bin", "cache", "config", "constraints", "dedupe", "dlx", "explain", "global", "info",
+    "init", "install", "link", "pack", "patch-commit", "patch", "plugin", "publish", "rebuild", "remove",
+    "search", "set", "stage", "unlink", "unplug", "up", "upgrade-interactive", "upgrade", "version", "why",
+    "workspace", "workspaces",
+]
+
+priv fn is_yarn_command(name: str) -> bool {
+    for command in YARN_COMMANDS {
+        if command == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn yarn_arg_options() -> ArgOptions {
+    ArgOptions {
+        strings: ["cwd"],
+        booleans: ["binaries-only", "inspect", "inspect-brk", "silent", "top-level"],
+        aliases: [
+            ArgAlias { name: "binaries-only", others: ["B"] },
+            ArgAlias { name: "silent", others: ["s"] },
+            ArgAlias { name: "top-level", others: ["T"] },
+        ],
+        rest: true,
+        store_positions: true,
+    }
+}
+
+/// `yarn dlx pkg args`: the package and what its binary uses, all optional.
+priv fn yarn_dlx_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let parsed = parse_args(arg_values(words), ArgOptions {
+        booleans: ["quiet"],
+        aliases: [ArgAlias { name: "package", others: ["p"] }, ArgAlias { name: "quiet", others: ["q"] }],
+    })
+    let has_specifier = positional_truthy(parsed, 0)
+    let specifier = if has_specifier { fknip.resolve.strip_version_from_specifier(positional_text(parsed, 0)?) } else { "" }
+    let out: Vec<fknip.model.Input> = []
+    if !parsed.truthy("yes") {
+        for id in option_texts(parsed, "package")? {
+            out.push(fknip.model.to_dependency(fknip.resolve.strip_version_from_specifier(id)))
+        }
+    }
+    if specifier.len() > 0 {
+        let values: Vec<str> = []
+        for v in parsed.positionals {
+            values.push(v.text.clone())
+        }
+        Vec.append_move(mut out, from_args(p, env, mut st, ctx, to_word_args(values, words), Forward {}))
+    }
+    for i in 0..out.len() {
+        if out[i].kind == .Dependency || out[i].kind == .Binary {
+            out[i].optional = true
+        }
+    }
+    out
+}
+
+priv fn yarn_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let values = arg_values(words)
+    let parsed = parse_args(values, yarn_arg_options())
+    if !positional_truthy(parsed, 0) && !positional_truthy(parsed, 1) {
+        return []
+    }
+    let command = positional_name(parsed, 0)
+    let binary = positional_name(parsed, 1)
+    let command_index = parsed.positional_indices[0]
+    // The options of yarn itself end where the script or binary starts.
+    let options_end = if command == "run" {
+        if parsed.positional_indices.len() > 1 { parsed.positional_indices[1] } else { words.len() }
+    } else {
+        command_index
+    }
+    let before: Vec<str> = []
+    for i in 0..options_end {
+        before.push(values[i].clone())
+    }
+    let flags = parse_args(before, yarn_arg_options())
+    let flag_cwd = option_path(flags, "cwd")?
+    let dir = if flags.truthy("top-level") {
+        env.o.root_cwd.clone()
+    } else if flag_cwd is .Some(sub) {
+        fknip.vfs.join(ctx.cwd, sub)
+    } else {
+        ""
+    }
+    let dir_manifest = ctx.manifest
+    if dir.len() > 0 {
+        if manifest_at(env, dir) is .Some(found) {
+            dir_manifest = found
+        }
+    }
+    let children = child_inputs(p, env, mut st, ctx, parsed, words)
+    let target = if dir.len() > 0 { ScriptTarget { cwd: dir.clone(), set_manifest: true, manifest: dir_manifest } } else { ScriptTarget {} }
+
+    if command == "run" {
+        if !flags.truthy("binaries-only") && binary.len() > 0 && has_script_name(manifest_of(env, dir_manifest), binary) {
+            return expand_script(p, env, mut st, ctx, binary, args_after(words, binary), dir_manifest, target) ?? children
+        }
+        let over = if flag_cwd is .Some(sub) { Forward { cwd: fknip.vfs.join(ctx.cwd, sub) } } else { Forward {} }
+        let inputs = from_args(p, env, mut st, ctx, args_from_positional(words, parsed, 1), over)
+        for i in 0..inputs.len() {
+            if inputs[i].kind != .Binary || inputs[i].specifier != binary || parsed.positionals.len() < 2 || parsed.positionals[1].kind != .Text {
+                continue
+            }
+            inputs[i].optional = true
+            if dir.len() > 0 {
+                inputs[i].dir = dir.clone()
+            }
+        }
+        return inputs
+    }
+
+    if command == "node" {
+        return from_args(p, env, mut st, ctx, words[command_index..], Forward {})
+    }
+    if command == "dlx" {
+        let rest: Vec<ScriptArg> = []
+        for word in words {
+            if word.value != "dlx" {
+                rest.push(ScriptArg { value: word.value.clone(), text: word.text.clone() })
+            }
+        }
+        return yarn_dlx_inputs(p, env, mut st, ctx, rest)?
+    }
+    if command.len() > 0 && has_script_name(manifest_of(env, dir_manifest), command) {
+        return expand_script(p, env, mut st, ctx, command, args_after(words, command), dir_manifest, target) ?? children
+    }
+    if is_yarn_command(command) {
+        return children
+    }
+    let over = if dir.len() > 0 { Forward { cwd: dir.clone() } } else { Forward {} }
+    if command == "exec" {
+        let rest = if parsed.positionals.len() < 2 {
+            let from = args_from(words, "--")
+            if from.len() > 0 { from[1..] } else { from }
+        } else {
+            args_from_positional(words, parsed, 1)
+        }
+        if rest.len() == 1 {
+            return from_args(p, env, mut st, ctx, [ScriptArg.of_text(rest[0].value)], over)
+        }
+        return from_args(p, env, mut st, ctx, rest, over)
+    }
+    from_args(p, env, mut st, ctx, args_from_positional(words, parsed, 0), over)
+}

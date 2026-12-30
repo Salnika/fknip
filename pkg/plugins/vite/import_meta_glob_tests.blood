@@ -1,0 +1,51 @@
+namespace fknip.plugins.vite
+
+/// The per-file analysis with this visitor only.
+priv struct GlobVisitor {}
+
+impl fknip.extract.Host for GlobVisitor {
+    fn wants(_h: Self, kind: fknip.syntax.Kind) -> bool {
+        visitor_kinds().contains(kind)
+    }
+    fn visit(_h: Self, ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut ctx: fknip.extract.VisitContext) {
+        visit(ast, src, path, n, mut ctx)
+    }
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// The glob imports of `source`: the patterns, then `exports` when what the files export
+/// is looked at too.
+priv fn globs(source: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let scratch = fknip.extract.Scratch.new()
+        let facts = fknip.extract.analyze(mut scratch, GlobVisitor {}, "/p/a.ts", source, fknip.extract.Params {}) { _specifier, _from =>
+            fknip.model.Resolved {}
+        }
+        let out: Vec<str> = []
+        for glob in facts.import_globs {
+            let line = fknip.plugins.join_strs(glob.patterns, " ")
+            if glob.analyze_exports {
+                line.push(" exports")
+            }
+            out.push(line)
+        }
+        out
+    }
+}
+
+// The expected values are the real knip's for the same text.
+
+test "visit: one pattern, a list, and arguments that are not text" {
+    assert globs("import.meta.glob(\"./g/*.js\"); import.meta.glob([\"./a/*.ts\", \"!./a/x.ts\"], { eager: true, import: \"default\" }); import.meta.glob(\"/abs/*.ts\", { base: \"./b\" }); import.meta.glob(x); import.meta.glob([\"./l/*.ts\", y]); import.meta.globEager(\"./e/*.ts\"); import.meta.glob(`./t/*.ts`, { import: \"setup\" });") == ["./g/*.js", "./a/*.ts !./a/x.ts", "/abs/*.ts", "./l/*.ts", "./t/*.ts"]
+    assert globs("import.meta[\"glob\"](\"./no/*.ts\"); meta.glob(\"./no2/*.ts\");") == []
+}
+
+test "visit: files taken as text" {
+    assert globs("import.meta.glob<string>(\"./raw/*.md\", { query: \"?raw\", import: \"default\" }); import.meta.glob(\"./r2/*.md\", { as: \"raw\" }); import.meta.glob(\"./q/*.md\", { query: { url: true } });") == ["./raw/*.md exports", "./r2/*.md exports", "./q/*.md"]
+    assert globs("import.meta.glob(\"./url/*.png\", { query: \"url\" }); import.meta.glob(\"./w/*.ts\", { query: \"?worker\" }); import.meta.glob(\"./i/*.ts\", { query: \"?inline&x\", import: \"*\" });") == ["./url/*.png", "./w/*.ts", "./i/*.ts"]
+}

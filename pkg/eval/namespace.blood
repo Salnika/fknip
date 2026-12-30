@@ -1,0 +1,894 @@
+namespace fknip.eval
+
+// The built-in objects of JavaScript and Node: each has a number, and the functions below
+// say what is in it. Their values are opaque `TAG_NAMESPACE` values of the document.
+
+priv const NS_NONE: u32 = 0
+/// The global functions: `parseInt`, `require`, `structuredClone`...
+priv const NS_GLOBAL: u32 = 1
+priv const NS_OBJECT: u32 = 2
+priv const NS_ARRAY: u32 = 3
+priv const NS_STRING: u32 = 4
+priv const NS_NUMBER: u32 = 5
+priv const NS_BOOLEAN: u32 = 6
+priv const NS_SYMBOL: u32 = 7
+priv const NS_JSON: u32 = 8
+priv const NS_MATH: u32 = 9
+priv const NS_PROMISE: u32 = 10
+priv const NS_MAP: u32 = 11
+priv const NS_SET: u32 = 12
+priv const NS_REGEXP: u32 = 13
+priv const NS_ERROR: u32 = 14
+priv const NS_TYPE_ERROR: u32 = 15
+priv const NS_RANGE_ERROR: u32 = 16
+priv const NS_SYNTAX_ERROR: u32 = 17
+priv const NS_REFERENCE_ERROR: u32 = 18
+priv const NS_DATE: u32 = 19
+priv const NS_URL: u32 = 20
+priv const NS_CONSOLE: u32 = 21
+priv const NS_PROCESS: u32 = 22
+priv const NS_REFLECT: u32 = 23
+priv const NS_FUNCTION: u32 = 24
+priv const NS_GLOBAL_THIS: u32 = 25
+priv const NS_BUFFER: u32 = 26
+priv const NS_BIGINT: u32 = 27
+/// `node:path`.
+priv const NS_PATH: u32 = 28
+/// `node:fs` and `node:fs/promises`: promises are their values here.
+priv const NS_FS: u32 = 29
+/// `node:url`.
+priv const NS_URL_MODULE: u32 = 30
+priv const NS_OS: u32 = 31
+/// `node:module`.
+priv const NS_MODULE: u32 = 32
+/// The properties of the function `require`.
+priv const NS_REQUIRE: u32 = 33
+/// A module of Node the evaluator has nothing for: everything in it is unknown.
+priv const NS_NODE_OTHER: u32 = 34
+/// The `resolve` and `reject` functions given to the callback of `new Promise`.
+priv const NS_RESOLVER: u32 = 35
+priv const NS_WEAK: u32 = 36
+/// A function that answers the value it was made with.
+priv const NS_CONSTANT: u32 = 37
+/// `node:util`.
+priv const NS_UTIL: u32 = 38
+priv const NS_TTY: u32 = 39
+priv const NS_CRYPTO: u32 = 40
+/// `process.stdout` and `process.stderr`, of programs that are run for what they do.
+priv const NS_STDOUT: u32 = 41
+priv const NS_STDERR: u32 = 42
+/// What `fs.createWriteStream` answers: the first payload of the value is the path.
+priv const NS_FILE_STREAM: u32 = 43
+/// The methods of what `crypto.createHash` answers.
+priv const NS_HASH: u32 = 44
+/// A function made by `util.promisify`: `this_val` is the function it calls.
+priv const NS_PROMISIFIED: u32 = 45
+/// `performance`.
+priv const NS_PERFORMANCE: u32 = 46
+/// The methods `ref` and `unref` of a timer.
+priv const NS_TIMER: u32 = 47
+/// `Array.prototype` and the like: the first payload of the value is the namespace whose
+/// prototype it is.
+priv const NS_PROTOTYPE: u32 = 48
+/// `Intl`.
+priv const NS_INTL: u32 = 49
+/// What `new Intl.Segmenter()` answers.
+priv const NS_SEGMENTER: u32 = 50
+/// `util.types`.
+priv const NS_UTIL_TYPES: u32 = 51
+/// What `new Intl.Collator(...)` and `new Intl.NumberFormat(...)` answer: the first payload
+/// is the array of the arguments.
+priv const NS_COLLATOR: u32 = 52
+priv const NS_NUMBER_FORMAT: u32 = 53
+priv const NS_COUNT: u32 = 54
+
+/// True for the built-ins that are functions (constructors).
+priv fn ns_is_function(ns: u32) -> bool {
+    (ns >= NS_OBJECT && ns <= NS_SYMBOL) || (ns >= NS_PROMISE && ns <= NS_URL) || ns == NS_FUNCTION || ns == NS_BUFFER || ns == NS_BIGINT || ns == NS_WEAK
+}
+
+priv fn ns_is_error(ns: u32) -> bool {
+    ns >= NS_ERROR && ns <= NS_REFERENCE_ERROR
+}
+
+/// The value of built-in `ns`: one per evaluator.
+priv fn ns_value(mut ev: Evaluator, ns: u32) -> u32 {
+    if ev.ns_vals.len() == 0 {
+        for _ in 0..NS_COUNT {
+            ev.ns_vals.push(0)
+        }
+    }
+    if ev.ns_vals[ns] == 0 {
+        ev.ns_vals[ns] = ev.doc.add_tagged(TAG_NAMESPACE, 0, ns)
+    }
+    ev.ns_vals[ns]
+}
+
+/// The function value of member `name` of built-in `ns`: one per evaluator.
+priv fn ns_function(mut ev: Evaluator, ns: u32, name: u32) -> u32 {
+    let key = (ns.to_u64() << 32) | name.to_u64()
+    if ev.ns_funcs.lookup(key) is .Some(f) {
+        return f
+    }
+    let f = new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: ns, node: name, scope: 0, this_val: 0, name, props: 0, extra: 0, home: 0 })
+    ev.ns_funcs.insert(key, f)
+    f
+}
+
+/// The built-in a global name stands for; `NS_NONE` when it is not one of them.
+priv fn global_namespace(sym: u32) -> u32 {
+    match sym {
+        S_OBJECT => NS_OBJECT,
+        S_ARRAY => NS_ARRAY,
+        S_STRING => NS_STRING,
+        S_NUMBER => NS_NUMBER,
+        S_BOOLEAN => NS_BOOLEAN,
+        S_SYMBOL => NS_SYMBOL,
+        S_JSON => NS_JSON,
+        S_MATH => NS_MATH,
+        S_PROMISE => NS_PROMISE,
+        S_MAP_CLASS => NS_MAP,
+        S_SET_CLASS => NS_SET,
+        S_WEAK_MAP => NS_WEAK,
+        S_WEAK_SET => NS_WEAK,
+        S_REG_EXP => NS_REGEXP,
+        S_ERROR_CLASS => NS_ERROR,
+        S_TYPE_ERROR => NS_TYPE_ERROR,
+        S_RANGE_ERROR => NS_RANGE_ERROR,
+        S_SYNTAX_ERROR => NS_SYNTAX_ERROR,
+        S_REFERENCE_ERROR => NS_REFERENCE_ERROR,
+        S_EVAL_ERROR => NS_ERROR,
+        S_URI_ERROR => NS_ERROR,
+        S_AGGREGATE_ERROR => NS_ERROR,
+        S_DATE => NS_DATE,
+        S_URL_CLASS => NS_URL,
+        S_CONSOLE => NS_CONSOLE,
+        S_PROCESS => NS_PROCESS,
+        S_REFLECT => NS_REFLECT,
+        S_FUNCTION => NS_FUNCTION,
+        S_GLOBAL_THIS => NS_GLOBAL_THIS,
+        S_GLOBAL => NS_GLOBAL_THIS,
+        S_BUFFER => NS_BUFFER,
+        S_BIG_INT => NS_BIGINT,
+        _ => NS_NONE,
+    }
+}
+
+/// True for the global functions the evaluator runs itself.
+priv fn is_global_function(sym: u32) -> bool {
+    match sym {
+        S_PARSE_INT => true,
+        S_PARSE_FLOAT => true,
+        S_IS_NA_N => true,
+        S_IS_FINITE => true,
+        S_STRUCTURED_CLONE => true,
+        S_ENCODE_URI_COMPONENT => true,
+        S_DECODE_URI_COMPONENT => true,
+        S_ENCODE_URI => true,
+        S_DECODE_URI => true,
+        S_REQUIRE => true,
+        S_SET_TIMEOUT => true,
+        S_SET_INTERVAL => true,
+        S_SET_IMMEDIATE => true,
+        S_CLEAR_TIMEOUT => true,
+        S_CLEAR_INTERVAL => true,
+        S_QUEUE_MICROTASK => true,
+        // knip's nuxt and nitro plugins define these two, as `id => id`.
+        S_DEFINE_NUXT_CONFIG => true,
+        S_DEFINE_NITRO_CONFIG => true,
+        _ => false,
+    }
+}
+
+/// True for a name that means something without being declared, in Node or because
+/// knip or the embedder defined it.
+priv fn is_global(ev: Evaluator, sym: u32) -> bool {
+    if global_namespace(sym) != NS_NONE || is_global_function(sym) {
+        return true
+    }
+    if sym == S_UNDEFINED || sym == S_NA_N || sym == S_INFINITY {
+        return true
+    }
+    if ev.host_globals.contains(sym) {
+        return true
+    }
+    for name in OTHER_GLOBALS {
+        if ev.sym_names[sym] == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The globals of Node the evaluator has nothing for: reading one gives an unknown value.
+priv const OTHER_GLOBALS: [str; 87] = [
+    "AbortController", "AbortSignal", "ArrayBuffer", "AsyncDisposableStack", "Atomics", "BigInt64Array",
+    "BigUint64Array", "Blob", "BroadcastChannel", "ByteLengthQueuingStrategy", "CloseEvent", "CompressionStream",
+    "CountQueuingStrategy", "Crypto", "CryptoKey", "CustomEvent", "DOMException", "DataView", "DecompressionStream",
+    "DisposableStack", "Event", "EventTarget", "File", "FinalizationRegistry", "Float16Array", "Float32Array",
+    "Float64Array", "FormData", "Headers", "Int16Array", "Int32Array", "Int8Array", "Intl", "Iterator",
+    "MessageChannel", "MessageEvent", "MessagePort", "Navigator", "Performance", "PerformanceEntry", "PerformanceMark",
+    "PerformanceMeasure", "PerformanceObserver", "PerformanceObserverEntryList", "PerformanceResourceTiming", "Proxy",
+    "ReadableByteStreamController", "ReadableStream", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest",
+    "ReadableStreamDefaultController", "ReadableStreamDefaultReader", "Request", "Response", "SharedArrayBuffer",
+    "SubtleCrypto", "SuppressedError", "TextDecoder", "TextDecoderStream", "TextEncoder", "TextEncoderStream",
+    "TransformStream", "TransformStreamDefaultController", "URLPattern", "URLSearchParams", "Uint16Array",
+    "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakRef", "WebAssembly", "WebSocket", "WritableStream",
+    "WritableStreamDefaultController", "WritableStreamDefaultWriter", "atob", "btoa", "clearImmediate", "crypto",
+    "escape", "eval", "fetch", "navigator", "performance", "unescape", "jitiImport", "jitiESMResolve",
+]
+
+/// The value of a name no scope declares: a global, or the `ReferenceError` Node throws.
+priv fn global_value(mut ev: Evaluator, sym: u32) -> u32 fails { Signal } {
+    if sym == S_UNDEFINED {
+        return 0
+    }
+    if ev.host_globals.lookup(sym) is .Some(v) {
+        return v
+    }
+    let ns = global_namespace(sym)
+    if ns != NS_NONE {
+        return ns_value(mut ev, ns)
+    }
+    if is_global_function(sym) {
+        return ns_function(mut ev, NS_GLOBAL, sym)
+    }
+    if sym == S_NA_N {
+        return ev.doc.add_num(std.f64.NAN)
+    }
+    if sym == S_INFINITY {
+        return ev.doc.add_num(std.f64.INFINITY)
+    }
+    if sym == S_PERFORMANCE && ev.is_script {
+        return ns_value(mut ev, NS_PERFORMANCE)
+    }
+    if sym == S_INTL && ev.is_script {
+        return ns_value(mut ev, NS_INTL)
+    }
+    if sym == S_NAVIGATOR && ev.is_script {
+        let platform = if ev.platform == "darwin" { "MacIntel" } else if ev.platform == "win32" { "Win32" } else { ev.platform.clone() }
+        ev.doc.begin_object()
+        ev.doc.entry_str("language", "en-US")
+        ev.doc.entry_str("platform", platform)
+        ev.doc.entry_str("userAgent", "Node.js/${NODE_VERSION[1..3]}")
+        return ev.doc.end_object()
+    }
+    if !is_global(ev, sym) {
+        let message = ev.sym_names[sym].clone()
+        message.push(" is not defined")
+        throw_error(mut ev, S_REFERENCE_ERROR, message)?
+    }
+    let why = intern(mut ev, "global")
+    opaque(mut ev, sym, why)
+}
+
+/// Defines global `name` for the programs: what knip sets on `globalThis` before it loads
+/// a file (`__reactRouterAppDirectory`).
+pub fn Evaluator.set_global(mut ev: Evaluator, name: str, value: u32) {
+    let sym = intern(mut ev, name)
+    ev.host_globals.insert(sym, value)
+}
+
+/// The built-in a module specifier of Node names; `NS_NONE` for anything else.
+priv fn builtin_namespace(spec: str) -> u32 {
+    let name: view str = if spec.starts_with("node:") { spec[5..] } else { spec[0..] }
+    if name == "path" || name == "path/posix" {
+        return NS_PATH
+    }
+    if name == "fs" || name == "fs/promises" {
+        return NS_FS
+    }
+    if name == "url" {
+        return NS_URL_MODULE
+    }
+    if name == "os" {
+        return NS_OS
+    }
+    if name == "module" {
+        return NS_MODULE
+    }
+    if name == "process" {
+        return NS_PROCESS
+    }
+    if name == "util" || name == "sys" {
+        return NS_UTIL
+    }
+    if name == "tty" {
+        return NS_TTY
+    }
+    if name == "crypto" {
+        return NS_CRYPTO
+    }
+    if name == "console" {
+        return NS_CONSOLE
+    }
+    if spec.starts_with("node:") {
+        return NS_NODE_OTHER
+    }
+    for other in NODE_MODULES {
+        if name == other {
+            return NS_NODE_OTHER
+        }
+    }
+    NS_NONE
+}
+
+/// The other modules of Node: importing one works, what is in it is unknown.
+priv const NODE_MODULES: [str; 42] = [
+    "assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster", "console", "constants",
+    "crypto", "dgram", "diagnostics_channel", "dns", "domain", "events", "http", "http2", "https", "inspector",
+    "net", "perf_hooks", "punycode", "querystring", "readline", "repl", "stream", "stream/promises",
+    "string_decoder", "sys", "timers", "timers/promises", "tls", "trace_events", "tty", "util", "util/types",
+    "v8", "vm", "wasi", "worker_threads", "zlib", "path/win32", "dns/promises",
+]
+
+/// True for the functions of `node:util`, `node:tty` and `node:crypto` the evaluator runs
+/// itself.
+priv fn is_ported(ns: u32, key: u32) -> bool {
+    if ns == NS_TTY {
+        return key == S_ISATTY
+    }
+    if ns == NS_CRYPTO {
+        return key == S_CREATE_HASH
+    }
+    key == S_INSPECT || key == S_FORMAT || key == S_FORMAT_WITH_OPTIONS || key == S_STRIP_VT_CONTROL_CHARACTERS || key == S_STYLE_TEXT || key == S_DEPRECATE || key == S_IS_DEEP_STRICT_EQUAL
+}
+
+/// Member `key` of built-in `ns`.
+priv fn ns_get(mut ev: Evaluator, ns: u32, key: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if ns == NS_PROCESS {
+        return process_member(mut ev, key)
+    }
+    if ns == NS_NODE_OTHER {
+        let why = intern(mut ev, "import:node")
+        return opaque(mut ev, key, why)
+    }
+    if ns == NS_GLOBAL_THIS {
+        if is_global(ev, key) {
+            return global_value(mut ev, key)?
+        }
+        return 0
+    }
+    if ns == NS_UTIL || ns == NS_TTY || ns == NS_CRYPTO {
+        if key == S_DEFAULT {
+            return ns_value(mut ev, ns)
+        }
+        if ns == NS_UTIL && key == S_TYPES && ev.is_script {
+            return ns_value(mut ev, NS_UTIL_TYPES)
+        }
+        if (ns == NS_UTIL && key == S_PROMISIFY && ev.is_script) || is_ported(ns, key) {
+            return ns_function(mut ev, ns, key)
+        }
+        let why = intern(mut ev, "import:node")
+        return opaque(mut ev, key, why)
+    }
+    if ns == NS_STDOUT || ns == NS_STDERR || ns == NS_FILE_STREAM {
+        return stream_member(mut ev, ns, key)
+    }
+    if ns == NS_INTL && key != S_SEGMENTER && key != S_COLLATOR && key != S_NUMBER_FORMAT {
+        return opaque(mut ev, key, intern(mut ev, "global"))
+    }
+    if ns == NS_PERFORMANCE {
+        return if key == S_TIME_ORIGIN { num(mut ev, ev.host.now_ms) } else { ns_function(mut ev, ns, key) }
+    }
+    if ns == NS_MATH {
+        let c = math_constant(key)
+        if !c.is_nan() {
+            return ev.doc.add_num(c)
+        }
+    } else if ns == NS_NUMBER {
+        let c = number_constant(key)
+        if !c.is_nan() || key == S_NA_N {
+            return ev.doc.add_num(c)
+        }
+    } else if ns == NS_PATH {
+        if key == S_SEP {
+            return ev.doc.add_str("/")
+        }
+        if key == S_DELIMITER {
+            return ev.doc.add_str(":")
+        }
+        if key == S_POSIX || key == S_DEFAULT {
+            return ns_value(mut ev, NS_PATH)
+        }
+        if key == S_WIN32 {
+            return opaque_why(mut ev, "path.win32")
+        }
+    } else if ns == NS_FS {
+        if key == S_PROMISES || key == S_DEFAULT {
+            return ns_value(mut ev, NS_FS)
+        }
+        if key == S_CONSTANTS {
+            return opaque_why(mut ev, "fs.constants")
+        }
+    } else if ns == NS_URL_MODULE {
+        if key == S_URL_CLASS {
+            return ns_value(mut ev, NS_URL)
+        }
+    } else if ns == NS_OS {
+        if key == S_EOL {
+            return ev.doc.add_str("\n")
+        }
+    } else if ns == NS_MODULE {
+        if key == S_BUILTIN_MODULES {
+            let names: Vec<u32> = []
+            for name in NODE_MODULES {
+                names.push(ev.doc.add_str(name))
+            }
+            for name in ["path", "fs", "url", "os", "module", "process"] {
+                names.push(ev.doc.add_str(name))
+            }
+            return new_array(mut ev, names)
+        }
+    } else if ns == NS_SYMBOL {
+        if is_known_symbol(ev.sym_names[key]) {
+            let d: str = "Symbol."
+            d.push(ev.sym_names[key])
+            let text = ev.doc.add_str(d)
+            return ev.doc.add_tagged(TAG_SYMBOL, text, 0)
+        }
+    } else if ns == NS_CONSOLE || ns == NS_RESOLVER {
+        return ns_function(mut ev, ns, key)
+    }
+    if key == S_PROTOTYPE {
+        return prototype_of(mut ev, ns)
+    }
+    if key == S_NAME {
+        return if ev.is_script && has_constructor(ns) { ev.doc.add_str(ns_label(ns)) } else { ev.empty_str }
+    }
+    if key == S_DEFAULT && ns >= NS_PATH {
+        return ns_value(mut ev, ns)
+    }
+    ns_function(mut ev, ns, key)
+}
+
+/// Calls member `key` of built-in `ns`.
+priv fn ns_call(mut ev: Evaluator, ns: u32, key: u32, this_val: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let r = match ns {
+        NS_GLOBAL => global_call(mut ev, key, this_val, args)?,
+        NS_CONSTANT => this_val,
+        NS_OBJECT => object_static(mut ev, key, args)?,
+        NS_ARRAY => array_static(mut ev, key, args)?,
+        NS_STRING => string_static(mut ev, key, args),
+        NS_NUMBER => number_static(mut ev, key, args),
+        NS_JSON => json_call(mut ev, key, args)?,
+        NS_MATH => math_call(mut ev, key, args),
+        NS_PROMISE => promise_static(mut ev, key, args)?,
+        NS_SYMBOL => symbol_static(mut ev, key, args),
+        NS_REFLECT => reflect_call(mut ev, key, args)?,
+        NS_CONSOLE => {
+            console_call(mut ev, key, args)?
+            0
+        },
+        NS_UTIL => util_call(mut ev, key, this_val, args)?,
+        NS_TTY => tty_call(mut ev, key, args),
+        NS_CRYPTO => crypto_call(mut ev, key, args),
+        NS_HASH => hash_call(mut ev, key, this_val, args),
+        NS_PROMISIFIED => promisified_call(mut ev, this_val, args)?,
+        NS_STDOUT => {
+            let stream = ns_value(mut ev, ns)
+            stream_call(mut ev, ns, key, stream, args)?
+        },
+        NS_STDERR => {
+            let stream = ns_value(mut ev, ns)
+            stream_call(mut ev, ns, key, stream, args)?
+        },
+        NS_FILE_STREAM => stream_call(mut ev, ns, key, this_val, args)?,
+        // No time passes while a program runs.
+        NS_UTIL_TYPES => {
+            let v = arg(args, 0)
+            if is_unknown(ev, v) {
+                return v
+            }
+            match key {
+                S_IS_SET => boolean(ns_instance(ev, NS_SET, v)),
+                S_IS_MAP => boolean(ns_instance(ev, NS_MAP, v)),
+                S_IS_REG_EXP => boolean(ns_instance(ev, NS_REGEXP, v)),
+                S_IS_DATE => boolean(ns_instance(ev, NS_DATE, v)),
+                S_IS_PROMISE => boolean(ns_instance(ev, NS_PROMISE, v)),
+                S_IS_NATIVE_ERROR => boolean(ns_instance(ev, NS_ERROR, v)),
+                S_IS_TYPED_ARRAY => boolean(ns_instance(ev, NS_BUFFER, v)),
+                S_IS_ARRAY_BUFFER => fknip.data.FALSE,
+                S_IS_ANY_ARRAY_BUFFER => fknip.data.FALSE,
+                S_IS_WEAK_MAP => fknip.data.FALSE,
+                S_IS_WEAK_SET => fknip.data.FALSE,
+                _ => NO_METHOD,
+            }
+        },
+        NS_MAP => if key == S_GROUP_BY && ev.is_script { map_groups(mut ev, arg(args, 0), arg(args, 1))? } else { NO_METHOD },
+        NS_COLLATOR => {
+            let given = ev.doc.tag_a(this_val)
+            if key == S_COMPARE {
+                compare_words(mut ev, text_arg(mut ev, arg(args, 0)), text_arg(mut ev, arg(args, 1)), ev.doc.item(given, 0), ev.doc.item(given, 1))
+            } else {
+                NO_METHOD
+            }
+        },
+        NS_NUMBER_FORMAT => {
+            let given = ev.doc.tag_a(this_val)
+            if key == S_FORMAT {
+                let n = to_number(mut ev, arg(args, 0))
+                number_words(mut ev, num(mut ev, n), items_of(ev, given))
+            } else {
+                NO_METHOD
+            }
+        },
+        NS_SEGMENTER => if key == S_SEGMENT { segments(mut ev, to_str(mut ev, arg(args, 0))) } else { NO_METHOD },
+        NS_PERFORMANCE => if key == S_NOW { num(mut ev, 0.0) } else { NO_METHOD },
+        NS_PROCESS => process_call(mut ev, key, args)?,
+        NS_PATH => path_call(mut ev, key, args),
+        NS_FS => fs_call(mut ev, key, args)?,
+        NS_URL_MODULE => url_module_call(mut ev, key, args)?,
+        NS_URL => url_static(mut ev, key, args),
+        NS_OS => os_call(mut ev, key, args),
+        NS_MODULE => module_call(mut ev, key, args),
+        NS_REQUIRE => require_call(mut ev, key, this_val, args)?,
+        NS_RESOLVER => {
+            // The first call decides.
+            if ev.doc.kind(this_val) == .Object && !ev.doc.has(this_val, "settled") {
+                ev.doc.set(this_val, "value", if args.len() > 0 { args[0] } else { 0 })
+                ev.doc.set(this_val, "settled", fknip.data.TRUE)
+                if key == S_REJECT {
+                    ev.doc.set(this_val, "rejected", fknip.data.TRUE)
+                    if ev.doc.has(this_val, "waits") && !ev.doc.has(this_val, "handled") {
+                        note_rejection(mut ev, this_val, ev.doc.get(this_val, "value"))
+                    }
+                }
+            }
+            0
+        },
+        NS_TIMER => {
+            set_timer_lasts(mut ev, this_val, key == TIMER_REF)
+            this_val
+        },
+        NS_DATE => date_static(mut ev, key, args),
+        NS_BUFFER => {
+            if key == S_IS_BUFFER && !is_unknown(ev, arg(args, 0)) {
+                return boolean(ns_instance(ev, NS_BUFFER, args[0]))
+            }
+            if key == S_FROM && args.len() > 0 && ev.doc.kind(args[0]) == .Str { ev.doc.add_tagged(TAG_BYTES, args[0], 0) } else { NO_METHOD }
+        },
+        NS_NODE_OTHER => {
+            let why = intern(mut ev, "import:node")
+            let named = opaque(mut ev, key, why)
+            unknown_call(mut ev, named, args)
+        },
+        _ => NO_METHOD,
+    }
+    if r != NO_METHOD {
+        return r
+    }
+    if ev.is_script && ns_is_function(ns) && this_val != 0 && args.len() > 0 {
+        // `Array.apply(null, items)`: the constructors do not look at `this`.
+        if key == S_CALL {
+            return ns_invoke(mut ev, ns, args[1..], false)?
+        }
+        if key == S_APPLY {
+            let list = argument_list(mut ev, arg(args, 1))?
+            return ns_invoke(mut ev, ns, list, false)?
+        }
+    }
+    if key == S_CALL || key == S_APPLY || key == S_BIND {
+        doubt_why(mut ev, "a built-in function called through call, apply or bind")
+        return opaque_why(mut ev, "call of a built-in through call/apply/bind")
+    }
+    let why: str = "unsupported built-in: "
+    why.push(ev.sym_names[key])
+    let unknown = opaque_why(mut ev, why)
+    doubt_value(mut ev, unknown)
+    unknown
+}
+
+/// Calls built-in `ns` itself: `String(x)`, `new Map()`. `constructing` is true for `new`.
+priv fn ns_invoke(mut ev: Evaluator, ns: u32, args: [u32], constructing: bool) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = if args.len() > 0 { args[0] } else { 0 }
+    match ns {
+        NS_STRING => {
+            if args.len() == 0 {
+                return ev.empty_str
+            }
+            to_text(mut ev, first)?
+        },
+        NS_NUMBER => {
+            if args.len() == 0 {
+                return num(mut ev, 0.0)
+            }
+            if is_unknown(ev, first) {
+                return first
+            }
+            if ev.is_script && is_big(ev, first) {
+                return num(mut ev, big_number(ev, first))
+            }
+            num(mut ev, to_number(mut ev, first))
+        },
+        NS_BOOLEAN => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            boolean(is_truthy(ev, first))
+        },
+        NS_OBJECT => {
+            if ev.doc.is_nullish(first) {
+                return new_object(mut ev)
+            }
+            first
+        },
+        NS_ARRAY => {
+            if args.len() == 1 && ev.doc.kind(first) == .Num {
+                let n = index_of_num(ev.doc.as_num(first)) ?? 0
+                if n > 1_000_000 {
+                    abort(mut ev, "huge array")?
+                }
+                let items: Vec<u32> = Vec.filled(n, 0u32)
+                return new_array(mut ev, items)
+            }
+            new_array(mut ev, args)
+        },
+        NS_SYMBOL => {
+            let description = if ev.doc.is_undefined(first) { ev.empty_str } else { to_str(mut ev, first) }
+            ev.doc.add_tagged(TAG_SYMBOL, description, 0)
+        },
+        NS_MAP => make_map(mut ev, first)?,
+        NS_SET => make_set(mut ev, first)?,
+        NS_WEAK => make_map(mut ev, 0)?,
+        NS_REGEXP => regexp_from(mut ev, args),
+        NS_URL => make_url(mut ev, args)?,
+        NS_DATE => make_date(mut ev, args),
+        NS_PROMISE => {
+            if !is_callable(ev, first) {
+                return ev.doc.add_tagged(TAG_PROMISE, 0, 0)
+            }
+            run_executor(mut ev, first, 0)?
+        },
+        NS_BIGINT => {
+            if ev.is_script {
+                return make_big(mut ev, first)?
+            }
+            let s = to_str(mut ev, first)
+            if ev.doc.kind(s) != .Str {
+                return s
+            }
+            ev.doc.add_tagged(TAG_BIGINT, s, 0)
+        },
+        NS_FUNCTION => opaque_why(mut ev, "new Function"),
+        NS_BUFFER => opaque_why(mut ev, "Buffer"),
+        _ => {
+            if ns_is_error(ns) {
+                let class = if ns == NS_TYPE_ERROR { S_TYPE_ERROR } else if ns == NS_RANGE_ERROR { S_RANGE_ERROR } else if ns == NS_SYNTAX_ERROR { S_SYNTAX_ERROR } else if ns == NS_REFERENCE_ERROR { S_REFERENCE_ERROR } else { S_ERROR_CLASS }
+                let s = if args.len() == 0 { ev.empty_str } else { to_str(mut ev, first) }
+                let message: str = ""
+                if ev.doc.kind(s) == .Str {
+                    message.push(ev.doc.as_str(s))
+                }
+                let e = make_error(mut ev, class, message)
+                if args.len() > 1 && ev.doc.kind(args[1]) == .Object && ev.doc.has(args[1], "cause") {
+                    ev.doc.set(ev.doc.tag_a(e), "cause", ev.doc.get(args[1], "cause"))
+                }
+                return e
+            }
+            let _ = constructing
+            opaque_why(mut ev, "call of a built-in object")
+        },
+    }
+}
+
+/// `a instanceof` built-in `ns`.
+priv fn ns_instance(ev: Evaluator, ns: u32, a: u32) -> bool {
+    let k = ev.doc.kind(a)
+    let tag = ev.doc.tag(a)
+    match ns {
+        NS_ARRAY => k == .Array,
+        NS_OBJECT => is_object_like(ev, a),
+        NS_FUNCTION => is_callable(ev, a),
+        NS_REGEXP => k == .Opaque && tag == TAG_REGEXP,
+        NS_MAP => k == .Opaque && tag == TAG_MAP,
+        NS_SET => k == .Opaque && tag == TAG_SET,
+        NS_DATE => k == .Opaque && tag == TAG_DATE,
+        NS_URL => k == .Opaque && tag == TAG_URL,
+        NS_PROMISE => k == .Opaque && tag == TAG_PROMISE,
+        NS_BUFFER => k == .Opaque && tag == TAG_BYTES,
+        _ => {
+            if !ns_is_error(ns) {
+                return false
+            }
+            if k == .Opaque && tag == TAG_ERROR {
+                if ns == NS_ERROR {
+                    return true
+                }
+                let name = ev.doc.as_str(ev.doc.get(ev.doc.tag_a(a), "name"))
+                return (ns == NS_TYPE_ERROR && name == "TypeError") || (ns == NS_RANGE_ERROR && name == "RangeError") || (ns == NS_SYNTAX_ERROR && name == "SyntaxError") || (ns == NS_REFERENCE_ERROR && name == "ReferenceError")
+            }
+            if k == .Object && ev.doc.is_marked(a) {
+                // An instance of a class of the program that extends Error.
+                let class = instance_class(ev, a)
+                for _ in 0..64 {
+                    if ev.doc.kind(class) != .Func {
+                        return ev.doc.kind(class) == .Opaque && ev.doc.tag(class) == TAG_NAMESPACE && ns_is_error(ev.doc.tag_b(class))
+                    }
+                    let rec = func_rec(ev, class)
+                    if rec.kind != F_CLASS {
+                        return false
+                    }
+                    class = ev.classes[rec.extra].parent
+                }
+            }
+            false
+        },
+    }
+}
+
+/// A property of a tagged opaque value.
+priv fn opaque_member(mut ev: Evaluator, obj: u32, key: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let tag = ev.doc.tag(obj)
+    let a = ev.doc.tag_a(obj)
+    if tag == TAG_NAMESPACE && ev.doc.tag_b(obj) == NS_PROTOTYPE {
+        return prototype_member(mut ev, a, key)
+    }
+    if tag == TAG_NAMESPACE && ((ev.doc.tag_b(obj) == NS_COLLATOR && key == S_COMPARE) || (ev.doc.tag_b(obj) == NS_NUMBER_FORMAT && key == S_FORMAT)) {
+        // These work without their object.
+        return new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: ev.doc.tag_b(obj), node: key, scope: 0, this_val: obj, name: 0, props: 0, extra: 0, home: 0 })
+    }
+    if tag == TAG_NAMESPACE {
+        return ns_get(mut ev, ev.doc.tag_b(obj), key)?
+    }
+    if tag == TAG_PROMISE && (key == S_THEN || key == S_CATCH || key == S_FINALLY) {
+        return method_value(mut ev, obj, key)
+    }
+    if tag == TAG_NONE || tag == TAG_PROMISE {
+        return unknown_member(mut ev, obj, key)
+    }
+    if tag == TAG_REGEXP {
+        if key == S_SOURCE || key == S_FLAGS {
+            return ev.doc.get(a, ev.sym_names[key])
+        }
+        if key == S_LAST_INDEX {
+            let at = ev.doc.get(a, "lastIndex")
+            return if at == 0 { num(mut ev, 0.0) } else { at }
+        }
+        let flag = regexp_flag(key)
+        if flag.len() > 0 {
+            return boolean(std.text.contains(ev.doc.as_str(ev.doc.get(a, "flags")), flag))
+        }
+    } else if tag == TAG_MAP || tag == TAG_SET {
+        if key == S_SIZE {
+            return num_u(mut ev, ev.doc.len(a))
+        }
+    } else if tag == TAG_URL {
+        let part = url_part(mut ev, a, key)
+        if part != NO_METHOD {
+            return part
+        }
+    } else if tag == TAG_ERROR {
+        if ev.doc.has(a, ev.sym_names[key]) {
+            return ev.doc.get(a, ev.sym_names[key])
+        }
+        if key == S_STACK {
+            return to_str(mut ev, obj)
+        }
+        if key == S_CAUSE {
+            return 0
+        }
+    } else if tag == TAG_SYMBOL {
+        if key == S_DESCRIPTION {
+            return a
+        }
+    } else if tag == TAG_BYTES {
+        if key == S_LENGTH && ev.doc.kind(a) == .Str {
+            return num_u(mut ev, ev.doc.as_str(a).len())
+        }
+    }
+    if ev.match_info.lookup(obj) is .Some(fields) {
+        // What the program stored on the value.
+        if has_own(mut ev, fields, key) {
+            return get_member(mut ev, fields, key)?
+        }
+    }
+    if ev.is_script && !has_tagged_method(ev, tag, key) {
+        return if key == S_CONSTRUCTOR { constructor_of(mut ev, obj) } else { 0 }
+    }
+    method_value(mut ev, obj, key)
+}
+
+/// True when the values of tag `tag` have a method called `key`.
+priv fn has_tagged_method(ev: Evaluator, tag: u8, key: u32) -> bool {
+    if is_object_method(key) {
+        return true
+    }
+    let of_both = key == S_HAS || key == S_DELETE || key == S_CLEAR || key == S_KEYS || key == S_VALUES || key == S_ENTRIES || key == S_FOR_EACH || key == S_KEY_SYMBOL_ITERATOR
+    match tag {
+        TAG_REGEXP => key == S_TEST || key == S_EXEC,
+        TAG_MAP => of_both || key == S_GET || key == S_SET,
+        TAG_SET => of_both || key == S_ADD || (key >= S_UNION && key <= S_IS_DISJOINT_FROM),
+        TAG_DATE => {
+            let name = ev.sym_names[key]
+            name.starts_with("get") || name.starts_with("set") || name.starts_with("to")
+        },
+        TAG_URL => key == S_TO_JSON,
+        TAG_ERROR => false,
+        TAG_SYMBOL => false,
+        TAG_BIGINT => false,
+        _ => true,
+    }
+}
+
+/// `v.constructor` of a value made by a built-in: `Array` for an array.
+priv fn constructor_of(mut ev: Evaluator, v: u32) -> u32 {
+    if ev.doc.kind(v) == .Opaque && ev.doc.tag(v) == TAG_ERROR {
+        for ns in [NS_TYPE_ERROR, NS_RANGE_ERROR, NS_SYNTAX_ERROR, NS_REFERENCE_ERROR] {
+            if ns_instance(ev, ns, v) {
+                return ns_value(mut ev, ns)
+            }
+        }
+        return ns_value(mut ev, NS_ERROR)
+    }
+    let ns = prototype_namespace(ev, v)
+    if ns == NS_NONE || ns == NS_COUNT { 0 } else { ns_value(mut ev, ns) }
+}
+
+/// Calls a method of a tagged opaque value; `NO_METHOD` for a name it does not have.
+priv fn tagged_method(mut ev: Evaluator, obj: u32, tag: u8, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if tag == TAG_REGEXP {
+        return regexp_method(mut ev, obj, key, args)?
+    }
+    if tag == TAG_MAP {
+        return map_method(mut ev, obj, key, args)?
+    }
+    if tag == TAG_SET {
+        return set_method(mut ev, obj, key, args)?
+    }
+    if tag == TAG_URL {
+        if key == S_TO_STRING || key == S_TO_JSON {
+            return ev.doc.tag_a(obj)
+        }
+        return NO_METHOD
+    }
+    if tag == TAG_DATE {
+        return date_method(mut ev, obj, key, args)
+    }
+    if tag == TAG_BYTES {
+        if key == S_TO_STRING {
+            let a = ev.doc.tag_a(obj)
+            if ev.doc.kind(a) == .Str && args.len() == 0 {
+                return a
+            }
+            if ev.doc.kind(a) == .Str && ev.doc.kind(args[0]) == .Str {
+                let enc = ev.doc.as_str(args[0])
+                if enc == "utf8" || enc == "utf-8" {
+                    return a
+                }
+                if ev.is_script && (enc == "base64" || enc == "hex") {
+                    let bytes: [u8] = ev.doc.as_str(a)
+                    let out = ""
+                    if enc == "hex" {
+                        std.enc.push_hex(mut out, bytes, bytes.len())
+                    } else {
+                        out.push(std.enc.base64_str(bytes, std.enc.Base64.Standard))
+                    }
+                    return ev.doc.add_str(out)
+                }
+            }
+            return opaque_why(mut ev, "text of bytes")
+        }
+        return opaque_why(mut ev, "method of a buffer")
+    }
+    if tag == TAG_SYMBOL || tag == TAG_BIGINT || tag == TAG_ERROR {
+        return NO_METHOD
+    }
+    NO_METHOD
+}
+
+/// True for the properties of `Symbol` that are symbols themselves.
+priv fn is_known_symbol(name: str) -> bool {
+    for known in ["iterator", "asyncIterator", "hasInstance", "isConcatSpreadable", "match", "matchAll", "replace", "search", "species", "split", "toPrimitive", "toStringTag", "unscopables", "dispose", "asyncDispose"] {
+        if name == known {
+            return true
+        }
+    }
+    false
+}
+
+/// True for the built-ins that are functions: `Map`, `Array`...
+priv fn has_constructor(ns: u32) -> bool {
+    let name = ns_label(ns)
+    name != "Module" && name != "JSON" && name != "Math" && name != "console" && name != "process" && name != "Reflect" && name != "global"
+}

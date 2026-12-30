@@ -1,0 +1,351 @@
+namespace fknip.resolve
+
+/// `Target.kind`: nothing applies; a file of the package (`path` starts with `./`); another
+/// package or one of its files (`path` is a bare specifier, only from `imports`).
+pub const TARGET_NONE: u8 = 0
+pub const TARGET_FILE: u8 = 1
+pub const TARGET_PACKAGE: u8 = 2
+
+/// What `exports` or `imports` of a `package.json` name for one request, before anything
+/// is looked up on disk.
+pub struct Target {
+    pub kind: u8 = TARGET_NONE
+    /// The target with `*` filled in, without query and fragment.
+    pub path: str = ""
+    /// `?x` and `#y` written on the target; empty when there is none.
+    pub query: str = ""
+    pub fragment: str = ""
+}
+
+/// The key of an `exports`/`imports` object that serves a request.
+@derive(Copy)
+priv struct KeyMatch {
+    priv found: bool
+    priv index: u64
+    /// True for a `*` or folder key; `from..to` is then what `*` stands for in the request.
+    priv pattern: bool
+    priv from: u64
+    priv to: u64
+}
+
+/// A copy of `s[from..to]`.
+pub fn copy_range(s: str, from: u64, to: u64) -> str {
+    let out: str = ""
+    let part: view str = s[from..to]
+    out.push(part)
+    out
+}
+
+priv fn index_of_byte(b: [u8], c: u8) -> u64 {
+    let i: u64 = 0
+    while i < b.len() && b[i] != c {
+        i += 1
+    }
+    i
+}
+
+priv fn has_byte(s: str, c: u8) -> bool {
+    let b: [u8] = s
+    index_of_byte(b, c) < b.len()
+}
+
+/// Node's PATTERN_KEY_COMPARE: true when `b` is a better key than `a`
+/// (longer before `*`, then longer overall). An empty `a` loses to anything.
+priv fn better_key(a: str, b: str) -> bool {
+    if a.len() == 0 {
+        return true
+    }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let a_star = index_of_byte(ab, '*')
+    let b_star = index_of_byte(bb, '*')
+    let a_base = if a_star < ab.len() { a_star + 1 } else { ab.len() }
+    let b_base = if b_star < bb.len() { b_star + 1 } else { bb.len() }
+    if a_base != b_base {
+        return b_base > a_base
+    }
+    if a_star == ab.len() {
+        return true
+    }
+    if b_star == bb.len() {
+        return false
+    }
+    bb.len() > ab.len()
+}
+
+/// Finds the key of the object `obj` for `request` (`./sub/path` or `#name`): the key
+/// itself, or else the best `*` pattern or folder key (`./dir/`).
+priv fn match_key(doc: fknip.data.Doc, obj: u32, request: str) -> KeyMatch {
+    let none = KeyMatch { found: false, index: 0, pattern: false, from: 0, to: 0 }
+    if request.ends_with("/") {
+        return none
+    }
+    let count = doc.len(obj)
+    if !has_byte(request, '*') {
+        for i in 0..count {
+            if doc.key(obj, i) == request {
+                return KeyMatch { found: true, index: i, pattern: false, from: 0, to: 0 }
+            }
+        }
+    }
+    let best = none
+    let rb: [u8] = request
+    for i in 0..count {
+        let key: view str = doc.key(obj, i)
+        if !(key.starts_with("./") || key.starts_with("#")) {
+            continue
+        }
+        let kb: [u8] = key
+        let star = index_of_byte(kb, '*')
+        if star < kb.len() {
+            let base: view str = key[..star]
+            let trailer: view str = key[star + 1..]
+            if !request.starts_with(base) || has_byte(trailer, '*') {
+                continue
+            }
+            if trailer.len() > 0 && !(rb.len() >= kb.len() && request.ends_with(trailer)) {
+                continue
+            }
+            let best_key: view str = if best.found { doc.key(obj, best.index) } else { "" }
+            if better_key(best_key, key) {
+                best = KeyMatch { found: true, index: i, pattern: true, from: star, to: rb.len() - trailer.len() }
+            }
+        } else if key.ends_with("/") && request.starts_with(key) {
+            let best_key: view str = if best.found { doc.key(obj, best.index) } else { "" }
+            if better_key(best_key, key) {
+                best = KeyMatch { found: true, index: i, pattern: true, from: kb.len(), to: rb.len() }
+            }
+        }
+    }
+    best
+}
+
+priv fn contains_str(items: [str], s: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == s {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a target may not be used: it leaves the package (`..`) or enters
+/// `node_modules`.
+priv fn is_invalid_target(target: str) -> bool {
+    let b: [u8] = target
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && b[i] == '/' {
+            i += 1
+        }
+        let from = i
+        while i < n && b[i] != '/' {
+            i += 1
+        }
+        let len = i - from
+        if len == 2 && b[from] == '.' && b[from + 1] == '.' {
+            return true
+        }
+        if len == 12 && std.bytes.eq_ignore_ascii_case(b, from, i, "node_modules") {
+            return true
+        }
+    }
+    false
+}
+
+/// What applies to every target of one request.
+priv struct TargetQuery {
+    /// The matched key, for the folder-mapping rule.
+    priv key: str
+    /// What `*` stands for.
+    priv filler: str
+    priv pattern: bool
+    priv imports: bool
+    /// The request was cut before a `?` or `#` (`imports` only): a query on the filled
+    /// target belongs to the result.
+    priv postfix: bool
+}
+
+priv fn string_target(target: str, q: TargetQuery) -> Target fails { Failure } {
+    let parts = split_specifier(target)?
+    let out = Target {}
+    out.query = copy_range(target, parts.path_end, parts.query_end)
+    out.fragment = copy_range(target, parts.query_end, target.len())
+    let path: view str = target[..parts.path_end]
+    let file = path.starts_with("./")
+    if !file && (!q.imports || path.starts_with("../") || path.starts_with("/")) {
+        fail .InvalidPackageTarget
+    }
+    let filled: str = ""
+    if q.pattern {
+        if !has_byte(q.key, '*') && !has_byte(path, '*') {
+            if !(q.key.ends_with("/") && path.ends_with("/")) {
+                fail .InvalidPackageConfigDirectory
+            }
+            filled.push(path)
+            filled.push(q.filler)
+        } else {
+            let pb: [u8] = path
+            let from: u64 = 0
+            for i in 0..pb.len() {
+                if pb[i] == '*' {
+                    let piece: view str = path[from..i]
+                    filled.push(piece)
+                    filled.push(q.filler)
+                    from = i + 1
+                }
+            }
+            let last: view str = path[from..]
+            filled.push(last)
+        }
+        if q.imports && q.postfix && (has_byte(q.filler, '?') || has_byte(q.filler, '#')) {
+            let again = split_specifier(filled)?
+            if again.path_end < again.query_end {
+                out.query = copy_range(filled, again.path_end, again.query_end)
+            }
+            if again.query_end < filled.len() {
+                out.fragment = copy_range(filled, again.query_end, filled.len())
+            }
+            filled = copy_range(filled, 0, again.path_end)
+        }
+    } else {
+        filled.push(path)
+    }
+    if file && is_invalid_target(filled) {
+        fail .InvalidPackageTarget
+    }
+    out.kind = if file { TARGET_FILE } else { TARGET_PACKAGE }
+    out.path = filled
+    out
+}
+
+/// Node's PACKAGE_TARGET_RESOLVE without the disk: walks strings, condition objects and
+/// arrays. An array gives its first usable item; a broken item counts only when it is last.
+priv fn walk_target(doc: fknip.data.Doc, value: u32, q: TargetQuery, conditions: [str], custom: [str]) -> Target fails { Failure } {
+    if doc.is_str(value) {
+        return string_target(doc.as_str(value), q)?
+    }
+    if doc.is_object(value) {
+        let types = contains_str(conditions, "types")
+        for i in 0..doc.len(value) {
+            let key: view str = doc.key(value, i)
+            let applies = key == "default" || contains_str(conditions, key) || contains_str(custom, key) || (types && key.starts_with("types@") && range_holds_for_latest(key[6..]))
+            if applies {
+                let found = walk_target(doc, doc.value(value, i), q, conditions, custom)?
+                if found.kind != TARGET_NONE {
+                    return found
+                }
+            }
+        }
+        return Target {}
+    }
+    if doc.is_array(value) {
+        let count = doc.len(value)
+        if count == 0 {
+            fail .PackagePathNotExported
+        }
+        for i in 0..count {
+            match try walk_target(doc, doc.item(value, i), q, conditions, custom) {
+                .Ok(found) => {
+                    if found.kind != TARGET_NONE {
+                        return found
+                    }
+                },
+                .Err(why) => {
+                    if i + 1 == count {
+                        fail why
+                    }
+                },
+            }
+        }
+    }
+    Target {}
+}
+
+priv const KEYS_CONDITIONS: u8 = 0
+priv const KEYS_SUBPATHS: u8 = 1
+priv const KEYS_MIXED: u8 = 2
+
+/// Says whether the keys of `exports` are subpaths (`"."`, `"./x"`), conditions, or both.
+priv fn classify_keys(doc: fknip.data.Doc, exports: u32) -> u8 {
+    if !doc.is_object(exports) {
+        return KEYS_CONDITIONS
+    }
+    let subpaths: u64 = 0
+    let count = doc.len(exports)
+    for i in 0..count {
+        let key: view str = doc.key(exports, i)
+        if key.starts_with(".") || key.starts_with("#") {
+            subpaths += 1
+        }
+    }
+    if subpaths == 0 {
+        return KEYS_CONDITIONS
+    }
+    if subpaths == count { KEYS_SUBPATHS } else { KEYS_MIXED }
+}
+
+/// Node's PACKAGE_EXPORTS_RESOLVE without the disk: the target of `subpath` (`"."` or
+/// `"./x"`) in the `exports` value of a manifest, for the given conditions (`default`
+/// always applies; `custom` are the `customConditions` of a tsconfig).
+/// Fails when nothing is exported for the subpath.
+pub fn exports_target(doc: fknip.data.Doc, exports: u32, subpath: str, conditions: [str], custom: [str]) -> Target fails { Failure } {
+    let keys = classify_keys(doc, exports)
+    if keys == KEYS_MIXED {
+        fail .InvalidPackageConfig
+    }
+    if subpath == "." {
+        let main = fknip.data.UNDEFINED
+        if doc.is_str(exports) || doc.is_array(exports) {
+            main = exports
+        } else if doc.is_object(exports) {
+            main = if keys == KEYS_CONDITIONS { exports } else { doc.get(exports, ".") }
+        }
+        if main != fknip.data.UNDEFINED {
+            let q = TargetQuery { key: ".", filler: "", pattern: false, imports: false, postfix: false }
+            let found = walk_target(doc, main, q, conditions, custom)?
+            if found.kind != TARGET_NONE {
+                return found
+            }
+        }
+    }
+    if keys == KEYS_SUBPATHS {
+        let m = match_key(doc, exports, subpath)
+        if m.found {
+            let key: str = doc.key(exports, m.index).to_owned()
+            let filler: str = if m.pattern { copy_range(subpath, m.from, m.to) } else { "" }
+            let q = TargetQuery { key, filler, pattern: m.pattern, imports: false, postfix: false }
+            let found = walk_target(doc, doc.value(exports, m.index), q, conditions, custom)?
+            if found.kind != TARGET_NONE {
+                return found
+            }
+        }
+    }
+    fail .PackagePathNotExported
+}
+
+/// Node's PACKAGE_IMPORTS_RESOLVE without the disk: the target of `request` (`#name`) in
+/// the `imports` object of a manifest. `postfix` says the request was cut before a `?`
+/// or `#`. Fails when `imports` has nothing for the request.
+pub fn imports_target(doc: fknip.data.Doc, imports: u32, request: str, conditions: [str], custom: [str], postfix: bool) -> Target fails { Failure } {
+    if request == "#" {
+        fail .InvalidModuleSpecifier
+    }
+    let m = match_key(doc, imports, request)
+    if m.found {
+        let key: str = doc.key(imports, m.index).to_owned()
+        let filler: str = if m.pattern { copy_range(request, m.from, m.to) } else { "" }
+        let q = TargetQuery { key, filler, pattern: m.pattern, imports: true, postfix }
+        let found = walk_target(doc, doc.value(imports, m.index), q, conditions, custom)?
+        if found.kind != TARGET_NONE {
+            return found
+        }
+    }
+    fail .PackageImportNotDefined
+}
+
+/// True when `imports` has `key` written as such.
+pub fn imports_has_key(doc: fknip.data.Doc, imports: u32, key: str) -> bool {
+    doc.has(imports, key)
+}

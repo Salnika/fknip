@@ -1,0 +1,494 @@
+namespace fknip.eval
+
+// `console`, `process.stdout` and `util.format`: what the programs print is kept, in order,
+// for the embedder, which decides whether to show it (knip shows what a preprocessor or a
+// reporter prints).
+
+/// Something a program printed: one call of `console.log` and the like, or of
+/// `process.stdout.write`.
+pub struct ConsoleLine {
+    /// True for what goes to standard error (`console.error`, `warn` and `trace`,
+    /// `process.stderr.write`).
+    pub err: bool
+    /// The text Node prints, without the line break that follows it.
+    pub text: str
+    /// No line break follows (`process.stdout.write`).
+    pub raw: bool = false
+    /// Printed through the function made by `output_function`.
+    pub report: bool = false
+}
+
+/// The lines the programs printed since the last call, in order; they are forgotten.
+pub fn Evaluator.take_console(mut ev: Evaluator) -> Vec<ConsoleLine> {
+    std.mem.take(mut ev.console)
+}
+
+/// Lines kept of what a configuration file prints.
+priv const MAX_CONSOLE_LINES: u64 = 10_000
+
+/// Keeps `line` for the embedder, unless it was printed under a condition nobody knows: it
+/// may well not be printed.
+priv fn print_line(mut ev: Evaluator, move line: ConsoleLine) fails { Signal } {
+    if ev.uncertain > 0 {
+        doubt_why(mut ev, "a condition it could not decide")
+        return
+    }
+    if !ev.is_script && ev.console.len() >= MAX_CONSOLE_LINES {
+        return
+    }
+    ev.printed_bytes += line.text.len()
+    if ev.printed_bytes > ev.max_bytes {
+        abort(mut ev, "it prints too much")?
+    }
+    charge(mut ev, line.text.len() / 64)?
+    if ev.is_script {
+        note_print(mut ev)
+    }
+    ev.console.push(line)
+}
+
+/// `console[key](...args)`.
+priv fn console_call(mut ev: Evaluator, key: u32, args: [u32]) needs { std.sys.Fs } fails { Signal } {
+    let options = InspectOptions { colors: ev.is_script && ev.host.colors }
+    match key {
+        S_LOG => log_line(mut ev, args, "", false)?,
+        S_INFO => log_line(mut ev, args, "", false)?,
+        S_DEBUG => log_line(mut ev, args, "", false)?,
+        S_DIRXML => log_line(mut ev, args, "", false)?,
+        S_WARN => log_line(mut ev, args, "", true)?,
+        S_ERROR => log_line(mut ev, args, "", true)?,
+        S_TRACE => log_line(mut ev, args, if args.len() > 0 { "Trace: " } else { "Trace" }, true)?,
+        S_DIR => {
+            let given = inspect_options(mut ev, arg(args, 1), options)
+            let text = inspect_text(mut ev, arg(args, 0), given)?
+            console_line(mut ev, move text, false)?
+        },
+        S_TABLE => console_table(mut ev, args)?,
+        S_GROUP => open_group(mut ev, args)?,
+        S_GROUP_COLLAPSED => open_group(mut ev, args)?,
+        S_GROUP_END => {
+            if ev.group_indent >= 2 {
+                ev.group_indent -= 2
+            }
+        },
+        S_ASSERT => {
+            let holds = arg(args, 0)
+            doubt_if_unknown(mut ev, holds)
+            if !is_truthy(ev, holds) {
+                let rest: Vec<u32> = []
+                for i in 1..args.len() {
+                    rest.push(args[i])
+                }
+                let head = "Assertion failed"
+                if rest.len() > 0 && ev.doc.kind(rest[0]) == .Str {
+                    head.push(": ${ev.doc.as_str(rest[0])}")
+                    rest[0] = ev.doc.add_str(head)
+                } else {
+                    rest.insert(0, ev.doc.add_str(head)) ?? rest.push(ev.doc.add_str(head))
+                }
+                log_line(mut ev, rest, "", true)?
+            }
+        },
+        S_COUNT => {
+            let label = if args.len() > 0 { text_arg(mut ev, args[0]) } else { "default" }
+            let n = (ev.console_counts.lookup(label) ?? 0) + 1
+            ev.console_counts.insert(label.clone(), n)
+            console_line(mut ev, "$label: $n", false)?
+        },
+        S_COUNT_RESET => {
+            let label = if args.len() > 0 { text_arg(mut ev, args[0]) } else { "default" }
+            ev.console_counts.insert(label, 0)
+        },
+        S_TIME_END => {
+            // How long things take is different each time.
+            let label = if args.len() > 0 { text_arg(mut ev, args[0]) } else { "default" }
+            console_line(mut ev, "$label: 0ms", false)?
+        },
+        S_TIME_LOG => {
+            let label = if args.len() > 0 { text_arg(mut ev, args[0]) } else { "default" }
+            console_line(mut ev, "$label: 0ms", false)?
+        },
+        _ => {},
+    }
+}
+
+/// `console.log(...args)`, with `head` before it.
+priv fn log_line(mut ev: Evaluator, args: [u32], head: str, err: bool) needs { std.sys.Fs } fails { Signal } {
+    let text = head.clone()
+    text.push(format_text(mut ev, args, InspectOptions { colors: ev.is_script && ev.host.colors })?)
+    console_line(mut ev, move text, err)?
+}
+
+/// Prints one line of `console`, indented by the groups that are open.
+priv fn console_line(mut ev: Evaluator, move text: str, err: bool) fails { Signal } {
+    if ev.group_indent == 0 {
+        print_line(mut ev, ConsoleLine { err, text })?
+        return
+    }
+    let gap = "\n"
+    push_spaces(mut gap, ev.group_indent)
+    let indented = ""
+    indented.push(gap[1..])
+    indented.push(std.text.replace(text, "\n", gap))
+    print_line(mut ev, ConsoleLine { err, text: indented })?
+}
+
+priv fn open_group(mut ev: Evaluator, args: [u32]) needs { std.sys.Fs } fails { Signal } {
+    if args.len() > 0 {
+        log_line(mut ev, args, "", false)?
+    }
+    ev.group_indent += 2
+}
+
+/// The options object of `util.inspect` and `console.dir`, over `defaults`.
+priv fn inspect_options(mut ev: Evaluator, v: u32, defaults: InspectOptions) -> InspectOptions {
+    let out = defaults
+    if ev.doc.kind(v) != .Object {
+        return out
+    }
+    let depth = ev.doc.get(v, "depth")
+    if ev.doc.kind(depth) == .Num {
+        let x = ev.doc.as_num(depth)
+        out.depth = if x >= 150.0 { MAX_INSPECT_DEPTH } else if x < 0.0 { 0 - 1 } else { x.to_i64() }
+    } else if ev.doc.kind(depth) == .Null {
+        out.depth = MAX_INSPECT_DEPTH
+    }
+    if ev.doc.has(v, "colors") {
+        out.colors = is_truthy(ev, ev.doc.get(v, "colors"))
+    }
+    out.max_array = count_option(ev, ev.doc.get(v, "maxArrayLength"), out.max_array)
+    out.max_string = count_option(ev, ev.doc.get(v, "maxStringLength"), out.max_string)
+    out.break_length = count_option(ev, ev.doc.get(v, "breakLength"), out.break_length)
+    let compact = ev.doc.get(v, "compact")
+    if ev.doc.kind(compact) == .Num {
+        out.compact = ev.doc.as_num(compact).to_i64()
+    } else if ev.doc.kind(compact) == .Bool {
+        out.compact = 0
+        if compact == fknip.data.TRUE {
+            doubt_why(mut ev, "the option \"compact: true\" of util.inspect")
+        }
+    }
+    out.sorted = is_truthy(ev, ev.doc.get(v, "sorted"))
+    if is_truthy(ev, ev.doc.get(v, "showHidden")) || is_truthy(ev, ev.doc.get(v, "getters")) {
+        doubt_why(mut ev, "the options \"showHidden\" and \"getters\" of util.inspect")
+    }
+    out
+}
+
+/// An option that is a number, `Infinity` or `null` (no limit).
+priv fn count_option(ev: Evaluator, v: u32, fallback: u64) -> u64 {
+    if ev.doc.kind(v) == .Null {
+        return NO_BREAK
+    }
+    if ev.doc.kind(v) != .Num {
+        return fallback
+    }
+    let x = ev.doc.as_num(v)
+    if x >= NO_BREAK.to_f64() { NO_BREAK } else if x > 0.0 { x.to_u64() } else { 0 }
+}
+
+/// `util.format(...args)`: `%s`, `%d`, `%i`, `%f`, `%j`, `%o`, `%O` and `%c` in a first
+/// argument that is a string stand for the next arguments; what is left follows, separated
+/// by spaces.
+priv fn format_text(mut ev: Evaluator, args: [u32], options: InspectOptions) -> str needs { std.sys.Fs } fails { Signal } {
+    let out = ""
+    let next: u64 = 0
+    let separate = false
+    if args.len() > 0 && ev.doc.kind(args[0]) == .Str {
+        if args.len() == 1 {
+            return owned(ev, args[0])
+        }
+        let format = owned(ev, args[0])
+        let b: [u8] = format
+        let from: u64 = 0
+        let i: u64 = 0
+        while i + 1 < b.len() {
+            if b[i] != '%' {
+                i += 1
+                continue
+            }
+            let c = b[i + 1]
+            if c == '%' {
+                out.push(format[from..i + 1])
+                i += 2
+                from = i
+                continue
+            }
+            let known = c == 's' || c == 'd' || c == 'i' || c == 'f' || c == 'j' || c == 'o' || c == 'O' || c == 'c'
+            if !known || next + 1 >= args.len() {
+                i += 2
+                continue
+            }
+            out.push(format[from..i])
+            next += 1
+            push_formatted(mut ev, c, args[next], options, mut out)?
+            i += 2
+            from = i
+        }
+        if from > 0 {
+            next += 1
+            separate = true
+            out.push(format[from..])
+        }
+    }
+    while next < args.len() {
+        if separate {
+            out.push(" ")
+        }
+        separate = true
+        if ev.doc.kind(args[next]) == .Str {
+            out.push(ev.doc.as_str(args[next]))
+        } else {
+            out.push(inspect_text(mut ev, args[next], options)?)
+        }
+        next += 1
+    }
+    out
+}
+
+/// Adds argument `v` of a format, as the letter `c` after the percent sign asks.
+priv fn push_formatted(mut ev: Evaluator, c: u8, v: u32, options: InspectOptions, mut out: str) needs { std.sys.Fs } fails { Signal } {
+    doubt_if_unknown(mut ev, v)
+    let k = ev.doc.kind(v)
+    match c {
+        's' => {
+            if k == .Num {
+                out.push(inspected_number(ev.doc.as_num(v)))
+                return
+            }
+            let is_object = k == .Object || k == .Array || (k == .Opaque && ev.doc.tag(v) != TAG_SYMBOL && ev.doc.tag(v) != TAG_BIGINT)
+            if is_object && !prints_itself(mut ev, v) {
+                out.push(inspect_text(mut ev, v, InspectOptions { depth: 0 })?)
+                return
+            }
+            if k == .Opaque && ev.doc.tag(v) == TAG_BIGINT {
+                out.push("${ev.doc.as_str(ev.doc.tag_a(v))}n")
+                return
+            }
+            let s = to_text(mut ev, v)?
+            if ev.doc.kind(s) == .Str {
+                out.push(ev.doc.as_str(s))
+            }
+        },
+        'j' => {
+            let s = json_call(mut ev, S_STRINGIFY, [v])?
+            if ev.doc.kind(s) == .Str {
+                out.push(ev.doc.as_str(s))
+            } else {
+                out.push("undefined")
+            }
+        },
+        'c' => {},
+        'O' => out.push(inspect_text(mut ev, v, options)?),
+        'o' => {
+            // `%o` also shows the properties that are not enumerable.
+            if k != .Str && k != .Num && k != .Bool {
+                doubt_why(mut ev, "the format %o")
+            }
+            out.push(inspect_text(mut ev, v, InspectOptions { depth: 4, colors: options.colors })?)
+        },
+        _ => {
+            if k == .Opaque && ev.doc.tag(v) == TAG_BIGINT {
+                out.push("${ev.doc.as_str(ev.doc.tag_a(v))}n")
+                return
+            }
+            let x = if k == .Opaque && ev.doc.tag(v) == TAG_SYMBOL {
+                std.f64.NAN
+            } else if c == 'd' {
+                to_number(mut ev, v)
+            } else {
+                let n = if c == 'i' { parse_int(mut ev, [v]) } else { parse_float(mut ev, v) }
+                if ev.doc.kind(n) == .Num { ev.doc.as_num(n) } else { std.f64.NAN }
+            }
+            out.push(inspected_number(x))
+        },
+    }
+}
+
+/// True for an object the program gave a `toString` of its own.
+priv fn prints_itself(mut ev: Evaluator, v: u32) -> bool {
+    if ev.doc.kind(v) == .Opaque {
+        return ev.doc.tag(v) == TAG_ERROR || ev.doc.tag(v) == TAG_URL
+    }
+    if ev.doc.kind(v) != .Object {
+        return false
+    }
+    if ev.doc.kind(ev.doc.get(v, "toString")) == .Func || ns_instance(ev, NS_ERROR, v) {
+        return true
+    }
+    let class = if ev.doc.is_marked(v) { instance_class(ev, v) } else { 0 }
+    class != 0 && class_lookup(ev, class, S_TO_STRING, 0) != 0
+}
+
+/// `console.table(data, columns)`.
+priv fn console_table(mut ev: Evaluator, args: [u32]) needs { std.sys.Fs } fails { Signal } {
+    let data = arg(args, 0)
+    doubt_if_unknown(mut ev, data)
+    let k = ev.doc.kind(data)
+    let tag = if k == .Opaque { ev.doc.tag(data) } else { TAG_NONE }
+    let listed = tag == TAG_MAP || tag == TAG_SET
+    if k != .Object && k != .Array && !listed {
+        log_line(mut ev, args[0..min_of(args.len(), 1)], "", false)?
+        return
+    }
+    // One column of texts per heading.
+    let heads: Vec<str> = []
+    let columns: Vec<Vec<str>> = []
+    if listed {
+        let items = ev.doc.tag_a(data)
+        heads.push("(iteration index)")
+        columns.push([])
+        if tag == TAG_MAP {
+            heads.push("Key")
+            columns.push([])
+        }
+        heads.push("Values")
+        columns.push([])
+        for i in 0..ev.doc.len(items) {
+            let item = ev.doc.item(items, i)
+            let index = num_u(mut ev, i)
+            columns[0].push(table_cell(mut ev, index)?)
+            if tag == TAG_MAP {
+                columns[1].push(table_cell(mut ev, ev.doc.item(item, 0))?)
+                columns[2].push(table_cell(mut ev, ev.doc.item(item, 1))?)
+            } else {
+                columns[1].push(table_cell(mut ev, item)?)
+            }
+        }
+        let text = draw_table(ev, heads, columns)
+        console_line(mut ev, move text, false)?
+        return
+    }
+    let rows: Vec<u32> = []
+    own_keys(mut ev, data, mut rows)
+    let wanted = arg(args, 1)
+    let keyed: Map<str, u32> = Map.new()
+    let names: Vec<str> = []
+    let cells: Vec<Vec<str>> = []
+    let values: Vec<str> = []
+    let has_values = false
+    for i in 0..rows.len() {
+        let row_key = to_key(mut ev, rows[i])
+        let item = get_member(mut ev, data, row_key)?
+        doubt_if_unknown(mut ev, item)
+        values.push("")
+        for c in 0..cells.len() {
+            cells[c].push("")
+        }
+        let simple = !is_object_like(ev, item)
+        if simple && ev.doc.kind(wanted) != .Array {
+            has_values = true
+            values[i] = table_cell(mut ev, item)?
+            continue
+        }
+        let keys: Vec<u32> = []
+        if ev.doc.kind(wanted) == .Array {
+            keys = items_of(ev, wanted)
+        } else {
+            own_keys(mut ev, item, mut keys)
+        }
+        for key in keys {
+            let sym = to_key(mut ev, key)
+            if sym == NO_KEY {
+                continue
+            }
+            let name = ev.sym_names[sym].clone()
+            let at = keyed.lookup(name) ?? names.len().to_u32()
+            if at.to_u64() == names.len() {
+                keyed.insert(name.clone(), at)
+                names.push(name)
+                cells.push(Vec.filled(i + 1, ""))
+            }
+            if !simple && has_own(mut ev, item, sym) {
+                let v = get_member(mut ev, item, sym)?
+                cells[at.to_u64()][i] = table_cell(mut ev, v)?
+            }
+        }
+    }
+    heads.push("(index)")
+    let index_column: Vec<str> = []
+    for row in rows {
+        index_column.push(owned(ev, row))
+    }
+    columns.push(index_column)
+    for c in 0..names.len() {
+        heads.push(names[c].clone())
+        columns.push(cells[c].clone())
+    }
+    if has_values {
+        heads.push("Values")
+        columns.push(values)
+    }
+    let text = draw_table(ev, heads, columns)
+    console_line(mut ev, move text, false)?
+}
+
+/// The text of one cell of `console.table`.
+priv fn table_cell(mut ev: Evaluator, v: u32) -> str needs { std.sys.Fs } fails { Signal } {
+    let crowded = ev.doc.kind(v) == .Object && ev.doc.len(v) > 2
+    let depth: i64 = if crowded { 0 - 1 } else { 0 }
+    inspect_text(mut ev, v, InspectOptions { depth, max_array: 3, break_length: NO_BREAK, colors: ev.is_script && ev.host.colors })?
+}
+
+/// The table with box-drawing characters that Node prints: `columns[i]` are the cells under
+/// `heads[i]`.
+priv fn draw_table(ev: Evaluator, heads: [str], columns: Vec<Vec<str>>) -> str {
+    let colored = ev.is_script && ev.host.colors
+    let widths: Vec<u64> = []
+    let rows: u64 = 0
+    for c in 0..heads.len() {
+        let w = text_width(heads[c], colored)
+        for cell in columns[c] {
+            let cw = text_width(cell, colored)
+            if cw > w {
+                w = cw
+            }
+        }
+        widths.push(w)
+        if columns[c].len() > rows {
+            rows = columns[c].len()
+        }
+    }
+    let out = ""
+    push_rule(mut out, widths, "┌", "┬", "┐\n")
+    let head_row: Vec<str> = []
+    for h in heads {
+        head_row.push(h.clone())
+    }
+    push_row(mut out, head_row, widths, colored)
+    push_rule(mut out, widths, "├", "┼", "┤\n")
+    for r in 0..rows {
+        let row: Vec<str> = []
+        for c in 0..heads.len() {
+            row.push(if r < columns[c].len() { columns[c][r].clone() } else { "" })
+        }
+        push_row(mut out, row, widths, colored)
+    }
+    push_rule(mut out, widths, "└", "┴", "┘")
+    out
+}
+
+priv fn push_rule(mut out: str, widths: [u64], left: str, middle: str, right: str) {
+    out.push(left)
+    for c in 0..widths.len() {
+        if c > 0 {
+            out.push(middle)
+        }
+        for _ in 0..widths[c] + 2 {
+            out.push("─")
+        }
+    }
+    out.push(right)
+}
+
+priv fn push_row(mut out: str, cells: [str], widths: [u64], colored: bool) {
+    out.push("│ ")
+    for c in 0..cells.len() {
+        if c > 0 {
+            out.push(" │ ")
+        }
+        out.push(cells[c])
+        push_spaces(mut out, widths[c] - text_width(cells[c], colored))
+    }
+    out.push(" │\n")
+}

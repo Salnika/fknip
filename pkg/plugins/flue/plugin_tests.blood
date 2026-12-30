@@ -1,0 +1,59 @@
+namespace fknip.plugins.flue
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("flue ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: the files the configuration names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@flue/cli":"1","@flue/runtime":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/flue.config.ts", "export default { app: './server/app.ts', agents: 'bots/*.ts', db: '', cloudflare: ['./w.ts', './v.ts'] }\n")?
+        fknip.plugins.fixture_put("/p/src/x.ts", "")?
+        assert found()? == [
+            "flue deferResolveEntry:/p/server/app.ts production",
+            "flue entry:/p/src/db.{ts,mts,js,mjs} production",
+            "flue deferResolveEntry:/p/w.ts production",
+            "flue entry:/p/src/bots/*.ts production",
+            "flue entry:/p/flue.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: the usual files in .flue" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@flue/cli":"1","@flue/runtime":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/flue.config.ts", "export default {}\n")?
+        fknip.plugins.fixture_put("/p/src/x.ts", "")?
+        fknip.plugins.fixture_put("/p/.flue/y.ts", "")?
+        assert found()? == [
+            "flue entry:/p/.flue/app.{ts,mts,js,mjs} production",
+            "flue entry:/p/.flue/db.{ts,mts,js,mjs} production",
+            "flue entry:/p/.flue/cloudflare.{ts,mts,js,mjs} production",
+            "flue entry:/p/.flue/{agent,agents/*,agents/*/agent}.{ts,mts,js,mjs} production",
+            "flue entry:/p/flue.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: the usual files in the project folder" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@flue/cli":"1","@flue/runtime":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/flue.config.ts", "export default {}\n")?
+        assert found()? == [
+            "flue entry:/p/app.{ts,mts,js,mjs} production",
+            "flue entry:/p/db.{ts,mts,js,mjs} production",
+            "flue entry:/p/cloudflare.{ts,mts,js,mjs} production",
+            "flue entry:/p/{agent,agents/*,agents/*/agent}.{ts,mts,js,mjs} production",
+            "flue entry:/p/flue.config.ts",
+        ]
+    }
+}

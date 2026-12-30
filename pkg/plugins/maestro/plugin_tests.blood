@@ -1,0 +1,37 @@
+namespace fknip.plugins.maestro
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("maestro ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: scripts and flows, also in nested commands" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p"}"#)?
+        fknip.plugins.fixture_put("/p/.maestro/a.yaml", "appId: x\nonFlowStart:\n  - runScript: ./start.js\nonFlowComplete:\n  - runFlow: ./b.yaml\n---\n- launchApp\n- runScript:\n    file: ./s.js\n    env: { A: 1 }\n- runFlow:\n    when: { visible: x }\n    commands:\n      - runScript: ./nested.js\n      - repeat:\n          times: 2\n          commands:\n            - retry:\n                file: ./c.yaml\n                commands:\n                  - runScript: ./deep.js\n- runFlow:\n    file: ./b.yaml\n")?
+        fknip.plugins.fixture_put("/p/.maestro/b.yaml", "appId: x\n---\n- runScript: ./only.js\n")?
+        fknip.plugins.fixture_put("/p/.maestro/c.yaml", "- runScript: ./no-header.js\n")?
+        fknip.plugins.fixture_put("/p/.maestro/config.yaml", "flows:\n  - '*'\n")?
+        fknip.plugins.fixture_put("/p/.maestro/three.yaml", "a: 1\n---\n- runScript: ./x.js\n---\n- b\n")?
+        assert found()? == [
+            "maestro deferResolveEntry:./start.js",
+            "maestro deferResolveEntry:./s.js",
+            "maestro deferResolveEntry:./nested.js",
+            "maestro deferResolveEntry:./deep.js",
+            "maestro entry:/p/.maestro/a.yaml",
+            "maestro deferResolveEntry:./only.js",
+            "maestro entry:/p/.maestro/b.yaml",
+            "maestro entry:/p/.maestro/c.yaml",
+            "maestro entry:/p/.maestro/config.yaml",
+            "maestro entry:/p/.maestro/three.yaml",
+        ]
+    }
+}

@@ -1,0 +1,56 @@
+namespace fknip.plugins.yarn
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: plugins, release and package extensions" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{}}"#)?
+        fknip.plugins.fixture_put("/p/yarn.lock", "")?
+        fknip.plugins.fixture_put("/p/.yarnrc.yml", "yarnPath: .yarn/releases/y.cjs\nplugins:\n  - .yarn/plugins/a.cjs\n  - { path: .yarn/plugins/b.cjs, spec: x }\n  - { spec: y }\npackageExtensions:\n  'a@*': { peerDependencies: { r: '*', s: '*' } }\n  'b@*': { dependencies: { t: '1' } }\n")?
+        assert found("yarn", [])? == [
+            "yarn entry:yarn.config.cjs",
+            "yarn deferResolveEntry:.yarn/plugins/a.cjs dir=/p",
+            "yarn deferResolveEntry:.yarn/plugins/b.cjs dir=/p",
+            "yarn deferResolveEntry:.yarn/releases/y.cjs dir=/p",
+            "yarn dependency:r optional",
+            "yarn dependency:s optional",
+            "yarn entry:/p/.yarnrc.yml",
+        ]
+    }
+}
+
+test "resolve_config: a blank plugin is a load error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{}}"#)?
+        fknip.plugins.fixture_put("/p/yarn.lock", "")?
+        fknip.plugins.fixture_put("/p/.yarnrc.yml", "plugins: [null]\n")?
+        assert found("yarn", [])? == [
+            "yarn entry:/p/.yarnrc.yml",
+            "error Error loading .yarnrc.yml (Cannot read properties of null (reading 'path'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: a blank package extension is a load error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{}}"#)?
+        fknip.plugins.fixture_put("/p/yarn.lock", "")?
+        fknip.plugins.fixture_put("/p/.yarnrc.yml", "packageExtensions: { 'a@*': null }\n")?
+        assert found("yarn", [])? == [
+            "yarn entry:/p/.yarnrc.yml",
+            "error Error loading .yarnrc.yml (Cannot read properties of null (reading 'peerDependencies'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}

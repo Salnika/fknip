@@ -1,0 +1,861 @@
+namespace fknip.syntax
+
+// The lexer: `next` reads one token of JavaScript or TypeScript into the parser's
+// `tok`, `start`, `end` and `tok_flags`. A few tokens depend on what the parser expects,
+// so the parser asks for them: `rescan_regex` at a `/` that starts an expression,
+// `rescan_template` at the `}` that ends a template substitution, `rescan_gt` at a `>`
+// in an expression, and the JSX readers of jsx_lexer.blood.
+
+// --- Byte classes, `CHAR_FLAGS[byte]`.
+priv const CF_ID_START: u8 = 1
+priv const CF_ID_PART: u8 = 2
+priv const CF_DIGIT: u8 = 4
+/// Space, tab, vertical tab, form feed.
+priv const CF_SPACE: u8 = 8
+/// Line feed, carriage return.
+priv const CF_NEWLINE: u8 = 16
+priv const CF_HEX: u8 = 32
+
+priv const CHAR_FLAGS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 16, 8, 8, 16, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    8, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 0, 0, 0, 0, 0, 0,
+    0, 35, 35, 35, 35, 35, 35, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 3,
+    0, 35, 35, 35, 35, 35, 35, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// True for a byte that may continue an ASCII identifier.
+@inline(always)
+priv fn is_id_part(c: u8) -> bool {
+    (CHAR_FLAGS[c] & CF_ID_PART) != 0
+}
+
+@inline(always)
+priv fn is_digit(c: u8) -> bool {
+    (CHAR_FLAGS[c] & CF_DIGIT) != 0
+}
+
+/// The code point of the UTF-8 sequence that starts at `b[i]`. The source is valid
+/// UTF-8, so the continuation bytes are there.
+priv fn utf8_at(b: [u8], i: u64) -> u32 {
+    let c = b[i].to_u32()
+    if c < 0x80 {
+        return c
+    }
+    if c < 0xe0 {
+        return ((c & 0x1f) << 6) | (b[i + 1].to_u32() & 0x3f)
+    }
+    if c < 0xf0 {
+        return ((c & 0x0f) << 12) | ((b[i + 1].to_u32() & 0x3f) << 6) | (b[i + 2].to_u32() & 0x3f)
+    }
+    ((c & 0x07) << 18) | ((b[i + 1].to_u32() & 0x3f) << 12) | ((b[i + 2].to_u32() & 0x3f) << 6) | (b[i + 3].to_u32() & 0x3f)
+}
+
+/// Byte length of the UTF-8 sequence that starts with `lead`.
+@inline
+priv fn utf8_len(lead: u8) -> u64 {
+    if lead < 0x80 {
+        1
+    } else if lead < 0xe0 {
+        2
+    } else if lead < 0xf0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// True for the non-ASCII code points that are white space between tokens.
+priv fn is_unicode_space(cp: u32) -> bool {
+    cp == 0xa0 || cp == 0xfeff || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x202f || cp == 0x205f || cp == 0x3000
+}
+
+/// Sets the current token.
+@inline(always)
+priv fn set_tok(mut p: Parser, kind: Tok, start: u64, end: u64, flags: u8) {
+    p.tok = kind
+    p.tok_flags = flags
+    p.start = start.to_u32()
+    p.end = end.to_u32()
+    p.pos = end
+}
+
+/// A leading `#!` line is not a token. In JavaScript files oxc reports it as a line
+/// comment; in TypeScript files it does not.
+priv fn skip_hashbang(mut p: Parser) {
+    let b = p.src
+    let n = b.len()
+    if n < 2 || b[0] != '#' || b[1] != '!' {
+        return
+    }
+    let end = line_end(b, 2)
+    if !p.ts {
+        p.ast.comments.push(Comment { block: false, start: 0, end: end.to_u32() })
+    }
+    p.pos = end
+}
+
+/// Offset of the first line terminator at or after `from`, or the end of the source.
+priv fn line_end(b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let i = from
+    while true {
+        i = std.bytes.find_byte3(b, i, n, '\n', '\r', 0xe2)
+        if i >= n {
+            return n
+        }
+        if b[i] != 0xe2 {
+            return i
+        }
+        // U+2028 and U+2029 end a line too: E2 80 A8, E2 80 A9.
+        if i + 2 < n && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9) {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+/// Reads the next token.
+priv fn next(mut p: Parser) {
+    p.prev_end = p.end
+    if p.failed {
+        return
+    }
+    let b = p.src
+    let n = b.len()
+    let i = p.pos
+    let flags: u8 = 0
+    while i < n {
+        let c = b[i]
+        let cf = CHAR_FLAGS[c]
+        if (cf & CF_ID_START) != 0 {
+            scan_word(mut p, i, flags)
+            return
+        }
+        if (cf & CF_SPACE) != 0 {
+            i += 1
+            continue
+        }
+        if (cf & CF_NEWLINE) != 0 {
+            flags = flags | TF_NEWLINE
+            i += 1
+            continue
+        }
+        if (cf & CF_DIGIT) != 0 {
+            scan_number(mut p, i, flags)
+            return
+        }
+        if c == '/' && i + 1 < n {
+            let d = b[i + 1]
+            if d == '/' {
+                let end = line_end(b, i + 2)
+                p.ast.comments.push(Comment { block: false, start: i.to_u32(), end: end.to_u32() })
+                b = p.src
+                i = end
+                continue
+            }
+            if d == '*' {
+                let close = std.bytes.find(b, i + 2, n, "*/")
+                if close >= n {
+                    lex_fail(mut p, i.to_u32(), "Unterminated multiline comment")
+                    return
+                }
+                if (flags & TF_NEWLINE) == 0 && line_end(b, i + 2) < close {
+                    flags = flags | TF_NEWLINE
+                }
+                p.ast.comments.push(Comment { block: true, start: i.to_u32(), end: (close + 2).to_u32() })
+                b = p.src
+                i = close + 2
+                continue
+            }
+        }
+        if c >= 0x80 {
+            let cp = utf8_at(b, i)
+            if cp == 0x2028 || cp == 0x2029 {
+                flags = flags | TF_NEWLINE
+                i += 3
+                continue
+            }
+            if is_unicode_space(cp) || (p.ts && (cp == 0x85 || cp == 0x200b)) {
+                i += utf8_len(c)
+                continue
+            }
+            if is_unicode_id_start(cp) {
+                scan_word_slow(mut p, i, i, flags)
+                return
+            }
+            lex_fail(mut p, i.to_u32(), "Invalid Character")
+            return
+        }
+        // HTML-like comments: `<!--` anywhere, `-->` at the start of a line.
+        if c == '<' && i + 3 < n && b[i + 1] == '!' && b[i + 2] == '-' && b[i + 3] == '-' {
+            i = html_comment(mut p, i)
+            b = p.src
+            continue
+        }
+        if c == '-' && i + 2 < n && b[i + 1] == '-' && b[i + 2] == '>' && ((flags & TF_NEWLINE) != 0 || p.end == 0) {
+            i = html_comment(mut p, i)
+            b = p.src
+            continue
+        }
+        scan_punctuator(mut p, i, c, flags)
+        return
+    }
+    set_tok(mut p, .Eof, n, n, flags)
+}
+
+/// Records the HTML-like comment that starts at `i` and returns where it ends.
+priv fn html_comment(mut p: Parser, i: u64) -> u64 {
+    let end = line_end(p.src, i)
+    p.ast.comments.push(Comment { block: false, start: i.to_u32(), end: end.to_u32() })
+    if p.html_comment == 0 {
+        p.html_comment = i.to_u32() + 1
+    }
+    end
+}
+
+/// Reads an identifier or keyword that starts at `start` with an ASCII letter, `_` or `$`.
+@inline
+priv fn scan_word(mut p: Parser, start: u64, flags: u8) {
+    let b = p.src
+    let n = b.len()
+    let i = start + 1
+    while i < n && (CHAR_FLAGS[b[i]] & CF_ID_PART) != 0 {
+        i += 1
+    }
+    if i < n && (b[i] == '\\' || b[i] >= 0x80) {
+        scan_word_slow(mut p, start, i, flags)
+        return
+    }
+    let first = b[start]
+    let kind = if first >= 'a' && first <= 'z' { keyword(b, start, i - start) } else { Tok.Ident }
+    set_tok(mut p, kind, start, i, flags)
+}
+
+/// Reads an identifier that has an escape or a non-ASCII character: `start` is where it
+/// starts, `from` the first byte that is not a plain ASCII identifier byte.
+@cold
+priv fn scan_word_slow(mut p: Parser, start: u64, from: u64, flags: u8) {
+    let b = p.src
+    let n = b.len()
+    let i = from
+    let escaped = false
+    while i < n {
+        let c = b[i]
+        if c < 0x80 {
+            if (CHAR_FLAGS[c] & CF_ID_PART) != 0 {
+                i += 1
+                continue
+            }
+            if c != '\\' {
+                break
+            }
+            let at = i
+            let cp = identifier_escape(b, mut i)
+            let ok = if cp < 0x80 {
+                cp != ESC_INVALID && (if at == start { (CHAR_FLAGS[cp] & CF_ID_START) != 0 } else { (CHAR_FLAGS[cp] & CF_ID_PART) != 0 })
+            } else {
+                cp != ESC_INVALID && (if at == start { is_unicode_id_start(cp) } else { is_unicode_id_continue(cp) })
+            }
+            if !ok {
+                fail_at(mut p, at.to_u32(), "Invalid Unicode escape sequence")
+                return
+            }
+            escaped = true
+            continue
+        }
+        let cp = utf8_at(b, i)
+        let ok = if i == start { is_unicode_id_start(cp) } else { is_unicode_id_continue(cp) }
+        if !ok {
+            break
+        }
+        i += utf8_len(c)
+    }
+    if !escaped {
+        set_tok(mut p, .Ident, start, i, flags)
+        return
+    }
+    // A keyword spelled with an escape still acts as that keyword (oxc reports it and
+    // carries on); the flag tells the two spellings apart.
+    let tmp: [u8; 16] = [0; 16]
+    let len = cooked_word(b, start, i, mut tmp)
+    let kind = if len >= 2 && len <= 11 { keyword(tmp, 0, len) } else { Tok.Ident }
+    set_tok(mut p, kind, start, i, flags | TF_ESCAPE)
+}
+
+/// Decodes the identifier `b[start..end]`, which has escapes, into `out` when it is
+/// short enough to be a keyword. Returns its decoded length, or 0 when it is longer
+/// than `out` or not ASCII.
+priv fn cooked_word(b: [u8], start: u64, end: u64, mut out: [u8; 16]) -> u64 {
+    let i = start
+    let len: u64 = 0
+    while i < end {
+        let c = b[i]
+        let cp: u32 = c.to_u32()
+        if c == '\\' {
+            cp = identifier_escape(b, mut i)
+        } else {
+            i += 1
+        }
+        if cp >= 0x80 || len >= 16 {
+            return 0
+        }
+        out[len] = cp.to_u8()
+        len += 1
+    }
+    len
+}
+
+/// Reads a numeric literal that starts at `start` with a digit or with `.` and a digit.
+priv fn scan_number(mut p: Parser, start: u64, flags: u8) {
+    let b = p.src
+    let n = b.len()
+    let i = start
+    let kind = Tok.Number
+    let f = flags
+    let c = b[i]
+    let plain_decimal = true
+    if c == '0' && i + 1 < n {
+        let d = b[i + 1] | 0x20
+        if d == 'x' || d == 'o' || d == 'b' {
+            plain_decimal = false
+            i += 2
+            let digits = i
+            while i < n {
+                let e = b[i]
+                let ok = if d == 'x' {
+                    (CHAR_FLAGS[e] & CF_HEX) != 0
+                } else if d == 'o' {
+                    e >= '0' && e <= '7'
+                } else {
+                    e == '0' || e == '1'
+                }
+                if ok {
+                    i += 1
+                } else if e == '_' && i > digits && b[i - 1] != '_' && i + 1 < n && b[i + 1] != '_' {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if i == digits || b[i - 1] == '_' {
+                lex_fail(mut p, start.to_u32(), "Invalid number")
+                return
+            }
+            if i < n && b[i] == 'n' {
+                kind = .BigInt
+                i += 1
+            }
+        } else if is_digit(b[i + 1]) {
+            // A leading zero: legacy octal (`017`), or decimal when it has an 8 or 9.
+            f = f | TF_LEGACY_OCTAL
+            let octal = true
+            i += 1
+            while i < n && is_digit(b[i]) {
+                if b[i] >= '8' {
+                    octal = false
+                }
+                i += 1
+            }
+            if octal {
+                plain_decimal = false
+            }
+        } else if b[i + 1] == '_' {
+            lex_fail(mut p, start.to_u32(), "Invalid characters after number")
+            return
+        }
+    }
+    if plain_decimal {
+        if (f & TF_LEGACY_OCTAL) == 0 {
+            i = decimal_digits(b, i)
+            if i == BAD_SEPARATOR {
+                fail_at(mut p, start.to_u32(), "Numeric separators must appear between digits")
+                return
+            }
+            if i < n && b[i] == 'n' && c != '.' {
+                // `0n` and `10n`, but not `01n` (which never gets here).
+                kind = .BigInt
+                i += 1
+            }
+        }
+        if kind == .Number {
+            if i < n && b[i] == '.' {
+                i += 1
+                if i < n && is_digit(b[i]) {
+                    i = decimal_digits(b, i)
+                    if i == BAD_SEPARATOR {
+                        fail_at(mut p, start.to_u32(), "Numeric separators must appear between digits")
+                        return
+                    }
+                } else if i < n && b[i] == '_' {
+                    fail_at(mut p, start.to_u32(), "Numeric separators must appear between digits")
+                    return
+                }
+            }
+            if i < n && (b[i] == 'e' || b[i] == 'E') {
+                let j = i + 1
+                if j < n && (b[j] == '+' || b[j] == '-') {
+                    j += 1
+                }
+                if j >= n || !is_digit(b[j]) {
+                    fail_at(mut p, start.to_u32(), "Invalid number")
+                    return
+                }
+                i = decimal_digits(b, j)
+                if i == BAD_SEPARATOR {
+                    fail_at(mut p, start.to_u32(), "Numeric separators must appear between digits")
+                    return
+                }
+            }
+        }
+    }
+    if i < n {
+        let e = b[i]
+        if (CHAR_FLAGS[e] & CF_ID_PART) != 0 || e == '\\' || (e >= 0x80 && is_unicode_id_start(utf8_at(b, i))) {
+            lex_fail(mut p, i.to_u32(), "Invalid characters after number")
+            return
+        }
+    }
+    set_tok(mut p, kind, start, i, f)
+}
+
+/// Skips decimal digits with `_` separators from `from` and returns where they end, or
+/// `BAD_SEPARATOR` when a separator does not stand between two digits.
+priv fn decimal_digits(b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let i = from
+    while i < n {
+        let c = b[i]
+        if is_digit(c) {
+            i += 1
+        } else if c == '_' {
+            if i == from || b[i - 1] == '_' || i + 1 >= n || !is_digit(b[i + 1]) {
+                return BAD_SEPARATOR
+            }
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// What `decimal_digits` returns for a misplaced `_`.
+priv const BAD_SEPARATOR: u64 = 0xffff_ffff_ffff_ffff
+
+/// Reads a string literal that starts at `start` with `quote`.
+priv fn scan_string(mut p: Parser, start: u64, quote: u8, flags: u8) {
+    let b = p.src
+    let n = b.len()
+    let i = start + 1
+    let f = flags
+    while true {
+        if i > n {
+            i = n
+        }
+        i = std.bytes.find_byte3(b, i, n, quote, '\\', '\n')
+        if i >= n {
+            break
+        }
+        let c = b[i]
+        if c == quote {
+            // A carriage return may not be inside the literal either; it is rare enough
+            // to look for only once the end is known.
+            if std.bytes.find_byte(b, start + 1, i, '\r') < i && has_bare_cr(b, start + 1, i) {
+                break
+            }
+            set_tok(mut p, .String, start, i + 1, f)
+            return
+        }
+        if c == '\n' {
+            break
+        }
+        // A backslash: skip what it escapes (`\` + CR LF counts as one).
+        f = f | TF_ESCAPE
+        i += 1
+        if i < n && b[i] == '\r' && i + 1 < n && b[i + 1] == '\n' {
+            i += 1
+        }
+        i += 1
+    }
+    lex_fail(mut p, start.to_u32(), "Unterminated string")
+}
+
+/// True when `b[from..to]` has a carriage return that no backslash escapes.
+priv fn has_bare_cr(b: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == '\\' {
+            i += 2
+        } else if c == '\r' {
+            return true
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// Reads template text from `from` (just past a `` ` `` or a `}`) up to the closing
+/// `` ` `` or the next `${`. `start` is where the token starts; `head` tells whether it
+/// started with `` ` ``.
+priv fn scan_template(mut p: Parser, start: u64, from: u64, head: bool, flags: u8) {
+    let b = p.src
+    let n = b.len()
+    let i = from
+    let f = flags
+    while true {
+        if i > n {
+            i = n
+        }
+        i = std.bytes.find_byte3(b, i, n, '`', '\\', '$')
+        if i >= n {
+            break
+        }
+        let c = b[i]
+        if c == '`' {
+            if std.bytes.find_byte(b, from, i, '\r') < i {
+                f = f | TF_CR
+            }
+            set_tok(mut p, if head { Tok.TemplateFull } else { Tok.TemplateTail }, start, i + 1, f)
+            return
+        }
+        if c == '$' {
+            if i + 1 < n && b[i + 1] == '{' {
+                if std.bytes.find_byte(b, from, i, '\r') < i {
+                    f = f | TF_CR
+                }
+                set_tok(mut p, if head { Tok.TemplateHead } else { Tok.TemplateMiddle }, start, i + 2, f)
+                return
+            }
+            i += 1
+            continue
+        }
+        f = f | TF_ESCAPE
+        i += 2
+    }
+    lex_fail(mut p, start.to_u32(), "Unterminated string")
+}
+
+/// Reads the punctuator, string, template or private name that starts at `i` with the
+/// ASCII byte `c`.
+priv fn scan_punctuator(mut p: Parser, i: u64, c: u8, flags: u8) {
+    let b = p.src
+    let n = b.len()
+    let c1: u8 = if i + 1 < n { b[i + 1] } else { 0 }
+    let c2: u8 = if i + 2 < n { b[i + 2] } else { 0 }
+    match c {
+        '(' => set_tok(mut p, .LParen, i, i + 1, flags),
+        ')' => set_tok(mut p, .RParen, i, i + 1, flags),
+        '{' => set_tok(mut p, .LBrace, i, i + 1, flags),
+        '}' => set_tok(mut p, .RBrace, i, i + 1, flags),
+        '[' => set_tok(mut p, .LBracket, i, i + 1, flags),
+        ']' => set_tok(mut p, .RBracket, i, i + 1, flags),
+        ';' => set_tok(mut p, .Semi, i, i + 1, flags),
+        ',' => set_tok(mut p, .Comma, i, i + 1, flags),
+        ':' => set_tok(mut p, .Colon, i, i + 1, flags),
+        '~' => set_tok(mut p, .Tilde, i, i + 1, flags),
+        '@' => set_tok(mut p, .At, i, i + 1, flags),
+        '"' => scan_string(mut p, i, '"', flags),
+        '\'' => scan_string(mut p, i, '\'', flags),
+        '`' => scan_template(mut p, i, i + 1, true, flags),
+        '.' => {
+            if is_digit(c1) {
+                scan_number(mut p, i, flags)
+            } else if c1 == '.' && c2 == '.' {
+                set_tok(mut p, .Ellipsis, i, i + 3, flags)
+            } else {
+                set_tok(mut p, .Dot, i, i + 1, flags)
+            }
+        },
+        '=' => {
+            if c1 == '=' {
+                if c2 == '=' {
+                    set_tok(mut p, .EqEqEq, i, i + 3, flags)
+                } else {
+                    set_tok(mut p, .EqEq, i, i + 2, flags)
+                }
+            } else if c1 == '>' {
+                set_tok(mut p, .Arrow, i, i + 2, flags)
+            } else {
+                set_tok(mut p, .Eq, i, i + 1, flags)
+            }
+        },
+        '!' => {
+            if c1 == '=' {
+                if c2 == '=' {
+                    set_tok(mut p, .NotEqEq, i, i + 3, flags)
+                } else {
+                    set_tok(mut p, .NotEq, i, i + 2, flags)
+                }
+            } else {
+                set_tok(mut p, .Bang, i, i + 1, flags)
+            }
+        },
+        '<' => {
+            if c1 == '<' {
+                if c2 == '=' {
+                    set_tok(mut p, .ShlEq, i, i + 3, flags)
+                } else {
+                    set_tok(mut p, .Shl, i, i + 2, flags)
+                }
+            } else if c1 == '=' {
+                set_tok(mut p, .LtEq, i, i + 2, flags)
+            } else {
+                set_tok(mut p, .Lt, i, i + 1, flags)
+            }
+        },
+        // `>=`, `>>` and the rest are put together by `rescan_gt`, when an expression
+        // is being read: in a type, `>>` closes two type argument lists.
+        '>' => set_tok(mut p, .Gt, i, i + 1, flags),
+        '+' => {
+            if c1 == '+' {
+                set_tok(mut p, .PlusPlus, i, i + 2, flags)
+            } else if c1 == '=' {
+                set_tok(mut p, .PlusEq, i, i + 2, flags)
+            } else {
+                set_tok(mut p, .Plus, i, i + 1, flags)
+            }
+        },
+        '-' => {
+            if c1 == '-' {
+                set_tok(mut p, .MinusMinus, i, i + 2, flags)
+            } else if c1 == '=' {
+                set_tok(mut p, .MinusEq, i, i + 2, flags)
+            } else {
+                set_tok(mut p, .Minus, i, i + 1, flags)
+            }
+        },
+        '*' => {
+            if c1 == '*' {
+                if c2 == '=' {
+                    set_tok(mut p, .StarStarEq, i, i + 3, flags)
+                } else {
+                    set_tok(mut p, .StarStar, i, i + 2, flags)
+                }
+            } else if c1 == '=' {
+                set_tok(mut p, .StarEq, i, i + 2, flags)
+            } else {
+                set_tok(mut p, .Star, i, i + 1, flags)
+            }
+        },
+        '/' => {
+            if c1 == '=' {
+                set_tok(mut p, .SlashEq, i, i + 2, flags)
+            } else {
+                set_tok(mut p, .Slash, i, i + 1, flags)
+            }
+        },
+        '%' => {
+            if c1 == '=' {
+                set_tok(mut p, .PercentEq, i, i + 2, flags)
+            } else {
+                set_tok(mut p, .Percent, i, i + 1, flags)
+            }
+        },
+        '&' => {
+            if c1 == '&' {
+                if c2 == '=' {
+                    set_tok(mut p, .AmpAmpEq, i, i + 3, flags)
+                } else {
+                    set_tok(mut p, .AmpAmp, i, i + 2, flags)
+                }
+            } else if c1 == '=' {
+                set_tok(mut p, .AmpEq, i, i + 2, flags)
+            } else {
+                set_tok(mut p, .Amp, i, i + 1, flags)
+            }
+        },
+        '|' => {
+            if c1 == '|' {
+                if c2 == '=' {
+                    set_tok(mut p, .PipePipeEq, i, i + 3, flags)
+                } else {
+                    set_tok(mut p, .PipePipe, i, i + 2, flags)
+                }
+            } else if c1 == '=' {
+                set_tok(mut p, .PipeEq, i, i + 2, flags)
+            } else {
+                set_tok(mut p, .Pipe, i, i + 1, flags)
+            }
+        },
+        '^' => {
+            if c1 == '=' {
+                set_tok(mut p, .CaretEq, i, i + 2, flags)
+            } else {
+                set_tok(mut p, .Caret, i, i + 1, flags)
+            }
+        },
+        '?' => {
+            if c1 == '?' {
+                if c2 == '=' {
+                    set_tok(mut p, .QuestionQuestionEq, i, i + 3, flags)
+                } else {
+                    set_tok(mut p, .QuestionQuestion, i, i + 2, flags)
+                }
+            } else if c1 == '.' && !is_digit(c2) {
+                set_tok(mut p, .QuestionDot, i, i + 2, flags)
+            } else {
+                set_tok(mut p, .Question, i, i + 1, flags)
+            }
+        },
+        '#' => {
+            let ok = (CHAR_FLAGS[c1] & CF_ID_START) != 0 || c1 == '\\' || (c1 >= 0x80 && is_unicode_id_start(utf8_at(b, i + 1)))
+            if !ok {
+                lex_fail(mut p, i.to_u32(), "Invalid Character")
+                return
+            }
+            // Read the name as a word, then widen the token over the `#`.
+            let saved_prev = p.prev_end
+            let at = i + 1
+            if c1 == '\\' || c1 >= 0x80 {
+                scan_word_slow(mut p, at, at, flags)
+            } else {
+                scan_word(mut p, at, flags)
+            }
+            if p.failed {
+                return
+            }
+            p.prev_end = saved_prev
+            p.tok = .PrivateName
+            p.start = i.to_u32()
+        },
+        '\\' => scan_word_slow(mut p, i, i, flags),
+        _ => lex_fail(mut p, i.to_u32(), "Invalid Character"),
+    }
+}
+
+/// At a `>` token in an expression: reads `>=`, `>>`, `>>>`, `>>=` or `>>>=` when the
+/// next characters continue it.
+priv fn rescan_gt(mut p: Parser) {
+    let b = p.src
+    let n = b.len()
+    let i = p.pos
+    if i >= n {
+        return
+    }
+    let c = b[i]
+    if c == '=' {
+        p.tok = .GtEq
+        p.end += 1
+        p.pos = i + 1
+        return
+    }
+    if c != '>' {
+        return
+    }
+    let c1: u8 = if i + 1 < n { b[i + 1] } else { 0 }
+    if c1 == '=' {
+        p.tok = .ShrEq
+        p.end += 2
+        p.pos = i + 2
+        return
+    }
+    if c1 != '>' {
+        p.tok = .Shr
+        p.end += 1
+        p.pos = i + 1
+        return
+    }
+    let c2: u8 = if i + 2 < n { b[i + 2] } else { 0 }
+    if c2 == '=' {
+        p.tok = .UShrEq
+        p.end += 3
+        p.pos = i + 3
+        return
+    }
+    p.tok = .UShr
+    p.end += 2
+    p.pos = i + 2
+}
+
+/// At a `<<` or `<<=` token where a type argument list may start: cuts the token down
+/// to its first `<`.
+priv fn rescan_lt(mut p: Parser) {
+    if p.tok == .Shl || p.tok == .ShlEq || p.tok == .LtEq {
+        p.tok = .Lt
+        p.end = p.start + 1
+        p.pos = p.start.to_u64() + 1
+    }
+}
+
+/// At a `/` or `/=` token where an expression starts: reads the regular expression
+/// literal that starts there.
+priv fn rescan_regex(mut p: Parser) {
+    let b = p.src
+    let n = b.len()
+    let start = p.start.to_u64()
+    let i = start + 1
+    let in_class = false
+    while true {
+        if i >= n {
+            fail_at(mut p, p.start, "Unterminated regular expression")
+            return
+        }
+        let c = b[i]
+        if c == '\n' || c == '\r' {
+            fail_at(mut p, p.start, "Unterminated regular expression")
+            return
+        }
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '[' {
+            in_class = true
+        } else if c == ']' {
+            in_class = false
+        } else if c == '/' && !in_class {
+            break
+        } else if c == 0xe2 && i + 2 < n && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9) {
+            fail_at(mut p, p.start, "Unterminated regular expression")
+            return
+        }
+        i += 1
+    }
+    i += 1
+    // Flags: oxc accepts each of `dgimsuvy` once.
+    let seen: u32 = 0
+    while i < n && is_id_part(b[i]) {
+        let bit: u32 = match b[i] {
+            'd' => 1,
+            'g' => 2,
+            'i' => 4,
+            'm' => 8,
+            's' => 16,
+            'u' => 32,
+            'v' => 64,
+            'y' => 128,
+            _ => 0,
+        }
+        if bit == 0 || (seen & bit) != 0 {
+            fail_at(mut p, i.to_u32(), "Unexpected flag in regular expression literal")
+            return
+        }
+        seen = seen | bit
+        i += 1
+    }
+    let flags = p.tok_flags & TF_NEWLINE
+    set_tok(mut p, .Regex, start, i, flags)
+}
+
+/// At the `}` token that ends a template substitution: reads the template text that
+/// follows, up to the next `${` or the closing `` ` ``.
+priv fn rescan_template(mut p: Parser) {
+    let start = p.start.to_u64()
+    let flags = p.tok_flags & TF_NEWLINE
+    scan_template(mut p, start, start + 1, false, flags)
+}

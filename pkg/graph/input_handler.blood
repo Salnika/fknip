@@ -1,0 +1,214 @@
+namespace fknip.graph
+
+// knip's `createInputHandler`: what becomes of one input of a plugin, a script or a
+// manifest that is not a pattern: a dependency is credited, a binary too, a file is
+// resolved; what cannot be placed becomes an unlisted or unresolved issue.
+
+/// A specifier that is joined to the directory of its file: not `#x`, `~x`, `@x` or an
+/// absolute path.
+priv fn input_is_joinable(specifier: str) -> bool {
+    let b: [u8] = specifier
+    if b.len() == 0 {
+        return true
+    }
+    b[0] != '#' && b[0] != '~' && b[0] != '@' && !fknip.vfs.is_absolute(specifier)
+}
+
+/// The workspace an input belongs to: the one of its `dir`, else of its file, else
+/// `workspace` (a position in `chief.workspaces`).
+priv fn input_workspace(chief: fknip.config.Chief, input: fknip.model.Input, containing_file: str, workspace: u64) -> u64 {
+    if input.dir.len() > 0 {
+        if chief.find_workspace_by_file_path("${input.dir}/") is .Some(w) {
+            return w
+        }
+    }
+    chief.find_workspace_by_file_path(containing_file) ?? workspace
+}
+
+priv fn input_is_reportable(a: Analysis, input: fknip.model.Input) -> bool {
+    !input.optional && (!a.options.is_production || input.production)
+}
+
+priv fn input_report(mut a: Analysis, chief: fknip.config.Chief, kind: fknip.model.IssueType, file_path: str, workspace: u64, symbol: str) {
+    let _ = a.collector.add_issue(fknip.model.Issue {
+        kind,
+        file_path: file_path.clone(),
+        workspace: chief.workspaces[workspace].name.clone(),
+        symbol: symbol.clone(),
+        specifier: symbol.clone(),
+    })
+}
+
+/// Credits `package_name` to the workspace of the input (and to the workspace of the
+/// file that names it when the input asks for that). False when nobody lists it.
+priv fn input_credit(mut a: Analysis, chief: fknip.config.Chief, input: fknip.model.Input, containing_file: str, workspace: u64, package_name: str) -> bool {
+    let reference = DependencyReference {
+        specifier: input.specifier.clone(),
+        is_dev_only: input.kind == .Config,
+        is_type_only: input.is_type_only,
+        is_development: !input.production,
+    }
+    let handled = a.deputy.maybe_add_referenced_external_dependency(chief.workspaces[workspace], package_name, reference)
+    if !input.also_reference_owner {
+        return handled
+    }
+    let .Some(owner) = chief.find_workspace_by_file_path(containing_file) else {
+        return handled
+    }
+    if owner == workspace {
+        return handled
+    }
+    let owner_handled = a.deputy.maybe_add_referenced_external_dependency(chief.workspaces[owner], package_name, reference)
+    handled || owner_handled
+}
+
+/// A file of the project that `specifier` leads to from the directory of
+/// `containing_file`, when it is not ignored.
+priv fn input_workspace_path(mut a: Analysis, specifier: str, containing_file: str) -> Option<str> needs { std.sys.Fs } {
+    let file_path = analysis_resolve_from_dir(mut a, specifier, "${fknip.vfs.dirname(containing_file)}")
+    if file_path.len() > 0 && fknip.vfs.is_internal(file_path) && !a.glob.is_git_ignored(file_path) {
+        return .Some(file_path)
+    }
+    .None
+}
+
+priv fn input_handle_file(mut a: Analysis, chief: fknip.config.Chief, input: fknip.model.Input, containing_file: str, workspace: u64, recorded_package: str) -> Option<str> needs { std.sys.Fs } {
+    let specifier: view str = input.specifier
+    let base_path: str = if input.dir.len() > 0 { fknip.vfs.join(input.dir, "file.ts") } else { containing_file.clone() }
+    let file_path: str = specifier.to_owned()
+    if input_is_joinable(specifier) {
+        file_path = if input.dir.len() > 0 { fknip.vfs.join(input.dir, specifier) } else { fknip.vfs.join("${fknip.vfs.dirname(containing_file)}", specifier) }
+    }
+    let resolved = analysis_resolve_default_module(mut a, file_path, base_path)
+    if resolved.len() == 0 && file_path != specifier {
+        resolved = analysis_resolve_default_module(mut a, input.specifier, base_path)
+    }
+    if input.kind == .DeferResolveEntry {
+        let source = analysis_to_source_file_path(mut a, if resolved.len() > 0 { resolved } else { file_path })
+        if source.len() > 0 {
+            resolved = source
+        }
+    }
+    if resolved.len() > 0 && fknip.vfs.is_internal(resolved) {
+        if a.glob.is_git_ignored(resolved) {
+            return .None
+        }
+        return .Some(resolved)
+    }
+
+    let input_ws = input_workspace(chief, input, containing_file, workspace)
+
+    if resolved.len() > 0 || !fknip.vfs.is_internal(file_path) {
+        let package_name: str = if resolved.len() > 0 { fknip.resolve.package_name_from_file_path(resolved) } else { fknip.resolve.package_name_of(input.specifier) }
+        if package_name.len() > 0 && fknip.resolve.starts_like_package_name(package_name) {
+            if !input_credit(mut a, chief, input, containing_file, input_ws, package_name) && input_is_reportable(a, input) {
+                input_report(mut a, chief, .Unlisted, containing_file, input_ws, package_name)
+            }
+            return .None
+        }
+    }
+
+    if (fknip.vfs.is_internal(file_path) && a.glob.is_git_ignored(file_path)) || !input_is_reportable(a, input) {
+        return .None
+    }
+    if input.kind != .DeferResolveEntry && input.kind != .Config {
+        input_report(mut a, chief, .Unresolved, containing_file, input_ws, input.specifier)
+    } else if a.glob.debug.on {
+        a.glob.debug.events.push(fknip.model.DebugEvent {
+            shape: .Line,
+            context: chief.workspaces[input_ws].name.clone(),
+            heading: "Unable to resolve ${input_text(input, a.options.cwd)}",
+        })
+    }
+    .None
+}
+
+/// An input as `--debug` prints it (knip: `toDebugString`): `kind:specifier (file)`, with
+/// the paths relative to `cwd`.
+pub fn input_text(input: fknip.model.Input, cwd: str) -> str {
+    let specifier = if fknip.vfs.is_absolute(input.specifier) { fknip.vfs.to_relative(input.specifier, cwd) } else { input.specifier.clone() }
+    let source = if input.containing_file_path.len() > 0 { " (${fknip.vfs.to_relative(input.containing_file_path, cwd)})" } else { "" }
+    "${input.kind.name()}:$specifier$source"
+}
+
+priv fn input_handle_binary(mut a: Analysis, chief: fknip.config.Chief, input: fknip.model.Input, containing_file: str, workspace: u64) {
+    let input_ws = input_workspace(chief, input, containing_file, workspace)
+    if a.deputy.maybe_add_referenced_binary(chief.workspaces[input_ws], input.specifier, !input.production) is .Some(_) {
+        return
+    }
+    if !input_is_reportable(a, input) || (chief.workspaces[input_ws].config.ignore_global_binaries && is_global_binary(input.specifier)) {
+        return
+    }
+    input_report(mut a, chief, .Binaries, containing_file, input_ws, input.specifier)
+}
+
+priv fn input_handle_dependency(mut a: Analysis, chief: fknip.config.Chief, input: fknip.model.Input, containing_file: str, workspace: u64) -> Option<str> needs { std.sys.Fs } {
+    let package_name = fknip.resolve.package_name_of(input.specifier)
+    if package_name.len() == 0 {
+        return input_handle_file(mut a, chief, input, containing_file, workspace, "")
+    }
+    let input_ws = input_workspace(chief, input, containing_file, workspace)
+    if input_credit(mut a, chief, input, containing_file, input_ws, package_name) {
+        return input_workspace_path(mut a, input.specifier, containing_file)
+    }
+    if input_is_reportable(a, input) {
+        input_report(mut a, chief, .Unlisted, containing_file, input_ws, package_name)
+    }
+    .None
+}
+
+priv fn input_handle_package_or_file(mut a: Analysis, chief: fknip.config.Chief, input: fknip.model.Input, containing_file: str, workspace: u64) -> Option<str> needs { std.sys.Fs } {
+    let package_name = fknip.resolve.package_name_of(input.specifier)
+    let base_dir: str = if input.dir.len() > 0 { input.dir.clone() } else { "${fknip.vfs.dirname(containing_file)}" }
+    if package_name.len() == 0 || (input.kind == .Config && fknip.vfs.is_file(fknip.vfs.join(base_dir, input.specifier))) {
+        return input_handle_file(mut a, chief, input, containing_file, workspace, "")
+    }
+    let input_ws = input_workspace(chief, input, containing_file, workspace)
+    let is_workspace = chief.find_workspace_by_package_name(package_name, containing_file) is .Some(_)
+    if input_credit(mut a, chief, input, containing_file, input_ws, package_name) {
+        if is_workspace {
+            return input_workspace_path(mut a, input.specifier, containing_file)
+        }
+        return .None
+    }
+    if is_workspace || analysis_has_package_manifest(mut a, package_name, base_dir) {
+        if input_is_reportable(a, input) {
+            input_report(mut a, chief, .Unlisted, containing_file, input_ws, package_name)
+        }
+        return .None
+    }
+    input_handle_file(mut a, chief, input, containing_file, workspace, package_name)
+}
+
+/// knip's `handleInput`: places one input found for the workspace `workspace` (a position
+/// in `chief.workspaces`). `owner` is what the input was found in: the manifest of the
+/// workspace, or the source file whose script named it. Answers the file of the project
+/// the input leads to, if any.
+///
+/// The plugin layer calls this for each configuration file a plugin or a script names
+/// (knip: `storeConfigFilePath`), with the manifest path of the workspace as `owner`.
+pub fn Analysis.handle_input(mut a: Analysis, chief: fknip.config.Chief, input: fknip.model.Input, workspace: u64, owner: str) -> Option<str> needs { std.sys.Fs } {
+    subpath_add_input(mut a, chief, input, owner)
+    if input.containing_file_path.len() == 0 {
+        return .None
+    }
+    let containing_file = input.containing_file_path.clone()
+    match input.kind {
+        .Binary => {
+            input_handle_binary(mut a, chief, input, containing_file, workspace)
+            .None
+        },
+        .Dependency => input_handle_dependency(mut a, chief, input, containing_file, workspace),
+        .DeferResolve => input_handle_package_or_file(mut a, chief, input, containing_file, workspace),
+        .Config => input_handle_package_or_file(mut a, chief, input, containing_file, workspace),
+        .DeferResolveEntry => {
+            if fknip.vfs.is_in_node_modules(input.specifier) {
+                input_handle_package_or_file(mut a, chief, input, containing_file, workspace)
+            } else {
+                input_handle_file(mut a, chief, input, containing_file, workspace, "")
+            }
+        },
+        .Entry => input_handle_file(mut a, chief, input, containing_file, workspace, ""),
+        _ => .None,
+    }
+}

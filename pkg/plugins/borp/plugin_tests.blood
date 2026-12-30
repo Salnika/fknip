@@ -1,0 +1,72 @@
+namespace fknip.plugins.borp
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("borp ") {
+            out.push(line[5..].clone())
+        }
+    }
+    out
+}
+
+test "borp: reporters and files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"borp":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.borp.yaml", "reporters:\n  - spec\n  - \"@org/rep:out\"\n  - ./r.js\nfiles:\n  - test/**/*.ts\n  - \"!test/x.ts\"\n")?
+        assert inputs_found([])? == [
+            "deferResolve:@org/rep",
+            "deferResolve:./r.js",
+            "entry:test/**/*.ts",
+            "entry:!test/x.ts",
+            "entry:/p/.borp.yaml",
+        ]
+    }
+}
+
+test "borp: the default files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"borp":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.borp.yml", "timeout: 3\n")?
+        assert inputs_found([])? == [
+            "entry:**/*.test.{js,mjs,cjs,ts,mts,cts}",
+            "entry:/p/.borp.yml",
+        ]
+    }
+}
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","borp":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "borp: command lines" {
+    provide { std.sys.MemFs } {
+        assert script_uses("borp")? == [
+            "binary:borp",
+        ]
+        assert script_uses("borp --coverage test/a.test.js")? == [
+            "binary:borp",
+            "entry:test/a.test.js",
+        ]
+        assert script_uses(r#"borp -r spec -r tap:out.tap -r ./rep.js:x --reporter pkg -p "test/*.ts" -p b.ts x.js"#)? == [
+            "binary:borp",
+            "deferResolve:./rep.js",
+            "deferResolve:pkg",
+            "entry:x.js",
+            "entry:test/*.ts",
+            "entry:b.ts",
+        ]
+        assert script_uses("borp -r gh")? == [
+            "binary:borp",
+        ]
+    }
+}

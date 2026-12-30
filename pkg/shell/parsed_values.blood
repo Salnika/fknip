@@ -1,0 +1,129 @@
+namespace fknip.shell
+
+// Reading a `ParsedArgs` the way knip's JavaScript does: an option is text, a number,
+// `true`/`false`, or a list of those, and knip's code treats them by JavaScript's rules
+// (what is truthy, what `===` holds for, which operations exist only on text).
+
+/// knip stops reading a script when its code fails on a value of an unexpected type
+/// (a string operation on a number, as in `npx 123`): the script that was being
+/// analysed then contributes nothing.
+priv struct Thrown {}
+
+/// JavaScript's truthiness of one value.
+priv fn value_truthy(v: ArgValue) -> bool {
+    match v.kind {
+        .Bool => v.flag,
+        .Number => v.number != 0.0 && v.number == v.number,
+        .Text => v.text.len() > 0,
+        .Object => true,
+    }
+}
+
+/// Whether positional `i` is exactly the text `text`.
+priv fn positional_is(p: ParsedArgs, i: u64, text: str) -> bool {
+    i < p.positionals.len() && p.positionals[i].kind == .Text && p.positionals[i].text == text
+}
+
+/// Whether positional `i` exists and is truthy.
+priv fn positional_truthy(p: ParsedArgs, i: u64) -> bool {
+    i < p.positionals.len() && value_truthy(p.positionals[i])
+}
+
+/// Positional `i` when it is text, else the empty text: for lookups in sets of names,
+/// where a number is never found.
+priv fn positional_name(p: ParsedArgs, i: u64) -> str {
+    if i < p.positionals.len() && p.positionals[i].kind == .Text {
+        return p.positionals[i].text.clone()
+    }
+    ""
+}
+
+/// Positional `i`, which must exist, for an operation that only text has.
+priv fn positional_text(p: ParsedArgs, i: u64) -> str fails { Thrown } {
+    if p.positionals[i].kind != .Text {
+        fail Thrown {}
+    }
+    p.positionals[i].text.clone()
+}
+
+/// Whether option `name` is a list (given more than once).
+priv fn option_is_list(p: ParsedArgs, name: str) -> bool {
+    for entry in p.entries {
+        if entry.parent == 0 && entry.name == name {
+            return entry.list
+        }
+    }
+    false
+}
+
+/// `x ? [x].flat() : []` for an option whose values then get a string operation: no
+/// values when the option is absent or falsy, and every value must be text.
+priv fn option_texts(p: ParsedArgs, name: str) -> Vec<str> fails { Thrown } {
+    let out: Vec<str> = []
+    if !p.truthy(name) {
+        return out
+    }
+    for v in p.get(name) {
+        if v.kind != .Text {
+            fail Thrown {}
+        }
+        out.push(v.text.clone())
+    }
+    out
+}
+
+/// An option used as a path (`x ? join(cwd, x) : ...`): `None` when it is absent or
+/// falsy; anything truthy that is not one text makes knip's path functions fail.
+priv fn option_path(p: ParsedArgs, name: str) -> Option<str> fails { Thrown } {
+    if !p.truthy(name) {
+        return .None
+    }
+    let values = p.get(name)
+    if values.len() != 1 || option_is_list(p, name) || values[0].kind != .Text {
+        fail Thrown {}
+    }
+    .Some(values[0].text.clone())
+}
+
+/// An option whose value is handed on as one script argument (`x ? fromArgs([x]) : []`):
+/// `None` when it is absent or falsy. A truthy value that is not one text has no text
+/// for knip: it is an empty argument.
+priv fn option_script(p: ParsedArgs, name: str) -> Option<ScriptArg> {
+    if !p.truthy(name) {
+        return .None
+    }
+    let values = p.get(name)
+    if values.len() == 1 && !option_is_list(p, name) && values[0].kind == .Text {
+        return .Some(ScriptArg.of_text(values[0].text))
+    }
+    .Some(ScriptArg { value: "", text: "" })
+}
+
+/// The specifier of an input made from a value that is not text (a number, `true`, the
+/// holder of `--a.b` options). knip makes the input all the same and fails when its last
+/// filter reads the specifier as a string: see `Analyzer.crashed`.
+priv const NOT_TEXT_SPECIFIER: str = "\u{0}not text"
+
+/// The specifier of what knip gets for a command named `toString` or `constructor`: it
+/// finds these in its table of resolvers (every JavaScript object has them), calls them,
+/// and takes the characters of the string they return for inputs. Its last filter drops
+/// them; before that, giving one a directory or marking it optional fails.
+priv const NOT_AN_INPUT: str = "\u{0}not an input"
+
+/// A parsed value as the specifier of an input.
+priv fn value_specifier(v: ArgValue) -> str {
+    if v.kind != .Text {
+        return NOT_TEXT_SPECIFIER
+    }
+    v.text.clone()
+}
+
+/// The words from the first one whose value is positional `i` (knip: `argsFrom(words,
+/// parsed._[i])`): none when that positional is absent or is not text, as no word
+/// equals a number.
+priv fn args_from_positional(words: [ScriptArg], p: ParsedArgs, i: u64) -> [ScriptArg] from { words } {
+    if i >= p.positionals.len() || p.positionals[i].kind != .Text {
+        return words[0..0]
+    }
+    args_from(words, p.positionals[i].text)
+}

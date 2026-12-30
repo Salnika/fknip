@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: How to configure knip and fknip
+    url: https://knip.dev/overview/configuration
+    about: fknip reads the configuration of knip. Its documentation applies.

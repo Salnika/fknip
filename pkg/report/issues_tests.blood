@@ -1,0 +1,90 @@
+namespace fknip.report
+
+priv fn export_issue(file: str, symbol: str) -> fknip.model.Issue {
+    fknip.model.Issue { kind: .Exports, file_path: "/p/${file}", workspace: ".", symbol: symbol.clone() }
+}
+
+priv fn names_of(s: Issues, kind: fknip.model.IssueType, file: str) -> str {
+    let .Some(f) = s.file(kind, file) else {
+        return "<none>"
+    }
+    join_list(f.names, ",")
+}
+
+priv fn files_of(s: Issues, kind: fknip.model.IssueType) -> str {
+    let names: Vec<str> = []
+    for f in s.of(kind).files {
+        names.push(f.file.clone())
+    }
+    join_list(names, ",")
+}
+
+test "issues: add keeps the first, put replaces, order is JavaScript's key order" {
+    let s = Issues.new()
+    assert s.add(.Exports, "b.ts", "zed", export_issue("b.ts", "zed"))
+    assert s.add(.Exports, "a.ts", "one", export_issue("a.ts", "one"))
+    assert s.add(.Exports, "b.ts", "alpha", export_issue("b.ts", "alpha"))
+    assert !s.add(.Exports, "b.ts", "zed", export_issue("b.ts", "other"))
+    assert files_of(s, .Exports) == "b.ts,a.ts"
+    assert names_of(s, .Exports, "b.ts") == "zed,alpha"
+    // Keys that look like an array index come first, in numeric order.
+    assert s.add(.Exports, "b.ts", "10", export_issue("b.ts", "10"))
+    assert s.add(.Exports, "b.ts", "2", export_issue("b.ts", "2"))
+    assert s.add(.Exports, "b.ts", "01", export_issue("b.ts", "01"))
+    assert names_of(s, .Exports, "b.ts") == "2,10,zed,alpha,01"
+    s.touch_file(.Exports, "7")
+    assert files_of(s, .Exports) == "7,b.ts,a.ts"
+    let replacement = export_issue("b.ts", "zed")
+    replacement.at = fknip.model.Pos { pos: 5, line: 1, col: 6 }
+    s.put(.Exports, "b.ts", "zed", move replacement)
+    assert names_of(s, .Exports, "b.ts") == "2,10,zed,alpha,01"
+    assert s.file(.Exports, "b.ts").get()?.get("zed").get()?.at.col == 6
+    assert s.of(.Exports).count() == 6
+    assert s.of(.Types).count() == 0
+}
+
+test "issues: remove, take, clear and remove a file" {
+    let s = Issues.new()
+    s.put(.Exports, "a.ts", "x", export_issue("a.ts", "x"))
+    s.put(.Exports, "a.ts", "y", export_issue("a.ts", "y"))
+    s.put(.Exports, "b.ts", "z", export_issue("b.ts", "z"))
+    assert s.remove(.Exports, "a.ts", "x")
+    assert !s.remove(.Exports, "a.ts", "x")
+    assert !s.remove(.Exports, "nope.ts", "x")
+    assert names_of(s, .Exports, "a.ts") == "y"
+    assert s.take(.Exports, "a.ts", "y").get()?.symbol == "y"
+    assert s.take(.Exports, "a.ts", "y").is_none()
+    // The record of the file stays, empty, as in knip.
+    assert names_of(s, .Exports, "a.ts") == ""
+    assert files_of(s, .Exports) == "a.ts,b.ts"
+    s.remove_file(.Exports, "a.ts")
+    assert files_of(s, .Exports) == "b.ts"
+    assert s.file(.Exports, "b.ts").get()?.has("z")
+    s.clear_file(.Exports, "b.ts")
+    assert names_of(s, .Exports, "b.ts") == ""
+    let counters = Counters.new()
+    s.put(.Types, "t.ts", "T", fknip.model.Issue { kind: .Types, file_path: "/p/t.ts", workspace: ".", symbol: "T" })
+    s.count_into(mut counters)
+    assert counters.of(.Types) == 1 && counters.of(.Exports) == 0
+    counters.set(.Exports, 4)
+    assert counters.of(.Exports) == 4
+}
+
+test "workspace filter: files of the selected workspaces and of no other" {
+    let everything = WorkspaceFilter.all()
+    assert everything.accepts("/anywhere/x.ts")
+    let available: Vec<str> = [".", "packages/a", "packages/a/nested", "packages/b"]
+    let only_a = WorkspaceFilter.create("/p", ["packages/a"], available)
+    assert only_a.accepts("/p/packages/a/src/index.ts")
+    assert only_a.accepts("/p/packages/a/package.json")
+    assert !only_a.accepts("/p/packages/a/nested/x.ts")
+    assert !only_a.accepts("/p/packages/b/x.ts")
+    assert !only_a.accepts("/p/index.ts")
+    assert !only_a.accepts("/p/packages/ab/x.ts")
+    let root_and_nested = WorkspaceFilter.create("/p", [".", "packages/a/nested"], available)
+    assert root_and_nested.accepts("/p/index.ts")
+    assert root_and_nested.accepts("/p/tools/x.ts")
+    assert root_and_nested.accepts("/p/packages/a/nested/x.ts")
+    assert !root_and_nested.accepts("/p/packages/a/x.ts")
+    assert !root_and_nested.accepts("/p/packages/b/x.ts")
+}

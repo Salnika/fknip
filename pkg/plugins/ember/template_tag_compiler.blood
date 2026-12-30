@@ -1,0 +1,92 @@
+namespace fknip.plugins.ember
+
+// `.gjs` and `.gts` files are JavaScript with `<template>` blocks in it (knip's
+// `ember/compiler.ts`): only their imports and re-exports are kept.
+
+/// knip's `importMatcher` and `importSync` expressions: an `import` declaration, an
+/// `import()` call or an `importSync()` call.
+priv const IMPORT: str = "(?<![.\\w$$#])import\\b(?!\\s*\\.)(?:\\s*\\(\\s*['\"][^'\"]+['\"][^)]*\\)|(?!\\s*\\()[^'\"]+['\"][^'\"]+['\"])|(?<![.\\w$$])importSync\\s*\\(\\s*['\"][^'\"]+['\"]\\s*\\)"
+
+/// knip's `reExport` expression: `export { x } from "m"`, `export * from "m"`.
+priv const RE_EXPORT: str = "\\bexport\\s+(?:type\\s+)?(?:\\*(?:\\s+as\\s+\\w+)?|\\{[^}]*\\})\\s+from\\s*['\"][^'\"]+['\"]"
+
+/// Where the text `end` that closes something opened before `from` stops; 0 when it is
+/// not closed.
+priv fn end_after(text: str, end: str, from: u64) -> u64 {
+    match try text.find_from(end, from) {
+        .Ok(at) => at + end.len(),
+        .Err(_) => 0,
+    }
+}
+
+/// Where the string that opens at byte `at` stops, its quotes included; 0 when it is not
+/// closed. A line break does not end it.
+priv fn string_end(text: str, at: u64) -> u64 {
+    let b: [u8] = text
+    let i = at + 1
+    while i < b.len() {
+        if b[i] == b[at] {
+            return i + 1
+        }
+        i += if b[i] == '\\' { 2 } else { 1 }
+    }
+    0
+}
+
+/// Where the comment, the string or the `<template>` block that starts at byte `at`
+/// stops; 0 when none does.
+priv fn non_code_end(text: str, at: u64) -> u64 {
+    let rest = text[at..]
+    if rest.starts_with("//") {
+        let b: [u8] = text
+        let i = at
+        while i < b.len() && b[i] != '\n' && b[i] != '\r' {
+            i += 1
+        }
+        return i
+    }
+    if rest.starts_with("/*") {
+        return end_after(text, "*/", at + 2)
+    }
+    if rest.starts_with("<template>") {
+        return end_after(text, "</template>", at + 10)
+    }
+    if rest.starts_with("\"") || rest.starts_with("'") || rest.starts_with("`") { string_end(text, at) } else { 0 }
+}
+
+/// The imports and re-exports of a `.gjs` or `.gts` file, joined with `;\n` (knip:
+/// `compiler`). What comments, strings and templates hold does not count.
+priv fn compile_template_tag(text: str) -> str {
+    let out = ""
+    let .Ok(import_statement) = try fknip.text.JsRegex.compile(IMPORT, "y") else {
+        return out
+    }
+    let .Ok(re_export) = try fknip.text.JsRegex.compile(RE_EXPORT, "y") else {
+        return out
+    }
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        let end: u64 = 0
+        if c == 'i' || c == 'e' {
+            let found: Option<fknip.text.Match> = .None
+            if text[at..].starts_with("import") {
+                found = import_statement.find(text, at)
+            } else if text[at..].starts_with("export") {
+                found = re_export.find(text, at)
+            }
+            if found is .Some(statement) {
+                end = statement.end
+                if out.len() > 0 {
+                    out.push(";\n")
+                }
+                out.push(text[at..end])
+            }
+        } else if c == '/' || c == '<' || c == '"' || c == '\'' || c == '`' {
+            end = non_code_end(text, at)
+        }
+        at = if end > at { end } else { at + 1 }
+    }
+    out
+}

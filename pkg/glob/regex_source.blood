@@ -1,0 +1,147 @@
+namespace fknip.glob
+
+// The text of the regular expression picomatch builds for a glob (`picomatch.makeRe`).
+
+/// The expression for the few globs picomatch does not parse at all (`parse.fastpaths`):
+/// `*`, `.*`, `*.*`, `*/*`, `**`, `**/*`, `**/*.*`, `**/.*`, each optionally followed by
+/// `.ext` parts made of word characters. Empty when `glob` is not one of them.
+priv fn fastpaths(glob: str, options: Options) -> str {
+    let replaced: view str = if glob == "***" { "*" } else if glob == "**/**" || glob == "**/**/**" { "**" } else { glob }
+    let input: view str = if replaced.starts_with("./") { replaced[2..] } else { replaced }
+    let source = fastpath_of(input, options)
+    if source.len() > 0 {
+        source.push(r"\/?")
+    }
+    source
+}
+
+/// One of the fixed shapes, or a shape followed by `.word`.
+priv fn fastpath_of(text: str, options: Options) -> str {
+    let nodot: str = if options.dot { NO_DOTS } else { NO_DOT }
+    let slash_dot: str = if options.dot { NO_DOTS_SLASH } else { NO_DOT }
+    let globstar = globstar_source(options.dot)
+    let out: str = ""
+    if text == "*" {
+        out.push(nodot)
+        out.push(ONE_CHAR)
+        out.push(STAR)
+        return out
+    }
+    if text == ".*" {
+        out.push(DOT_LITERAL)
+        out.push(ONE_CHAR)
+        out.push(STAR)
+        return out
+    }
+    if text == "*.*" {
+        out.push(nodot)
+        out.push(STAR)
+        out.push(DOT_LITERAL)
+        out.push(ONE_CHAR)
+        out.push(STAR)
+        return out
+    }
+    if text == "*/*" {
+        out.push(nodot)
+        out.push(STAR)
+        out.push(SLASH_LITERAL)
+        out.push(ONE_CHAR)
+        out.push(slash_dot)
+        out.push(STAR)
+        return out
+    }
+    if text == "**" {
+        out.push(nodot)
+        out.push(globstar)
+        return out
+    }
+    if text == "**/*" || text == "**/*.*" || text == "**/.*" {
+        out.push("(?:")
+        out.push(nodot)
+        out.push(globstar)
+        out.push(SLASH_LITERAL)
+        out.push(")?")
+        if text == "**/*" {
+            out.push(slash_dot)
+            out.push(ONE_CHAR)
+            out.push(STAR)
+        } else if text == "**/*.*" {
+            out.push(slash_dot)
+            out.push(STAR)
+            out.push(DOT_LITERAL)
+            out.push(ONE_CHAR)
+            out.push(STAR)
+        } else {
+            out.push(DOT_LITERAL)
+            out.push(ONE_CHAR)
+            out.push(STAR)
+        }
+        return out
+    }
+    // `(.*?)\.(\w+)$`: a last dot followed only by word characters. `.` matches no line
+    // terminator, so one before that dot makes the glob an ordinary one.
+    let b: [u8] = text
+    let i = b.len()
+    while i > 0 && is_word_byte(b[i - 1]) {
+        i -= 1
+    }
+    if i == b.len() || i == 0 || b[i - 1] != '.' {
+        return ""
+    }
+    let head: view str = text[0..i - 1]
+    let hb: [u8] = head
+    for k in 0..hb.len() {
+        if is_line_terminator_at(hb, k) {
+            return ""
+        }
+    }
+    let base = fastpath_of(head, options)
+    if base.len() == 0 {
+        return ""
+    }
+    out.push(base)
+    out.push(DOT_LITERAL)
+    out.push(text[i..])
+    out
+}
+
+/// The source of `picomatch.makeRe(glob, options)`, before JavaScript has judged it: an
+/// expression that `new RegExp` refuses is replaced later, by `Pattern.compile`.
+///
+/// An empty glob (picomatch throws) gives `$^`, which matches nothing.
+pub fn regex_source(glob: str, options: Options) -> str {
+    if glob.len() == 0 || glob.len() > MAX_LENGTH {
+        return "$^"
+    }
+    let b: [u8] = glob
+    if b[0] == '.' || b[0] == '*' {
+        let fast = fastpaths(glob, options)
+        if fast.len() > 0 {
+            let out: str = "^(?:"
+            out.push(fast)
+            out.push(")$")
+            return out
+        }
+    }
+    let parsed = parse(glob, options, true)
+    let out: str = "^(?:"
+    out.push(parsed.output)
+    out.push(")$")
+    if parsed.negated {
+        let neg: str = "^(?!"
+        neg.push(out)
+        neg.push(").*$")
+        return neg
+    }
+    out
+}
+
+/// FNV-1a, 64 bits, of the bytes of `text`: how the oracle data names a regular expression.
+pub fn fnv1a(text: str) -> u64 {
+    let b: [u8] = text
+    let h: u64 = 0xcbf29ce484222325
+    for c in b {
+        h = (h ^ c.to_u64()).wrapping_mul(0x100000001b3)
+    }
+    h
+}

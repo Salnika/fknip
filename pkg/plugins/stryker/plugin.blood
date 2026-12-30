@@ -1,0 +1,38 @@
+namespace fknip.plugins.stryker
+
+/// Hands over the configuration file `config[tool].configFile`, relative to the
+/// workspace.
+priv fn tool_config(ctx: fknip.plugins.Ctx, config: u32, tool: str, mut out: fknip.plugins.Inputs) {
+    let file = ctx.str(ctx.get_path(config, [tool.clone(), "configFile"]))
+    if file.len() > 0 {
+        out.push(fknip.plugins.in_dir(fknip.model.to_config(tool, file), ctx.cwd))
+    }
+}
+
+/// knip: `resolveConfig`: the packages of the test runner and of the checkers, the
+/// plugins, and the configuration files of vitest and jest.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let runner = ctx.get(config, "testRunner")
+    if ctx.truthy(runner) && ctx.str(runner) != "command" {
+        out.dependency("@stryker-mutator/${ctx.string_of(runner)}-runner")
+    }
+    for checker in ctx.items(ctx.get(config, "checkers")) {
+        out.dependency("@stryker-mutator/${ctx.string_of(checker)}-checker")
+    }
+    for id in ctx.strs(ctx.get(config, "plugins")) {
+        if !id.contains("*") {
+            out.module(id)
+        }
+    }
+    tool_config(ctx, config, "vitest", mut out)
+    tool_config(ctx, config, "jest", mut out)
+}
+
+/// knip: `args.resolveInputs`: the configuration file of `stryker run FILE`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let file = fknip.plugins.positional_text(parsed, 1)
+    if fknip.plugins.positional_is(parsed, 0, "run") && file.len() > 0 {
+        return [fknip.model.to_config("stryker", file)]
+    }
+    []
+}

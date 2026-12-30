@@ -1,0 +1,73 @@
+namespace fknip.cli
+
+/// What happened to a file (knip: `WatchChange.type`).
+@derive(Copy, Eq)
+pub enum ChangeKind {
+    Added,
+    Deleted,
+    Modified,
+}
+
+/// A file below the watched directory that is not what it was.
+pub struct Change {
+    pub kind: ChangeKind
+    /// Absolute path; a directory that was removed or moved away stands for its files.
+    pub path: str
+}
+
+/// The word `--debug` uses for the kind.
+pub fn ChangeKind.name(k: ChangeKind) -> str {
+    match k {
+        .Added => "added",
+        .Deleted => "deleted",
+        .Modified => "modified",
+    }
+}
+
+/// The sign `--debug` prints before the path.
+pub fn ChangeKind.sign(k: ChangeKind) -> str {
+    match k {
+        .Added => "+",
+        .Deleted => "-",
+        .Modified => "±",
+    }
+}
+
+/// Which paths below the watched directory count: knip leaves out what git ignores, the
+/// `.git` folder and the cache; `node_modules` is never watched here, even when ignored
+/// files are part of the project.
+pub struct WatchScope {
+    pub root: str
+    priv use_gitignore: bool
+    /// Empty when there is none.
+    priv cache_location: str
+    /// Answers for `.gitignore` files, which it reads as they are asked for.
+    priv ignored: fknip.graph.GlobState
+}
+
+/// The scope of a watch of the directory `root`.
+pub fn WatchScope.new(root: str, use_gitignore: bool, cache_location: str) -> WatchScope {
+    WatchScope {
+        root: root.clone(),
+        use_gitignore,
+        cache_location: cache_location.clone(),
+        ignored: fknip.graph.GlobState.new(root, use_gitignore, fknip.glob.Walker.new(), fknip.vfs.Tree.new()),
+    }
+}
+
+/// Reads the `.gitignore` files again from now on.
+pub fn WatchScope.forget(mut s: WatchScope) {
+    s.ignored = fknip.graph.GlobState.new(s.root, s.use_gitignore, fknip.glob.Walker.new(), fknip.vfs.Tree.new())
+}
+
+/// True when changes of the file or directory `path` mean nothing for the project.
+pub fn WatchScope.leaves_out(mut s: WatchScope, path: str) -> bool needs { std.sys.Fs } {
+    let name = fknip.vfs.basename(path)
+    if name == "node_modules" || name == ".git" {
+        return true
+    }
+    if s.cache_location.len() > 0 && path.starts_with(s.cache_location) {
+        return true
+    }
+    s.ignored.is_git_ignored(path)
+}

@@ -1,0 +1,78 @@
+namespace fknip.plugins.sst
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("sst ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let manifests = fknip.shell.ManifestTable.new()
+    let text = fknip.vfs.read_text("/p/package.json") ?? ""
+    manifests.add("/p", fknip.model.Manifest.of(fknip.data.parse_json_or_jsonc(text) ?? fknip.data.Doc.new(), "/p/package.json"))
+    let ctx = fknip.plugins.Ctx.new(move manifests)
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_from_ast: handlers of the stacks, routes and subscribers" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"sst":"2"}}"#)?
+        fknip.plugins.fixture_put("/p/sst.config.ts", "import { Api } from './stacks/Api'\nimport Web from './stacks/Web'\nimport { Missing } from './nope'\nexport default { stacks(app) { app.stack(Api); app.stack(Web); app.stack(Missing); app.stack(Local); app.stack(Api) } }\n")?
+        fknip.plugins.fixture_put("/p/stacks/Api.ts", "export const Api = ({ stack }) => { new Function(stack, 'f', { handler: 'packages/f/src/lambda.handler' }); api.route('GET /', 'packages/x.handler') }\n")?
+        fknip.plugins.fixture_put("/p/stacks/Web.ts", "export default () => new Cron({ job: { function: { handler: 'src/cron.main' } } })\n")?
+        assert found()? == [
+            "sst deferResolveEntry:packages/f/src/lambda production",
+            "sst deferResolveEntry:src/cron production",
+            "sst entry:/p/sst.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: infrastructure files imported with import()" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"sst":"2"}}"#)?
+        fknip.plugins.fixture_put("/p/sst.config.ts", "export default $$config({ async run() { await import('./infra/api'); await import('./infra/gone'); await import('sst'); new sst.aws.Function('F', { handler: 'src/a.b.handler' }); new sst.aws.Function('G', { handler: 'nodot' }) } })\n")?
+        fknip.plugins.fixture_put("/p/infra/api.ts", "import('./deep')\napi.route('GET /x', 'src/x.handler')\napi.route('GET /only')\napi.route('GET /t', `src/t.handler`)\napi.route('GET /o', { handler: 'src/o.handler' })\napi['route']('GET /c', 'src/c.handler')\ntopic.subscribe('name', 'src/s.handler')\ntopic.subscribe('src/first.handler')\ntopic.subscribe('src/opt.handler', { filter: 1 })\ntopic.subscribe('n', { handler: 'src/obj.handler' })\ntopic.subscribe('plain')\ntopic.subscribe('a.b', x)\n")?
+        fknip.plugins.fixture_put("/p/infra/deep.ts", "x.route('a', 'src/deep.handler')\n")?
+        assert found()? == [
+            "sst deferResolveEntry:src/a.b production",
+            "sst deferResolveEntry: production",
+            "sst deferResolveEntry:src/o production",
+            "sst deferResolveEntry:src/obj production",
+            "sst deferResolveEntry:src/x production",
+            "sst deferResolveEntry:src/s production",
+            "sst deferResolveEntry:src/first production",
+            "sst deferResolveEntry:src/opt production",
+            "sst entry:/p/sst.config.ts",
+        ]
+    }
+}
+
+test "wrapped_command: what sst runs" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"sst":"2"}}"#)?
+        assert used_by("sst bind next dev") == [
+            "binary:sst",
+            "binary:next",
+        ]
+        assert used_by("sst shell node ./x.js") == [
+            "binary:sst",
+            "binary:node",
+            "deferResolveEntry:./x.js optional",
+        ]
+        assert used_by("sst deploy") == [
+            "binary:sst",
+        ]
+    }
+}

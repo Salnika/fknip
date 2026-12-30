@@ -1,0 +1,132 @@
+namespace fknip.plugins.github_actions
+
+/// knip: `isEnabled`: a `.yml` or `.yaml` file in `.github/workflows`.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool needs { std.sys.Fs } {
+    if !o.is_dir(".github/workflows") {
+        return false
+    }
+    for entry in fknip.vfs.read_dir(fknip.vfs.join(o.cwd, ".github/workflows")) {
+        let ext = fknip.vfs.extname(entry.name)
+        if ext == ".yml" || ext == ".yaml" {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `getActionDependencies`: the scripts a JavaScript action runs, as absolute
+/// paths, when the configuration file is an `action.yml`.
+pub fn action_scripts(ctx: fknip.plugins.Ctx, config: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if ctx.config_file_name != "action.yml" && ctx.config_file_name != "action.yaml" {
+        return out
+    }
+    let runs = ctx.get(config, "runs")
+    if !ctx.str(ctx.get(runs, "using")).starts_with("node") {
+        return out
+    }
+    for name in ["pre", "main", "post"] {
+        let script = ctx.get(runs, name)
+        if ctx.is_str(script) {
+            out.push(fknip.vfs.join(ctx.config_file_dir, ctx.str(script)))
+        }
+    }
+    out
+}
+
+/// knip's `flattenSteps`: the steps of a job, those of a `parallel` block in its place.
+priv fn flat_steps(ctx: fknip.plugins.Ctx, steps: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for step in ctx.items(steps) {
+        let parallel = ctx.get(step, "parallel")
+        if ctx.is_array(parallel) {
+            for inner in ctx.items(parallel) {
+                out.push(inner)
+            }
+        } else {
+            out.push(step)
+        }
+    }
+    out
+}
+
+/// Fails when `step` is a blank item of the list: knip reads its property `name` and
+/// reports the file.
+priv fn refuse_blank_step(ctx: fknip.plugins.Ctx, step: u32, name: str) fails { fknip.plugins.LoadFailure } {
+    if ctx.is_nullish(step) {
+        fail fknip.plugins.LoadFailure { message: "Cannot read properties of null (reading '$name')" }
+    }
+}
+
+/// The directory the first `actions/checkout` step of this repository puts it in; empty
+/// when that is the working directory. Like knip, it fails on a step left blank.
+priv fn checkout_path(ctx: fknip.plugins.Ctx, steps: [u32]) -> str fails { fknip.plugins.LoadFailure } {
+    for step in steps {
+        refuse_blank_step(ctx, step, "uses")?
+        let with = ctx.get(step, "with")
+        if ctx.str(ctx.get(step, "uses")).starts_with("actions/checkout@") && ctx.is_str(ctx.get(with, "path")) && !ctx.truthy(ctx.get(with, "repository")) {
+            return ctx.str(ctx.get(with, "path"))
+        }
+    }
+    ""
+}
+
+/// JavaScript's `a ?? b`.
+priv fn first_set(ctx: fknip.plugins.Ctx, a: u32, b: u32) -> u32 {
+    if ctx.is_nullish(a) { b } else { a }
+}
+
+priv const ACTION_PATH: str = r"\$\{\{\s*github\.action_path\s*\}\}|\$\{GITHUB_ACTION_PATH\}|\$GITHUB_ACTION_PATH"
+
+/// A `run` script with GitHub's names for the directory of the action replaced by
+/// `action_path`, the way there from the directory the script runs in.
+priv fn with_action_path(run: str, action_path: str) -> str {
+    if !run.contains("action_path") && !run.contains("GITHUB_ACTION_PATH") {
+        return run.clone()
+    }
+    let .Ok(pattern) = try fknip.text.JsRegex.compile(ACTION_PATH, "g") else {
+        return run.clone()
+    }
+    pattern.replace_all(run, "./$action_path")
+}
+
+/// knip: `resolveConfig`: what the `run` scripts of the jobs of a workflow (or of a
+/// composite action) use, seen from the directory each one runs in, and the scripts of a
+/// JavaScript action.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let workflow_dir = ctx.get_path(config, ["defaults", "run", "working-directory"])
+    for job in ctx.find_by_key_deep(config, "steps") {
+        let steps = flat_steps(ctx, ctx.get(job, "steps"))
+        let path = checkout_path(ctx, steps)?
+        let job_dir = first_set(ctx, ctx.get_path(job, ["defaults", "run", "working-directory"]), workflow_dir)
+        for step in steps {
+            refuse_blank_step(ctx, step, "working-directory")?
+            let run = ctx.str(ctx.get(step, "run"))
+            if run.len() == 0 {
+                continue
+            }
+            let working_dir = ctx.str(first_set(ctx, ctx.get(step, "working-directory"), job_dir))
+            let from_root = if working_dir.len() == 0 { "." } else if path.len() > 0 { fknip.vfs.relative(path, working_dir) } else { working_dir.clone() }
+            let dir = fknip.vfs.join(ctx.root_cwd, from_root)
+            let script = with_action_path(run, fknip.vfs.relative(dir, ctx.config_file_dir))
+            // The scripts of the workspace that holds `dir`, else those of this one.
+            let owner: str = if ctx.manifests.find(dir) is .Some(_) { dir.clone() } else { "" }
+            let found = ctx.inputs_from_scripts([script], fknip.plugins.ScriptRun { cwd: dir.clone(), optional_binaries: true, manifest_of: owner })
+            for input in move found {
+                if input.kind == .DeferResolveEntry && path.len() > 0 && working_dir.len() == 0 {
+                    input.specifier = fknip.vfs.relative(fknip.vfs.join(dir, path), fknip.vfs.join(ctx.root_cwd, input.specifier))
+                }
+                if ctx.is_production {
+                    input.optional = true
+                }
+                if input.dir.len() == 0 {
+                    input.dir = dir.clone()
+                }
+                out.push(move input)
+            }
+        }
+    }
+    for script in action_scripts(ctx, config) {
+        out.entry_path(script)
+    }
+}

@@ -1,0 +1,37 @@
+namespace fknip.plugins.pnpm
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("pnpm ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: `packageExtensions` of package.json" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"},"packageManager":"pnpm@9","pnpm":{"packageExtensions":{"a":{"peerDependencies":{"p1":"*","p2":"*"}},"b":{"dependencies":{"no":"*"}}}},"packageExtensions":{"c":{"peerDependencies":{"p3":"*"}}}}"#)?
+        assert found([])? == [
+            "pnpm entry:.pnpmfile.{cjs,mjs}",
+            "pnpm entry:.pnpmfile.{cjs,mjs}",
+            "pnpm dependency:p1 optional",
+            "pnpm dependency:p2 optional",
+        ]
+    }
+}
+
+test "resolve_config: `packageExtensions` of pnpm-workspace.yaml" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/pnpm-workspace.yaml", "packages: []\npackageExtensions:\n  react@1:\n    peerDependencies:\n      dom: \"*\"\n")?
+        assert found([])? == [
+            "pnpm entry:.pnpmfile.{cjs,mjs}",
+            "pnpm dependency:dom optional",
+            "pnpm entry:/p/pnpm-workspace.yaml",
+        ]
+    }
+}

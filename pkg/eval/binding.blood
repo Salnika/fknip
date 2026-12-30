@@ -1,0 +1,237 @@
+namespace fknip.eval
+
+// Declarations and destructuring: giving names their values.
+
+/// Store into what the pattern names: existing variables and properties.
+priv const BIND_ASSIGN: u8 = 0
+/// Declare in the current scope (`let`, `const`, parameters, `catch (e)`).
+priv const BIND_LET: u8 = 1
+/// Declare in the function's scope (`var`).
+priv const BIND_VAR: u8 = 2
+
+/// Gives the names of pattern node `pattern` their parts of `value`.
+priv fn bind(mut ev: Evaluator, pattern: u32, value: u32, mode: u8) needs { std.sys.Fs } fails { Signal } {
+    enter(mut ev)?
+    bind_node(mut ev, pattern, value, mode)?
+    ev.depth -= 1
+}
+
+priv fn bind_node(mut ev: Evaluator, pattern: u32, value: u32, mode: u8) needs { std.sys.Fs } fails { Signal } {
+    let k = kind_at(ev, pattern)
+    if k == .Identifier {
+        let sym = node_sym(mut ev, pattern)
+        if mode == BIND_LET {
+            declare(mut ev, sym, value)
+        } else if mode == BIND_VAR {
+            declare_var(mut ev, sym, value)
+        } else {
+            assign_var(mut ev, sym, value)
+        }
+        return
+    }
+    if k == .AssignmentPattern {
+        let v = value
+        let left = kid(ev, pattern, .Left)
+        if ev.doc.is_undefined(v) {
+            v = eval(mut ev, kid(ev, pattern, .Right))?
+            if kind_at(ev, left) == .Identifier {
+                name_by_place(mut ev, v, node_sym(mut ev, left), kid(ev, pattern, .Right))
+            }
+        }
+        bind(mut ev, left, v, mode)?
+        return
+    }
+    if k == .ObjectPattern {
+        if ev.doc.is_nullish(value) {
+            throw_error(mut ev, S_TYPE_ERROR, "Cannot destructure a value that is undefined or null")?
+        }
+        let props = run(ev, pattern, .Properties)
+        let taken: Vec<u32> = []
+        for i in 0..props.len {
+            let p = at(ev, props, i)
+            if kind_at(ev, p) == .RestElement {
+                let rest = object_without(mut ev, value, taken)
+                bind(mut ev, kid(ev, p, .Argument), rest, mode)?
+                continue
+            }
+            let key_node = kid(ev, p, .Key)
+            let key = if (nd(ev, p).flags & fknip.syntax.FLAG_COMPUTED) != 0 {
+                let kv = eval(mut ev, key_node)?
+                to_key(mut ev, kv)
+            } else {
+                node_sym(mut ev, key_node)
+            }
+            let part = if key == NO_KEY { opaque_why(mut ev, "unknown key") } else { get_member(mut ev, value, key)? }
+            taken.push(key)
+            bind(mut ev, kid(ev, p, .Value), part, mode)?
+        }
+        return
+    }
+    if k == .ArrayPattern {
+        let elements = run(ev, pattern, .Elements)
+        let items: Vec<u32> = []
+        let unknown = is_unknown(ev, value)
+        if !unknown {
+            if ev.doc.is_nullish(value) {
+                throw_error(mut ev, S_TYPE_ERROR, "undefined is not iterable")?
+            }
+            iterate(mut ev, value, mut items)?
+        }
+        for i in 0..elements.len {
+            let e = at(ev, elements, i)
+            if e == 0 {
+                continue
+            }
+            if kind_at(ev, e) == .RestElement {
+                let rest: Vec<u32> = []
+                let j = i
+                while j < items.len() {
+                    rest.push(items[j])
+                    j += 1
+                }
+                let arr = if unknown { value } else { new_array(mut ev, rest) }
+                bind(mut ev, kid(ev, e, .Argument), arr, mode)?
+                continue
+            }
+            let part = if unknown { value } else if i < items.len() { items[i] } else { 0 }
+            bind(mut ev, e, part, mode)?
+        }
+        return
+    }
+    if k == .MemberExpression {
+        assign_to(mut ev, pattern, value)?
+        return
+    }
+    if k == .RestElement {
+        bind(mut ev, kid(ev, pattern, .Argument), value, mode)?
+        return
+    }
+    if k == .TSParameterProperty {
+        bind(mut ev, kid(ev, pattern, .Parameter), value, mode)?
+        return
+    }
+    let inner = unwrap(ev, pattern)
+    if inner != pattern {
+        bind(mut ev, inner, value, mode)?
+    }
+}
+
+/// `{ ...rest }` of a destructuring: the entries of `obj` whose keys are not in `taken`.
+priv fn object_without(mut ev: Evaluator, obj: u32, taken: Vec<u32>) -> u32 {
+    if ev.doc.kind(obj) != .Object {
+        if is_unknown(ev, obj) {
+            return obj
+        }
+        return new_object(mut ev)
+    }
+    let keep: Vec<u64> = []
+    for i in 0..ev.doc.len(obj) {
+        let sym = known_sym(ev, ev.doc.key(obj, i))
+        if sym == NO_KEY || !taken.contains(sym) {
+            keep.push(i)
+        }
+    }
+    let values: Vec<u32> = []
+    let keys: Vec<u32> = []
+    for i in keep {
+        keys.push(ev.doc.add_key(obj, i))
+        values.push(ev.doc.value(obj, i))
+    }
+    object_from(mut ev, keys, values)
+}
+
+/// A new object with entries `keys[i]: values[i]`; the keys are string values.
+priv fn object_from(mut ev: Evaluator, keys: Vec<u32>, values: Vec<u32>) -> u32 {
+    ev.doc.begin_object()
+    for i in 0..keys.len() {
+        let key: str = ""
+        key.push(ev.doc.as_str(keys[i]))
+        ev.doc.field(key)
+        ev.doc.push(values[i])
+    }
+    ev.doc.end_object()
+}
+
+/// `var sym = value`: the variable of the enclosing function, made on first use.
+priv fn declare_var(mut ev: Evaluator, sym: u32, value: u32) {
+    let s = function_scope(ev)
+    let v = find_in(ev, s, sym)
+    if v == 0 {
+        declare_in(mut ev, s, sym, value)
+        return
+    }
+    ev.vars[v - 1].value = value
+    let link = ev.vars[v - 1].link
+    if (link & LINK_DEFERRED) == LINK_DEFERRED {
+        ev.vars[v - 1].link = 0
+        return
+    }
+    if (link & LINK_EXPORT) != 0 {
+        export_value(mut ev, link & LINK_MASK, value)
+    }
+}
+
+/// Runs a `var`, `let` or `const` declaration.
+priv fn exec_declaration(mut ev: Evaluator, n: u32) needs { std.sys.Fs } fails { Signal } {
+    let node = nd(ev, n)
+    if (node.flags & fknip.syntax.FLAG_DECLARE) != 0 {
+        return
+    }
+    let mode = if node.op == fknip.syntax.VAR_VAR { BIND_VAR } else { BIND_LET }
+    let decls = run(ev, n, .Declarations)
+    for i in 0..decls.len {
+        let d = at(ev, decls, i)
+        let id = kid(ev, d, .Id)
+        let init = kid(ev, d, .Init)
+        if init == 0 {
+            if mode == BIND_VAR {
+                if kind_at(ev, id) == .Identifier {
+                    let sym = node_sym(mut ev, id)
+                    let s = function_scope(ev)
+                    if find_in(ev, s, sym) == 0 {
+                        declare_in(mut ev, s, sym, 0)
+                    }
+                }
+            } else {
+                bind(mut ev, id, 0, mode)?
+            }
+            continue
+        }
+        let v = eval(mut ev, init)?
+        ev.short = false
+        if kind_at(ev, id) == .Identifier {
+            name_by_place(mut ev, v, node_sym(mut ev, id), init)
+        }
+        bind(mut ev, id, v, mode)?
+    }
+}
+
+/// Calls `visit` with the symbol of every name a pattern declares.
+priv fn pattern_names(mut ev: Evaluator, pattern: u32, mut out: Vec<u32>) {
+    let k = kind_at(ev, pattern)
+    if k == .Identifier {
+        out.push(node_sym(mut ev, pattern))
+    } else if k == .AssignmentPattern {
+        pattern_names(mut ev, kid(ev, pattern, .Left), mut out)
+    } else if k == .RestElement {
+        pattern_names(mut ev, kid(ev, pattern, .Argument), mut out)
+    } else if k == .ObjectPattern {
+        let props = run(ev, pattern, .Properties)
+        for i in 0..props.len {
+            let p = at(ev, props, i)
+            if kind_at(ev, p) == .RestElement {
+                pattern_names(mut ev, kid(ev, p, .Argument), mut out)
+            } else {
+                pattern_names(mut ev, kid(ev, p, .Value), mut out)
+            }
+        }
+    } else if k == .ArrayPattern {
+        let elements = run(ev, pattern, .Elements)
+        for i in 0..elements.len {
+            let e = at(ev, elements, i)
+            if e != 0 {
+                pattern_names(mut ev, e, mut out)
+            }
+        }
+    }
+}

@@ -1,0 +1,185 @@
+namespace fknip.resolve
+
+/// The file a tsconfig path stands for: itself, `tsconfig.json` in it when it is a
+/// directory, or the path with `.json` added.
+priv fn tsconfig_file_for(mut r: Resolver, path: u32) -> u32 needs { std.sys.Fs } {
+    if r.paths.is_file(path) {
+        return path
+    }
+    if r.paths.is_dir(path) {
+        return r.paths.child(path, "tsconfig.json")
+    }
+    r.paths.with_suffix(path, ".json")
+}
+
+/// How `extends` finds a tsconfig in a package: `exports` with Node's conditions, or with
+/// TypeScript's when that fails; else the `tsconfig` or `main` field, else `tsconfig.json`.
+priv fn extends_options(typescript: bool) -> Options {
+    Options {
+        extensions: [".json"],
+        conditions: if typescript { ["require", "types", "node"] } else { ["node", "import"] },
+        main_fields: ["tsconfig", "main"],
+        main_files: ["tsconfig"],
+    }
+}
+
+priv fn extends_in_package(mut r: Resolver, o: Options, dir: u32, spec: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    r.query = ""
+    r.fragment = ""
+    r.depth = 0
+    r.fully_specified = false
+    r.postfix = false
+    if spec.starts_with("#") {
+        let found = require_hash(mut r, o, dir, spec, spec)?
+        if found == NO_PATH {
+            fail .NotFound
+        }
+        return found
+    }
+    load_bare_package(mut r, o, dir, spec)?
+}
+
+/// The path an `extends` value of a tsconfig in `dir` names.
+priv fn extended_path(mut r: Resolver, dir: u32, spec: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let b: [u8] = spec
+    if b.len() == 0 {
+        fail .EmptySpecifier
+    }
+    if b[0] == '/' {
+        return r.paths.intern(spec)
+    }
+    if b[0] == '.' {
+        return r.paths.join(dir, spec)
+    }
+    // The package lookup runs before the question itself: it must not see the tsconfig
+    // of the question before.
+    r.tsconfig = SLOT_NONE
+    r.custom_conditions = []
+    r.module_suffixes = []
+    let found = NO_PATH
+    match try extends_in_package(mut r, extends_options(false), dir, spec) {
+        .Ok(path) => {
+            found = path
+        },
+        .Err(why) => {
+            if why != Failure.PackagePathNotExported && why != Failure.PackageImportNotDefined {
+                fail why
+            }
+            match try extends_in_package(mut r, extends_options(true), dir, spec) {
+                .Ok(path) => {
+                    found = path
+                },
+                .Err(_) => {
+                    fail why
+                },
+            }
+        },
+    }
+    if r.paths.in_node_modules(found) {
+        return r.paths.canonical(found) ?? found
+    }
+    found
+}
+
+/// Reads the tsconfig `file` and merges what it extends. Returns its index in
+/// `r.tsconfigs`, in the state as read.
+priv fn load_raw_tsconfig(mut r: Resolver, file: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    if r.tsconfig_raw.lookup(file) is .Some(slot) {
+        if slot == SLOT_BROKEN {
+            fail .BadTsconfig
+        }
+        if slot == SLOT_NONE {
+            fail .NotFound
+        }
+        return slot - SLOT_FIRST
+    }
+    if r.tsconfig_loading.contains(file) {
+        fail .Recursion
+    }
+    let .Some(text) = fknip.vfs.read_text(r.paths.text(file)) else {
+        r.tsconfig_raw.insert(file, SLOT_NONE)
+        fail .NotFound
+    }
+    let cfg = Tsconfig {}
+    match try parse_tsconfig(mut r, file, text) {
+        .Ok(parsed) => {
+            cfg = parsed
+        },
+        .Err(_) => {
+            r.tsconfig_raw.insert(file, SLOT_BROKEN)
+            fail .BadTsconfig
+        },
+    }
+    if cfg.extends.len() > 0 {
+        r.tsconfig_loading.push(file)
+        let bases: Vec<u32> = []
+        for i in 0..cfg.extends.len() {
+            match try extended_tsconfig(mut r, cfg.dir, cfg.extends[i]) {
+                .Ok(base) => bases.push(base),
+                .Err(_) => {},
+            }
+        }
+        r.tsconfig_loading.truncate(r.tsconfig_loading.len() - 1)
+        let i = bases.len()
+        while i > 0 {
+            i -= 1
+            inherit_tsconfig(mut cfg, r.tsconfigs[bases[i].to_u64()])
+        }
+    }
+    r.tsconfigs.push(cfg)
+    let index = (r.tsconfigs.len() - 1).to_u32()
+    r.tsconfig_raw.insert(file, index + SLOT_FIRST)
+    index
+}
+
+priv fn extended_tsconfig(mut r: Resolver, dir: u32, spec: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let path = extended_path(mut r, dir, spec)?
+    let file = tsconfig_file_for(mut r, path)
+    load_raw_tsconfig(mut r, file)?
+}
+
+/// Loads the tsconfig at `path` (a file or a directory) for use by the resolver, with
+/// the projects it references. Returns its index in `r.tsconfigs`.
+priv fn load_tsconfig(mut r: Resolver, path: u32) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let file = tsconfig_file_for(mut r, path)
+    if r.tsconfig_slots.lookup(file) is .Some(slot) {
+        if slot == SLOT_BROKEN {
+            fail .BadTsconfig
+        }
+        if slot == SLOT_NONE {
+            fail .NotFound
+        }
+        return slot - SLOT_FIRST
+    }
+    let raw: u32 = 0
+    match try load_raw_tsconfig(mut r, file) {
+        .Ok(index) => {
+            raw = index
+        },
+        .Err(why) => {
+            r.tsconfig_slots.insert(file, if why == Failure.NotFound { SLOT_NONE } else { SLOT_BROKEN })
+            fail why
+        },
+    }
+    let cfg = r.tsconfigs[raw.to_u64()].clone()
+    // The place is taken before the references are loaded: a project that refers back
+    // to this one finds it.
+    let index = r.tsconfigs.len().to_u32()
+    r.tsconfigs.push(cfg.clone())
+    r.tsconfig_slots.insert(file, index + SLOT_FIRST)
+    let references: Vec<u32> = []
+    for i in 0..cfg.reference_paths.len() {
+        let target = r.paths.join(cfg.dir, cfg.reference_paths[i])
+        if target == NO_PATH || tsconfig_file_for(mut r, target) == file {
+            continue
+        }
+        match try load_tsconfig(mut r, target) {
+            .Ok(reference) => references.push(reference),
+            .Err(_) => {},
+        }
+    }
+    cfg.references = references
+    build_tsconfig(mut r, mut cfg)
+    r.tsconfigs[index.to_u64()] = cfg
+    index
+}

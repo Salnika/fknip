@@ -1,0 +1,131 @@
+namespace fknip.plugins.ember
+
+// What the installed Ember addons bring into an application: Ember builds them in
+// without an import, and they provide modules of packages the project does not list.
+
+/// The options that make a v2 addon add something to the application by itself.
+priv const IMPLICIT_FIELDS: [str; 6] = ["app-js", "public-assets", "implicit-modules", "implicit-scripts", "implicit-styles", "renamed-modules"]
+
+/// knip's `isAddon`: `package.json` has the `ember-addon` keyword.
+priv fn is_addon(ctx: fknip.plugins.Ctx, manifest: u32) -> bool {
+    let keywords = ctx.get(manifest, "keywords")
+    if ctx.is_str(keywords) { ctx.str(keywords).contains("ember-addon") } else { ctx.strs(keywords).contains("ember-addon") }
+}
+
+/// Whether the addon's code is only used by what imports it: a v2 addon that adds
+/// nothing by itself. `meta` is the `ember-addon` section of its `package.json`.
+priv fn is_static_addon(ctx: fknip.plugins.Ctx, meta: u32) -> bool {
+    if ctx.string_of(ctx.get(meta, "version")) != "2" || ctx.is_str(ctx.get(meta, "version")) {
+        return false
+    }
+    for field in IMPLICIT_FIELDS {
+        if ctx.len(ctx.get(meta, field)) > 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads a `package.json` into the document of `ctx`; `undefined` when it cannot be read.
+priv fn read_manifest(mut ctx: fknip.plugins.Ctx, path: str) -> u32 needs { std.sys.Fs } {
+    let text = fknip.vfs.strip_bom(ctx.read_file(path)).to_owned()
+    fknip.data.parse_json_or_jsonc_into(mut ctx.ev.doc, text) ?? fknip.data.UNDEFINED
+}
+
+/// knip's `resolvePackageManifestPath`: the `package.json` of the package `name` as seen
+/// from `dir`; empty when it is not installed.
+priv fn manifest_path(mut ctx: fknip.plugins.Ctx, name: str, dir: str) -> str needs { std.sys.Fs } {
+    match try ctx.resolver.resolve_from_dir(fknip.resolve.package_file_options(), dir, "$name/package.json") {
+        .Ok(id) => ctx.resolver.full_path(id),
+        .Err(_) => "",
+    }
+}
+
+/// knip's `getModuleNames`: the modules in a folder of `ember-source`: `rsvp`,
+/// `@ember/object`.
+priv fn module_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for entry in fknip.vfs.read_dir(dir) {
+        if !entry.name.starts_with("@") {
+            names.push(without_js(entry.name))
+            continue
+        }
+        for scoped in fknip.vfs.read_dir(fknip.vfs.join(dir, entry.name)) {
+            names.push("${entry.name}/${without_js(scoped.name)}")
+        }
+    }
+    names
+}
+
+priv fn without_js(name: str) -> str {
+    if name.ends_with(".js") { "${name[0..name.len() - 3]}" } else { name.clone() }
+}
+
+/// Adds the packages whose modules addons provide, unless the workspace lists them.
+priv fn add_provided(ctx: fknip.plugins.Ctx, name: str, mut provided: Vec<str>) {
+    if name.len() > 0 && !ctx.has_dependency(name) && !provided.contains(name) {
+        provided.push(name.clone())
+    }
+}
+
+/// What one listed dependency means: an addon counts as used when Ember loads it by
+/// itself; the addons it depends on and the modules it renames or bundles are provided.
+priv fn read_dependency(mut ctx: fknip.plugins.Ctx, name: str, is_dev: bool, mut checked: Set<str>, mut provided: Vec<str>, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let path = manifest_path(mut ctx, name, ctx.cwd.clone())
+    if path.len() == 0 {
+        return
+    }
+    let manifest = read_manifest(mut ctx, path)
+    if !is_addon(ctx, manifest) {
+        return
+    }
+    let meta = ctx.get(manifest, "ember-addon")
+    if !is_static_addon(ctx, meta) {
+        out.push(fknip.model.Input { production: !is_dev, ..fknip.model.to_dependency(name) })
+    }
+    let dir = fknip.vfs.dirname(path).to_owned()
+    for dependency in ctx.keys(ctx.get(manifest, "dependencies")) {
+        if ctx.has_dependency(dependency) || !checked.insert(dependency.clone()) {
+            continue
+        }
+        let nested_path = manifest_path(mut ctx, dependency, dir)
+        if nested_path.len() == 0 {
+            continue
+        }
+        let nested = read_manifest(mut ctx, nested_path)
+        if is_addon(ctx, nested) {
+            add_provided(ctx, dependency, mut provided)
+        }
+    }
+    let renamed_modules = ctx.get(meta, "renamed-modules")
+    if name == "ember-source" && !ctx.truthy(renamed_modules) {
+        for folder in ["dist/packages", "dist/dependencies"] {
+            for module in module_names(fknip.vfs.join(dir, folder)) {
+                add_provided(ctx, module, mut provided)
+            }
+        }
+    }
+    for specifier in ctx.keys(renamed_modules) {
+        add_provided(ctx, fknip.resolve.package_name_of(specifier), mut provided)
+    }
+}
+
+/// The part of knip's `resolve` that looks at the installed dependencies.
+priv fn add_addon_inputs(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let checked: Set<str> = Set.new()
+    let provided: Vec<str> = []
+    for section in ["dependencies", "devDependencies", "peerDependencies"] {
+        for name in ctx.keys(ctx.get(ctx.manifest, section)) {
+            if name == "ember-auto-import" {
+                out.push(fknip.model.Input { production: true, optional: true, ..fknip.model.to_dependency("webpack") })
+            }
+            if name == "ember-fetch" {
+                add_provided(ctx, "fetch", mut provided)
+            }
+            read_dependency(mut ctx, name, section == "devDependencies", mut checked, mut provided, mut out)
+        }
+    }
+    for name in provided {
+        out.ignore(name, .Dependencies)
+    }
+}

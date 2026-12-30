@@ -1,0 +1,64 @@
+namespace fknip.plugins.gatsby
+
+/// knip's `getPluginNames`: the plugins of a list, each a name or `{ resolve, options }`,
+/// followed by the ones its options list.
+priv fn add_plugin_names(ctx: fknip.plugins.Ctx, plugins: u32, depth: u32, mut names: Vec<str>) {
+    if depth > 64 {
+        return
+    }
+    for plugin in ctx.items(plugins) {
+        if ctx.is_str(plugin) {
+            names.push(ctx.str(plugin))
+            continue
+        }
+        let resolve_value = ctx.get(plugin, "resolve")
+        if !ctx.is_str(resolve_value) {
+            continue
+        }
+        names.push(ctx.str(resolve_value))
+        add_plugin_names(ctx, ctx.get_path(plugin, ["options", "plugins"]), depth + 1, mut names)
+        add_plugin_names(ctx, ctx.get_path(plugin, ["options", "gatsbyRemarkPlugins"]), depth + 1, mut names)
+    }
+}
+
+/// What `onCreateBabelConfig` of `gatsby-node.js` is given: `args` for the call, and the
+/// names of the Babel plugins it sets, in `names`. knip offers `setBabelPlugin` only: a
+/// call of Gatsby's other two actions throws, and knip reports the file.
+priv const BABEL_CONFIG_CALL: str = """
+    const missing = name => () => { throw new TypeError(`actions.$${name} is not a function`); };
+    module.exports = () => {
+      const names = [];
+      const setBabelPlugin = plugin => { names.push(plugin.name); };
+      return { names, args: { actions: { setBabelPlugin, setBabelPreset: missing('setBabelPreset'), setBabelOptions: missing('setBabelOptions') } } };
+    };
+    """
+
+/// knip: `resolveConfig`: the pages, templates and API routes, the plugins of
+/// `gatsby-config.js` and the Babel plugins `gatsby-node.js` sets.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    out.production_entries(meta().production)
+    if ctx.config_file_name.contains("gatsby-config") {
+        let names: Vec<str> = []
+        add_plugin_names(ctx, ctx.get(config, "plugins"), 0, mut names)
+        for name in names {
+            out.module(name)
+        }
+        return
+    }
+    let set_babel_config = ctx.get(config, "onCreateBabelConfig")
+    if !ctx.config_file_name.contains("gatsby-node") || !ctx.is_func(set_babel_config) {
+        return
+    }
+    let make_recorder = ctx.js_module("babel-config-call", BABEL_CONFIG_CALL)
+    let recorder = ctx.call(make_recorder, [])
+    let _ = ctx.ev.try_call(set_babel_config, 0, [ctx.get(recorder, "args")]) catch {
+        fknip.eval.LoadError { message } => fail fknip.plugins.LoadFailure { message }
+    }
+    let seen: Vec<str> = []
+    for name in ctx.strs(ctx.get(recorder, "names")) {
+        if !seen.contains(name) {
+            seen.push(name.clone())
+            out.dependency(name)
+        }
+    }
+}

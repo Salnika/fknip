@@ -1,0 +1,406 @@
+namespace fknip.shell
+
+// A text form of the tree, one node per line, used to compare this parser with unbash
+// (`tools/layers/shell/oracle.mjs` prints the same form from unbash's tree).
+
+/// A node waiting to be printed: its depth and the arena offset of the source it
+/// belongs to.
+@derive(Copy)
+priv struct DumpItem {
+    node: u32
+    depth: u32
+    base: u32
+}
+
+priv const HEX: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+/// How many bytes the well-formed UTF-8 character at `bytes[i]` takes; 0 when the bytes
+/// there are not a whole character (a scan can cut an astral character in two, as a
+/// JavaScript string index can).
+priv fn utf8_len(bytes: [u8], i: u64, end: u64) -> u64 {
+    let c = bytes[i]
+    if c < 0x80 {
+        return 1
+    }
+    let n: u64 = if c >= 0xF0 && c < 0xF8 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC2 { 2 } else { 0 }
+    if n == 0 || c >= 0xF8 || i + n > end {
+        return 0
+    }
+    for k in 1..n {
+        let b = bytes[i + k]
+        if b < 0x80 || b >= 0xC0 {
+            return 0
+        }
+    }
+    n
+}
+
+/// How many bytes of a broken character at `bytes[i]` one replacement character stands
+/// for: half of a four-byte character is one lone surrogate in JavaScript.
+priv fn broken_len(bytes: [u8], i: u64, end: u64) -> u64 {
+    if i + 1 < end && bytes[i + 1] >= 0x80 && bytes[i + 1] < 0xC0 {
+        return 2
+    }
+    1
+}
+
+/// Appends `bytes` as a JSON string, as `JSON.stringify` writes it.
+priv fn dump_string(mut out: Vec<u8>, bytes: [u8], from: u64, to_in: u64) {
+    let to = if to_in < bytes.len() { to_in } else { bytes.len() }
+    out.push('"')
+    let i = from
+    while i < to {
+        let c = bytes[i]
+        if c >= 0x80 {
+            let n = utf8_len(bytes, i, to)
+            if n == 0 {
+                out.push(0xEF)
+                out.push(0xBF)
+                out.push(0xBD)
+                i += broken_len(bytes, i, to)
+            } else {
+                out.push_bytes(bytes[i..i + n])
+                i += n
+            }
+            continue
+        }
+        match c {
+            '"' => out.push_bytes("\\\""),
+            '\\' => out.push_bytes("\\\\"),
+            '\n' => out.push_bytes("\\n"),
+            '\r' => out.push_bytes("\\r"),
+            '\t' => out.push_bytes("\\t"),
+            8 => out.push_bytes("\\b"),
+            12 => out.push_bytes("\\f"),
+            _ => {
+                if c < 0x20 {
+                    out.push_bytes("\\u00")
+                    out.push(HEX[(c >> 4).to_u64()])
+                    out.push(HEX[(c & 15).to_u64()])
+                } else {
+                    out.push(c)
+                }
+            },
+        }
+        i += 1
+    }
+    out.push('"')
+}
+
+priv fn dump_number(mut out: Vec<u8>, value: u64) {
+    out.push_bytes("${value}")
+}
+
+priv fn dump_flag(mut out: Vec<u8>, key: str, value: bool) {
+    out.push(' ')
+    out.push_bytes(key)
+    out.push_bytes(if value { "=1" } else { "=0" })
+}
+
+priv fn dump_count(mut out: Vec<u8>, key: str, value: u64) {
+    out.push(' ')
+    out.push_bytes(key)
+    out.push('=')
+    dump_number(mut out, value)
+}
+
+priv fn dump_text(mut out: Vec<u8>, key: str, value: str) {
+    out.push(' ')
+    out.push_bytes(key)
+    out.push('=')
+    let bytes: [u8] = value
+    dump_string(mut out, bytes, 0, bytes.len())
+}
+
+priv fn dump_span(mut out: Vec<u8>, s: Script, key: str, from: u32, to: u32) {
+    out.push(' ')
+    out.push_bytes(key)
+    out.push('=')
+    let bytes: [u8] = s.arena
+    let stop = source_limit(s, from, to)
+    dump_string(mut out, bytes, from.to_u64(), if stop > from { stop.to_u64() } else { from.to_u64() })
+}
+
+priv fn dump_parts(mut out: Vec<u8>, node: Node) {
+    out.push_bytes(" parts=")
+    if node.flags & F_PARTS != 0 {
+        dump_number(mut out, node.count.to_u64())
+    } else {
+        out.push_bytes("none")
+    }
+}
+
+/// Appends the value of node `n` as ` value="..."`.
+priv fn dump_value(mut out: Vec<u8>, s: Script, node: Node) {
+    if node.flags & F_SAME != 0 {
+        dump_span(mut out, s, "value", node.start, node.end)
+    } else {
+        dump_span(mut out, s, "value", node.a, node.b)
+    }
+}
+
+priv fn dump_operators(mut out: Vec<u8>, s: Script, node: Node) {
+    out.push_bytes(" operators=[")
+    let from = (node.kids + node.count).to_u64()
+    for i in 0..node.b.to_u64() {
+        if i > 0 {
+            out.push(',')
+        }
+        let op = std.arena.Ordinal.of<Op>(s.links[from + i].to_u64())
+        out.push('"')
+        out.push_bytes(op.text())
+        out.push('"')
+    }
+    out.push(']')
+}
+
+priv fn dump_fields(mut out: Vec<u8>, s: Script, n: u32, base: u32) {
+    let node = s.nodes[n.to_u64()]
+    let count = node.count.to_u64()
+    match node.kind {
+        .Statement => dump_flag(mut out, "background", node.flags & F_MARK != 0),
+        .Command => {
+            dump_count(mut out, "prefix", node.a.to_u64())
+            dump_flag(mut out, "name", node.flags & F_ONE != 0)
+            dump_count(mut out, "suffix", node.b.to_u64())
+        },
+        .Pipeline => {
+            dump_count(mut out, "prefixes", node.a.to_u64())
+            dump_count(mut out, "commands", count - node.a.to_u64())
+            dump_operators(mut out, s, node)
+        },
+        .Time => {
+            dump_count(mut out, "keywordEnd", (node.a - base).to_u64())
+            let at = node.b.to_u64()
+            out.push_bytes(" posix=")
+            if node.flags & F_MARK != 0 {
+                out.push_bytes("${s.links[at] - base}-${s.links[at + 1] - base}")
+            } else {
+                out.push_bytes("none")
+            }
+            out.push_bytes(" endOfOptions=")
+            if node.flags & F_MARK2 != 0 {
+                out.push_bytes("${s.links[at + 2] - base}-${s.links[at + 3] - base}")
+            } else {
+                out.push_bytes("none")
+            }
+        },
+        .AndOr => {
+            dump_count(mut out, "commands", count)
+            dump_operators(mut out, s, node)
+        },
+        .If => {
+            dump_count(mut out, "elif", node.a.to_u64())
+            dump_flag(mut out, "else", node.flags & F_TWO != 0)
+        },
+        .For | .Select => {
+            if node.flags & F_TWO != 0 {
+                dump_count(mut out, "wordlist", count - 2)
+            } else {
+                out.push_bytes(" wordlist=none")
+            }
+        },
+        .While => dump_text(mut out, "kind", if node.flags & F_MARK != 0 { "until" } else { "while" }),
+        .Coproc => dump_flag(mut out, "name", node.flags & F_ONE != 0),
+        .CompoundList => dump_count(mut out, "commands", count),
+        .Case => dump_count(mut out, "items", count - 1),
+        .CaseItem => {
+            dump_count(mut out, "pattern", node.a.to_u64())
+            if node.op == .None {
+                out.push_bytes(" terminator=none")
+            } else {
+                dump_text(mut out, "terminator", node.op.text())
+            }
+        },
+        .ArithmeticFor => {
+            dump_flag(mut out, "initialize", node.flags & F_ONE != 0)
+            dump_flag(mut out, "test", node.flags & F_TWO != 0)
+            dump_flag(mut out, "update", node.flags & F_THREE != 0)
+        },
+        .TestUnary | .TestBinary | .ArithmeticBinary => dump_text(mut out, "operator", node.op.text()),
+        .TestLogical => {
+            dump_text(mut out, "operator", node.op.text())
+            dump_count(mut out, "operands", count)
+        },
+        .TestNot => dump_count(mut out, "negations", node.a.to_u64()),
+        .ArithmeticCommand => {
+            dump_span(mut out, s, "body", node.a, node.b)
+            dump_flag(mut out, "expression", count > 0)
+        },
+        .Redirected => dump_count(mut out, "redirects", count - 1),
+        .Redirect | .HereString => {
+            dump_text(mut out, "operator", node.op.text())
+            dump_flag(mut out, "descriptor", node.flags & F_ONE != 0)
+            dump_flag(mut out, "target", node.flags & F_TWO != 0)
+        },
+        .HereDoc => {
+            dump_text(mut out, "operator", node.op.text())
+            dump_flag(mut out, "descriptor", node.flags & F_ONE != 0)
+            dump_flag(mut out, "delimiter", node.flags & F_TWO != 0)
+            out.push_bytes(" closing=")
+            if node.flags & F_THREE != 0 {
+                out.push_bytes("${node.a - base}-${node.b - base}")
+            } else {
+                out.push_bytes("none")
+            }
+        },
+        .FileDescriptor => dump_count(mut out, "value", s.descriptor_number(n)),
+        .FileDescriptorVariable => dump_span(mut out, s, "name", node.start + 1, if node.end > node.start { node.end - 1 } else { node.start }),
+        .HereDocDelimiter => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_value(mut out, s, node)
+            dump_flag(mut out, "quoted", node.flags & F_MARK != 0)
+        },
+        .HereDocBody => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_parts(mut out, node)
+        },
+        .Word => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_value(mut out, s, node)
+            dump_parts(mut out, node)
+        },
+        .Literal | .SingleQuoted | .AnsiCQuoted => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_value(mut out, s, node)
+        },
+        .Glob => {
+            let bytes: [u8] = s.arena
+            let first = at(bytes, node.start.to_u64())
+            dump_text(mut out, "kind", if first == '[' { "bracket" } else if first == '*' { "star" } else { "question" })
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_value(mut out, s, node)
+            dump_parts(mut out, node)
+        },
+        .DoubleQuoted | .LocaleString => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_count(mut out, "parts", count)
+        },
+        .SimpleExpansion => dump_span(mut out, s, "text", node.start, node.end),
+        .ParameterExpansion => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_span(mut out, s, "parameter", node.a, node.b)
+            dump_count(mut out, "parameterPos", (node.a - base).to_u64())
+            dump_count(mut out, "parameterEnd", (node.b - base).to_u64())
+            if node.op == .None {
+                out.push_bytes(" prefix=none")
+            } else {
+                dump_text(mut out, "prefix", node.op.text())
+            }
+            dump_flag(mut out, "index", node.flags & F_ONE != 0)
+            dump_flag(mut out, "operation", node.flags & F_TWO != 0)
+        },
+        .Default | .Remove | .Replace | .Transform | .Names | .Unknown | .Slice | .CaseModification => {
+            dump_count(mut out, "operatorEnd", (node.a - base).to_u64())
+            if node.kind == .Unknown {
+                dump_span(mut out, s, "operator", node.start, node.end)
+            } else {
+                dump_text(mut out, "operator", node.op.text())
+            }
+            if node.kind == .Slice {
+                dump_flag(mut out, "length", node.flags & F_TWO != 0)
+            } else if node.kind == .CaseModification {
+                dump_flag(mut out, "operand", count > 0)
+            }
+        },
+        .CommandExpansion | .ArithmeticCommandExpansion => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_flag(mut out, "script", count > 0)
+        },
+        .ProcessSubstitution => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_text(mut out, "operator", node.op.text())
+            dump_flag(mut out, "script", count > 0)
+        },
+        .ArithmeticExpansion => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_flag(mut out, "expression", count > 0)
+        },
+        .ExtendedGlob => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_text(mut out, "operator", node.op.text())
+            dump_span(mut out, s, "pattern", node.a, node.b)
+            dump_parts(mut out, node)
+        },
+        .BraceExpansion => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_parts(mut out, node)
+        },
+        .ArithmeticUnary => {
+            dump_text(mut out, "operator", node.op.text())
+            dump_flag(mut out, "prefix", node.flags & F_MARK != 0)
+        },
+        .ArithmeticWord => {
+            dump_value(mut out, s, node)
+            dump_parts(mut out, node)
+        },
+        .Assignment => {
+            dump_span(mut out, s, "text", node.start, node.end)
+            dump_span(mut out, s, "name", node.a, node.b)
+            dump_flag(mut out, "append", node.flags & F_MARK != 0)
+            dump_flag(mut out, "index", node.flags & F_ONE != 0)
+        },
+        .ArrayValue => dump_count(mut out, "elements", count),
+        _ => {},
+    }
+}
+
+/// Appends the tree under `s.root` to `out`: one line per node, `<depth spaces><Type>
+/// <start> <end> key=value...`, children after their parent. Offsets count bytes from
+/// the start of the source the node belongs to. A script's errors follow its line.
+pub fn Script.dump(s: Script, mut out: Vec<u8>) {
+    if s.failed {
+        out.push_bytes("ERROR nesting too deep\n")
+        return
+    }
+    let stack: Vec<DumpItem> = []
+    stack.push(DumpItem { node: s.root, depth: 0, base: 0 })
+    while stack.len() > 0 {
+        let item = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let node = s.nodes[item.node.to_u64()]
+        let base = if node.kind == .Script && node.flags & F_MARK != 0 { node.start } else { item.base }
+        for i in 0..item.depth.to_u64() {
+            out.push(' ')
+        }
+        out.push_bytes(node.kind.name())
+        out.push_bytes(" ${node.start - base} ${node.end - base}")
+        if node.kind == .Script {
+            dump_count(mut out, "commands", node.count.to_u64())
+            out.push_bytes(" shebang=")
+            if node.flags & F_MARK2 != 0 {
+                let bytes: [u8] = s.arena
+                dump_string(mut out, bytes, node.a.to_u64(), node.b.to_u64())
+            } else {
+                out.push_bytes("none")
+            }
+            out.push_bytes(" source=")
+            if node.flags & F_MARK != 0 {
+                let bytes: [u8] = s.arena
+                dump_string(mut out, bytes, node.start.to_u64(), node.end.to_u64())
+            } else {
+                out.push_bytes("none")
+            }
+            let errors = s.errors_of(item.node)
+            dump_count(mut out, "errors", errors.len())
+            out.push('\n')
+            for e in errors {
+                for i in 0..item.depth.to_u64() + 1 {
+                    out.push(' ')
+                }
+                out.push_bytes("!error ${e.pos} ")
+                let bytes: [u8] = e.message
+                dump_string(mut out, bytes, 0, bytes.len())
+                out.push('\n')
+            }
+        } else {
+            dump_fields(mut out, s, item.node, base)
+            out.push('\n')
+        }
+        let i = node.count.to_u64()
+        while i > 0 {
+            i -= 1
+            stack.push(DumpItem { node: s.links[node.kids.to_u64() + i], depth: item.depth + 1, base })
+        }
+    }
+}

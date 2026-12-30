@@ -1,0 +1,49 @@
+namespace fknip.plugins.changesets
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: modules with options, a `$$schema` in `node_modules`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@changesets/cli":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/.changeset/config.json", r#"{"changelog":["@changesets/changelog-github",{"repo":"a"}],"commit":["./commit.js",{}],"$schema":"../node_modules/@changesets/config/schema.json"}"#)?
+        assert found("changesets", [])? == [
+            "changesets dependency:@changesets/changelog-github",
+            "changesets deferResolve:./commit.js",
+            "changesets dependency:@changesets/config",
+            "changesets entry:/p/.changeset/config.json",
+        ]
+    }
+}
+
+test "resolve_config: a local module, a `$$schema` on the web" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@changesets/cli":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/.changeset/config.json", r#"{"changelog":"../log.js","commit":true,"$schema":"https://unpkg.com/@changesets/config@3/schema.json"}"#)?
+        assert found("changesets", [])? == [
+            "changesets deferResolve:../log.js",
+            "changesets entry:/p/.changeset/config.json",
+        ]
+    }
+}
+
+test "resolve_config: options turned off" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@changesets/cli":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/.changeset/config.json", r#"{"changelog":false,"commit":"@x/y/z","$schema":"./node_modules/foo/bar/s.json"}"#)?
+        assert found("changesets", [])? == [
+            "changesets dependency:@x/y/z",
+            "changesets dependency:foo",
+            "changesets entry:/p/.changeset/config.json",
+        ]
+    }
+}

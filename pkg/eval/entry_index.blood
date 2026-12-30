@@ -1,0 +1,88 @@
+namespace fknip.eval
+
+// Finding an entry of a large `Map` or `Set` without walking over it.
+
+/// Where the entries of one map or set are.
+priv struct EntryIndex {
+    /// How many entries of the array it knows, from the first one on.
+    known: u64
+    /// Position of the first entry whose key has this hash.
+    places: Map<u64, u32>
+}
+
+/// Lists up to this length are read from the start.
+priv const SHORT_LIST: u64 = 16
+
+/// Like `find_entry`, for the array `list` that holds the entries of a map (`pairs`) or a
+/// set. The array may only have grown at its end since the last call; `forget_places` says
+/// that it changed in another way.
+priv fn place_of(mut ev: Evaluator, list: u32, key: u32, pairs: bool) -> u64 {
+    let n = ev.doc.len(list)
+    if n <= SHORT_LIST {
+        return find_entry(ev, ev.doc.items(list), key, pairs)
+    }
+    if !ev.entry_ids.contains(list) {
+        ev.entry_ids.insert(list, ev.entry_indexes.len().to_u32())
+        ev.entry_indexes.push(EntryIndex { known: 0, places: Map.new() })
+    }
+    let id = (ev.entry_ids.lookup(list) ?? 0).to_u64()
+    if ev.entry_indexes[id].known > n {
+        ev.entry_indexes[id].known = 0
+        ev.entry_indexes[id].places.clear()
+    }
+    for i in ev.entry_indexes[id].known..n {
+        let item = ev.doc.item(list, i)
+        let hash = key_hash(ev, if pairs { ev.doc.item(item, 0) } else { item })
+        if !ev.entry_indexes[id].places.contains(hash) {
+            ev.entry_indexes[id].places.insert(hash, i.to_u32())
+        }
+    }
+    ev.entry_indexes[id].known = n
+    let .Some(place) = ev.entry_indexes[id].places.lookup(key_hash(ev, key)) else {
+        return n
+    }
+    let at = place.to_u64()
+    let item = ev.doc.item(list, at)
+    if same_value_zero(ev, if pairs { ev.doc.item(item, 0) } else { item }, key) {
+        return at
+    }
+    // Two keys with one hash.
+    find_entry(ev, ev.doc.items(list), key, pairs)
+}
+
+/// Forgets what `place_of` knows about `list`: an entry was removed.
+priv fn forget_places(mut ev: Evaluator, list: u32) {
+    if ev.entry_ids.lookup(list) is .Some(id) {
+        ev.entry_indexes[id].known = 0
+        ev.entry_indexes[id].places.clear()
+    }
+}
+
+/// The same number for keys that a map takes for one key.
+priv fn key_hash(ev: Evaluator, key: u32) -> u64 {
+    let k = ev.doc.kind(key)
+    if k == .Num {
+        let x = ev.doc.as_num(key)
+        // Zero has two signs, and "not a number" many forms.
+        return if x == 0.0 { 1 } else if x.is_nan() { 2 } else { mixed(x.to_bits()) }
+    }
+    if k == .Str {
+        let b: [u8] = ev.doc.as_str(key)
+        let h: u64 = 0xcbf2_9ce4_8422_2325
+        for c in b {
+            h = (h ^ c.to_u64()).wrapping_mul(0x0000_0100_0000_01b3)
+        }
+        return mixed(h)
+    }
+    if k == .Opaque {
+        // Some of these are equal without being one value: `place_of` compares them.
+        return 3
+    }
+    mixed(key.to_u64() + 0x5000_0000_0000)
+}
+
+/// Spreads the bits of `x`.
+priv fn mixed(x: u64) -> u64 {
+    let h = (x ^ (x >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    h ^ (h >> 29)
+}

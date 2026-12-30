@@ -1,0 +1,94 @@
+namespace fknip.shell
+
+/// One line per input, for the tests: kind, specifier, then the fields that are set.
+priv fn show_inputs(inputs: [fknip.model.Input]) -> str {
+    let out = ""
+    for input in inputs {
+        let kind = match input.kind {
+            .Binary => "binary",
+            .Catalog => "catalog",
+            .Entry => "entry",
+            .Project => "project",
+            .Config => "config",
+            .Dependency => "dependency",
+            .DeferResolve => "module",
+            .DeferResolveEntry => "entryPath",
+            .Alias => "alias",
+            .Ignore => "ignore",
+        }
+        out.push("$kind ${input.specifier}")
+        if input.optional {
+            out.push(" optional")
+        }
+        if input.production {
+            out.push(" production")
+        }
+        if input.dir.len() > 0 {
+            out.push(" dir=${input.dir}")
+        }
+        if input.plugin_name.len() > 0 {
+            out.push(" plugin=${input.plugin_name}")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The inputs of one script run in `/w` with scripts found in `/w/package.json`, without
+/// plugins. `scripts` are the names of the package scripts, each with the text `node`.
+priv fn check_inputs(script: str, scripts: [str], optional: bool) -> str needs { std.sys.Fs } {
+    let text = "{\"scripts\":{"
+    for i in 0..scripts.len() {
+        if i > 0 {
+            text.push(",")
+        }
+        text.push("\"${scripts[i]}\":\"node\"")
+    }
+    text.push("}}")
+    let doc = fknip.data.parse_json(text) ?? fknip.data.Doc.new()
+    let manifest = fknip.model.Manifest.of(move doc, "/w/package.json")
+    let options = ScriptOptions { cwd: "/w", root_cwd: "/w", containing_file_path: "/w/package.json", optional_binaries: optional }
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = Analyzer.new()
+    show_inputs(inputs_from_scripts(NoPlugins {}, [script.clone()], options, manifest, ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "inputs: a plain binary, chained commands and substitutions" {
+    provide { std.sys.MemFs } {
+        assert check_inputs("program", [], false) == "binary program\n"
+        assert check_inputs("a && b; c | d", [], false) == "binary a\nbinary b\nbinary c\nbinary d\n"
+        assert check_inputs("echo $(git rev-parse) `date`", [], false) == "binary echo\nbinary git\nbinary date\n"
+        assert check_inputs("./script.sh", [], false) == "entry ./script.sh\n"
+    }
+}
+
+test "inputs: cd changes the directory of what follows" {
+    provide { std.sys.MemFs } {
+        assert check_inputs("cd dir && ./run.sh", [], false) == "binary cd\nentry ./run.sh dir=/w/dir\n"
+        assert check_inputs("(cd dir && program); program", [], false) == "binary cd\nbinary program\nbinary program\n"
+        assert check_inputs("cd $$DIR && ./run.sh", [], false) == "binary cd\nentry ./run.sh\n"
+    }
+}
+
+test "inputs: package managers" {
+    provide { std.sys.MemFs } {
+        assert check_inputs("npm run build", ["build"], false) == ""
+        assert check_inputs("npm run build -- program", ["build"], false) == "binary node\n"
+        assert check_inputs("npx program", [], false) == "binary program optional\n"
+        assert check_inputs("npx --no-install program", [], false) == "binary program\n"
+        assert check_inputs("pnpm exec program --flag", [], false) == "binary program\n"
+        assert check_inputs("pnpm dlx pkg@1", [], false) == "dependency pkg optional\n"
+        assert check_inputs("yarn dlx -p typescript tsc", [], false) == "dependency typescript optional\nbinary tsc optional\n"
+        assert check_inputs("yarn program", [], false) == "binary program\n"
+        assert check_inputs("npx 123", [], false) == ""
+    }
+}
+
+test "inputs: wrappers" {
+    provide { std.sys.MemFs } {
+        assert check_inputs("cross-env NODE_ENV=production program", [], false) == "binary cross-env\nbinary program\n"
+        assert check_inputs("concurrently \"a\" \"b --x\"", [], false) == "binary concurrently\nbinary a\nbinary b\n"
+        assert check_inputs("bash -c 'a && b'", [], false) == "binary bash\nbinary a\nbinary b\n"
+        assert check_inputs("find . -exec program {} \\;", [], true) == "binary find optional\nbinary program optional\n"
+    }
+}

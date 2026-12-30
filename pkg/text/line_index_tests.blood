@@ -1,0 +1,218 @@
+namespace fknip.text
+
+// The table of expectations computed by Node is in `line_index_oracle_tests.blood`. The
+// tests here cover what Node is not asked: clamping, reuse, long lines and allocation.
+
+test "line index: utf16_len counts code units" {
+    assert utf16_len("") == 0
+    assert utf16_len("abc") == 3
+    assert utf16_len("é") == 1
+    assert utf16_len("€") == 1
+    assert utf16_len("😀") == 2
+    assert utf16_len("a😀b") == 4
+}
+
+test "line index: ascii text" {
+    let src = "ab\ncd\r\n\nxyz"
+    let idx = LineIndex.build(src)
+    assert idx.is_ascii()
+    assert idx.line_count() == 4
+    assert idx.locate(src, 0) == Position { offset: 0, line: 1, col: 1 }
+    assert idx.locate(src, 2) == Position { offset: 2, line: 1, col: 3 }
+    assert idx.locate(src, 3) == Position { offset: 3, line: 2, col: 1 }
+    // The `\r` is the third column of line 2, the `\n` after it the fourth.
+    assert idx.locate(src, 5) == Position { offset: 5, line: 2, col: 3 }
+    assert idx.locate(src, 6) == Position { offset: 6, line: 2, col: 4 }
+    assert idx.locate(src, 7) == Position { offset: 7, line: 3, col: 1 }
+    assert idx.locate(src, 8) == Position { offset: 8, line: 4, col: 1 }
+    assert idx.locate(src, 11) == Position { offset: 11, line: 4, col: 4 }
+    // Past the end is the end.
+    assert idx.locate(src, 99) == Position { offset: 11, line: 4, col: 4 }
+    assert idx.byte_offset(src, 7) == 7
+    assert idx.byte_offset(src, 99) == 11
+    assert idx.line_start(1) == 0
+    assert idx.line_start(2) == 3
+    assert idx.line_start(4) == 8
+    assert idx.line_start(5) == 11
+}
+
+test "line index: empty text and a text that ends with a line break" {
+    let empty = LineIndex.build("")
+    assert empty.line_count() == 1
+    assert empty.locate("", 0) == Position { offset: 0, line: 1, col: 1 }
+    assert empty.byte_offset("", 0) == 0
+    let src = "a\n"
+    let idx = LineIndex.build(src)
+    assert idx.line_count() == 2
+    assert idx.locate(src, 2) == Position { offset: 2, line: 2, col: 1 }
+}
+
+test "line index: non-ascii text counts utf-16 units" {
+    // é is 2 bytes and 1 unit, € is 3 bytes and 1 unit, 😀 is 4 bytes and 2 units.
+    let src = "aé€\n😀b\nplain\n€"
+    let idx = LineIndex.build(src)
+    assert !idx.is_ascii()
+    assert idx.line_count() == 4
+    assert idx.locate(src, 0) == Position { offset: 0, line: 1, col: 1 }
+    assert idx.locate(src, 1) == Position { offset: 1, line: 1, col: 2 }
+    assert idx.locate(src, 3) == Position { offset: 2, line: 1, col: 3 }
+    assert idx.locate(src, 6) == Position { offset: 3, line: 1, col: 4 }
+    assert idx.locate(src, 7) == Position { offset: 4, line: 2, col: 1 }
+    assert idx.locate(src, 11) == Position { offset: 6, line: 2, col: 3 }
+    assert idx.locate(src, 13) == Position { offset: 8, line: 3, col: 1 }
+    assert idx.locate(src, 16) == Position { offset: 11, line: 3, col: 4 }
+    assert idx.locate(src, 19) == Position { offset: 14, line: 4, col: 1 }
+    assert idx.locate(src, 22) == Position { offset: 15, line: 4, col: 2 }
+    // Inside a character: the character counts as passed.
+    assert idx.locate(src, 2) == Position { offset: 2, line: 1, col: 3 }
+    assert idx.locate(src, 9) == Position { offset: 6, line: 2, col: 3 }
+    assert idx.utf16_offset(src, 11) == 6
+    assert idx.byte_offset(src, 0) == 0
+    assert idx.byte_offset(src, 2) == 3
+    assert idx.byte_offset(src, 3) == 6
+    assert idx.byte_offset(src, 4) == 7
+    // Between the two halves of the surrogate pair: the start of the character.
+    assert idx.byte_offset(src, 5) == 7
+    assert idx.byte_offset(src, 6) == 11
+    assert idx.byte_offset(src, 11) == 16
+    assert idx.byte_offset(src, 14) == 19
+    assert idx.byte_offset(src, 15) == 22
+    assert idx.byte_offset(src, 16) == 22
+}
+
+test "line index: plain helpers" {
+    let s = "aé€😀b"
+    assert utf16_len(s) == 6
+    assert byte_to_utf16(s, 0) == 0
+    assert byte_to_utf16(s, 1) == 1
+    assert byte_to_utf16(s, 3) == 2
+    assert byte_to_utf16(s, 6) == 3
+    assert byte_to_utf16(s, 10) == 5
+    assert byte_to_utf16(s, 11) == 6
+    assert byte_to_utf16(s, 99) == 6
+    assert utf16_to_byte(s, 0) == 0
+    assert utf16_to_byte(s, 1) == 1
+    assert utf16_to_byte(s, 2) == 3
+    assert utf16_to_byte(s, 3) == 6
+    assert utf16_to_byte(s, 4) == 6
+    assert utf16_to_byte(s, 5) == 10
+    assert utf16_to_byte(s, 6) == 11
+    assert utf16_to_byte(s, 99) == 11
+}
+
+test "line index: fill reuses an index" {
+    let idx = LineIndex.new()
+    assert idx.line_count() == 1
+    idx.fill("é\né")
+    assert idx.line_count() == 2 && !idx.is_ascii()
+    assert idx.locate("é\né", 3) == Position { offset: 2, line: 2, col: 1 }
+    idx.fill("a\nb\nc")
+    assert idx.line_count() == 3 && idx.is_ascii()
+    assert idx.locate("a\nb\nc", 4) == Position { offset: 4, line: 3, col: 1 }
+}
+
+/// A text with one very long line of mixed characters between two short lines.
+priv fn long_line_text() -> str {
+    let s = "first é\n"
+    for i in 0..3000 {
+        s.push("x€")
+        if i % 7 == 0 {
+            s.push("😀")
+        }
+        if i % 5 == 0 {
+            s.push("é")
+        }
+    }
+    s.push("\nlast €\n")
+    s
+}
+
+test "line index: a long non-ascii line agrees with the plain helpers everywhere" {
+    let src = long_line_text()
+    let idx = LineIndex.build(src)
+    let b: [u8] = src
+    let line_two = idx.line_start(2)
+    let on_line_two: u64 = 0
+    let off: u32 = 0
+    while off.to_u64() <= b.len() {
+        let p = idx.locate(src, off)
+        assert p.offset.to_u64() == byte_to_utf16(src, off.to_u64())
+        if off >= line_two && off < idx.line_start(3) {
+            on_line_two += 1
+            assert p.line == 2
+            assert p.col.to_u64() == p.offset.to_u64() - byte_to_utf16(src, line_two.to_u64()) + 1
+        }
+        off += 1
+    }
+    assert on_line_two > 4096
+    let total = utf16_len(src).to_u32()
+    let u: u32 = 0
+    while u <= total + 2 {
+        assert idx.byte_offset(src, u).to_u64() == utf16_to_byte(src, u.to_u64())
+        u += 1
+    }
+}
+
+test "line index: locate allocates nothing" {
+    let src = long_line_text()
+    let idx = LineIndex.build(src)
+    let before = std.perf.heap_allocs()
+    let sum: u64 = 0
+    let off: u32 = 0
+    while off.to_u64() < src.len() {
+        let p = idx.locate(src, off)
+        sum += p.col.to_u64() + idx.byte_offset(src, p.offset).to_u64()
+        off += 97
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert sum > 0
+}
+
+/// `offset:line:col` of each byte offset, separated by spaces: the form of the tables in
+/// `line_index_oracle_tests.blood`.
+priv fn located(src: str, offsets: [u32]) -> str {
+    let idx = LineIndex.build(src)
+    let out = ""
+    for i in 0..offsets.len() {
+        let p = idx.locate(src, offsets[i])
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push("${p.offset}:${p.line}:${p.col}")
+    }
+    out
+}
+
+/// The byte offset of each UTF-16 offset, separated by spaces.
+priv fn byte_offsets(src: str, units: [u32]) -> str {
+    let idx = LineIndex.build(src)
+    let out = ""
+    for i in 0..units.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push("${idx.byte_offset(src, units[i])}")
+    }
+    out
+}
+
+test "line index: a place counted from a known place is the place counted from the start" {
+    let s = "aé€😀b, sixteen or more plain characters, then 😀😀é"
+    let total = utf16_len(s)
+    for from in 0..total + 1 {
+        let known = place_at_unit(s, from, TextPlace {})
+        assert known.bytes == utf16_to_byte(s, from)
+        assert byte_to_utf16(s, known.bytes) == known.units
+        for to in 0..total + 1 {
+            let place = place_at_unit(s, to, known)
+            assert place == place_at_unit(s, to, TextPlace {})
+            assert place_at_byte(s, place.bytes, known) == place
+        }
+    }
+    // Between the halves of a surrogate pair is the start of the character.
+    assert place_at_unit(s, 4, TextPlace {}) == TextPlace { units: 3, bytes: 6 }
+    // Past the end is the end.
+    assert place_at_unit(s, 9999, TextPlace {}) == TextPlace { units: total, bytes: s.len() }
+    assert place_at_byte(s, 9999, TextPlace {}) == TextPlace { units: total, bytes: s.len() }
+}

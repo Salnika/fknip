@@ -1,0 +1,111 @@
+namespace fknip.plugins.vite
+
+// knip's `vite/helpers.ts`: what the text of a Vite configuration file tells, for the
+// plugins of the tools built on Vite (vite, vitest, astro, storybook...).
+
+/// knip's `isBabelWrappingPlugin`: a Vite plugin that takes Babel options.
+priv fn is_babel_wrapping_plugin(source: str) -> bool {
+    for plugin in ["@rolldown/plugin-babel", "@vitejs/plugin-react", "vite-plugin-babel"] {
+        if source == plugin || source.starts_with("$plugin/") {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `getBabelInputs`: the Babel presets and plugins named in the options of a
+/// Vite plugin that wraps Babel (`react({ babel: { plugins: [...] } })`).
+pub fn babel_inputs(file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let names: Vec<str> = []
+    for binding in fknip.plugins.import_map(file) {
+        if is_babel_wrapping_plugin(binding.source) {
+            names.push(binding.name.clone())
+        }
+    }
+    for call in fknip.plugins.calls_of(file, names) {
+        let options = fknip.plugins.argument(file, call, 0)
+        let plugins: Vec<str> = []
+        let presets: Vec<str> = []
+        for config in [options, fknip.plugins.find_property(file, options, "babel"), fknip.plugins.find_property(file, options, "babelConfig")] {
+            for name in fknip.plugins.string_values(file, fknip.plugins.find_property(file, config, "plugins")) {
+                plugins.push(name.clone())
+            }
+            for name in fknip.plugins.string_values(file, fknip.plugins.find_property(file, config, "presets")) {
+                presets.push(name.clone())
+            }
+        }
+        fknip.plugins.babel.named_inputs(presets, plugins, true, false, mut out)
+    }
+}
+
+/// knip's `getMdxInputs`: the provider module of `@mdx-js/rollup`, when it is a package.
+pub fn mdx_inputs(file: fknip.plugins.ConfigSource, dir: str, mut out: fknip.plugins.Inputs) {
+    for call in fknip.plugins.find_imported_calls(file, ["@mdx-js/rollup"]) {
+        let provider = fknip.plugins.string_or_empty(file, fknip.plugins.find_property(file, fknip.plugins.argument(file, call, 0), "providerImportSource"))
+        if provider.len() > 0 && !fknip.vfs.is_internal(provider) {
+            out.push(fknip.plugins.mdx.provider_input(provider, dir))
+        }
+    }
+}
+
+/// knip's `toRootAlias`: `/x` in a Vite project is a file of the root directory or of
+/// the public directory. An empty `public_dir` is knip's `undefined`.
+pub fn root_alias(root_dir: str, public_dir: str) -> fknip.model.Input {
+    let prefixes: Vec<str> = if public_dir.len() > 0 { [fknip.vfs.join(public_dir, "*"), "./*"] } else { ["./*"] }
+    fknip.plugins.in_dir(fknip.model.to_alias("/*", prefixes), root_dir)
+}
+
+/// knip's `getIndexHtmlInputs`: the `index.html` of the root directory is an entry file.
+pub fn index_html_inputs(root_dir: str, public_dir: str, mut out: fknip.plugins.Inputs) {
+    out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.join(root_dir, "index.html"))))
+    out.push(root_alias(root_dir, public_dir))
+}
+
+/// knip's `getVitePluginDirs`: the directories option `key` of a Vite plugin imported
+/// from one of `specifiers` names: a string, or an array of strings and `{ dir }`
+/// objects. `.None` when no call has them; of several calls the last one counts.
+pub fn plugin_dirs(file: fknip.plugins.ConfigSource, specifiers: [str], key: str) -> Option<Vec<str>> {
+    let a = file.ast
+    let dirs: Option<Vec<str>> = .None
+    for call in fknip.plugins.find_imported_calls(file, specifiers) {
+        let value = fknip.plugins.find_property(file, fknip.plugins.argument(file, call, 0), key)
+        if value == 0 {
+            continue
+        }
+        let collected: Vec<str> = []
+        if fknip.plugins.string_value(file, value) is .Some(single) {
+            collected.push(single)
+        } else if a.kind(value) == .ArrayExpression {
+            for element in a.list(value, .Elements) {
+                if fknip.plugins.string_value(file, element) is .Some(text) {
+                    collected.push(text)
+                } else if a.kind(element) == .ObjectExpression {
+                    if fknip.plugins.string_value(file, fknip.plugins.find_property(file, element, "dir")) is .Some(dir) {
+                        collected.push(dir)
+                    }
+                }
+            }
+        }
+        if collected.len() > 0 {
+            dirs = .Some(collected)
+        }
+    }
+    dirs
+}
+
+/// knip's `getViteRoot`: the `root` of the configuration the file exports by default
+/// (an object, or the argument of `defineConfig`), absolute; `cwd` without one.
+pub fn root_of(file: fknip.plugins.ConfigSource, cwd: str) -> str {
+    let a = file.ast
+    for node in a.list(a.root, .Body) {
+        if a.kind(node) != .ExportDefaultDeclaration {
+            continue
+        }
+        let declaration = fknip.plugins.unwrap_expression(file, a.child(node, .Declaration))
+        let arg = if a.kind(declaration) == .CallExpression { fknip.plugins.argument(file, declaration, 0) } else { declaration }
+        let config = if arg != 0 && a.kind(arg) != .SpreadElement { fknip.plugins.resolve_object_arg(file, fknip.plugins.unwrap_expression(file, arg)) } else { 0 }
+        let root = fknip.plugins.string_value(file, fknip.plugins.find_property(file, config, "root")) ?? "."
+        return fknip.vfs.to_absolute(root, cwd)
+    }
+    cwd.clone()
+}

@@ -1,0 +1,370 @@
+namespace fknip.syntax
+
+// JSX: elements, fragments, attributes and children. Inside a tag the tokens are the
+// ordinary ones (names are widened to take `-`); between tags the text is read by
+// `jsx_next_child`.
+
+/// Parses a JSX element or fragment where an expression starts; the current token is
+/// its `<`.
+priv fn parse_jsx(mut p: Parser) -> u32 {
+    enter(mut p)
+    let n = parse_jsx_element(mut p)
+    leave(mut p)
+    // The element ends at the current token, its last `>`.
+    next(mut p)
+    if p.tok == .Lt && !p.failed {
+        fail_at(mut p, p.start, "Adjacent JSX elements must be wrapped in an enclosing tag.")
+        return 0
+    }
+    n
+}
+
+/// Reads what comes after a `>` or `}` between two tags: a `<`, a `{` or a run of text.
+priv fn jsx_next_child(mut p: Parser) {
+    p.prev_end = p.end
+    if p.failed {
+        return
+    }
+    let b = p.src
+    let n = b.len()
+    let i = p.pos
+    if i >= n {
+        set_tok(mut p, .Eof, n, n, 0)
+        return
+    }
+    let c = b[i]
+    if c == '<' {
+        set_tok(mut p, .Lt, i, i + 1, 0)
+        return
+    }
+    if c == '{' {
+        set_tok(mut p, .LBrace, i, i + 1, 0)
+        return
+    }
+    let j = i
+    while j < n {
+        let d = b[j]
+        if d == '<' || d == '{' {
+            break
+        }
+        if d == '>' || d == '}' {
+            fail_at(mut p, j.to_u32(), "Unexpected token")
+            return
+        }
+        j += 1
+    }
+    set_tok(mut p, .JsxText, i, j, 0)
+}
+
+/// Makes a `JSXIdentifier` of the current token, a word, widened over the `-` and name
+/// characters that follow it (`data-foo`), and moves on.
+priv fn parse_jsx_word(mut p: Parser) -> u32 {
+    if !p.tok.is_word() {
+        unexpected(mut p)
+        return 0
+    }
+    let start = p.start
+    let b = p.src
+    let n = b.len()
+    let i = p.pos
+    while i < n {
+        let c = b[i]
+        if c == '-' || (CHAR_FLAGS[c] & (CF_ID_START | CF_DIGIT)) != 0 || c >= 0x80 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    let end = i.to_u32()
+    if end - start > 0xffff {
+        fail_at(mut p, start, "Identifier is too long")
+        return 0
+    }
+    p.pos = i
+    p.end = end
+    let node = p.ast.add_with(.JSXIdentifier, start, end, 0, (end - start).to_u16())
+    next(mut p)
+    node
+}
+
+/// Parses the name of an element: `div`, `ns:name` or `A.B.C`.
+priv fn parse_jsx_element_name(mut p: Parser) -> u32 {
+    let start = p.start
+    let name = parse_jsx_word(mut p)
+    if p.tok == .Colon {
+        next(mut p)
+        let local = parse_jsx_word(mut p)
+        return node2(mut p, .JSXNamespacedName, start, p.prev_end, name, local)
+    }
+    while p.tok == .Dot && !p.failed {
+        next(mut p)
+        let property = parse_jsx_word(mut p)
+        name = node2(mut p, .JSXMemberExpression, start, p.prev_end, name, property)
+    }
+    name
+}
+
+/// Parses `{expr}`, `{...expr}` or `{}` between tags or as an attribute value. The
+/// current token is the `{`; on return it is the `}`, where the node ends.
+priv fn parse_jsx_container(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    if p.tok == .RBrace {
+        let empty = node0(mut p, .JSXEmptyExpression, start + 1, p.start)
+        return node1(mut p, .JSXExpressionContainer, start, p.end, empty)
+    }
+    let saved = open_context(mut p)
+    let n: u32 = 0
+    if p.tok == .Ellipsis {
+        next(mut p)
+        let e = parse_expression(mut p)
+        n = node1(mut p, .JSXSpreadChild, start, p.end, e)
+    } else {
+        let e = parse_expression(mut p)
+        n = node1(mut p, .JSXExpressionContainer, start, p.end, e)
+    }
+    p.ctx = saved
+    if p.tok != .RBrace {
+        unexpected(mut p)
+        return 0
+    }
+    n
+}
+
+/// After the `=` of an attribute, the current token: reads the value, a string taken
+/// as written (no escapes, line breaks allowed), an element or a `{expr}`.
+priv fn parse_jsx_attribute_value(mut p: Parser) -> u32 {
+    // The string has to be found before the ordinary lexer reads it.
+    let b = p.src
+    let n = b.len()
+    let i = p.pos
+    while i < n && (b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r') {
+        i += 1
+    }
+    if i < n && (b[i] == '"' || b[i] == '\'') {
+        let close = std.bytes.find_byte(b, i + 1, n, b[i])
+        if close >= n {
+            fail_at(mut p, i.to_u32(), "Unterminated string")
+            return 0
+        }
+        p.prev_end = p.end
+        set_tok(mut p, .String, i, close + 1, 0)
+        return parse_literal(mut p, LIT_STRING)
+    }
+    next(mut p)
+    if p.tok == .String {
+        // After a comment: no escapes either.
+        p.tok_flags = p.tok_flags & ~TF_ESCAPE
+        return parse_literal(mut p, LIT_STRING)
+    }
+    if p.tok == .LBrace {
+        let value = parse_jsx_container(mut p)
+        if p.failed {
+            return 0
+        }
+        let node = p.ast.nodes[value]
+        if node.kind == .JSXSpreadChild || p.ast.nodes[p.ast.extra[node.data]].kind == .JSXEmptyExpression {
+            fail_at(mut p, node.start, "Unexpected token")
+            return 0
+        }
+        next(mut p)
+        return value
+    }
+    if p.tok == .Lt {
+        enter(mut p)
+        let value = parse_jsx_element(mut p)
+        leave(mut p)
+        next(mut p)
+        return value
+    }
+    unexpected(mut p)
+    0
+}
+
+/// Parses the attributes of an opening tag, up to its `>` or `/`.
+priv fn parse_jsx_attributes(mut p: Parser) -> List {
+    let mark = p.scratch.len()
+    while p.tok != .Gt && p.tok != .Slash && p.tok != .Eof {
+        let start = p.start
+        if p.tok == .LBrace {
+            next(mut p)
+            if p.tok != .Ellipsis {
+                unexpected(mut p)
+                break
+            }
+            next(mut p)
+            let saved = open_context(mut p)
+            let arg = parse_assign(mut p)
+            p.ctx = saved
+            if p.tok != .RBrace {
+                unexpected(mut p)
+                break
+            }
+            next(mut p)
+            let n = node1(mut p, .JSXSpreadAttribute, start, p.prev_end, arg)
+            p.scratch.push(n)
+            continue
+        }
+        let name = parse_jsx_word(mut p)
+        if p.tok == .Colon {
+            next(mut p)
+            let local = parse_jsx_word(mut p)
+            name = node2(mut p, .JSXNamespacedName, start, p.prev_end, name, local)
+        }
+        let value: u32 = 0
+        if p.tok == .Eq {
+            value = parse_jsx_attribute_value(mut p)
+        }
+        if p.failed {
+            break
+        }
+        let n = node2(mut p, .JSXAttribute, start, p.prev_end, name, value)
+        p.scratch.push(n)
+    }
+    take_list(mut p, mark)
+}
+
+/// True when the source texts `a0..a1` and `b0..b1` are the same.
+priv fn same_text(p: Parser, a0: u32, a1: u32, b0: u32, b1: u32) -> bool {
+    if a1 - a0 != b1 - b0 {
+        return false
+    }
+    let len = (a1 - a0).to_u64()
+    let x = a0.to_u64()
+    let y = b0.to_u64()
+    for i in 0..len {
+        if p.src[x + i] != p.src[y + i] {
+            return false
+        }
+    }
+    true
+}
+
+/// True when the element names `a` and `b` (identifiers, namespaced or dotted names)
+/// are the same name.
+priv fn same_jsx_name(p: Parser, a: u32, b: u32) -> bool {
+    let x = a
+    let y = b
+    while true {
+        let m = p.ast.nodes[x]
+        let n = p.ast.nodes[y]
+        if m.kind != n.kind {
+            return false
+        }
+        if m.kind == .JSXIdentifier {
+            return same_text(p, m.start, m.end, n.start, n.end)
+        }
+        // A pair: compare the right parts here, then walk down the left ones.
+        let r = p.ast.nodes[p.ast.extra[m.data.to_u64() + 1]]
+        let s = p.ast.nodes[p.ast.extra[n.data.to_u64() + 1]]
+        if !same_text(p, r.start, r.end, s.start, s.end) {
+            return false
+        }
+        x = p.ast.extra[m.data]
+        y = p.ast.extra[n.data]
+    }
+    false
+}
+
+/// Parses an element `<a ...>children</a>`, `<a ... />` or a fragment `<>children</>`.
+/// The current token is the `<`; on return it is the last `>` of the element, not yet
+/// passed: the caller decides how to read what follows.
+priv fn parse_jsx_element(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let fragment = p.tok == .Gt
+    let opening: u32 = 0
+    let name: u32 = 0
+    if fragment {
+        opening = node0(mut p, .JSXOpeningFragment, start, p.end)
+    } else {
+        name = parse_jsx_element_name(mut p)
+        let targs: u32 = 0
+        if p.ts && (p.tok == .Lt || p.tok == .Shl) {
+            targs = parse_type_arguments(mut p)
+        }
+        let attributes = parse_jsx_attributes(mut p)
+        let self_closing = p.tok == .Slash
+        if self_closing {
+            next(mut p)
+        }
+        if p.tok != .Gt {
+            unexpected(mut p)
+            return 0
+        }
+        opening = p.ast.begin(.JSXOpeningElement, start, p.end, 0, 0)
+        p.ast.put(name)
+        p.ast.put(targs)
+        p.ast.put_list(attributes)
+        if self_closing {
+            let n = p.ast.begin(.JSXElement, start, p.end, 0, 0)
+            p.ast.put(opening)
+            p.ast.put_list(List { from: 0, len: 0 })
+            p.ast.put(0)
+            return n
+        }
+    }
+    let mark = p.scratch.len()
+    let closing: u32 = 0
+    jsx_next_child(mut p)
+    while !p.failed {
+        let t = p.tok
+        if t == .JsxText {
+            let text = node0(mut p, .JSXText, p.start, p.end)
+            p.scratch.push(text)
+            jsx_next_child(mut p)
+        } else if t == .LBrace {
+            let child = parse_jsx_container(mut p)
+            p.scratch.push(child)
+            jsx_next_child(mut p)
+        } else if t == .Lt {
+            let close_start = p.start
+            let s = lex_state(p)
+            next(mut p)
+            if p.tok == .Slash {
+                next(mut p)
+                if fragment {
+                    if p.tok != .Gt {
+                        unexpected(mut p)
+                        break
+                    }
+                    closing = node0(mut p, .JSXClosingFragment, close_start, p.end)
+                } else {
+                    if p.tok == .Gt {
+                        unexpected(mut p)
+                        break
+                    }
+                    let closing_name = parse_jsx_element_name(mut p)
+                    if p.tok != .Gt {
+                        unexpected(mut p)
+                        break
+                    }
+                    if !same_jsx_name(p, name, closing_name) {
+                        error_at(mut p, p.ast.nodes[closing_name].start, "Expected corresponding JSX closing tag.")
+                    }
+                    closing = node1(mut p, .JSXClosingElement, close_start, p.end, closing_name)
+                }
+                break
+            }
+            lex_restore(mut p, s)
+            enter(mut p)
+            let child = parse_jsx_element(mut p)
+            leave(mut p)
+            p.scratch.push(child)
+            jsx_next_child(mut p)
+        } else {
+            unexpected(mut p)
+            break
+        }
+    }
+    if p.failed {
+        p.scratch.truncate(mark)
+        return 0
+    }
+    let children = take_list(mut p, mark)
+    let n = p.ast.begin(if fragment { Kind.JSXFragment } else { Kind.JSXElement }, start, p.end, 0, 0)
+    p.ast.put(opening)
+    p.ast.put_list(children)
+    p.ast.put(closing)
+    n
+}

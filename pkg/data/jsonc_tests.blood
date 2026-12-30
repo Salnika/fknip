@@ -1,0 +1,39 @@
+namespace fknip.data
+
+test "jsonc: comments become blanks" {
+    assert strip_json_comments("{\"a\": 1 // c\n}", false) == "{\"a\": 1     \n}"
+    assert strip_json_comments("/* x */[1]", false) == "       [1]"
+    assert strip_json_comments("\"// not\" /* é */", false) == "\"// not\"        "
+    assert strip_json_comments("[1] /* open", false) == "[1] /* open"
+    assert strip_json_comments("\"a\\\"//b\"", false) == "\"a\\\"//b\""
+    assert strip_json_comments("1 // c\r\n2", false) == "1     \r\n2"
+}
+
+test "jsonc: trailing commas" {
+    assert strip_json_comments("[1, 2, ]", true) == "[1, 2  ]"
+    assert strip_json_comments("{\"a\": 1, // c\n}", true) == "{\"a\": 1      \n}"
+    assert strip_json_comments("[1, 2, ]", false) == "[1, 2, ]"
+    assert strip_json_comments("[\",]\"]", true) == "[\",]\"]"
+}
+
+test "jsonc: compact form removes instead" {
+    assert strip_json_comments_compact("{\"a\": 1, /* c */ }", true) == "{\"a\": 1  }"
+    assert strip_json_comments_compact("[1] // c", false) == "[1] "
+}
+
+test "jsonc: reading" {
+    let d = parse_jsonc("{\n  // comment\n  \"a\": [1, 2,], /* b */\n  \"c\": \"//x\",\n}")?
+    assert to_json(d, d.root) == "{\"a\":[1,2],\"c\":\"//x\"}"
+    let failed = match try parse_jsonc("{\n  \"a\": 1 // c\n  oops\n}") {
+        .Ok(_) => 0u32,
+        .Err(e) => e.line,
+    }
+    assert failed == 3
+}
+
+test "jsonc: an rc file is JSON with comments, else YAML" {
+    let a = parse_jsonc_or_yaml("{\"a\": 1, // c\n}")?
+    assert to_json(a, a.root) == "{\"a\":1}"
+    let b = parse_jsonc_or_yaml("a:\n  - 1\n  - x\n")?
+    assert to_json(b, b.root) == "{\"a\":[1,\"x\"]}"
+}

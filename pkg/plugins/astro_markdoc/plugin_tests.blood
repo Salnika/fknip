@@ -1,0 +1,29 @@
+namespace fknip.plugins.astro_markdoc
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("astro-markdoc ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: components named by path or by the component() helper" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@astrojs/markdoc":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/markdoc.config.mjs", "export default { nodes: { heading: { render: './Heading.astro#default' }, fence: { render: null }, x: 'y' }, tags: { aside: { render: { type: 'local', path: './Aside.astro' } }, note: { render: { file: './Note.astro#x', path: './b' } }, card: { render: { Component: './Card.astro' } }, empty: { render: '#x' } } }\n")?
+        assert found()? == [
+            "astro-markdoc entry:./Heading.astro production",
+            "astro-markdoc entry:./Aside.astro production",
+            "astro-markdoc entry:./Note.astro production",
+            "astro-markdoc entry:./Card.astro production",
+            "astro-markdoc entry: production",
+            "astro-markdoc entry:/p/markdoc.config.mjs",
+        ]
+    }
+}

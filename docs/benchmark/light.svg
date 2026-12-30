@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="440" viewBox="0 0 760 440" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Time of a whole run of fknip and knip on real projects</title>
+<desc>sanity: fknip 0.76 s, knip 9.46 s; query: fknip 0.47 s, knip 6.01 s; astro: fknip 0.35 s, knip 4.91 s; rolldown: fknip 0.38 s, knip 4.27 s; prettier: fknip 0.27 s, knip 4.16 s; TypeScript: fknip 0.16 s, knip 2.51 s; mocha: fknip 0.04 s, knip 1.59 s</desc>
+<rect width="760" height="440" rx="6" fill="#ffffff"/>
+<text x="16" y="28" font-size="16" font-weight="600" fill="#191919">Time of a whole run on real projects</text>
+<text x="16" y="48" font-size="12.5" fill="#666666">Seconds, lower is better</text>
+<rect x="550" y="18" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="568" y="28.5" font-size="12.5" fill="#191919">fknip</text>
+<rect x="626" y="18" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="644" y="28.5" font-size="12.5" fill="#191919">knip 6.59.0</text>
+<line x1="150" x2="150" y1="74" y2="406" stroke="#e4e4e4"/>
+<text x="150" y="424" font-size="11.5" text-anchor="middle" fill="#666666">0</text>
+<line x1="260" x2="260" y1="74" y2="406" stroke="#e4e4e4"/>
+<text x="260" y="424" font-size="11.5" text-anchor="middle" fill="#666666">2</text>
+<line x1="370" x2="370" y1="74" y2="406" stroke="#e4e4e4"/>
+<text x="370" y="424" font-size="11.5" text-anchor="middle" fill="#666666">4</text>
+<line x1="480" x2="480" y1="74" y2="406" stroke="#e4e4e4"/>
+<text x="480" y="424" font-size="11.5" text-anchor="middle" fill="#666666">6</text>
+<line x1="590" x2="590" y1="74" y2="406" stroke="#e4e4e4"/>
+<text x="590" y="424" font-size="11.5" text-anchor="middle" fill="#666666">8</text>
+<line x1="700" x2="700" y1="74" y2="406" stroke="#e4e4e4"/>
+<text x="700" y="424" font-size="11.5" text-anchor="middle" fill="#666666">10</text>
+<text x="138" y="96" font-size="13" font-weight="600" text-anchor="end" fill="#191919">sanity</text>
+<text x="138" y="111" font-size="11.5" text-anchor="end" fill="#666666">7,202 files</text>
+<path d="M150 84H187.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#257de0"/>
+<text x="197.9" y="94.5" font-size="12" fill="#191919">0.76 s</text>
+<path d="M150 99H666.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#f47230"/>
+<text x="676.3" y="109.5" font-size="12" fill="#191919">9.46 s</text>
+<text x="138" y="142" font-size="13" font-weight="600" text-anchor="end" fill="#191919">query</text>
+<text x="138" y="157" font-size="11.5" text-anchor="end" fill="#666666">2,267 files</text>
+<path d="M150 130H171.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#257de0"/>
+<text x="181.7" y="140.5" font-size="12" fill="#191919">0.47 s</text>
+<path d="M150 145H476.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#f47230"/>
+<text x="486.6" y="155.5" font-size="12" fill="#191919">6.01 s</text>
+<text x="138" y="188" font-size="13" font-weight="600" text-anchor="end" fill="#191919">astro</text>
+<text x="138" y="203" font-size="11.5" text-anchor="end" fill="#666666">3,534 files</text>
+<path d="M150 176H165.3a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#257de0"/>
+<text x="175.3" y="186.5" font-size="12" fill="#191919">0.35 s</text>
+<path d="M150 191H416.1a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#f47230"/>
+<text x="426.1" y="201.5" font-size="12" fill="#191919">4.91 s</text>
+<text x="138" y="234" font-size="13" font-weight="600" text-anchor="end" fill="#191919">rolldown</text>
+<text x="138" y="249" font-size="11.5" text-anchor="end" fill="#666666">12,961 files</text>
+<path d="M150 222H167.0a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#257de0"/>
+<text x="177.0" y="232.5" font-size="12" fill="#191919">0.38 s</text>
+<path d="M150 237H380.9a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#f47230"/>
+<text x="390.9" y="247.5" font-size="12" fill="#191919">4.27 s</text>
+<text x="138" y="280" font-size="13" font-weight="600" text-anchor="end" fill="#191919">prettier</text>
+<text x="138" y="295" font-size="11.5" text-anchor="end" fill="#666666">6,155 files</text>
+<path d="M150 268H160.7a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#257de0"/>
+<text x="170.7" y="278.5" font-size="12" fill="#191919">0.27 s</text>
+<path d="M150 283H374.8a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#f47230"/>
+<text x="384.8" y="293.5" font-size="12" fill="#191919">4.16 s</text>
+<text x="138" y="326" font-size="13" font-weight="600" text-anchor="end" fill="#191919">TypeScript</text>
+<text x="138" y="341" font-size="11.5" text-anchor="end" fill="#666666">39,350 files</text>
+<path d="M150 314H154.6a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#257de0"/>
+<text x="164.6" y="324.5" font-size="12" fill="#191919">0.16 s</text>
+<path d="M150 329H284.1a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#f47230"/>
+<text x="294.1" y="339.5" font-size="12" fill="#191919">2.51 s</text>
+<text x="138" y="372" font-size="13" font-weight="600" text-anchor="end" fill="#191919">mocha</text>
+<text x="138" y="387" font-size="11.5" text-anchor="end" fill="#666666">487 files</text>
+<path d="M150 360H151.2a1.1550000000000011 1.1550000000000011 0 0 1 1.1550000000000011 1.1550000000000011v10.689999999999998a1.1550000000000011 1.1550000000000011 0 0 1 -1.1550000000000011 1.1550000000000011H150z" fill="#257de0"/>
+<text x="158.3" y="370.5" font-size="12" fill="#191919">0.04 s</text>
+<path d="M150 375H233.4a4 4 0 0 1 4 4v5a4 4 0 0 1 -4 4H150z" fill="#f47230"/>
+<text x="243.4" y="385.5" font-size="12" fill="#191919">1.59 s</text>
+</svg>

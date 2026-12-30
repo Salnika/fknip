@@ -1,0 +1,177 @@
+namespace fknip.plugins.expo
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: plugins, platforms, updates and notifications" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app.json", r#"{"expo":{"platforms":["web","ios","android"],"plugins":["expo-font",["@scope/plug/app.plugin",{}],"./plugins/x.js",3,[4],"../y"],"updates":{"url":"https://x"},"notification":{"icon":"a"},"userInterfaceStyle":"dark","androidNavigationBar":{}}}"#)?
+        assert found("expo", [])? == [
+            "expo dependency:expo-font",
+            "expo dependency:@scope/plug",
+            "expo deferResolveEntry:./plugins/x.js",
+            "expo deferResolveEntry:../y",
+            "expo dependency:expo-atlas optional",
+            "expo dependency:expo-dev-client optional",
+            "expo dependency:expo-insights optional production",
+            "expo dependency:expo-updates production",
+            "expo dependency:expo-notifications production",
+            "expo dependency:react-native-web production",
+            "expo dependency:react-dom production",
+            "expo dependency:@expo/metro-runtime",
+            "expo dependency:expo-system-ui production",
+            "expo dependency:expo-navigation-bar production",
+            "expo entry:/p/app.json",
+            "expo ignore:babel-preset-expo",
+        ]
+    }
+}
+
+test "resolve_config: updates turned off" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app.json", r#"{"expo":{"updates":{"enabled":false}}}"#)?
+        assert found("expo", [])? == [
+            "expo dependency:expo-atlas optional",
+            "expo dependency:expo-dev-client optional",
+            "expo dependency:expo-insights optional production",
+            "expo entry:/p/app.json",
+            "expo ignore:babel-preset-expo",
+        ]
+    }
+}
+
+test "resolve_config: options of one platform" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app.json", "{\"expo\":{\"platforms\":[\"ios\"],\"ios\":{\"backgroundColor\":\"#fff\"},\"android\":{\"userInterfaceStyle\":\"dark\"},\"androidNavigationBar\":{}}}")?
+        assert found("expo", [])? == [
+            "expo dependency:expo-atlas optional",
+            "expo dependency:expo-dev-client optional",
+            "expo dependency:expo-insights optional production",
+            "expo dependency:expo-updates optional production",
+            "expo dependency:expo-system-ui production",
+            "expo entry:/p/app.json",
+            "expo ignore:babel-preset-expo",
+        ]
+    }
+}
+
+test "resolve_config: an interface style for Android" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app.json", r#"{"expo":{"android":{"userInterfaceStyle":"dark"}}}"#)?
+        assert found("expo", [])? == [
+            "expo dependency:expo-atlas optional",
+            "expo dependency:expo-dev-client optional",
+            "expo dependency:expo-insights optional production",
+            "expo dependency:expo-updates optional production",
+            "expo dependency:expo-system-ui production",
+            "expo entry:/p/app.json",
+            "expo ignore:babel-preset-expo",
+        ]
+    }
+}
+
+test "resolve_config: the web platform with the entry of expo-router" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo":"1","expo-router":"1"},"main":"expo-router/entry"}"#)?
+        fknip.plugins.fixture_put("/p/app.json", r#"{"expo":{"platforms":["web"]}}"#)?
+        assert found("expo", [])? == [
+            "expo dependency:expo-atlas optional",
+            "expo dependency:expo-dev-client optional",
+            "expo dependency:expo-insights optional production",
+            "expo dependency:expo-updates optional production",
+            "expo dependency:expo-router production",
+            "expo dependency:react-native-web production",
+            "expo dependency:react-dom production",
+            "expo entry:/p/app.json",
+            "expo ignore:babel-preset-expo",
+        ]
+    }
+}
+
+test "resolve_config: an `app.json` without an `expo` section" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app.json", r#"{"name":"x","platforms":[]}"#)?
+        assert found("expo", [])? == [
+            "expo dependency:expo-atlas optional",
+            "expo dependency:expo-dev-client optional",
+            "expo dependency:expo-insights optional production",
+            "expo dependency:expo-updates optional production",
+            "expo entry:/p/app.json",
+            "expo ignore:babel-preset-expo",
+        ]
+    }
+}
+
+test "resolve_config: a function is given knip's stand-in context" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app.config.js", "module.exports = ({ config, projectRoot, packageJsonPath, staticConfigPath }) => ({ ...config, plugins: [...config.plugins, packageJsonPath.endsWith('/package.json') ? 'from-path' : 'no', staticConfigPath === null ? 'is-null' : 'not-null', projectRoot + '/a.js'] });")?
+        assert found("expo", [])? == [
+            "expo dependency:from-path",
+            "expo dependency:is-null",
+            "expo deferResolveEntry:/p/a.js",
+            "expo dependency:expo-atlas optional",
+            "expo dependency:expo-dev-client optional",
+            "expo dependency:expo-insights optional production",
+            "expo dependency:expo-updates optional production",
+            "expo entry:/p/app.config.js",
+            "expo ignore:babel-preset-expo",
+        ]
+    }
+}
+
+test "resolve_config: a function that returns an `expo` section" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app.config.ts", "import type { ExpoConfig } from 'expo/config';\nexport default (): { expo: ExpoConfig } => ({ expo: { name: 'a', slug: 'b', plugins: ['zeta'] } });")?
+        assert found("expo", [])? == [
+            "expo dependency:zeta",
+            "expo dependency:expo-atlas optional",
+            "expo dependency:expo-dev-client optional",
+            "expo dependency:expo-insights optional production",
+            "expo dependency:expo-updates optional production",
+            "expo entry:/p/app.config.ts",
+            "expo ignore:babel-preset-expo",
+        ]
+    }
+}
+
+test "resolve_config: a function that returns nothing is a load error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app.config.js", "module.exports = () => {};")?
+        assert found("expo", [])? == [
+            "expo entry:/p/app.config.js",
+            "expo ignore:babel-preset-expo",
+            "error Error loading app.config.js (Cannot use 'in' operator to search for 'expo' in undefined)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: a function that throws is a load error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"expo":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app.config.js", "module.exports = ({ config }) => { throw new Error('x ' + config.plugins.length); };")?
+        assert found("expo", [])? == [
+            "expo entry:/p/app.config.js",
+            "expo ignore:babel-preset-expo",
+            "error Error loading app.config.js (x 0)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}

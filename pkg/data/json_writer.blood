@@ -1,0 +1,215 @@
+namespace fknip.data
+
+/// `JSON.stringify(v)`: compact JSON, byte for byte what JavaScript prints. Entries whose
+/// value is `undefined`, a function or an opaque value are left out of objects, and such
+/// items are `null` in arrays; `NaN` and the infinities are `null`. When `v` itself is one of
+/// those three kinds JavaScript gives `undefined`, and this gives the empty string.
+pub fn to_json(d: Doc, v: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    write_json(d, v, mut out)
+    out.into_str() ?? ""
+}
+
+/// `JSON.stringify(v, null, indent)`: one item or entry per line, indented by `indent`
+/// spaces per level (at most 10, as in JavaScript). `indent` 0 is the compact form.
+pub fn to_json_pretty(d: Doc, v: u32, indent: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let unit: view str = "          "[0..std.num.min(indent, 10)]
+    write_json_indented(d, v, unit, mut out)
+    out.into_str() ?? ""
+}
+
+/// `JSON.stringify(v, null, indent)` with a string as the indent of one level (knip writes
+/// `package.json` back with the indent it found there). Only its first 10 characters count.
+pub fn to_json_indented(d: Doc, v: u32, indent: str) -> str {
+    let out = std.bytes.Bytes.new()
+    write_json_indented(d, v, indent, mut out)
+    out.into_str() ?? ""
+}
+
+/// Appends `to_json(d, v)` to `out`.
+pub fn write_json(d: Doc, v: u32, mut out: std.bytes.Bytes) {
+    write_tree(d, v, "", mut out)
+}
+
+/// Appends `to_json_indented(d, v, indent)` to `out`.
+pub fn write_json_indented(d: Doc, v: u32, indent: str, mut out: std.bytes.Bytes) {
+    // JavaScript keeps the first 10 UTF-16 units of the indent.
+    let bytes: [u8] = indent
+    let end: u64 = 0
+    let units: u64 = 0
+    while end < bytes.len() {
+        let c = bytes[end]
+        let len: u64 = if c < 0x80 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+        let cost: u64 = if len == 4 { 2 } else { 1 }
+        if units + cost > 10 {
+            break
+        }
+        units += cost
+        end += len
+    }
+    write_tree(d, v, bytes[0..end], mut out)
+}
+
+/// Appends `s` as a JSON string literal, quotes included, escaped as `JSON.stringify(s)`
+/// escapes it: `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u00XX` for the other control
+/// characters, everything else as it is.
+@inline
+pub fn write_json_string(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_bytes(mut out, s)
+}
+
+/// Appends `x` as `JSON.stringify(x)` prints a number: `null` for `NaN` and the infinities.
+pub fn write_json_number(mut out: std.bytes.Bytes, x: f64) {
+    if x.is_finite() {
+        write_js_number(mut out, x)
+    } else {
+        out.push_str("null")
+    }
+}
+
+/// True for the kinds `JSON.stringify` cannot print: it drops them from objects.
+@inline
+priv fn is_unprintable(kind: Kind) -> bool {
+    kind == .Undefined || kind == .Func || kind == .Opaque
+}
+
+/// Appends bytes `from..from + len` of the document's text as a JSON string literal.
+priv fn write_text(d: Doc, from: u64, len: u64, mut out: std.bytes.Bytes) {
+    let text: [u8] = d.text
+    if d.lone.len() == 0 {
+        std.json.push_str_bytes(mut out, text[from..from + len])
+        return
+    }
+    // Some U+FFFD of this document stand for lone surrogates: those are printed as the
+    // `\udXXX` escape JavaScript prints.
+    let next: u64 = 0
+    while next < d.lone.len() && d.lone[next].at.to_u64() < from {
+        next += 1
+    }
+    out.push_byte('"')
+    let i = from
+    let end = from + len
+    while i < end {
+        if next < d.lone.len() && d.lone[next].at.to_u64() == i {
+            out.push_str("\\u")
+            out.push_hex(d.lone[next].unit.to_u64(), 4, .Lower)
+            next += 1
+            i += 3
+        } else {
+            let c = text[i]
+            if c < ' ' || c == '"' || c == '\\' {
+                std.json.push_escape_byte(mut out, c)
+            } else {
+                out.push_byte(c)
+            }
+            i += 1
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Starts a new line at nesting `depth` when the output is indented.
+@inline
+priv fn new_line(mut out: std.bytes.Bytes, indent: [u8], depth: u64) {
+    if indent.len() == 0 {
+        return
+    }
+    out.push_byte('\n')
+    for _ in 0..depth {
+        out.push_bytes(indent)
+    }
+}
+
+/// Appends value `root` as JSON; `indent` is the text of one indent level, empty for the
+/// compact form. Walks the tree with its own stack, so depth costs no machine stack.
+priv fn write_tree(d: Doc, root: u32, indent: [u8], mut out: std.bytes.Bytes) {
+    if is_unprintable(d.nodes[root.to_u64()].kind) {
+        return
+    }
+    // Per open container: its id, the index of its next child, how many it has printed.
+    let todo: Vec<u32> = []
+    let cur = root
+    loop {
+        let n = d.nodes[cur.to_u64()]
+        match n.kind {
+            .Null => out.push_str("null"),
+            .Bool => out.push_str(if n.flags == FLAG_TRUE { "true" } else { "false" }),
+            .Num => write_json_number(mut out, std.f64.from_bits(n.a.to_u64() | (n.b.to_u64() << 32))),
+            .Str => write_text(d, n.a.to_u64(), n.b.to_u64(), mut out),
+            .Array => {
+                out.push_byte('[')
+                todo.push(cur)
+                todo.push(0)
+                todo.push(0)
+            },
+            .Object => {
+                out.push_byte('{')
+                todo.push(cur)
+                todo.push(0)
+                todo.push(0)
+            },
+            // Only reached as array items: objects skip these kinds.
+            .Undefined => out.push_str("null"),
+            .Func => out.push_str("null"),
+            .Opaque => out.push_str("null"),
+        }
+        // Find the next value to print, closing the containers that are done.
+        let found = false
+        while !found {
+            let top = todo.len()
+            if top == 0 {
+                return
+            }
+            let parent = d.nodes[todo[top - 3].to_u64()]
+            let i = todo[top - 2].to_u64()
+            let printed = todo[top - 1]
+            let depth = top / 3
+            let count = parent.b.to_u64()
+            if parent.kind == .Array {
+                if i < count {
+                    if i > 0 {
+                        out.push_byte(',')
+                    }
+                    new_line(mut out, indent, depth)
+                    todo[top - 2] = (i + 1).to_u32()
+                    cur = d.kids[parent.a.to_u64() + i]
+                    found = true
+                } else {
+                    if count > 0 {
+                        new_line(mut out, indent, depth - 1)
+                    }
+                    out.push_byte(']')
+                    todo.truncate(top - 3)
+                }
+            } else {
+                let at = parent.a.to_u64() + i * 3
+                while i < count && is_unprintable(d.nodes[d.kids[at + 2].to_u64()].kind) {
+                    i += 1
+                    at += 3
+                }
+                if i < count {
+                    if printed > 0 {
+                        out.push_byte(',')
+                    }
+                    new_line(mut out, indent, depth)
+                    write_text(d, d.kids[at].to_u64(), d.kids[at + 1].to_u64(), mut out)
+                    out.push_byte(':')
+                    if indent.len() > 0 {
+                        out.push_byte(' ')
+                    }
+                    todo[top - 2] = (i + 1).to_u32()
+                    todo[top - 1] = printed + 1
+                    cur = d.kids[at + 2]
+                    found = true
+                } else {
+                    if printed > 0 {
+                        new_line(mut out, indent, depth - 1)
+                    }
+                    out.push_byte('}')
+                    todo.truncate(top - 3)
+                }
+            }
+        }
+    }
+}

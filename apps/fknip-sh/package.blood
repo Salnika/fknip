@@ -1,0 +1,15 @@
+/// Dev tool for `fknip.shell`: prints the tree of shell scripts, the result of argument
+/// parsing, and the inputs of scripts, in the forms the oracles in `tools/shell-*` print
+/// what unbash and knip give. Holds a stand-in for the plugins (their `args`).
+Package {
+    name: "fknip-sh"
+    version: "0.1.0"
+    entry: "fknip_sh.main"
+    deps: [
+        Dep { name: "fknip.shell", caps: [.Fs] },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.resolve", caps: [.Fs] },
+    ]
+}

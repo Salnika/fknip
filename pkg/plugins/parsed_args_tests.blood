@@ -1,0 +1,25 @@
+namespace fknip.plugins
+
+test "join_strs, is_one_of, ends_with_any" {
+    assert join_strs(["a", "b", "c"], ",") == "a,b,c"
+    assert join_strs([], ",") == ""
+    assert is_one_of("b", ["a", "b"])
+    assert !is_one_of("c", ["a", "b"])
+    assert ends_with_any("x.test.ts", [".js", ".ts"])
+}
+
+test "argument readers: texts, positionals, truthiness" {
+    let parsed = fknip.shell.parse_args(["build", "--config", "a.js", "--config", "b.js", "--watch", "src"], fknip.shell.ArgOptions { strings: ["config"], booleans: ["watch"] })
+    assert arg_texts(parsed, "config") == ["a.js", "b.js"]
+    assert arg_is_list(parsed, "config")
+    assert arg_is_undefined(parsed, "missing")
+    assert positional_is(parsed, 0, "build")
+    assert positional_text(parsed, 1) == "src"
+    assert positional_text(parsed, 5) == ""
+    assert parsed.truthy("watch")
+}
+
+test "in_dir and in_production mark an input" {
+    let input = in_production(in_dir(fknip.model.to_entry("src/a.ts"), "/p/app"))
+    assert describe_input(input) == "entry:src/a.ts production dir=/p/app"
+}

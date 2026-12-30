@@ -1,0 +1,23 @@
+namespace fknip.plugins.astro_og_canvas
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("astro-og-canvas ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve: the peer dependency loaded at run time" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"astro-og-canvas":"1"}}"#)?
+        assert found()? == [
+            "astro-og-canvas dependency:canvaskit-wasm optional production",
+        ]
+    }
+}

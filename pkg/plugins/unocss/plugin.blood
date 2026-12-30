@@ -1,0 +1,8 @@
+namespace fknip.plugins.unocss
+
+/// knip: `resolve`: `uno.css` is the module UnoCSS makes, and icon sets are only named
+/// by classes (`i-carbon-sun`).
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    out.ignore("uno.css", fknip.model.IssueType.Dependencies)
+    fknip.plugins.unplugin_icons.icon_set_inputs(ctx, mut out)
+}

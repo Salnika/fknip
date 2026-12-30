@@ -1,0 +1,147 @@
+namespace fknip.plugins.bun
+
+priv const TEST_PATTERN: str = "**/*{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"
+
+/// knip's `getBunTest`: the parsed arguments of the `bun test` command of a script, if
+/// it has one.
+priv fn bun_test<P: fknip.shell.PluginArgs>(plugins: P, script: str, cwd: str) -> Option<fknip.shell.ParsedArgs> needs { std.sys.Fs } {
+    if !script.contains("bun") {
+        return .None
+    }
+    for command in fknip.shell.script_commands(plugins, script, cwd) {
+        if command.binary != "bun" {
+            continue
+        }
+        let parsed = fknip.shell.parse_args(command.args, fknip.shell.ArgOptions { strings: ["timeout", "rerun-each", "preload"] })
+        if fknip.plugins.positional_is(parsed, 0, "test") {
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+/// knip: `isEnabled`: a Bun lock file, or a script that runs `bun test`.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool needs { std.sys.Fs } {
+    if o.is_file("bun.lock") || o.is_file("bun.lockb") {
+        return true
+    }
+    let scripts = o.manifest.get("scripts")
+    if o.manifest.doc.is_object(scripts) {
+        for i in 0..o.manifest.doc.len(scripts) {
+            let script = o.manifest.doc.value(scripts, i)
+            if o.manifest.doc.is_str(script) && bun_test(o.registry, o.manifest.doc.as_str(script).to_owned(), o.cwd) is .Some(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// knip's `toPattern`: what a `bun test` argument selects.
+priv fn to_pattern(arg: str) -> str {
+    let b: [u8] = arg
+    for c in b {
+        if c == '*' || c == '{' || c == '?' {
+            return arg.clone()
+        }
+    }
+    let is_path = arg.starts_with("/") || arg.starts_with("./") || arg.starts_with("../")
+    if !is_path {
+        if arg == "." {
+            return TEST_PATTERN
+        }
+        if fknip.plugins.ends_with_any(arg, [".js", ".ts", ".jsx", ".tsx", ".cjs", ".cts", ".mjs", ".mts", ".cjsx", ".ctsx", ".mjsx", ".mtsx"]) {
+            return "**/*$arg"
+        }
+        return "**/*$arg*{/**/*,}{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"
+    }
+    // `/\.\w+$/`: an extension.
+    let i = b.len()
+    while i > 0 && is_word_byte(b[i - 1]) {
+        i -= 1
+    }
+    if i < b.len() && i > 0 && b[i - 1] == '.' {
+        return arg.clone()
+    }
+    let end = b.len()
+    while end > 0 && b[end - 1] == '/' {
+        end -= 1
+    }
+    "${arg[0..end]}/$TEST_PATTERN"
+}
+
+/// knip: `args.resolveInputs`: the test files `bun test` runs and the preloaded modules.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    if parsed.positionals.len() == 0 {
+        out.push(fknip.model.to_entry(TEST_PATTERN))
+    }
+    for v in parsed.positionals {
+        out.push(fknip.model.to_entry(to_pattern(v.text)))
+    }
+    for v in parsed.get("preload") {
+        out.push(fknip.model.to_module(v.text))
+    }
+    out
+}
+
+/// knip: `resolveConfig`: the modules `bunfig.toml` preloads, its bundler plugins and
+/// the plugins of `bun lint`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for list in [ctx.get(config, "preload"), ctx.get_path(config, ["serve", "static", "plugins"])] {
+        for specifier in ctx.strs(list) {
+            if specifier.len() > 0 {
+                out.push(fknip.plugins.in_production(fknip.model.to_module(specifier)))
+            }
+        }
+    }
+    for specifier in ctx.strs(ctx.get_path(config, ["test", "preload"])) {
+        if specifier.len() > 0 {
+            out.module(specifier)
+        }
+    }
+    for plugin in ctx.items(ctx.get_path(config, ["lint", "plugins"])) {
+        let value = if ctx.is_str(plugin) { plugin } else { ctx.get(plugin, "specifier") }
+        if !ctx.is_str(value) {
+            continue
+        }
+        let specifier = ctx.str(value)
+        if fknip.vfs.is_internal(specifier) {
+            out.module(specifier)
+            continue
+        }
+        let name = fknip.plugins.eslint.resolve_plugin_specifier(specifier)
+        out.optional_dependency(name)
+        if name != specifier && specifier.starts_with("@") {
+            out.optional_dependency(specifier)
+        }
+    }
+}
+
+/// knip: `resolve`: Bun itself is never an unused dependency, and the test files of a
+/// workspace count when the root runs `bun test`.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    out.ignore("bun", .Dependencies)
+    if ctx.cwd == ctx.root_cwd {
+        return
+    }
+    for script in ctx.values(ctx.get(ctx.root_manifest, "scripts")) {
+        if ctx.is_str(script) && bun_test(ctx.registry, ctx.str(script), ctx.root_cwd) is .Some(_) {
+            out.entry(TEST_PATTERN)
+            return
+        }
+    }
+}
+
+/// knip: `registerCompilers`: Bun bundles HTML entry files.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    setup.register_entry(".html", 0)
+}
+
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_html(source)
+}

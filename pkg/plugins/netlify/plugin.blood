@@ -1,0 +1,122 @@
+namespace fknip.plugins.netlify
+
+/// knip: `isEnabled`: a Netlify dependency or a `netlify.toml`.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool needs { std.sys.Fs } {
+    o.has_enabler() || o.is_file("netlify.toml")
+}
+
+priv const FUNCTION_EXTENSIONS: str = "js,mjs,cjs,ts,tsx,mts,cts"
+priv const EDGE_FUNCTION_EXTENSIONS: str = "js,jsx,mjs,mts,ts,tsx"
+
+/// `text` without the slashes it starts with.
+priv fn strip_slashes(text: str) -> str {
+    let b: [u8] = text
+    let from: u64 = 0
+    while from < b.len() && b[from] == '/' {
+        from += 1
+    }
+    "${text[from..]}"
+}
+
+/// knip's `normalizeBase`: `/./site/` is `site`.
+priv fn normalize_base(base: str) -> str {
+    let out = strip_slashes(base)
+    if out.starts_with("./") {
+        out = strip_slashes("${out[1..]}")
+    }
+    let end = out.len()
+    let b: [u8] = out
+    while end > 0 && b[end - 1] == '/' {
+        end -= 1
+    }
+    "${out[0..end]}"
+}
+
+/// knip's `extractFunctionsConfigProperty`: `property` of the `[functions]` section, then
+/// of its sections for single functions.
+priv fn functions_property(ctx: fknip.plugins.Ctx, functions: u32, property: str) -> Vec<str> {
+    let out = ctx.strs(ctx.get(functions, property))
+    for section in ctx.values(functions) {
+        for text in ctx.strs(ctx.get(section, property)) {
+            out.push(text.clone())
+        }
+    }
+    out
+}
+
+/// A production entry relative to `dir`.
+priv fn add_entry(pattern: str, dir: str, mut out: fknip.plugins.Inputs) {
+    out.push(fknip.model.Input { production: true, dir: dir.clone(), ..fknip.model.to_entry(pattern) })
+}
+
+/// Production entries for the files that are not excluded.
+priv fn add_included_files(files: [str], dir: str, mut out: fknip.plugins.Inputs) {
+    for file in files {
+        if !file.starts_with("!") {
+            add_entry(strip_slashes(file), dir, mut out)
+        }
+    }
+}
+
+/// knip's `toFunctionPatterns`: a function is `x.js`, `x/index.js` or `x/x.js`.
+priv fn add_functions(functions_dir: str, extensions: str, dir: str, mut out: fknip.plugins.Inputs) {
+    for name in ["*", "*/index", r"(*)/\1"] {
+        add_entry(fknip.vfs.join(functions_dir, "$name.{$extensions}"), dir, mut out)
+    }
+}
+
+/// knip's `toPluginInput`: a build plugin: a package, or a path from the base directory.
+priv fn add_plugin(id: str, dir: str, mut out: fknip.plugins.Inputs) {
+    let specifier = if id.starts_with("/") { ".$id" } else { id.clone() }
+    let input = if fknip.vfs.is_internal(specifier) { fknip.model.to_module(specifier) } else { fknip.model.to_dependency(id) }
+    out.push(fknip.plugins.in_dir(input, dir))
+}
+
+/// knip: `resolveConfig`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let build = ctx.get(config, "build")
+    let functions = ctx.get(config, "functions")
+    let contexts = ctx.values(ctx.get(config, "context"))
+    let base = normalize_base(ctx.str(ctx.get(build, "base")))
+    let dir = ctx.cwd.clone()
+    if base.len() > 0 {
+        dir = if ctx.config_file_dir.ends_with("/$base") { ctx.config_file_dir.clone() } else { fknip.vfs.to_absolute(base, ctx.root_cwd) }
+    }
+
+    add_included_files(functions_property(ctx, functions, "included_files"), dir, mut out)
+    let functions_dir = ctx.str_or(ctx.get(functions, "directory"), ctx.str_or(ctx.get(build, "functions"), "netlify/functions"))
+    add_functions(strip_slashes(functions_dir), FUNCTION_EXTENSIONS, dir, mut out)
+    add_functions(strip_slashes(ctx.str_or(ctx.get(build, "edge_functions"), "netlify/edge-functions")), EDGE_FUNCTION_EXTENSIONS, dir, mut out)
+    add_entry("netlify/server/index.{js,mjs,ts,mts}", dir, mut out)
+    add_included_files(ctx.strs(ctx.get_path(config, ["server", "includedFiles"])), dir, mut out)
+
+    let sections: Vec<u32> = [config]
+    for section in contexts {
+        sections.push(section)
+    }
+    for section in sections {
+        for plugin in ctx.items(ctx.get(section, "plugins")) {
+            let package = ctx.get(plugin, "package")
+            if ctx.is_undefined(package) {
+                fail fknip.plugins.LoadFailure { message: "Cannot read properties of undefined (reading 'startsWith')" }
+            }
+            add_plugin(ctx.str(package), dir, mut out)
+        }
+    }
+    for name in functions_property(ctx, functions, "external_node_modules") {
+        out.push(fknip.model.Input { production: true, dir: dir.clone(), ..fknip.model.to_dependency(name) })
+    }
+
+    let runs: Vec<u32> = [build, ctx.get(config, "dev")]
+    for section in contexts {
+        runs.push(section)
+    }
+    for section in runs {
+        let command = ctx.get(section, "command")
+        if ctx.truthy(command) {
+            for input in ctx.inputs_from_scripts(ctx.strs(command), fknip.plugins.ScriptRun { cwd: dir.clone(), optional_binaries: true }) {
+                out.push(if input.dir.len() > 0 { input.clone() } else { fknip.plugins.in_dir(input.clone(), dir) })
+            }
+        }
+    }
+}

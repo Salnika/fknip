@@ -1,0 +1,68 @@
+namespace fknip.plugins.unbuild
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("unbuild ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: entries of the default builder and of mkdist" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"unbuild":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/build.config.ts", "import {defineBuildConfig} from 'unbuild';export default defineBuildConfig({entries:['src/index','src/dir/',{input:'src/c',builder:'mkdist'},{input:'src/r/',builder:'rollup'},{input:'src/p/',pattern:['**/*.ts','!**/x.ts'],globOptions:{ignore:['i/**']}},{input:'src/q/',pattern:'a.js',globOptions:{ignore:'z'}}]})")?
+        assert found([])? == [
+            "unbuild deferResolveEntry:src/index production dir=/p",
+            "unbuild entry:src/dir/** production",
+            "unbuild entry:src/c/** production",
+            "unbuild deferResolveEntry:src/r/ production dir=/p",
+            "unbuild entry:src/p/**/*.ts production",
+            "unbuild entry:!src/p/**/x.ts production",
+            "unbuild entry:!src/p/i/** production",
+            "unbuild entry:src/q/a.js production",
+            "unbuild entry:!src/q/z production",
+            "unbuild entry:/p/build.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a configuration that is not a literal is loaded" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"unbuild":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/build.config.mjs", "const e=['src/a'].concat('src/b/');export default [{entries:e},{}]")?
+        assert found([])? == [
+            "unbuild deferResolveEntry:src/a production dir=/p",
+            "unbuild entry:src/b/** production",
+            "unbuild entry:/p/build.config.mjs",
+        ]
+    }
+}
+
+test "resolve_config: a JSON configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"unbuild":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/build.config.json", r#"{"entries":["./src/a","./d/"]}"#)?
+        assert found([])? == [
+            "unbuild deferResolveEntry:./src/a production dir=/p",
+            "unbuild entry:d/** production",
+            "unbuild entry:/p/build.config.json",
+        ]
+    }
+}
+
+test "resolve_config: an entry without input throws in knip" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"unbuild":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/build.config.json", r#"{"entries":[{"pattern":"x"}]}"#)?
+        assert found([])? == [
+            "unbuild entry:/p/build.config.json",
+            "error Error loading build.config.json (Cannot read properties of undefined (reading 'endsWith'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}

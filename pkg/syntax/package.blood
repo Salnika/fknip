@@ -1,0 +1,6 @@
+/// JavaScript, TypeScript and JSX front end: lexer, parser and a flat ESTree-shaped tree.
+Package {
+    name: "fknip.syntax"
+    version: "0.1.0"
+    caps: []
+}

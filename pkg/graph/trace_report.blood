@@ -1,0 +1,349 @@
+namespace fknip.graph
+
+// The report of `--trace`, `--trace-file`, `--trace-export` and `--trace-dependency`
+// (knip: `reporters/trace.ts` and `util/trace.ts`): who uses an export or a package.
+
+/// Deeper chains of re-exports than this are cut.
+priv const TRACE_MAX_DEPTH: u32 = 400
+
+/// Prints what the `--trace*` options ask for to `sink`. Call it after `analyze`: whether
+/// an export is marked as used comes from the issues.
+pub fn Analysis.report_trace(a: Analysis, env: fknip.report.Env, mut sink: fknip.report.Sink) {
+    if a.options.trace_dependency is .Some(name) {
+        trace_dependency(a, name, env, mut sink)
+    } else {
+        trace_exports(a, env.style, mut sink)
+    }
+}
+
+/// One import of a package.
+priv struct PackageUse {
+    file: u32
+    line: u32
+    col: u32
+}
+
+/// Every import of the packages `pattern` names (a name or a regular expression), package
+/// by package in the order they are met.
+priv fn trace_dependency(a: Analysis, pattern: str, env: fknip.report.Env, mut sink: fknip.report.Sink) {
+    let wanted = fknip.config.IgnorePattern.of(pattern)
+    let names: Vec<str> = []
+    let uses: Vec<Vec<PackageUse>> = []
+    let index: Map<str, u32> = Map.new()
+    for node in a.graph.nodes {
+        for item in node.facts.external {
+            let name: str = "${fknip.resolve.package_name_from_specifier(item.specifier)}"
+            if name.len() == 0 || !wanted.matches(name) {
+                continue
+            }
+            let at: u64 = match index.lookup(name) {
+                .Some(i) => i.to_u64(),
+                .None => {
+                    index.insert(name.clone(), names.len().to_u32())
+                    names.push(name.clone())
+                    uses.push([])
+                    names.len() - 1
+                },
+            }
+            uses[at].push(PackageUse { file: node.file, line: item.at.line, col: item.at.col })
+        }
+    }
+
+    let table = fknip.report.Table.new(env.columns)
+    table.truncate("filePath", .Start)
+    let seen: Set<str> = Set.new()
+    for i in 0..names.len() {
+        let kept: Vec<PackageUse> = []
+        for u in uses[i] {
+            if a.collector.workspace_filter().accepts(a.files.path(u.file).to_owned()) {
+                kept.push(PackageUse { file: u.file, line: u.line, col: u.col })
+            }
+        }
+        kept.sort_by({ x, y =>
+            match fknip.text.compare(a.files.path(x.file).to_owned(), a.files.path(y.file).to_owned()) {
+                .Equal => x.line.cmp(y.line),
+                order => order,
+            }
+        })
+        for u in kept {
+            let path = a.files.path(u.file).to_owned()
+            let position: str = if u.line != 0 { ":${u.line}:${u.col}" } else { "" }
+            if !seen.insert("$path$position:${names[i]}") {
+                continue
+            }
+            table.row()
+            table.cell("filePath", env.style.white_bright("${fknip.vfs.to_relative(path, a.options.cwd)}$position"))
+            table.cell("package", env.style.cyan_bright(names[i]))
+        }
+    }
+    let rows = table.to_rows()
+    if rows.len() == 0 {
+        sink.write("No imports found matching ${env.style.cyan_bright(pattern)}")
+        return
+    }
+    for row in rows {
+        sink.write(row)
+    }
+}
+
+/// The path of a file as the report shows it.
+priv fn trace_path(a: Analysis, file: u32) -> str {
+    fknip.vfs.to_relative(a.files.path(file).to_owned(), a.options.cwd)
+}
+
+/// The trees of the exports `--trace-file` and `--trace-export` select, or why there are
+/// none.
+priv fn trace_exports(a: Analysis, style: fknip.report.Style, mut sink: fknip.report.Sink) {
+    let entries: view FileSet = a.principal.entry_paths
+    let wanted_file: Option<u32> = .None
+    let file_label = ""
+    if a.options.trace_file is .Some(path) {
+        file_label = fknip.vfs.to_relative(path, a.options.cwd)
+        // A file fknip never met has no number: no node has this one either.
+        wanted_file = .Some(a.files.find(path) ?? NO_FILE)
+    }
+    let trees = exports_trees(a.graph, entries, wanted_file, a.options.trace_export)
+
+    if a.options.trace_export is .Some(query) {
+        if wanted_file is .Some(file) {
+            let name = before_dot(query)
+            let found = resolve_export_origins(a.graph, a.files, file, name)
+            if name != "default" && !found.has_explicit_export && found.origins.len() >= 2 {
+                trace_ambiguous(a, found, file_label, name, style, mut sink)
+                return
+            }
+            if trees.len() == 0 && !found.has_explicit_export && found.origins.len() == 1 {
+                let origin: view ExportOrigin = found.origins[0]
+                if origin.identifier != "*" && origin.identifier != "default" {
+                    for e in trace_exports_bound_to(a, origin.file_path, origin.identifier) {
+                        for tree in move exports_trees(a.graph, entries, a.files.find(origin.file_path), .Some(e.clone())) {
+                            trees.push(tree)
+                        }
+                    }
+                }
+            }
+        }
+        // `Fruits.apple` names a member of the namespace `Fruits`.
+        if trees.len() == 0 && query.contains(".") {
+            trees = exports_trees(a.graph, entries, wanted_file, .Some(before_dot(query)))
+        }
+        if trees.len() == 0 {
+            trees = trace_member_owners(a, wanted_file, query)
+        }
+    }
+
+    trees.sort_by({ x, y =>
+        match fknip.text.compare(a.files.path(x.nodes[0].file).to_owned(), a.files.path(y.nodes[0].file).to_owned()) {
+            .Equal => fknip.text.compare(x.nodes[0].identifier, y.nodes[0].identifier),
+            order => order,
+        }
+    })
+
+    if trees.len() == 0 {
+        if wanted_file is .Some(file) {
+            if !a.graph.has(file) {
+                sink.write("File not found in module graph: $file_label")
+                return
+            }
+        }
+        let what: str = match a.options.trace_export {
+            .Some(name) => "export ${style.cyan_bright(name)}",
+            .None => "exports",
+        }
+        let place: str = if wanted_file is .Some(_) { " in $file_label" } else { "" }
+        sink.write("No $what found$place")
+        return
+    }
+
+    let reported = trace_reported(a)
+    for tree in trees {
+        trace_tree(a, tree, reported, style, mut sink)
+    }
+}
+
+/// The names under which the file at `path` exports its local `binding`.
+priv fn trace_exports_bound_to(a: Analysis, path: str, binding: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.files.find(path) is .Some(file) {
+        if a.graph.at(file) is .Some(at) {
+            for e in a.graph.nodes[at].facts.exports {
+                if e.binding == binding {
+                    out.push(e.identifier.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The trees of the exports that have a member called `query` (or like its last part).
+priv fn trace_member_owners(a: Analysis, wanted_file: Option<u32>, query: str) -> Vec<ExportsTree> {
+    let member: str = match try query.rfind(".") {
+        .Ok(at) => "${query[at + 1..]}",
+        .Err(_) => query.clone(),
+    }
+    let trees: Vec<ExportsTree> = []
+    for node in a.graph.nodes {
+        if wanted_file is .Some(file) {
+            if node.file != file {
+                continue
+            }
+        }
+        for e in node.facts.exports {
+            let has_it = false
+            for m in e.members {
+                if m.identifier == query || m.identifier == member || m.identifier.ends_with(".$member") {
+                    has_it = true
+                }
+            }
+            if has_it {
+                trees.push(exports_tree(a.graph, a.principal.entry_paths, node.file, e.identifier))
+            }
+        }
+    }
+    trees
+}
+
+/// The files a name reaches a barrel from by several `export *`: it is not exported then.
+priv fn trace_ambiguous(a: Analysis, found: ExportOrigins, file_label: str, name: str, style: fknip.report.Style, mut sink: fknip.report.Sink) {
+    let order: Vec<u64> = []
+    for i in 0..found.origins.len() {
+        order.push(i)
+    }
+    order.sort_by({ x, y => fknip.text.compare(found.origins[x].file_path, found.origins[y].file_path) })
+    sink.write("$file_label:${style.cyan_bright(name)} [ambiguous]")
+    for i in 0..order.len() {
+        let origin: view ExportOrigin = found.origins[order[i]]
+        let connector = if i + 1 == order.len() { "└──" } else { "├──" }
+        sink.write("${style.dim(connector)} ${fknip.vfs.to_relative(origin.file_path, a.options.cwd)}:${style.cyan_bright(origin.identifier)}")
+    }
+}
+
+/// The exports and members the issues report as unused, as `path:name` and
+/// `path:name.member`.
+priv fn trace_reported(a: Analysis) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for kind in [fknip.model.IssueType.Exports, .Types, .NsExports, .NsTypes, .EnumMembers, .NamespaceMembers] {
+        let is_member = kind == .EnumMembers || kind == .NamespaceMembers
+        for file in a.collector.issues.of(kind).files {
+            for issue in file.issues {
+                let name: str = if is_member { "${issue.parent_symbol}.${issue.symbol}" } else { issue.symbol.clone() }
+                let _ = out.insert("${issue.file_path}:$name")
+            }
+        }
+    }
+    out
+}
+
+/// What the lines of one tree have in common.
+priv struct TracePrint {
+    style: fknip.report.Style
+    is_referenced: bool
+}
+
+/// Prints one tree: the export, then the files that take it.
+priv fn trace_tree(a: Analysis, tree: ExportsTree, reported: Set<str>, style: fknip.report.Style, mut sink: fknip.report.Sink) {
+    let root: view ExportsTreeNode = tree.nodes[0]
+    let key: str = "${a.files.path(root.file)}:${root.identifier}"
+    let how = TracePrint { style: fknip.report.Style { ..style }, is_referenced: !reported.contains(key) }
+    let entry_marker: str = if root.is_entry { style.dim(" ⎆") } else { "" }
+    sink.write("${style.white(trace_path(a, root.file))}${style.dim(":")}${style.cyan_bright(root.identifier)}$entry_marker")
+    for i in 0..root.children.len() {
+        trace_child(a, tree, root.children[i], "", i + 1 == root.children.len(), how, 0, mut sink)
+    }
+    if root.children.len() == 0 {
+        sink.write("${style.dim("└── (no imports found)")}${trace_verdict(how)}")
+    }
+    let .Some(at) = a.graph.at(root.file) else {
+        return
+    }
+    let node: view Node = a.graph.nodes[at]
+    let .Some(e) = node.export_at(root.identifier) else {
+        return
+    }
+    if node.facts.exports[e].members.len() == 0 {
+        return
+    }
+    let line = style.dim("    members: [")
+    for i in 0..node.facts.exports[e].members.len() {
+        if i > 0 {
+            line.push(style.dim(", "))
+        }
+        let member: view str = node.facts.exports[e].members[i].identifier
+        line.push(style.cyan_bright("$member"))
+        line.push(trace_mark(style, !reported.contains("$key.$member")))
+    }
+    line.push(style.dim("]"))
+    sink.write(line)
+}
+
+priv fn trace_mark(style: fknip.report.Style, ok: bool) -> str {
+    if ok { style.green(" ✓") } else { style.red(" ✗") }
+}
+
+priv fn trace_verdict(how: TracePrint) -> str {
+    trace_mark(how.style, how.is_referenced)
+}
+
+/// Prints node `n` of the tree and what is below it. `prefix` is what the branches above
+/// put at the start of the line.
+priv fn trace_child(a: Analysis, tree: ExportsTree, n: u32, prefix: str, is_last: bool, how: TracePrint, depth: u32, mut sink: fknip.report.Sink) {
+    let node: view ExportsTreeNode = tree.nodes[n]
+    let style: view fknip.report.Style = how.style
+    let connector = if is_last { "└── " } else { "├── " }
+    let child_prefix = if is_last { "    " } else { "│   " }
+    let is_leaf = node.children.len() == 0
+    let line = ""
+    line.push(style.dim(prefix))
+    line.push(style.dim(connector))
+    line.push(style.white(trace_path(a, node.file)))
+    line.push(style.dim(":"))
+    line.push(trace_via(node, style))
+    if node.is_entry {
+        line.push(style.dim(" ⎆"))
+    }
+    if is_leaf {
+        line.push(trace_verdict(how))
+    }
+    sink.write(line)
+    if node.refs.len() > 0 {
+        let refs = ""
+        refs.push(style.dim(prefix))
+        refs.push(style.dim(child_prefix))
+        refs.push(style.dim(if is_leaf { " " } else { "│" }))
+        refs.push(" ")
+        refs.push(style.dim("refs: ["))
+        for i in 0..node.refs.len() {
+            if i > 0 {
+                refs.push(style.dim(", "))
+            }
+            refs.push(style.cyan_bright(node.refs[i]))
+        }
+        refs.push(style.dim("]"))
+        sink.write(refs)
+    }
+    if depth >= TRACE_MAX_DEPTH {
+        return
+    }
+    for i in 0..node.children.len() {
+        trace_child(a, tree, node.children[i], "$prefix$child_prefix", i + 1 == node.children.len(), how, depth + 1, mut sink)
+    }
+}
+
+/// How a file takes the export: `importAs[old → new]`, `importNS[NS.name]`.
+priv fn trace_via(node: ExportsTreeNode, style: fknip.report.Style) -> str {
+    let name = before_dot(node.identifier)
+    let out = style.dim(node.via.name())
+    out.push(style.dim("["))
+    if node.original_id.len() > 0 {
+        out.push(style.cyan_bright(node.original_id))
+        out.push(style.dim(" → "))
+    }
+    out.push(style.cyan_bright(name))
+    if node.identifier.len() > name.len() + 1 {
+        out.push(style.dim("."))
+        out.push(style.cyan_bright("${node.identifier[name.len() + 1..]}"))
+    }
+    out.push(style.dim("]"))
+    out
+}

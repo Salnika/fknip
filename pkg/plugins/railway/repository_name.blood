@@ -1,0 +1,131 @@
+namespace fknip.plugins.railway
+
+// Which GitHub repository the project is: a service that Railway builds from another
+// repository runs no script of this one.
+
+/// knip's `getGitHubRepository`: `owner/name`, in lower case, of a GitHub address in any
+/// of its forms (`owner/name`, `github:owner/name`, `git@github.com:owner/name.git`,
+/// `git+https://github.com/owner/name`). Empty for anything else.
+pub fn github_repository(address: str) -> str {
+    let text = "${fknip.text.trim(address)}"
+    if text.starts_with("git+") {
+        text = "${text[4..]}"
+    }
+    for ending in [".git/", ".git"] {
+        if text.ends_with(ending) {
+            text = "${text[0..text.len() - ending.len()]}"
+            break
+        }
+    }
+    if text.ends_with("/") {
+        text = "${text[0..text.len() - 1]}"
+    }
+    let .Ok(pattern) = try fknip.text.JsRegex.compile("(?:^|github(?:\\.com)?[/:])([^/:]+/[^/]+)$", "i") else {
+        return ""
+    }
+    if pattern.captures(text, 0) is .Some(groups) {
+        if groups[1] is .Some(name) {
+            return fknip.text.to_lower_case("${text[name.start..name.end]}")
+        }
+    }
+    ""
+}
+
+/// The repositories that are the project itself: those that the `repository` field of
+/// `package.json` and the git remotes name.
+pub fn local_repositories(ctx: fknip.plugins.Ctx) -> Vec<str> needs { std.sys.Fs } {
+    let addresses: Vec<str> = []
+    for manifest in [ctx.manifest, ctx.root_manifest] {
+        let repository = ctx.get(manifest, "repository")
+        addresses.push(if ctx.is_str(repository) { ctx.str(repository) } else { ctx.str(ctx.get(repository, "url")) })
+    }
+    for url in git_remote_urls(ctx.root_cwd) {
+        addresses.push(url.clone())
+    }
+    let out: Vec<str> = []
+    for address in addresses {
+        let name = github_repository(address)
+        if name.len() > 0 {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// knip's `getGitRemoteUrls`, `git config --local --get-regexp '^remote\..*\.url$'`,
+/// without running git: the `url` settings of the `[remote "x"]` sections in the
+/// configuration of the repository that contains `cwd`.
+priv fn git_remote_urls(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    loop {
+        let git_path = fknip.vfs.join(dir, ".git")
+        if fknip.vfs.is_dir(git_path) {
+            return remote_urls_of(fknip.vfs.read_text(fknip.vfs.join(git_path, "config")) ?? "")
+        }
+        if fknip.vfs.read_text(git_path) is .Some(pointer) {
+            return remote_urls_of(fknip.vfs.read_text(fknip.vfs.join(linked_git_dir(pointer, dir), "config")) ?? "")
+        }
+        let parent = fknip.vfs.dirname(dir).to_owned()
+        if parent == dir || parent.len() == 0 {
+            return []
+        }
+        dir = parent
+    }
+    []
+}
+
+/// The directory with the configuration of a submodule or of a second worktree, whose
+/// `.git` is a file (`gitdir: path`). The directory of a worktree names the main one in
+/// its file `commondir`.
+priv fn linked_git_dir(pointer: str, dir: str) -> str needs { std.sys.Fs } {
+    let text = pointer.trim()
+    if !text.starts_with("gitdir:") {
+        return dir.clone()
+    }
+    let git_dir = fknip.vfs.to_absolute("${text[7..].trim()}", dir)
+    match fknip.vfs.read_text(fknip.vfs.join(git_dir, "commondir")) {
+        .Some(common) => fknip.vfs.to_absolute("${common.trim()}", git_dir),
+        .None => git_dir,
+    }
+}
+
+/// The values of `url` in the `[remote "x"]` sections of a git configuration file.
+pub fn remote_urls_of(config: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_remote = false
+    for raw in config.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            let section = line.lower()
+            in_remote = section.starts_with("[remote ") || section.starts_with("[remote.")
+            continue
+        }
+        let .Ok(at) = try line.find("=") else {
+            continue
+        }
+        if in_remote && line[0..at].trim().lower() == "url" {
+            out.push(setting_value(line[at + 1..].trim()))
+        }
+    }
+    out
+}
+
+/// The value of a git setting: without its quotes and the comment behind it.
+priv fn setting_value(text: str) -> str {
+    let b: [u8] = text
+    let quoted = false
+    let from: u64 = 0
+    let out = ""
+    for i in 0..b.len() {
+        if b[i] == '"' {
+            out.push(text[from..i])
+            from = i + 1
+            quoted = !quoted
+        } else if (b[i] == '#' || b[i] == ';') && !quoted {
+            out.push(text[from..i])
+            return "${out.trim()}"
+        }
+    }
+    out.push(text[from..])
+    out
+}

@@ -1,0 +1,28 @@
+namespace fknip.plugins.danger
+
+/// What a package script uses, with `manifest` as its package.json. The expected values
+/// below are the real knip's for the same script.
+priv fn script_uses(script: str, manifest: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(manifest)?, "")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "command line: the last `--dangerfile`" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("danger ci --dangerfile a.ts", manifest)? == [
+            "binary:danger",
+            "deferResolveEntry:a.ts",
+        ]
+        assert script_uses("danger ci -d a.ts -d b.ts", manifest)? == [
+            "binary:danger",
+            "deferResolveEntry:b.ts",
+        ]
+        assert script_uses("danger ci", manifest)? == ["binary:danger"]
+        assert script_uses("danger ci --dangerfile", manifest)? == ["binary:danger"]
+    }
+}

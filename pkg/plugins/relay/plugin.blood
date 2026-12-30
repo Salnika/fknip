@@ -1,0 +1,19 @@
+namespace fknip.plugins.relay
+
+/// knip: `args.args`: the first positional argument is the configuration file.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    let parsed = fknip.shell.parse_args(fknip.plugins.copy_strs(args), fknip.shell.ArgOptions {})
+    if parsed.positionals.len() == 0 {
+        return ["-c"]
+    }
+    ["-c", parsed.positionals[0].text.clone()]
+}
+
+/// knip: `resolveConfig`: the generated files of each project.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let projects: Vec<u32> = if ctx.has(config, "projects") { ctx.values(ctx.get(config, "projects")) } else { [config] }
+    for project in projects {
+        let dir = ctx.get(project, "artifactDirectory")
+        out.production_entry(if ctx.is_nullish(dir) { "**/__generated__/*" } else { fknip.vfs.join(ctx.str(dir), "**") })
+    }
+}

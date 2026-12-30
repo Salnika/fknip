@@ -1,0 +1,158 @@
+namespace fknip.resolve
+
+/// The path a module specifier resolves to with knip's module options; the failure
+/// name when it does not resolve.
+priv fn module_path(mut r: Resolver, from: str, specifier: str) -> str needs { std.sys.Fs } {
+    let o = module_options(module_extensions([]), "")
+    match try r.resolve_from_file(o, from, specifier) {
+        .Ok(id) => r.full_path(id),
+        .Err(e) => "$e",
+    }
+}
+
+priv fn declaration_path(mut r: Resolver, from: str, specifier: str) -> str needs { std.sys.Fs } {
+    match try r.resolve_from_file(declaration_options(), from, specifier) {
+        .Ok(id) => r.full_path(id),
+        .Err(e) => "$e",
+    }
+}
+
+test "TypeScript extensions resolve to emitted declarations" {
+    provide { std.sys.MemFs } {
+        write_file("/p/index.d.ts", "")
+        write_file("/p/target.d.ts", "")
+        write_file("/p/target.d.mts", "")
+        write_file("/p/target.d.cts", "")
+        let r = Resolver.new()
+        assert declaration_path(mut r, "/p/index.d.ts", "./target.ts") == "/p/target.d.ts"
+        assert declaration_path(mut r, "/p/index.d.ts", "./target.mts") == "/p/target.d.mts"
+        assert declaration_path(mut r, "/p/index.d.ts", "./target.cts") == "/p/target.d.cts"
+    }
+}
+
+test "relative specifiers: extensions, extension alias, directories" {
+    provide { std.sys.MemFs } {
+        write_file("/p/src/a.ts", "")
+        write_file("/p/src/b.tsx", "")
+        write_file("/p/src/same.ts", "")
+        write_file("/p/src/same/index.ts", "")
+        write_file("/p/src/dir/index.js", "")
+        write_file("/p/src/pkg/package.json", "{\"main\":\"./lib/entry\"}")
+        write_file("/p/src/pkg/lib/entry.ts", "")
+        write_file("/p/src/style.css", "")
+        let r = Resolver.new()
+        let from: str = "/p/src/a.ts"
+        assert module_path(mut r, from, "./a") == "/p/src/a.ts"
+        assert module_path(mut r, from, "./a.js") == "/p/src/a.ts"
+        assert module_path(mut r, from, "./b.jsx") == "/p/src/b.tsx"
+        assert module_path(mut r, from, "./b.js") == "/p/src/b.tsx"
+        assert module_path(mut r, from, "./same") == "/p/src/same.ts"
+        assert module_path(mut r, from, "./same/") == "/p/src/same/index.ts"
+        assert module_path(mut r, from, "./dir") == "/p/src/dir/index.js"
+        assert module_path(mut r, from, "./pkg") == "/p/src/pkg/lib/entry.ts"
+        assert module_path(mut r, from, "./style.css") == "/p/src/style.css"
+        assert module_path(mut r, from, "./a?raw") == "/p/src/a.ts?raw"
+        assert module_path(mut r, from, "./a.ts#frag") == "/p/src/a.ts#frag"
+        assert module_path(mut r, from, "../../../../a") == "Failure.NotFound"
+        assert module_path(mut r, from, "./missing") == "Failure.NotFound"
+        assert module_path(mut r, from, "./a.mjs") == "Failure.NotFound"
+    }
+}
+
+test "packages: main, exports, imports, self reference, scopes" {
+    provide { std.sys.MemFs } {
+        write_file("/p/package.json", "{\"name\":\"app\",\"exports\":{\"./feature\":\"./src/feature.ts\"},\"imports\":{\"#dep\":\"plain\",\"#local/*\":\"./src/*.ts\",\"#cond\":{\"node\":\"./src/node.ts\",\"default\":\"./src/web.ts\"}}}")
+        write_file("/p/src/index.ts", "")
+        write_file("/p/src/feature.ts", "")
+        write_file("/p/src/node.ts", "")
+        write_file("/p/src/web.ts", "")
+        write_file("/p/node_modules/plain/package.json", "{\"name\":\"plain\",\"main\":\"lib/main\"}")
+        write_file("/p/node_modules/plain/lib/main.js", "")
+        write_file("/p/node_modules/plain/extra.js", "")
+        write_file("/p/node_modules/@scope/pkg/package.json", "{\"name\":\"@scope/pkg\"}")
+        write_file("/p/node_modules/@scope/pkg/index.js", "")
+        write_file("/p/node_modules/cond/package.json", "{\"name\":\"cond\",\"exports\":{\".\":{\"types\":\"./i.d.ts\",\"import\":\"./i.mjs\",\"require\":\"./i.cjs\"},\"./sub/*\":\"./dist/*.js\",\"./none\":null,\"./web\":{\"browser\":\"./web.js\"}}}")
+        write_file("/p/node_modules/cond/i.d.ts", "")
+        write_file("/p/node_modules/cond/i.mjs", "")
+        write_file("/p/node_modules/cond/i.cjs", "")
+        write_file("/p/node_modules/cond/web.js", "")
+        write_file("/p/node_modules/cond/hidden.js", "")
+        write_file("/p/node_modules/cond/dist/a.js", "")
+        let r = Resolver.new()
+        let from: str = "/p/src/index.ts"
+        assert module_path(mut r, from, "plain") == "/p/node_modules/plain/lib/main.js"
+        assert module_path(mut r, from, "plain/extra") == "/p/node_modules/plain/extra.js"
+        assert module_path(mut r, from, "@scope/pkg") == "/p/node_modules/@scope/pkg/index.js"
+        assert module_path(mut r, from, "cond") == "/p/node_modules/cond/i.mjs"
+        assert declaration_path(mut r, from, "cond") == "/p/node_modules/cond/i.d.ts"
+        assert r.answer_manifest() == "/p/node_modules/cond/package.json"
+        assert module_path(mut r, from, "cond/sub/a") == "/p/node_modules/cond/dist/a.js"
+        assert module_path(mut r, from, "cond/none") == "Failure.PackagePathNotExported"
+        assert module_path(mut r, from, "cond/hidden.js") == "Failure.PackagePathNotExported"
+        assert module_path(mut r, from, "cond/web") == "Failure.PackagePathNotExported"
+        let fallback = module_fallback_options(module_extensions([]))
+        assert (r.resolve_from_file(fallback, from, "cond/web") ?? NO_PATH) == r.paths.intern("/p/node_modules/cond/web.js")
+        assert module_path(mut r, from, "app/feature") == "/p/src/feature.ts"
+        assert module_path(mut r, from, "#dep") == "/p/node_modules/plain/lib/main.js"
+        assert module_path(mut r, from, "#local/feature") == "/p/src/feature.ts"
+        assert module_path(mut r, from, "#cond") == "/p/src/node.ts"
+        assert module_path(mut r, from, "#nope") == "Failure.PackageImportNotDefined"
+        assert module_path(mut r, from, "nope") == "Failure.NotFound"
+        let o = package_file_options()
+        assert (r.resolve_from_dir(o, "/p", "cond/package.json") ?? NO_PATH) == r.paths.intern("/p/node_modules/cond/package.json")
+        assert r.package_name_at("/p/node_modules/cond") == "cond"
+    }
+}
+
+test "a symlinked package resolves to its real path" {
+    provide { std.sys.MemFs } {
+        write_file("/p/src/index.ts", "")
+        write_file("/p/node_modules/.pnpm/real@1.0.0/node_modules/real/package.json", "{\"name\":\"real\"}")
+        write_file("/p/node_modules/.pnpm/real@1.0.0/node_modules/real/index.js", "")
+        std.sys.Fs.symlink(".pnpm/real@1.0.0/node_modules/real", "/p/node_modules/real") ?? ()
+        let r = Resolver.new()
+        assert module_path(mut r, "/p/src/index.ts", "real") == "/p/node_modules/.pnpm/real@1.0.0/node_modules/real/index.js"
+    }
+}
+
+test "tsconfig paths, baseUrl, extends and the governing tsconfig" {
+    provide { std.sys.MemFs } {
+        write_file("/p/tsconfig.json", "{ // comment\n \"extends\": \"./base.json\", \"compilerOptions\": { \"paths\": { \"@/*\": [\"./src/*\"], \"exact\": [\"./src/a.ts\"] } }, \"include\": [\"src\"], }")
+        write_file("/p/base.json", "{\"compilerOptions\":{\"baseUrl\":\".\"}}")
+        write_file("/p/src/a.ts", "")
+        write_file("/p/src/b.ts", "")
+        write_file("/p/lib/tool.ts", "")
+        write_file("/p/scripts/run.ts", "")
+        write_file("/p/nested/tsconfig.json", "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"./own/*\"]}}}")
+        write_file("/p/nested/own/b.ts", "")
+        write_file("/p/nested/deep/file.ts", "")
+        write_file("/p/refs/tsconfig.json", "{\"files\":[],\"references\":[{\"path\":\"./app\"}]}")
+        write_file("/p/refs/app/tsconfig.json", "{\"compilerOptions\":{\"composite\":true,\"paths\":{\"~/*\":[\"./src/*\"]}},\"include\":[\"src\"]}")
+        write_file("/p/refs/app/src/main.ts", "")
+        write_file("/p/refs/app/src/part.ts", "")
+        let r = Resolver.new()
+        assert module_path(mut r, "/p/src/a.ts", "@/b") == "/p/src/b.ts"
+        assert module_path(mut r, "/p/src/a.ts", "exact") == "/p/src/a.ts"
+        assert module_path(mut r, "/p/src/a.ts", "lib/tool") == "/p/lib/tool.ts"
+        assert module_path(mut r, "/p/nested/deep/file.ts", "@/b") == "/p/nested/own/b.ts"
+        assert module_path(mut r, "/p/refs/app/src/main.ts", "~/part") == "/p/refs/app/src/part.ts"
+        let o = module_options(module_extensions([]), "")
+        assert r.tsconfig_of(o, "/p/src/a.ts") == "/p/tsconfig.json"
+        assert r.tsconfig_of(o, "/p/nested/deep/file.ts") == "/p/nested/tsconfig.json"
+        assert r.tsconfig_of(o, "/p/refs/app/src/main.ts") == "/p/refs/app/tsconfig.json"
+        let manual = module_options(module_extensions([]), "/p/refs/tsconfig.json")
+        assert (r.resolve_from_file(manual, "/p/refs/app/src/main.ts", "~/part") ?? NO_PATH) == r.paths.intern("/p/refs/app/src/part.ts")
+        assert (r.resolve_from_file(manual, "/p/src/a.ts", "@/b") ?? NO_PATH) == NO_PATH
+    }
+}
+
+test "a compiler extension joins the module extensions" {
+    provide { std.sys.MemFs } {
+        write_file("/p/App.vue", "")
+        write_file("/p/main.ts", "")
+        let r = Resolver.new()
+        let o = module_options(module_extensions([".vue"]), "")
+        assert (r.resolve_from_file(o, "/p/main.ts", "./App") ?? NO_PATH) == r.paths.intern("/p/App.vue")
+        assert module_path(mut r, "/p/main.ts", "./App") == "Failure.NotFound"
+    }
+}

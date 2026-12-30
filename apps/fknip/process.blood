@@ -1,0 +1,38 @@
+namespace fknip.cli
+
+/// What a run needs to know about the process it runs in.
+pub struct Process {
+    /// The working directory.
+    pub cwd: str
+    pub env: Map<str, str>
+    /// Colours, as the environment and the terminal ask.
+    pub style: fknip.report.Style
+    /// Standard output is a terminal.
+    pub is_tty: bool = false
+    /// Its width; 0 when it is not a terminal.
+    pub columns: u64 = 0
+}
+
+/// Reads all of it from the running process.
+pub fn Process.read() -> Process needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let env = fknip.eval.process_env()
+    let is_tty = std.sys.Stdio.is_tty(1)
+    let columns: u64 = 0
+    if is_tty {
+        if (try std.os.term_winsize(1)) is .Ok(size) {
+            columns = size.cols.to_u64()
+        }
+    }
+    Process {
+        cwd: fknip.vfs.real_path("."),
+        style: fknip.report.Style.detect(env.lookup("NO_COLOR"), env.lookup("FORCE_COLOR"), is_tty),
+        env,
+        is_tty,
+        columns,
+    }
+}
+
+/// The same facts as the reporters take them.
+pub fn Process.report_env(p: Process) -> fknip.report.Env {
+    fknip.report.Env { style: p.style, columns: p.columns, process_cwd: p.cwd.clone() }
+}

@@ -1,0 +1,162 @@
+namespace fknip.model
+
+/// What one run was asked to do: the command line merged with the configuration file
+/// (knip: `MainOptions`, built by `createOptions`). `fknip.config` fills it in; every layer
+/// reads it. The parsed configuration itself is kept by `fknip.config`.
+pub struct Options {
+    /// Absolute path of the directory the run is rooted at.
+    pub cwd: str = ""
+    /// Directory of the cache (`--cache-location`).
+    pub cache_location: str = ""
+    /// The value of `--config` as typed; empty when the flag is absent.
+    pub config: str = ""
+    /// Absolute path of the configuration in use (it may be `package.json`); empty when none.
+    pub config_file_path: str = ""
+
+    // --- shorthand flags as typed: `--cycles`, `--dependencies`, `--exports`, `--files`
+    pub cycles: bool = false
+    pub dependencies: bool = false
+    pub exports: bool = false
+    pub files: bool = false
+
+    /// `--fix-type` values, split at commas.
+    pub fix_types: Vec<str> = []
+    /// Respect `.gitignore` files (`--no-gitignore` clears it).
+    pub gitignore: bool = true
+    /// Per issue type (index: `std.arena.Ordinal.index(issue_type)`), whether it is reported.
+    pub included: Vec<bool> = []
+    /// Per issue type, its severity. A type that is not included is `Off`.
+    pub rules: Vec<Severity> = []
+
+    pub is_cache: bool = false
+    pub is_debug: bool = false
+    pub is_disable_config_hints: bool = false
+    pub is_disable_tag_hints: bool = false
+    pub is_fix: bool = false
+    pub is_fix_catalog: bool = true
+    pub is_fix_dependencies: bool = true
+    pub is_fix_files: bool = false
+    pub is_fix_unused_exports: bool = true
+    pub is_fix_unused_types: bool = true
+    pub is_format: bool = false
+    pub is_include_entry_exports: bool = false
+    pub is_include_subpath_exports: bool = false
+    pub is_production: bool = false
+    pub is_report_dependencies: bool = true
+    pub is_report_exports: bool = true
+    pub is_report_cycles: bool = false
+    pub is_report_files: bool = true
+    pub is_report_types: bool = true
+    pub is_report_values: bool = true
+    pub is_session: bool = false
+    pub is_show_progress: bool = false
+    pub is_strict: bool = false
+    pub is_prune_suppressions: bool = false
+    pub is_suppress_all: bool = false
+    pub is_trace: bool = false
+    pub is_treat_config_hints_as_errors: bool = false
+    pub is_treat_tag_hints_as_errors: bool = false
+    pub is_use_tsc_files: bool = false
+    pub is_watch: bool = false
+    pub check_suppressions: bool = false
+    pub no_suppressions: bool = false
+
+    /// `--max-issues`: how many issues are tolerated before the exit status becomes 1.
+    pub max_issues: u64 = 0
+    /// `--max-show-issues`: how many issues a reporter lists per type.
+    pub max_show_issues: Option<u64> = Option.None
+
+    /// Preprocessor modules to run (absolute paths or package specifiers).
+    pub preprocessor: Vec<str> = []
+    /// Preprocessor modules the configuration refers to (they count as used files).
+    pub preprocessor_inputs: Vec<str> = []
+    /// JSON text handed to preprocessors.
+    pub preprocessor_options: str = ""
+
+    /// JSDoc tags (each with its `@`) an export must have to be reported...
+    pub tags_include: Vec<str> = []
+    /// ...and tags that keep an export from being reported.
+    pub tags_exclude: Vec<str> = []
+
+    /// File name of the suppressions file, relative to `cwd` unless absolute.
+    pub suppressions_location: str = ""
+    pub trace_dependency: Option<str> = Option.None
+    pub trace_export: Option<str> = Option.None
+    /// Absolute path given to `--trace-file`.
+    pub trace_file: Option<str> = Option.None
+    /// The value of `--tsConfig`; empty when absent.
+    pub ts_config_file: str = ""
+    /// `--workspace` selectors, in the order given; empty when the flag is absent.
+    pub workspace: Vec<str> = []
+    /// Workspace patterns of the project (`package.json#workspaces` or `pnpm-workspace.yaml`).
+    pub workspaces: Vec<str> = []
+
+    // --- output settings taken straight from the command line
+    /// `--reporter` values; empty means the default reporter ("symbols").
+    pub reporter: Vec<str> = []
+    /// `--reporter-options`: JSON text handed to reporters.
+    pub reporter_options: str = ""
+    /// `--output-file` values, each `path` or `reporter=path`.
+    pub output_file: Vec<str> = []
+    pub no_exit_code: bool = false
+}
+
+/// Is this kind of issue part of the report?
+pub fn Options.includes(o: Options, kind: IssueType) -> bool {
+    let i = std.arena.Ordinal.index(kind)
+    i < o.included.len() && o.included[i]
+}
+
+/// The severity configured for a kind of issue (`Error` when nothing was configured).
+pub fn Options.rule(o: Options, kind: IssueType) -> Severity {
+    let i = std.arena.Ordinal.index(kind)
+    if i < o.rules.len() { o.rules[i] } else { Severity.Error }
+}
+
+/// Collects the debugging events fknip can print for `tools/probe` (the same events the
+/// instrumented knip prints: see tools/probe/README.md). A layer builds the JSON text of an
+/// event and hands it over; `main` writes the lines to the file named by `FKNIP_PROBE`.
+pub struct Probe {
+    /// False in normal runs: layers skip building events.
+    pub on: bool = false
+    /// Kinds of event to keep; empty keeps every kind.
+    pub kinds: Vec<str> = []
+    /// One JSON object per entry, in the order the events happened.
+    pub lines: Vec<str> = []
+}
+
+/// Should a layer bother to build an event of this kind?
+pub fn Probe.wants(p: Probe, kind: str) -> bool {
+    if !p.on {
+        return false
+    }
+    if p.kinds.len() == 0 {
+        return true
+    }
+    for k in p.kinds {
+        if k == kind {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds one event: `line` is a complete JSON object without a trailing newline.
+pub fn Probe.emit(mut p: Probe, move line: str) {
+    p.lines.push(line)
+}
+
+/// The answer of module resolution for one import specifier (knip: `ResolvedModule`).
+pub struct Resolved {
+    /// False when nothing was found (or the specifier is a Node.js builtin).
+    pub found: bool = false
+    /// Absolute path of the file the specifier leads to (mapped back to source when the
+    /// resolver landed on build output of a workspace).
+    pub path: str = ""
+    /// The file belongs to an installed package rather than to the project.
+    pub is_external: bool = false
+    /// Only a declaration file was found for a workspace package target.
+    pub is_declaration_only: bool = false
+    /// For an external file: the name of the dependency to credit; empty when unknown.
+    pub package_name: str = ""
+}

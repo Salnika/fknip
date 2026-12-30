@@ -1,0 +1,152 @@
+namespace fknip.resolve
+
+/// A directory of build output and the directory of the sources it was built from.
+pub struct OutDirMap {
+    pub src_dir: str
+    pub out_dir: str
+}
+
+/// What module resolution needs to know about one workspace of the project.
+pub struct WorkspaceEntry {
+    /// The workspace name: its directory relative to the root, `.` for the root.
+    pub name: str = ""
+    /// Absolute directory.
+    pub dir: str = ""
+    /// The `name` of its `package.json`; empty when it has none.
+    pub pkg_name: str = ""
+    /// False for a workspace that exists but is left out of this run (`--workspace`
+    /// selects others): files in it belong to no workspace, and its package name does
+    /// not lead to it.
+    pub included: bool = true
+    /// Its `package.json`; `exports` and `imports` are read from it.
+    pub manifest: fknip.data.Doc = fknip.data.Doc.new()
+    pub has_manifest: bool = false
+    /// Names under which other workspaces are known here (`"alias": "npm:pkg@1"` style
+    /// dependencies, knip's `Workspace.aliases`): `alias_names[i]` stands for the
+    /// package `alias_targets[i]`.
+    pub alias_names: Vec<str> = []
+    pub alias_targets: Vec<str> = []
+    /// Build output directories, longest first (see `augment_workspace`).
+    pub out_dir_maps: Vec<OutDirMap> = []
+}
+
+/// The workspaces of a project, findable by directory and by package name
+/// (the lookups of knip's `ConfigurationChief`). Read-only once filled.
+pub struct WorkspaceTable {
+    pub entries: Vec<WorkspaceEntry>
+    priv by_dir: Map<str, u32>
+    priv by_pkg_name: Map<str, u32>
+    priv alias_names: Set<str>
+}
+
+pub fn WorkspaceTable.new() -> WorkspaceTable {
+    WorkspaceTable { entries: [], by_dir: Map.new(), by_pkg_name: Map.new(), alias_names: Set.new() }
+}
+
+/// Adds a workspace. Add every workspace that exists, in knip's order (when two have
+/// the same package name the later one answers for it).
+pub fn WorkspaceTable.add(mut t: WorkspaceTable, move entry: WorkspaceEntry) {
+    let index = t.entries.len().to_u32()
+    t.by_dir.insert(entry.dir.clone(), index)
+    if entry.included {
+        t.by_pkg_name.insert(entry.pkg_name.clone(), index)
+    }
+    t.entries.push(entry)
+}
+
+/// Declares `name` as an alias some workspace uses for another one (knip's
+/// `workspaceAliasNames`): every alias of every workspace, included or not.
+pub fn WorkspaceTable.add_alias_name(mut t: WorkspaceTable, name: str) {
+    let _ = t.alias_names.insert(name.clone())
+}
+
+/// The workspace a file belongs to: the nearest workspace directory above it. `None` when
+/// there is none or that workspace is not included.
+pub fn WorkspaceTable.find_by_file(t: WorkspaceTable, file_path: str) -> Option<u32> {
+    let b: [u8] = file_path
+    let end = b.len()
+    while end > 0 {
+        end -= 1
+        if b[end] != '/' {
+            continue
+        }
+        if end == 0 {
+            break
+        }
+        if t.by_dir.lookup_bytes(b[..end]) is .Some(index) {
+            if t.entries[index.to_u64()].included {
+                return .Some(index)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// The workspace a package name leads to from `file_path`: the included workspace of
+/// that name, or the one an alias of the file's own workspace stands for.
+pub fn WorkspaceTable.find_by_package_name(t: WorkspaceTable, package_name: str, file_path: str) -> Option<u32> {
+    if t.by_pkg_name.lookup_str(package_name) is .Some(index) {
+        return .Some(index)
+    }
+    if !t.alias_names.contains_str(package_name) {
+        return .None
+    }
+    let .Some(own) = t.find_by_file(file_path) else {
+        return .None
+    }
+    let entry: view WorkspaceEntry = t.entries[own.to_u64()]
+    for i in 0..entry.alias_names.len() {
+        if entry.alias_names[i] == package_name {
+            return t.by_pkg_name.lookup_str(entry.alias_targets[i])
+        }
+    }
+    .None
+}
+
+/// Where a workspace keeps its sources and its build output, from the `rootDir` and
+/// `outDir` of its tsconfig (absolute, empty when not set): sources are in `rootDir`,
+/// else in `src` when that directory exists, else in `dir`.
+priv fn tsconfig_source_maps(dir: str, root_dir: str, out_dir: str, mut out: Vec<OutDirMap>) needs { std.sys.Fs } {
+    let src: str = fknip.vfs.join(dir, "src")
+    let resolved: str = if root_dir.len() > 0 { root_dir.clone() } else if fknip.vfs.is_dir(src) { src } else { dir.clone() }
+    out.push(OutDirMap { src_dir: resolved.clone(), out_dir: if out_dir.len() > 0 { out_dir.clone() } else { resolved.clone() } })
+    if root_dir.len() > 0 || out_dir.len() == 0 || resolved == dir {
+        return
+    }
+    out.push(OutDirMap { src_dir: dir.clone(), out_dir: out_dir.clone() })
+}
+
+/// Sets `entry.out_dir_maps` (knip: `augmentWorkspace`): the pairs the plugins and the
+/// tsconfig references give (`plugin_maps`), then, when the workspace has a tsconfig
+/// (`has_tsconfig`), the pairs its `rootDir` and `outDir` give. Duplicates are dropped
+/// and the longest output directory comes first.
+pub fn augment_workspace(mut entry: WorkspaceEntry, has_tsconfig: bool, root_dir: str, out_dir: str, plugin_maps: [OutDirMap]) needs { std.sys.Fs } {
+    let all: Vec<OutDirMap> = []
+    for i in 0..plugin_maps.len() {
+        all.push(OutDirMap { src_dir: plugin_maps[i].src_dir.clone(), out_dir: plugin_maps[i].out_dir.clone() })
+    }
+    if has_tsconfig {
+        tsconfig_source_maps(entry.dir, root_dir, out_dir, mut all)
+    }
+    let unique: Vec<OutDirMap> = []
+    for i in 0..all.len() {
+        let seen = for k in 0..unique.len() {
+            if unique[k].src_dir == all[i].src_dir && unique[k].out_dir == all[i].out_dir {
+                break true
+            }
+        } else {
+            false
+        }
+        if seen {
+            continue
+        }
+        // Insertion keeps equal lengths in their order, as a stable sort does.
+        let at = unique.len()
+        while at > 0 && unique[at - 1].out_dir.len() < all[i].out_dir.len() {
+            at -= 1
+        }
+        unique.insert(at, OutDirMap { src_dir: all[i].src_dir.clone(), out_dir: all[i].out_dir.clone() }) ?? ()
+    }
+    entry.out_dir_maps = unique
+}

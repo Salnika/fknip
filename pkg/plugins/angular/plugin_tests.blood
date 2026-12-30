@@ -1,0 +1,146 @@
+namespace fknip.plugins.angular
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: every option that names files, and the configurations" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@angular/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/angular.json", "{\"version\":1,\"projects\":{\"app\":{\"architect\":{\"build\":{\"builder\":\"@angular/build:application\",\"options\":{\"main\":\"src/main.ts\",\"browser\":\"src/browser.ts\",\"server\":\"src/server.ts\",\"ssr\":{\"entry\":\"src/ssr.ts\"},\"polyfills\":[\"zone.js\",\"src/poly.ts\",\"\"],\"styles\":[\"src/a.css\",{\"input\":\"src/b.css\",\"inject\":false},3],\"scripts\":[{\"input\":\"x.js\"},\"y.js\"],\"assets\":[\"src/assets\",{\"glob\":\"**\",\"input\":\"node_modules/pkg/dist\",\"output\":\"/\"},{\"glob\":\"**\",\"input\":\"C:\\\\a\\\\node_modules\\\\q\"}],\"fileReplacements\":[{\"replace\":\"a\",\"with\":\"b.ts\"},{\"replace\":\"a\",\"replaceWith\":\"c.ts\"},\"z\"],\"providersFile\":\"src/prov.ts\",\"setupFiles\":[\"src/setup.ts\"],\"tsConfig\":\"tsconfig.app.json\"},\"configurations\":{\"production\":{\"styles\":[\"prod.css\"],\"main\":\"\"},\"dev\":{\"browser\":\"src/dev.ts\"},\"junk\":3}}}}}}")?
+        assert found("angular", [])? == [
+            "angular dependency:@angular/build",
+            "angular deferResolveEntry:prod.css production dir=/p",
+            "angular deferResolveEntry:src/dev.ts dir=/p",
+            "angular deferResolveEntry:src/main.ts production dir=/p",
+            "angular deferResolveEntry:x.js production dir=/p",
+            "angular deferResolveEntry:y.js production dir=/p",
+            "angular deferResolveEntry:src/a.css dir=/p",
+            "angular deferResolveEntry:src/b.css dir=/p",
+            "angular dependency:node_modules/pkg/dist production dir=/p",
+            "angular dependency:C:/a/node_modules/q production dir=/p",
+            "angular deferResolve:zone.js production dir=/p",
+            "angular deferResolve:src/poly.ts production dir=/p",
+            "angular deferResolveEntry:b.ts production dir=/p",
+            "angular deferResolveEntry:c.ts production dir=/p",
+            "angular deferResolveEntry:src/browser.ts production dir=/p",
+            "angular deferResolveEntry:src/server.ts production dir=/p",
+            "angular deferResolveEntry:src/ssr.ts production dir=/p",
+            "angular deferResolveEntry:src/prov.ts production dir=/p",
+            "angular deferResolveEntry:src/setup.ts production dir=/p",
+            "angular entry:/p/angular.json",
+        ]
+    }
+}
+
+test "resolve_config: the unit-test builder without options runs vitest" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@angular/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/angular.json", r#"{"version":1,"projects":{"app":{"architect":{"test":{"builder":"@angular/build:unit-test","options":{}}}}}}"#)?
+        assert found("angular", [])? == [
+            "angular dependency:@angular/build",
+            "angular dependency:happy-dom optional",
+            "angular dependency:jsdom optional",
+            "angular entry:/p/angular.json",
+        ]
+    }
+}
+
+test "resolve_config: a unit-test target without an `options` section" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@angular/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/angular.json", r#"{"version":1,"projects":{"app":{"architect":{"test":{"builder":"@angular/build:unit-test"}}}}}"#)?
+        assert found("angular", [])? == [
+            "angular dependency:@angular/build",
+            "angular dependency:happy-dom optional",
+            "angular dependency:jsdom optional",
+            "angular entry:/p/angular.json",
+        ]
+    }
+}
+
+test "resolve_config: the unit-test builder in a browser" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@angular/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/angular.json", r#"{"version":1,"projects":{"app":{"architect":{"test":{"builder":"@angular-devkit/build-angular:unit-test","options":{"browsers":["chromium"],"runner":"vitest"}}}}}}"#)?
+        assert found("angular", [])? == [
+            "angular dependency:@angular-devkit/build-angular",
+            "angular entry:/p/angular.json",
+        ]
+    }
+}
+
+test "resolve_config: the unit-test builder with karma" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@angular/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/angular.json", r#"{"version":1,"projects":{"app":{"architect":{"test":{"builder":"@angular/build:unit-test","options":{"runner":"karma","browsers":[]}}}}}}"#)?
+        assert found("angular", [])? == [
+            "angular dependency:@angular/build",
+            "angular entry:/p/angular.json",
+        ]
+    }
+}
+
+test "resolve_config: the karma builder without a karma configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@angular/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/angular.json", r#"{"version":1,"projects":{"app":{"architect":{"test":{"builder":"@angular/build:karma","options":{"include":["src/**/*.test.ts"],"exclude":["src/x.ts"]}}}}}}"#)?
+        assert found("angular", [])? == [
+            "angular dependency:@angular/build",
+            "angular entry:src/**/*.test.ts",
+            "angular entry:!src/x.ts",
+            "angular dependency:karma-jasmine",
+            "angular dependency:karma-chrome-launcher",
+            "angular dependency:karma-jasmine-html-reporter",
+            "angular dependency:karma-coverage",
+            "angular dependency:jasmine-core",
+            "angular entry:/p/angular.json",
+        ]
+    }
+}
+
+test "resolve_config: the karma builder with a karma configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@angular/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/angular.json", r#"{"version":1,"projects":{"app":{"architect":{"test":{"builder":"@angular-devkit/build-angular:karma","options":{"karmaConfig":"conf/karma.conf.js","polyfills":"zone.js"}}}}}}"#)?
+        assert found("angular", [])? == [
+            "angular dependency:@angular-devkit/build-angular",
+            "angular deferResolve:zone.js dir=/p",
+            "angular entry:**/*.spec.ts",
+            "angular entry:/p/angular.json",
+        ]
+    }
+}
+
+test "resolve_config: projects without targets and builders of other packages" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@angular/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/angular.json", r#"{"projects":{"a":{"root":""},"b":{"architect":{"serve":{"builder":"@acme/builders:dev:x"},"y":{"builder":""},"z":{}}}}}"#)?
+        assert found("angular", [])? == [
+            "angular dependency:@acme/builders",
+            "angular entry:/p/angular.json",
+        ]
+    }
+}
+
+test "resolve_config: options of lint and storybook targets" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@angular/cli":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/angular.json", r#"{"projects":{"a":{"root":"projects/a","sourceRoot":"projects/a/src","architect":{"build":{"builder":"@angular/build:application","options":{"main":"projects/a/src/main.ts"}},"lint":{"builder":"@angular-eslint/builder:lint","options":{"eslintConfig":"projects/a/e.js"}},"sb":{"builder":"@storybook/angular:start-storybook","options":{"configDir":".sb"}}}}}}"#)?
+        assert found("angular", [])? == [
+            "angular dependency:@angular/build",
+            "angular deferResolveEntry:projects/a/src/main.ts production dir=/p",
+            "angular dependency:@angular-eslint/builder",
+            "angular dependency:@storybook/angular",
+            "angular entry:/p/angular.json",
+        ]
+    }
+}

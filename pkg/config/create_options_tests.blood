@@ -1,0 +1,174 @@
+namespace fknip.config
+
+/// Writes `text` to `path` in the in-memory file system, making its directory.
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${fknip.vfs.dirname(path)}"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(path, text)?
+}
+
+/// The options of a run of `flags` in `/p`.
+priv fn project_for(flags: [str]) -> Project needs { std.sys.Fs } fails { Error } {
+    let args = parse_args(flags) catch {
+        e => fail Error.configuration(e.message)
+    }
+    let tree = fknip.vfs.Tree.new()
+    create_options(args, Host { cwd: "/p" }, mut tree)?
+}
+
+/// What a run of `flags` in `/p` fails with, as knip prints it on stderr.
+priv fn failure_for(flags: [str]) -> str needs { std.sys.Fs } {
+    match try project_for(flags) {
+        .Ok(_) => "no failure",
+        .Err(e) => e.stderr_text(),
+    }
+}
+
+test "create_options: a project without configuration gets knip's defaults" {
+    provide { std.sys.MemFs } {
+        put_file("/p/package.json", "{\"name\":\"p\"}")?
+        let project = project_for([])?
+        let o = project.options
+        assert o.cwd == "/p"
+        assert o.config_file_path == ""
+        assert o.cache_location == "/p/node_modules/.cache/knip"
+        assert o.gitignore && !o.is_production && !o.is_strict && !o.is_fix
+        assert o.includes(.Files) && o.includes(.Exports) && !o.includes(.NsExports) && !o.includes(.Cycles)
+        assert o.rule(.Files) == .Error && o.rule(.Cycles) == .Off
+        assert o.is_report_dependencies && o.is_report_files && !o.is_report_cycles
+        assert o.max_issues == 0 && o.max_show_issues == .None
+        assert o.workspaces.len() == 0
+        assert project.manifest.name() == "p"
+        assert project.manifest_is_json
+        assert fknip.data.to_json(project.config, project.config.root) == "{}"
+        assert project.catalogs.len() == 1 && project.catalogs[0].file_path == "/p/package.json"
+        assert project.warnings.len() == 0
+        // Progress is only shown on a terminal, and not with --no-progress or --debug.
+        assert !o.is_show_progress
+        let args = parse_args([]) catch {
+            e => fail Error.configuration(e.message)
+        }
+        let quiet = parse_args(["--no-progress"]) catch {
+            e => fail Error.configuration(e.message)
+        }
+        let tree = fknip.vfs.Tree.new()
+        assert create_options(args, Host { cwd: "/p", is_tty: true }, mut tree)?.options.is_show_progress
+        assert !create_options(quiet, Host { cwd: "/p", is_tty: true }, mut tree)?.options.is_show_progress
+        // --directory is resolved against the working directory of the process.
+        let elsewhere = parse_args(["--directory", "p"]) catch {
+            e => fail Error.configuration(e.message)
+        }
+        assert create_options(elsewhere, Host { cwd: "/" }, mut tree)?.options.cwd == "/p"
+    }
+}
+
+test "create_options: flags and configuration together" {
+    provide { std.sys.MemFs } {
+        put_file("/p/package.json", "{\"name\":\"p\",\"workspaces\":[\"packages/*\"],\"knip\":{\"entry\":[\"a.ts\"],\"tags\":[\"-internal\"]}}")?
+        put_file("/p/knip.json", "{\"rules\":{\"files\":\"warn\",\"types\":\"off\"},\"exclude\":[\"duplicates\"],\"includeEntryExports\":true}")?
+        let project = project_for(["--production", "--strict", "--max-issues", "7", "--max-show-issues=2", "--include", "nsTypes", "-W", "packages/a", "--tags=+public", "--no-gitignore", "--fix-type", "exports,types"])?
+        let o = project.options
+        assert o.config_file_path == "/p/knip.json"
+        assert o.is_production && o.is_strict && !o.gitignore
+        assert o.max_issues == 7 && o.max_show_issues == .Some(2)
+        assert o.workspace == ["packages/a"]
+        assert o.workspaces == ["packages/*"]
+        assert o.rule(.Files) == .Warn && o.rule(.Types) == .Off
+        assert !o.includes(.Duplicates) && o.includes(.NsTypes) && !o.includes(.Types)
+        // The option only follows the flag; the setting of the file reaches the chief.
+        assert !o.is_include_entry_exports
+        assert RootConfig.of(project.config, project.config.root, o.is_include_entry_exports, false).is_include_entry_exports
+        assert o.is_fix && o.fix_types == ["exports", "types"]
+        assert o.is_fix_unused_exports && o.is_fix_unused_types && !o.is_fix_dependencies
+        // The file wins over package.json#knip key by key; the tags of the command line
+        // replace those of the configuration.
+        assert fknip.data.to_json(project.config, project.config.root) == "{\"entry\":[\"a.ts\"],\"tags\":[\"-internal\"],\"rules\":{\"files\":\"warn\",\"types\":\"off\"},\"exclude\":[\"duplicates\"],\"includeEntryExports\":true}"
+        assert o.tags_include == ["@public"] && o.tags_exclude.len() == 0
+    }
+}
+
+test "create_options: configuration files by name and by flag" {
+    provide { std.sys.MemFs } {
+        put_file("/p/package.json", "{\"name\":\"p\"}")?
+        put_file("/p/.knip.jsonc", "{ // comment\n  \"entry\": [\"x.ts\"], }")?
+        put_file("/p/conf/k.yaml", "entry:\n  - y.ts\n")?
+        put_file("/p/conf/k.toml", "entry = [\"z.ts\"]\n")?
+        let found = project_for([])?
+        assert found.options.config_file_path == "/p/.knip.jsonc"
+        assert fknip.data.to_json(found.config, found.config.root) == "{\"entry\":[\"x.ts\"]}"
+        let yaml = project_for(["-c", "conf/k.yaml"])?
+        assert yaml.options.config_file_path == "/p/conf/k.yaml"
+        assert fknip.data.to_json(yaml.config, yaml.config.root) == "{\"entry\":[\"y.ts\"]}"
+        let toml = project_for(["--config=conf/k.toml"])?
+        assert fknip.data.to_json(toml.config, toml.config.root) == "{\"entry\":[\"z.ts\"]}"
+    }
+}
+
+test "create_options: pnpm workspaces and catalogs" {
+    provide { std.sys.MemFs } {
+        put_file("/p/package.json", "{\"name\":\"p\"}")?
+        put_file("/p/pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n  - '!packages/x'\ncatalog:\n  react: ^19\n")?
+        let project = project_for([])?
+        assert project.options.workspaces == ["packages/*", "!packages/x"]
+        assert project.catalogs.len() == 1
+        assert project.catalogs[0].file_path == "/p/pnpm-workspace.yaml"
+        let c = project.catalogs[0]
+        assert fknip.data.to_json(c.doc, c.catalog()) == "{\"react\":\"^19\"}"
+    }
+}
+
+test "create_options: knip's failures, word for word" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert failure_for([]) == "ERROR: Unable to find package.json\n"
+        put_file("/p/package.json", "{ nope")?
+        assert failure_for([]) == "ERROR: Error parsing /p/package.json \nReason: Expected property name or '}' in JSON at position 2 (line 1 column 3)\n"
+        put_file("/p/package.json", "{\"name\":\"p\"}")?
+        assert failure_for(["--config", "missing.json"]) == "ERROR: Unable to find missing.json or package.json#knip\n"
+        assert failure_for(["--max-issues", "abc"]) == "ERROR: Option --max-issues expects a non-negative integer, got: abc\n"
+        assert failure_for(["--include", "file"]) == "ERROR: Invalid issue type: file\n"
+        assert failure_for(["--fix", "--suppress-all"]) == "ERROR: Cannot combine --fix with --suppress-all. Run fixes first, then run Knip with --suppress-all.\n"
+        put_file("/p/knip.json", "{ \"entry\": [")?
+        assert failure_for([]) == "ERROR: Error loading /p/knip.json\nReason: Error parsing /p/knip.json \n"
+        put_file("/p/knip.json", "[]")?
+        assert failure_for([]) == "ERROR: Expected an object as configuration from /p/knip.json\n"
+        put_file("/p/knip.json", "{\"typo\":1,\"entry\":5}")?
+        assert failure_for([]) == "ERROR: Invalid input (location: entry, expected: array)\nERROR: Invalid input (unrecognized_keys: typo)\n"
+        put_file("/p/knip.ts", "throw new Error('no')")?
+        assert failure_for(["-c", "knip.ts"]) == "ERROR: Error loading /p/knip.ts\nReason: no\n"
+    }
+}
+
+test "create_options: unknown issue types in the configuration are warned about and dropped" {
+    provide { std.sys.MemFs } {
+        put_file("/p/package.json", "{\"name\":\"p\"}")?
+        put_file("/p/knip.json", "{\"include\":[\"files\",\"nope\"],\"rules\":{\"filez\":\"error\",\"files\":\"warn\"}}")?
+        let project = project_for([])?
+        assert project.warnings == ["Ignored unknown issue type \"filez\" in rules", "Ignored unknown issue type \"nope\" in include"]
+        assert fknip.data.to_json(project.config, project.config.root) == "{\"include\":[\"files\"],\"rules\":{\"files\":\"warn\"}}"
+        // A failure after the warnings carries them.
+        let failed = try project_for(["--max-issues", "x"])
+        assert failed is .Err(_)
+        if failed is .Err(e) {
+            assert e.stderr_text() == "WARNING: Ignored unknown issue type \"filez\" in rules\nWARNING: Ignored unknown issue type \"nope\" in include\nERROR: Option --max-issues expects a non-negative integer, got: x\n"
+        }
+    }
+}
+
+test "create_options: a JavaScript configuration whose value the caller has" {
+    provide { std.sys.MemFs } {
+        put_file("/p/package.json", "{\"name\":\"p\"}")?
+        put_file("/p/knip.ts", "export default { ignoreDependencies: [/^@org/] }")?
+        let args = parse_args([]) catch {
+            e => fail Error.configuration(e.message)
+        }
+        let tree = fknip.vfs.Tree.new()
+        let host = Host { cwd: "/p", evaluated_config: .Some("{\"ignoreDependencies\":[{\"$$regexp\":\"^@org\",\"flags\":\"\"}],\"compilers\":{\"css\":{\"$$function\":\"css\"}}}") }
+        let project = create_options(args, host, mut tree)?
+        assert project.options.config_file_path == "/p/knip.ts"
+        let config = RootConfig.of(project.config, project.config.root, false, false)
+        assert config.ignore_dependencies.len() == 1
+        assert config.ignore_dependencies[0].is_regexp_value && config.ignore_dependencies[0].matches("@org/x")
+        assert config.compilers.len() == 1 && config.compilers[0].extension == ".css" && config.compilers[0].kind == .Function
+    }
+}

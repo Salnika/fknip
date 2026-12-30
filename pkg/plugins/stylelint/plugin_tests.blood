@@ -1,0 +1,67 @@
+namespace fknip.plugins.stylelint
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("stylelint ") {
+            out.push(line[10..].clone())
+        }
+    }
+    out
+}
+
+test "stylelint: everything a configuration names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"stylelint":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/stylelint.config.js", "module.exports = { extends: ['stylelint-config-a', './base.json', { plugins: ['in-extends'], extends: 'deep' }], plugins: ['p1', { ruleName: 'x' }, './p2.js'], processors: ['pr1', ['pr2', {}]], customSyntax: 'postcss-x', overrides: [{ files: ['*.scss'], customSyntax: 'postcss-scss', extends: ['o1'] }, { customSyntax: {} }] }")?
+        fknip.plugins.fixture_put("/p/base.json", r#"{"plugins":"single","processors":"one"}"#)?
+        assert inputs_found([])? == [
+            "deferResolve:stylelint-config-a",
+            "deferResolve:./base.json",
+            "deferResolve:deep",
+            "deferResolve:in-extends",
+            "deferResolve:p1",
+            "deferResolve:./p2.js",
+            "deferResolve:pr1",
+            "deferResolve:pr2",
+            "deferResolve:postcss-x",
+            "deferResolve:o1",
+            "deferResolve:postcss-scss",
+            "entry:/p/stylelint.config.js",
+            "deferResolve:single",
+            "deferResolve:one",
+            "entry:/p/base.json",
+        ]
+    }
+}
+
+test "stylelint: a section of package.json" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"stylelint":"1"},"stylelint":{"extends":"","plugins":[]}}"#)?
+        assert inputs_found([])? == []
+    }
+}
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","stylelint":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "stylelint: command lines" {
+    provide { std.sys.MemFs } {
+        assert script_uses(r#"stylelint "**/*.css" --customSyntax postcss-scss --custom-formatter ./f.js --config c.json"#)? == [
+            "binary:stylelint",
+            "deferResolve:./f.js",
+            "deferResolve:postcss-scss",
+            "config:c.json plugin=stylelint",
+        ]
+    }
+}

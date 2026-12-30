@@ -1,0 +1,44 @@
+namespace fknip.plugins.vite_plugin_pages
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: a list of directories" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vite-plugin-pages":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import pages from "vite-plugin-pages"; export default { plugins: [pages({ dirs: ["a", { dir: "b", baseRoute: "x" }, 3] })] };"#)?
+        assert found("vite-plugin-pages", [])? == [
+            "entry:/p/a/**/*.{vue,jsx,tsx,md,mdx} production",
+            "entry:/p/b/**/*.{vue,jsx,tsx,md,mdx} production",
+            "entry:/p/vite.config.ts",
+            "ignore:~pages",
+            "ignore:~react-pages",
+            "ignore:~solid-pages",
+        ]
+    }
+}
+
+test "resolve_from_ast: the last call that names a directory counts" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vite-plugin-pages":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import pages from "vite-plugin-pages"; export default { plugins: [pages({ dirs: "a/../o" }), pages({ dirs: "z" }), pages({ dirs: [] })] };"#)?
+        assert found("vite-plugin-pages", [])? == [
+            "entry:/p/z/**/*.{vue,jsx,tsx,md,mdx} production",
+            "entry:/p/vite.config.ts",
+            "ignore:~pages",
+            "ignore:~react-pages",
+            "ignore:~solid-pages",
+        ]
+    }
+}

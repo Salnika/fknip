@@ -1,0 +1,32 @@
+namespace fknip.eval
+
+// What the tag of an opaque value of the evaluator's `Doc` says (`Doc.tag(v)`), and what
+// its first payload (`Doc.tag_a(v)`) holds. Readers that only want data can treat every
+// opaque value alike; `to_probe_json` shows how each prints.
+
+/// An unknown value: something the evaluator did not compute (an import of a package it
+/// did not evaluate, `process.argv`, a call of an unknown function).
+pub const TAG_NONE: u8 = 0
+/// A regular expression. Payload: the object `{ source, flags }`.
+pub const TAG_REGEXP: u8 = 1
+/// A `Map`. Payload: the array of its `[key, value]` pairs.
+pub const TAG_MAP: u8 = 2
+/// A `Set`. Payload: the array of its items.
+pub const TAG_SET: u8 = 3
+/// A symbol. Payload: its description, a string.
+pub const TAG_SYMBOL: u8 = 4
+/// A `Date`. Payload: its ISO text, or `undefined` when the evaluator does not know it.
+pub const TAG_DATE: u8 = 5
+/// A `URL`. Payload: its `href`, a string.
+pub const TAG_URL: u8 = 6
+/// An `Error`. Payload: the object `{ message, name }`.
+pub const TAG_ERROR: u8 = 7
+/// A BigInt. Payload: its digits, a string.
+pub const TAG_BIGINT: u8 = 8
+/// A built-in object (`Math`, `path`, `process`, the `Array` constructor). The second
+/// payload is the evaluator's number for it.
+pub const TAG_NAMESPACE: u8 = 9
+/// A `Buffer` or typed array. Payload: its text when known, else `undefined`.
+pub const TAG_BYTES: u8 = 10
+/// A promise that never settles or whose value is unknown.
+pub const TAG_PROMISE: u8 = 11

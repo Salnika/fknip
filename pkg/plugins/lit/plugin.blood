@@ -1,0 +1,25 @@
+namespace fknip.plugins.lit
+
+priv const LIBRARY: fknip.plugins.custom_elements.ElementLibrary = fknip.plugins.custom_elements.ElementLibrary { key: "lit" }
+
+/// knip's `isLitDecoratorsSpecifier`: the modules that export Lit's `customElement`.
+priv fn is_decorators_module(module: str) -> bool {
+    if module == "lit-element" {
+        return true
+    }
+    for package_name in ["lit", "@lit/reactive-element", "lit-element"] {
+        if module == "$package_name/decorators.js" || module == "$package_name/decorators" || module.starts_with("$package_name/decorators/") {
+            return true
+        }
+    }
+    false
+}
+
+/// knip: `registerVisitors`: classes registered with `@customElement`.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    fknip.plugins.custom_elements.registration_kinds(LIBRARY)
+}
+
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    fknip.plugins.custom_elements.visit_element_registration(ast, src, n, LIBRARY, { module => is_decorators_module(module) }, mut vc)
+}

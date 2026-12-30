@@ -1,0 +1,37 @@
+namespace fknip.plugins.tauri
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("tauri ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: commands as text and as an object" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@tauri-apps/cli":"1"},"workspaces":["ui"]}"#)?
+        fknip.plugins.fixture_put("/p/ui/package.json", r#"{"name":"ui","scripts":{"x":"ui-tool"}}"#)?
+        fknip.plugins.fixture_put("/p/src-tauri/tauri.conf.json", r#"{"build":{"beforeDevCommand":"pnpm exec dev-tool","beforeBuildCommand":{"script":"npm run x","cwd":"../ui"},"beforeBundleCommand":{"cwd":"x"}}}"#)?
+        assert found([])? == [
+            "tauri binary:dev-tool dir=/p",
+            "tauri entry:/p/src-tauri/tauri.conf.json",
+        ]
+    }
+}
+
+test "resolve_config: `Tauri.toml` spells the keys with dashes" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@tauri-apps/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/src-tauri/Tauri.toml", "[build]\nbefore-dev-command = \"one\"\nbefore-build-command = { script = \"two\" }\nbefore-bundle-command = \"\"\n")?
+        assert found([])? == [
+            "tauri binary:one optional dir=/p",
+            "tauri binary:two optional dir=/p",
+            "tauri entry:/p/src-tauri/Tauri.toml",
+        ]
+    }
+}

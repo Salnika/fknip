@@ -1,0 +1,312 @@
+namespace fknip.shell
+
+/// The operator a node carries, one value per spelling: `|` of a pipeline, `>>` of a
+/// redirect, `-f` of a test, `:-` of a parameter expansion, `+=` of an arithmetic
+/// expression. `Op.text` gives the spelling.
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Op {
+    None,
+    Pipe,
+    PipeAmp,
+    AndAnd,
+    OrOr,
+    DoubleSemi,
+    SemiAmp,
+    DoubleSemiAmp,
+    Gt,
+    GtGt,
+    Lt,
+    LtGt,
+    LtAmp,
+    GtAmp,
+    GtPipe,
+    AmpGt,
+    AmpGtGt,
+    LtLt,
+    LtLtDash,
+    LtLtLt,
+    // Unary tests of `[[ ]]`: `-a` ... `-z`, then the upper case ones.
+    TestA,
+    TestB,
+    TestC,
+    TestD,
+    TestE,
+    TestF,
+    TestG,
+    TestH,
+    TestK,
+    TestN,
+    TestO,
+    TestP,
+    TestR,
+    TestS,
+    TestT,
+    TestU,
+    TestV,
+    TestW,
+    TestX,
+    TestZ,
+    TestUpperG,
+    TestUpperL,
+    TestUpperN,
+    TestUpperO,
+    TestUpperR,
+    TestUpperS,
+    // Binary tests of `[[ ]]`.
+    EqEq,
+    BangEq,
+    EqTilde,
+    Eq,
+    TestEq,
+    TestNe,
+    TestLt,
+    TestLe,
+    TestGt,
+    TestGe,
+    TestNt,
+    TestOt,
+    TestEf,
+    // Parameter expansion operators.
+    Dash,
+    Plus,
+    Question,
+    ColonDash,
+    ColonEq,
+    ColonPlus,
+    ColonQuestion,
+    Colon,
+    Hash,
+    HashHash,
+    Percent,
+    PercentPercent,
+    Slash,
+    SlashSlash,
+    SlashHash,
+    SlashPercent,
+    Caret,
+    CaretCaret,
+    Comma,
+    CommaComma,
+    At,
+    Star,
+    // Arithmetic operators not listed above.
+    PlusEq,
+    DashEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    LtLtEq,
+    GtGtEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    Amp,
+    LtEq,
+    GtEq,
+    StarStar,
+    PlusPlus,
+    DashDash,
+    Bang,
+    Tilde,
+}
+
+/// The spelling of an operator; empty for `None`.
+pub fn Op.text(op: Op) -> str {
+    match op {
+        .None => "",
+        .Pipe => "|",
+        .PipeAmp => "|&",
+        .AndAnd => "&&",
+        .OrOr => "||",
+        .DoubleSemi => ";;",
+        .SemiAmp => ";&",
+        .DoubleSemiAmp => ";;&",
+        .Gt => ">",
+        .GtGt => ">>",
+        .Lt => "<",
+        .LtGt => "<>",
+        .LtAmp => "<&",
+        .GtAmp => ">&",
+        .GtPipe => ">|",
+        .AmpGt => "&>",
+        .AmpGtGt => "&>>",
+        .LtLt => "<<",
+        .LtLtDash => "<<-",
+        .LtLtLt => "<<<",
+        .TestA => "-a",
+        .TestB => "-b",
+        .TestC => "-c",
+        .TestD => "-d",
+        .TestE => "-e",
+        .TestF => "-f",
+        .TestG => "-g",
+        .TestH => "-h",
+        .TestK => "-k",
+        .TestN => "-n",
+        .TestO => "-o",
+        .TestP => "-p",
+        .TestR => "-r",
+        .TestS => "-s",
+        .TestT => "-t",
+        .TestU => "-u",
+        .TestV => "-v",
+        .TestW => "-w",
+        .TestX => "-x",
+        .TestZ => "-z",
+        .TestUpperG => "-G",
+        .TestUpperL => "-L",
+        .TestUpperN => "-N",
+        .TestUpperO => "-O",
+        .TestUpperR => "-R",
+        .TestUpperS => "-S",
+        .EqEq => "==",
+        .BangEq => "!=",
+        .EqTilde => "=~",
+        .Eq => "=",
+        .TestEq => "-eq",
+        .TestNe => "-ne",
+        .TestLt => "-lt",
+        .TestLe => "-le",
+        .TestGt => "-gt",
+        .TestGe => "-ge",
+        .TestNt => "-nt",
+        .TestOt => "-ot",
+        .TestEf => "-ef",
+        .Dash => "-",
+        .Plus => "+",
+        .Question => "?",
+        .ColonDash => ":-",
+        .ColonEq => ":=",
+        .ColonPlus => ":+",
+        .ColonQuestion => ":?",
+        .Colon => ":",
+        .Hash => "#",
+        .HashHash => "##",
+        .Percent => "%",
+        .PercentPercent => "%%",
+        .Slash => "/",
+        .SlashSlash => "//",
+        .SlashHash => "/#",
+        .SlashPercent => "/%",
+        .Caret => "^",
+        .CaretCaret => "^^",
+        .Comma => ",",
+        .CommaComma => ",,",
+        .At => "@",
+        .Star => "*",
+        .PlusEq => "+=",
+        .DashEq => "-=",
+        .StarEq => "*=",
+        .SlashEq => "/=",
+        .PercentEq => "%=",
+        .LtLtEq => "<<=",
+        .GtGtEq => ">>=",
+        .AmpEq => "&=",
+        .PipeEq => "|=",
+        .CaretEq => "^=",
+        .Amp => "&",
+        .LtEq => "<=",
+        .GtEq => ">=",
+        .StarStar => "**",
+        .PlusPlus => "++",
+        .DashDash => "--",
+        .Bang => "!",
+        .Tilde => "~",
+    }
+}
+
+/// The unary test operator spelled by `text` (`-f`, `-z`, ...), or `None`.
+priv fn unary_test_op(text: [u8]) -> Op {
+    if text.len() != 2 || text[0] != '-' {
+        return .None
+    }
+    match text[1] {
+        'a' => .TestA,
+        'b' => .TestB,
+        'c' => .TestC,
+        'd' => .TestD,
+        'e' => .TestE,
+        'f' => .TestF,
+        'g' => .TestG,
+        'h' => .TestH,
+        'k' => .TestK,
+        'n' => .TestN,
+        'o' => .TestO,
+        'p' => .TestP,
+        'r' => .TestR,
+        's' => .TestS,
+        't' => .TestT,
+        'u' => .TestU,
+        'v' => .TestV,
+        'w' => .TestW,
+        'x' => .TestX,
+        'z' => .TestZ,
+        'G' => .TestUpperG,
+        'L' => .TestUpperL,
+        'N' => .TestUpperN,
+        'O' => .TestUpperO,
+        'R' => .TestUpperR,
+        'S' => .TestUpperS,
+        _ => .None,
+    }
+}
+
+/// The binary test operator spelled by `text` (`==`, `-eq`, `<`, ...), or `None`.
+priv fn binary_test_op(text: [u8]) -> Op {
+    let n = text.len()
+    if n == 1 {
+        return match text[0] {
+            '=' => .Eq,
+            '<' => .Lt,
+            '>' => .Gt,
+            _ => .None,
+        }
+    }
+    if n == 2 {
+        if text[1] == '=' {
+            return match text[0] {
+                '=' => .EqEq,
+                '!' => .BangEq,
+                _ => .None,
+            }
+        }
+        if text[0] == '=' && text[1] == '~' {
+            return .EqTilde
+        }
+        return .None
+    }
+    if n != 3 || text[0] != '-' {
+        return .None
+    }
+    let a = text[1]
+    let b = text[2]
+    if a == 'e' && b == 'q' {
+        return .TestEq
+    }
+    if a == 'n' && b == 'e' {
+        return .TestNe
+    }
+    if a == 'l' && b == 't' {
+        return .TestLt
+    }
+    if a == 'l' && b == 'e' {
+        return .TestLe
+    }
+    if a == 'g' && b == 't' {
+        return .TestGt
+    }
+    if a == 'g' && b == 'e' {
+        return .TestGe
+    }
+    if a == 'n' && b == 't' {
+        return .TestNt
+    }
+    if a == 'o' && b == 't' {
+        return .TestOt
+    }
+    if a == 'e' && b == 'f' {
+        return .TestEf
+    }
+    .None
+}

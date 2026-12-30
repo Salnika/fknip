@@ -1,0 +1,104 @@
+namespace fknip.data
+
+// Containers that grow. The children of a container are consecutive words of `kids`. One
+// whose words are the last of `kids` grows in place. Any other is moved to the end the
+// first time it grows, with free words after it, twice as many each time: adding children
+// one by one costs the same whatever the size, as a JavaScript program expects.
+
+/// What the first free word after the children of a container holds. The second one is the
+/// id of the container, the third how many words are free, these three included. No child
+/// is this number: ids and positions stay below it.
+priv const SPARE: u32 = 0xffff_fffe
+/// Free words left after a small container when it is moved.
+priv const SMALLEST_ROOM: u64 = 12
+
+/// Makes `more` words writable right after the `used` words of the children of container
+/// `v`, which may move. Returns where the children start.
+priv fn make_room(mut d: Doc, v: u32, used: u64, more: u64) -> u64 {
+    let from = d.nodes[v.to_u64()].a.to_u64()
+    let end = from + used
+    let total = d.kids.len()
+    if end == total {
+        for _ in 0..more {
+            d.kids.push(0)
+        }
+        return from
+    }
+    let free = room_after(d, v, end)
+    if free >= more {
+        note_room(mut d, v, end + more, free - more)
+        return from
+    }
+    let room = if used + more > SMALLEST_ROOM { used + more } else { SMALLEST_ROOM }
+    for i in from..end {
+        d.kids.push(d.kids[i])
+    }
+    for _ in 0..more + room {
+        d.kids.push(0)
+    }
+    note_room(mut d, v, total + used + more, room)
+    d.nodes[v.to_u64()].a = total.to_u32()
+    total
+}
+
+/// Number of free words that belong to container `v` from word `at` on, where its
+/// children end.
+priv fn room_after(d: Doc, v: u32, at: u64) -> u64 {
+    if at + 3 <= d.kids.len() && d.kids[at] == SPARE && d.kids[at + 1] == v {
+        return d.kids[at + 2].to_u64()
+    }
+    0
+}
+
+/// Writes down that the `free` words from `at` on belong to container `v`. Fewer than three
+/// cannot be described and are lost.
+priv fn note_room(mut d: Doc, v: u32, at: u64, free: u64) {
+    if free >= 3 {
+        d.kids[at] = SPARE
+        d.kids[at + 1] = v
+        d.kids[at + 2] = free.to_u32()
+        return
+    }
+    for i in 0..free {
+        d.kids[at + i] = 0
+    }
+}
+
+/// Container `v`, whose children ended at word `old_end`, now ends at `end`: the words in
+/// between become free.
+priv fn give_back(mut d: Doc, v: u32, end: u64, old_end: u64) {
+    if old_end == d.kids.len() {
+        d.kids.truncate(end)
+        return
+    }
+    let free = old_end - end + room_after(d, v, old_end)
+    note_room(mut d, v, end, free)
+}
+
+/// Where the entry of array index `index` goes among the entries `kids[start..end]` of an
+/// object: JavaScript lists the indexes first, by number.
+priv fn index_key_place(d: Doc, start: u64, end: u64, index: u64) -> u64 {
+    if end > start && !(entry_index(d, end - 3) is .None) && (entry_index(d, end - 3) ?? 0) < index {
+        return end
+    }
+    let at = start
+    while at < end {
+        match entry_index(d, at) {
+            .None => return at,
+            .Some(other) => {
+                if other > index {
+                    return at
+                }
+            },
+        }
+        at += 3
+    }
+    end
+}
+
+/// The array index that the key of the entry at word `at` spells.
+priv fn entry_index(d: Doc, at: u64) -> Option<u64> {
+    let text: [u8] = d.text
+    let from = d.kids[at].to_u64()
+    array_index(text[from..from + d.kids[at + 1].to_u64()])
+}

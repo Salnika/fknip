@@ -1,0 +1,163 @@
+namespace fknip.shell
+
+// Package scripts: which ones count in production mode, and what `npm run build -- x`
+// means for the script it runs.
+
+/// Whether a package script is a production script (knip: `getFilteredScripts`):
+/// `Some(true)` for `start`, `Some(false)` for the other scripts, `None` for names knip
+/// leaves out (those that do not start with a letter, a digit or an underscore).
+pub fn is_production_script(name: str) -> Option<bool> {
+    let b: [u8] = name
+    if b.len() == 0 || !is_word_byte(b[0]) {
+        return .None
+    }
+    .Some(name == "start")
+}
+
+/// What `options.fromArgs` and friends are handed besides the arguments, for the
+/// package manager readers.
+priv struct ScriptTarget {
+    /// Another directory to run in; empty for the directory of the command.
+    cwd: str = ""
+    /// The manifest of that directory.
+    set_manifest: bool = false
+    manifest: u32 = 0
+}
+
+/// Runs the package script `name` with the arguments forwarded to it (knip:
+/// `expandScript`): the script text followed by the arguments is analysed as one
+/// script. `None` when there is no such script, nothing is forwarded, or the script is
+/// already being expanded (a script that runs itself).
+priv fn expand_script<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, name: str, forwarded: [ScriptArg], scripts_of: u32, target: ScriptTarget) -> Option<Vec<fknip.model.Input>> needs { std.sys.Fs } {
+    let manifest = manifest_of(env, scripts_of)
+    let source = manifest.script(name)
+    if source.len() == 0 || forwarded.len() == 0 {
+        return .None
+    }
+    let set = ctx.expanded
+    if set == 0 {
+        st.expanded.push([])
+        set = st.expanded.len().to_u32()
+    }
+    let at = (set - 1).to_u64()
+    if st.expanded[at].contains(name) {
+        return .None
+    }
+    st.expanded[at].push(name.clone())
+    let args: Vec<ScriptArg> = [ScriptArg.of_text(source)]
+    for arg in forwarded {
+        args.push(ScriptArg { value: arg.value.clone(), text: arg.text.clone() })
+    }
+    let cwd = if target.cwd.len() > 0 {
+        target.cwd.clone()
+    } else if ctx.manifest_dir.len() > 0 {
+        ctx.manifest_dir.clone()
+    } else {
+        ctx.cwd.clone()
+    }
+    let over = Forward {
+        cwd,
+        set_manifest: target.set_manifest,
+        manifest: target.manifest,
+        clear_manifest_dir: true,
+        expanded: set,
+    }
+    .Some(from_args(p, env, mut st, ctx, args, over))
+}
+
+/// The scripts forwarded after `--` (knip: `fromArgs(argsAfter(words, '--'),
+/// { isForwardedArgs: true })` when there is something after `--`).
+priv fn child_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, parsed: ParsedArgs, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    if parsed.rest.len() == 0 {
+        return []
+    }
+    from_args(p, env, mut st, ctx, args_after(words, "--"), Forward { forwarded: true })
+}
+
+/// Gives the inputs that have none the directory `dir` (knip: `input.dir ??= dir`).
+priv fn default_dir(mut inputs: Vec<fknip.model.Input>, dir: str) fails { Thrown } {
+    for i in 0..inputs.len() {
+        if inputs[i].specifier == NOT_AN_INPUT {
+            fail Thrown {}
+        }
+        if inputs[i].dir.len() == 0 {
+            inputs[i].dir = dir.clone()
+        }
+    }
+}
+
+/// The words at the positions `indices[from..]`.
+priv fn words_at(words: [ScriptArg], indices: [u64], from: u64) -> Vec<ScriptArg> {
+    let out: Vec<ScriptArg> = []
+    for k in from..indices.len() {
+        let i = indices[k]
+        if i < words.len() {
+            out.push(ScriptArg { value: words[i].value.clone(), text: words[i].text.clone() })
+        }
+    }
+    out
+}
+
+/// The texts of words joined by spaces.
+priv fn joined_text(words: [ScriptArg]) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        out.push(words[i].text)
+    }
+    out
+}
+
+/// The boolean options of npm and npx (knip: `npmBooleanFlags`).
+priv fn npm_boolean_flags() -> Vec<str> {
+    ["color", "d", "dangerously-allow-all-scripts", "dd", "ddd", "force", "global", "ignore-scripts", "include-workspace-root", "legacy-peer-deps", "no", "offline", "prefer-offline", "prefer-online", "progress", "quiet", "silent", "strict-allow-scripts", "timing", "verbose", "workspaces", "yes"]
+}
+
+/// The short spellings of npm's boolean options (knip: `npmBooleanAliases`).
+priv fn npm_boolean_aliases() -> Vec<ArgAlias> {
+    [
+        ArgAlias { name: "force", others: ["f"] },
+        ArgAlias { name: "global", others: ["g"] },
+        ArgAlias { name: "include-workspace-root", others: ["iwr"] },
+        ArgAlias { name: "quiet", others: ["q"] },
+        ArgAlias { name: "silent", others: ["s"] },
+        ArgAlias { name: "workspaces", others: ["ws"] },
+        ArgAlias { name: "yes", others: ["y"] },
+    ]
+}
+
+/// Drops the first input when it is the binary `executable` (knip:
+/// `removeOuterCommand`).
+priv fn remove_outer_command(mut inputs: Vec<fknip.model.Input>, executable: str) {
+    if inputs.len() > 0 && inputs[0].specifier == executable {
+        let _ = try inputs.remove(0)
+    }
+}
+
+/// A package named on a command line: a module to resolve when it is a path, else a
+/// dependency (knip: `toPackage` of `npx.ts`).
+priv fn package_input(id: str, cwd: str, optional: bool) -> fknip.model.Input {
+    if fknip.vfs.is_internal(id) {
+        let input = fknip.model.to_module(id)
+        input.optional = optional
+        input.dir = cwd.clone()
+        return input
+    }
+    let input = fknip.model.to_dependency(id)
+    input.optional = optional
+    input
+}
+
+priv fn optional_dependency(id: str) -> fknip.model.Input {
+    let input = fknip.model.to_dependency(id)
+    input.optional = true
+    input
+}
+
+priv fn optional_binary(id: str) -> fknip.model.Input {
+    let input = fknip.model.to_binary(id)
+    input.optional = true
+    input
+}

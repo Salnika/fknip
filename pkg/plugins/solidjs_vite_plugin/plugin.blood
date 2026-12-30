@@ -1,0 +1,104 @@
+namespace fknip.plugins.solidjs_vite_plugin
+
+/// An option of `start` that names a file.
+priv struct StartOption {
+    name: str
+    /// Where the file is when the option does not say (knip's `conventions`); empty for
+    /// an option without a default.
+    pattern: str = ""
+}
+
+/// knip's `startOptions`, in its order.
+priv const START_OPTIONS: [StartOption; 8] = [
+    StartOption { name: "app", pattern: "src/{App,app}.{tsx,jsx,ts,js,tsrx}" },
+    StartOption { name: "document", pattern: "src/Document.{tsx,jsx,tsrx}" },
+    StartOption { name: "entryServer", pattern: "src/entry-server.{tsx,jsx,ts,js,mjs,tsrx}" },
+    StartOption { name: "entryClient", pattern: "src/entry-client.{tsx,jsx,ts,js,mjs,tsrx}" },
+    StartOption { name: "middleware" },
+    StartOption { name: "instrument" },
+    StartOption { name: "setup" },
+    StartOption { name: "env", pattern: "env.{ts,js}" },
+]
+
+/// Whether a file `stem` with one of the extensions of an entry file is in `root` (knip:
+/// `hasEntryFile`).
+priv fn has_entry_file(mut ctx: fknip.plugins.Ctx, root: str, stem: str) -> bool needs { std.sys.Fs } {
+    for ext in ["tsx", "jsx", "ts", "js", "mjs", "tsrx"] {
+        if ctx.is_file(fknip.vfs.join(root, "$stem.$ext")) {
+            return true
+        }
+    }
+    false
+}
+
+/// The node of option `name` of `start`; 0 when `start` is not an object or lacks it.
+priv fn start_option(file: fknip.plugins.ConfigSource, start: u32, name: str) -> u32 {
+    if file.ast.kind(start) == .ObjectExpression { fknip.plugins.find_property(file, start, name) } else { 0 }
+}
+
+/// The options Solid ignores because of `ssr` and of the entry files the project has
+/// written itself.
+priv fn ignored_options(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, root: str, start: u32, ssr: u32) -> Vec<str> needs { std.sys.Fs } {
+    let has_client = fknip.plugins.string_or_empty(file, start_option(file, start, "entryClient")).len() > 0 || has_entry_file(mut ctx, root, "src/entry-client")
+    if ssr == 0 || file.ast.is_literal(ssr, fknip.syntax.LIT_FALSE) {
+        if has_client {
+            return ["entryServer", "setup", "app"]
+        }
+        return ["entryServer", "setup"]
+    }
+    if file.ast.is_literal(ssr, fknip.syntax.LIT_TRUE) && has_client {
+        if fknip.plugins.string_or_empty(file, start_option(file, start, "entryServer")).len() > 0 || has_entry_file(mut ctx, root, "src/entry-server") {
+            return ["app", "document"]
+        }
+    }
+    []
+}
+
+/// Adds `text` unless it is there (JavaScript's `Set.add`).
+priv fn add_once(mut list: Vec<str>, text: str) {
+    if !fknip.plugins.is_one_of(text, list) {
+        list.push(text.clone())
+    }
+}
+
+/// knip: `resolveFromAST`: the files of a start application, by the options of `start`
+/// or by their usual names, and the module that configures the server functions.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let root = fknip.plugins.vite.root_of(file, ctx.cwd)
+    let patterns: Vec<str> = []
+    let paths: Vec<str> = []
+    for call in fknip.plugins.find_imported_calls(file, ["@solidjs/vite-plugin"]) {
+        let options = fknip.plugins.argument(file, call, 0)
+        if file.ast.kind(options) != .ObjectExpression {
+            continue
+        }
+        let functions = fknip.plugins.find_property(file, options, "serverFunctions")
+        let configure = fknip.plugins.string_or_empty(file, fknip.plugins.find_property(file, functions, "configure"))
+        if configure.len() > 0 {
+            add_once(mut paths, configure)
+        }
+        let start = fknip.plugins.find_property(file, options, "start")
+        if start == 0 || file.ast.is_literal(start, fknip.syntax.LIT_FALSE) {
+            continue
+        }
+        let ignored = ignored_options(mut ctx, file, root, start, fknip.plugins.find_property(file, options, "ssr"))
+        for option in START_OPTIONS {
+            if fknip.plugins.is_one_of(option.name, ignored) {
+                continue
+            }
+            let value = start_option(file, start, option.name)
+            let path = fknip.plugins.string_or_empty(file, value)
+            if path.len() > 0 {
+                add_once(mut paths, path)
+            } else if option.pattern.len() > 0 && !(option.name == "env" && file.ast.is_literal(value, fknip.syntax.LIT_FALSE)) {
+                add_once(mut patterns, option.pattern)
+            }
+        }
+    }
+    for pattern in patterns {
+        out.production_entry(fknip.vfs.join(root, pattern))
+    }
+    for path in paths {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.to_absolute(path, root))))
+    }
+}

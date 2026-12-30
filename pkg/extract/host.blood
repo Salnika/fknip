@@ -1,0 +1,151 @@
+namespace fknip.extract
+
+/// What a plugin visitor may ask for while it looks at a node (knip: PluginVisitorContext).
+/// The requests are queued here and carried out by the walk as soon as the visitor returns,
+/// in the order they were made.
+pub struct VisitContext {
+    priv ops: Vec<VisitOp> = []
+    /// Imports to record once the whole file is walked (`add_import_at_end`).
+    priv at_end: Vec<VisitOp> = []
+    /// Free for the visitors: what they remember while one file is walked (the local
+    /// names of an import, for example), as texts. The walk never reads it; the host
+    /// empties it when it sees the `Program` node of the next file.
+    pub notes: Set<str> = Set.new()
+}
+
+/// One queued request of a plugin visitor.
+priv struct VisitOp {
+    kind: u8
+    text: str = ""
+    pos: u32 = 0
+    modifiers: u32 = 0
+    glob: Option<fknip.model.ImportGlob> = Option.None
+    unless_noted: str = ""
+}
+
+priv const OP_SCRIPT: u8 = 0
+priv const OP_IMPORT: u8 = 1
+priv const OP_HANDLED: u8 = 2
+priv const OP_GLOB: u8 = 3
+priv const OP_REGISTERED: u8 = 4
+priv const OP_UNLESS_SHADOWED: u8 = 5
+priv const OP_NOTE: u8 = 6
+priv const OP_IMPORT_AT_END: u8 = 7
+
+/// A shell script found in the file (`execa("...")`): it is analysed like a package script.
+pub fn VisitContext.add_script(mut c: VisitContext, script: str) {
+    c.ops.push(VisitOp { kind: OP_SCRIPT, text: own(script) })
+}
+
+/// An import of `specifier`, found at byte offset `pos` of the source, with `IMPORT_*`
+/// modifiers.
+pub fn VisitContext.add_import(mut c: VisitContext, specifier: str, pos: u32, modifiers: u32) {
+    c.ops.push(VisitOp { kind: OP_IMPORT, text: own(specifier), pos, modifiers })
+}
+
+/// The `import()` expression that starts at byte offset `pos` is taken care of: the walk
+/// records nothing for it.
+pub fn VisitContext.mark_import_expression_handled(mut c: VisitContext, pos: u32) {
+    c.ops.push(VisitOp { kind: OP_HANDLED, pos })
+}
+
+/// A glob import (`import.meta.glob`, `require.context`).
+pub fn VisitContext.add_import_glob(mut c: VisitContext, move glob: fknip.model.ImportGlob) {
+    c.ops.push(VisitOp { kind: OP_GLOB, glob: .Some(glob) })
+}
+
+/// The local export `name` is kept alive by a registration at run time (a custom element
+/// decorator): it is not reported as unused.
+pub fn VisitContext.mark_export_registered(mut c: VisitContext, name: str) {
+    c.ops.push(VisitOp { kind: OP_REGISTERED, text: own(name) })
+}
+
+/// Everything asked after this call, during the same visit, is dropped when `name` at byte
+/// offset `pos` is a local binding that hides the import or global of that name (knip:
+/// `if (isShadowed(name, pos)) return;`).
+pub fn VisitContext.unless_shadowed(mut c: VisitContext, name: str, pos: u32) {
+    c.ops.push(VisitOp { kind: OP_UNLESS_SHADOWED, text: own(name), pos })
+}
+
+/// Adds `text` to `notes`, as part of what `unless_shadowed` can drop.
+pub fn VisitContext.add_note(mut c: VisitContext, text: str) {
+    c.ops.push(VisitOp { kind: OP_NOTE, text: own(text) })
+}
+
+/// Like `add_import`, but once the whole file is walked, and only when `notes` does not
+/// hold `unless_noted` by then (knip: a `'Program:exit'` handler). An empty
+/// `unless_noted` always imports.
+pub fn VisitContext.add_import_at_end(mut c: VisitContext, specifier: str, pos: u32, modifiers: u32, unless_noted: str) {
+    c.ops.push(VisitOp { kind: OP_IMPORT_AT_END, text: own(specifier), pos, modifiers, unless_noted: own(unless_noted) })
+}
+
+/// What the per-file analysis needs from the plugins. `fknip.plugins` implements it;
+/// `NoHost` is the implementation without plugins.
+///
+/// Module resolution is not part of the trait: a trait method cannot read the disk. The
+/// functions that resolve take a `resolve` callback instead.
+pub trait Host {
+    /// True when a plugin visitor wants the nodes of this kind.
+    fn wants(h: Self, kind: fknip.syntax.Kind) -> bool;
+    /// Called for node `n` of every wanted kind, in visit order, after the built-in
+    /// handlers. `src` is the text `ast` was parsed from, `path` the file.
+    fn visit(h: Self, ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut ctx: VisitContext);
+    /// The JavaScript a plugin compiler makes of a file with extension `ext` (`.vue`,
+    /// `.astro`...); `None` when no plugin compiles that extension for that file.
+    fn compile(h: Self, ext: str, source: str, path: str) -> Option<str>;
+    /// True when `compile` would return a text for the file `path` with extension `ext`:
+    /// asked before the file is read.
+    fn compiles(h: Self, ext: str, path: str) -> bool;
+}
+
+/// The host of a run without plugins.
+pub struct NoHost {}
+
+impl Host for NoHost {
+    fn wants(_h: Self, _kind: fknip.syntax.Kind) -> bool {
+        false
+    }
+    fn visit(_h: Self, _ast: fknip.syntax.Ast, _src: str, _path: str, _n: u32, mut _ctx: VisitContext) {}
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// Module resolutions known in advance, for tests and tools: answers `resolve` from a
+/// table keyed by specifier, whatever the importing file.
+pub struct ResolutionTable {
+    priv known: Map<str, fknip.model.Resolved> = Map.new()
+    /// Specifiers that were asked and are not in the table, in the order asked.
+    pub missing: Vec<str> = []
+}
+
+pub fn ResolutionTable.new() -> ResolutionTable {
+    ResolutionTable {}
+}
+
+/// `specifier` resolves to the project file `path`.
+pub fn ResolutionTable.add(mut t: ResolutionTable, specifier: str, path: str) {
+    t.known.insert(own(specifier), fknip.model.Resolved { found: true, path: own(path) })
+}
+
+/// `specifier` resolves to `path` inside the installed package `package_name`.
+pub fn ResolutionTable.add_external(mut t: ResolutionTable, specifier: str, path: str, package_name: str) {
+    t.known.insert(own(specifier), fknip.model.Resolved { found: true, path: own(path), is_external: true, package_name: own(package_name) })
+}
+
+/// `specifier` resolves to `answer`.
+pub fn ResolutionTable.set(mut t: ResolutionTable, specifier: str, move answer: fknip.model.Resolved) {
+    t.known.insert(own(specifier), answer)
+}
+
+/// The answer for `specifier`; "not found" (and an entry in `missing`) when it is unknown.
+pub fn ResolutionTable.resolve(mut t: ResolutionTable, specifier: str) -> fknip.model.Resolved {
+    if t.known.get_view_str(specifier) is .Some(r) {
+        return fknip.model.Resolved { found: r.found, path: own(r.path), is_external: r.is_external, is_declaration_only: r.is_declaration_only, package_name: own(r.package_name) }
+    }
+    t.missing.push(own(specifier))
+    fknip.model.Resolved {}
+}

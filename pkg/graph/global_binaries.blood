@@ -1,0 +1,45 @@
+namespace fknip.graph
+
+/// The programs knip takes to be installed on every machine (knip:
+/// `IGNORED_GLOBAL_BINARIES`): a script that runs one of them does not make it an
+/// unlisted binary, unless `ignoreGlobalBinaries` is off.
+priv const GLOBAL_BINARIES: [str; 217] = [
+    "alias", "amplify", "awk", "aws", "az", "base64", "basename", "bash",
+    "bg", "bind", "break", "builtin", "bun", "bundle", "bunx", "cargo",
+    "cat", "cd", "chflags", "chgrp", "chmod", "chown", "cksum", "claude",
+    "clear", "cmd", "cmd.exe", "cmp", "code", "code-insiders", "codesign", "comm",
+    "command", "continue", "corepack", "cp", "curl", "cut", "date", "dd",
+    "declare", "defaults", "deno", "devtunnel", "df", "diff", "dir", "dirname",
+    "ditto", "docker", "dotnet", "dscl", "du", "echo", "env", "eval",
+    "exec", "exit", "expand", "explorer.exe", "export", "expr", "factor", "false",
+    "fc-list", "fg", "file", "find", "fuser", "gem", "getconf", "getopts",
+    "gh", "git", "grep", "groups", "gunzip", "gzip", "hash", "head",
+    "hg", "hostname", "id", "jobs", "join", "kill", "killall", "launchctl",
+    "ln", "local", "logname", "ls", "lsof", "maestro", "make", "md5sum",
+    "mkdir", "mkfifo", "mknod", "mktemp", "mv", "nc", "nice", "nl",
+    "node", "nohup", "npm", "nproc", "npx", "nub", "nubx", "open",
+    "osascript", "paste", "perl", "pgrep", "pkill", "plutil", "pnpm", "pnpx",
+    "popd", "powershell", "powershell.exe", "pr", "printenv", "printf", "ps", "pulumi",
+    "pushd", "pwd", "python", "python3", "raft", "railway", "read", "readlink",
+    "realpath", "return", "rm", "rmdir", "rsync", "scp", "security", "sed",
+    "seq", "set", "sftp", "sh", "sha1sum", "sha256sum", "sha512sum", "shasum",
+    "shift", "shopt", "shred", "shuf", "sleep", "sort", "split", "ssh",
+    "ssh-add", "ssh-agent", "ssh-keygen", "ssh-keyscan", "stat", "stty", "sudo", "sw_vers",
+    "sync", "sysctl", "system_profiler", "systemctl", "tac", "tail", "tar", "taskkill",
+    "tee", "test", "time", "timeout", "tmux", "tmuxinator", "touch", "trap",
+    "tr", "true", "tsort", "tty", "type", "ulimit", "umask", "unalias",
+    "uname", "unexpand", "uniq", "unlink", "unset", "unzip", "wait", "wc",
+    "which", "who", "whoami", "wmic", "wsl.exe", "wslpath", "xargs", "xattr",
+    "xclip", "xcodebuild", "xcrun", "xvfb-run", "yarn", "yes", "zip", "zsh",
+    "zstd",
+]
+
+/// True when `name` is one of those programs.
+pub fn is_global_binary(name: str) -> bool {
+    for b in GLOBAL_BINARIES {
+        if b == name {
+            return true
+        }
+    }
+    false
+}

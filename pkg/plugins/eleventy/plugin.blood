@@ -1,0 +1,81 @@
+namespace fknip.plugins.eleventy
+
+/// The files to add for the paths a configuration copies to the site as they are
+/// (`addPassthroughCopy`): the packages they are in, and entry patterns, each once.
+priv struct CopiedPaths {
+    packages: Vec<str> = []
+    patterns: Vec<str> = []
+}
+
+/// Sorts the copied paths: a directory stands for the source files in it. Eleventy
+/// reads the paths from the working directory, not from that of the configuration file.
+priv fn copied_paths(mut ctx: fknip.plugins.Ctx, paths: [str]) -> CopiedPaths needs { std.sys.Fs } {
+    let extensions: Vec<str> = []
+    for ext in fknip.model.DEFAULT_EXTENSIONS {
+        extensions.push("${ext[1..]}")
+    }
+    let source_files = "**/*.{${fknip.plugins.join_strs(extensions, ",")}}"
+    let out = CopiedPaths {}
+    for path in paths {
+        let is_dir = !path.contains("*") && ctx.is_dir(fknip.vfs.join(ctx.cwd, path))
+        let is_in_package = fknip.vfs.is_in_node_modules(path)
+        if is_dir || !is_in_package {
+            let pattern = if is_dir { fknip.vfs.join(path, source_files) } else { path.clone() }
+            if !out.patterns.contains(pattern) {
+                out.patterns.push(pattern)
+            }
+        }
+        if is_in_package {
+            out.packages.push(fknip.resolve.package_name_from_file_path(path))
+        }
+    }
+    out
+}
+
+/// The directory setting `key`: of the last of `sources` that has it, else `fallback`
+/// (JavaScript: `{ ...a, ...b, ...c }[key] || fallback`).
+priv fn directory(ctx: fknip.plugins.Ctx, sources: [u32], key: str, fallback: str) -> str {
+    let found: u32 = 0
+    for source in sources {
+        if ctx.has(source, key) {
+            found = ctx.get(source, key)
+        }
+    }
+    if ctx.truthy(found) { ctx.string_of(found) } else { fallback.clone() }
+}
+
+/// The extensions of the templates, separated by commas: `templateFormats` of the first
+/// of `configs` that has it, else Eleventy's default.
+priv fn template_formats(ctx: fknip.plugins.Ctx, configs: [u32]) -> str {
+    for config in configs {
+        let formats = ctx.get(config, "templateFormats")
+        if ctx.truthy(formats) {
+            return ctx.string_of(formats)
+        }
+    }
+    "11ty.js"
+}
+
+/// knip: `resolveConfig`: the data files, the templates and the copied files. A
+/// configuration is an object, or a function of Eleventy's `eleventyConfig`; a `config`
+/// export beside the function counts too, before what the function sets and returns.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let exported = ctx.ev.get(config, "config")
+    let user = user_config(mut ctx)
+    let local = config
+    if ctx.is_func(config) {
+        local = call_config_function(mut ctx, config, 0, [user])?
+    }
+    let sources: [u32; 3] = [ctx.get(exported, "dir"), ctx.get(user, "directoryAssignments"), ctx.get(local, "dir")]
+    let input_dir = directory(ctx, sources, "input", ".")
+    let data_dir = directory(ctx, sources, "data", "_data")
+    let formats = template_formats(ctx, [local, exported])
+    let copied = copied_paths(mut ctx, ctx.keys(ctx.get(user, "passthroughCopies")))
+    for name in copied.packages {
+        out.dependency(name)
+    }
+    out.production_entry(fknip.vfs.join3(input_dir, data_dir, "**/*.{js,cjs,mjs}"))
+    out.production_entry(fknip.vfs.join(input_dir, "**/*.{$formats}"))
+    out.production_entry(fknip.vfs.join(input_dir, "**/*.11tydata.{js,cjs,mjs}"))
+    out.production_entries(copied.patterns)
+}

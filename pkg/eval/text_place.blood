@@ -1,0 +1,110 @@
+namespace fknip.eval
+
+// Positions in string values. JavaScript counts UTF-16 units, the values are UTF-8. A lexer
+// asks for one character after the other, so the last place found in a text is kept.
+
+/// What is known of one string value.
+@derive(Copy)
+priv struct KnownText {
+    /// The string value; 0 for none.
+    id: u32
+    /// Its length in UTF-16 units.
+    units: u64
+    /// The last place asked for.
+    place: fknip.text.TextPlace
+}
+
+/// Shorter texts are read from the start.
+priv const SHORT_TEXT: u64 = 32
+
+/// How many texts are remembered: a lexer looks at its source and at a few pieces of it.
+priv const KNOWN_TEXTS: u64 = 4
+
+/// The entry of `ev.texts` about string `s`, which has `SHORT_TEXT` bytes or more.
+priv fn known_text(mut ev: Evaluator, s: u32) -> u64 {
+    for i in 0..ev.texts.len() {
+        if ev.texts[i].id == s {
+            return i
+        }
+    }
+    let known = KnownText { id: s, units: fknip.text.utf16_len(ev.doc.as_str(s)), place: fknip.text.TextPlace {} }
+    if ev.texts.len() < KNOWN_TEXTS {
+        ev.texts.push(known)
+        return ev.texts.len() - 1
+    }
+    let at = ev.next_text
+    ev.next_text = (at + 1) % KNOWN_TEXTS
+    ev.texts[at] = known
+    at
+}
+
+/// `s.length`.
+priv fn length_in_units(mut ev: Evaluator, s: u32) -> u64 {
+    if ev.doc.as_str(s).len() < SHORT_TEXT {
+        return fknip.text.utf16_len(ev.doc.as_str(s))
+    }
+    let at = known_text(mut ev, s)
+    ev.texts[at].units
+}
+
+/// The place of the character at UTF-16 position `units` of string `s`.
+priv fn place_of_unit(mut ev: Evaluator, s: u32, units: u64) -> fknip.text.TextPlace {
+    let len = ev.doc.as_str(s).len()
+    if len < SHORT_TEXT {
+        return fknip.text.place_at_unit(ev.doc.as_str(s), units, fknip.text.TextPlace {})
+    }
+    let at = known_text(mut ev, s)
+    if ev.texts[at].units == len {
+        // Pure ASCII.
+        let i = if units > len { len } else { units }
+        return fknip.text.TextPlace { units: i, bytes: i }
+    }
+    let place = fknip.text.place_at_unit(ev.doc.as_str(s), units, ev.texts[at].place)
+    ev.texts[at].place = place
+    place
+}
+
+/// The byte offset of UTF-16 position `units` of string `s`.
+priv fn byte_of_unit(mut ev: Evaluator, s: u32, units: u64) -> u64 {
+    place_of_unit(mut ev, s, units).bytes
+}
+
+/// The UTF-16 position of byte offset `bytes` of string `s`.
+priv fn unit_of_byte(mut ev: Evaluator, s: u32, bytes: u64) -> u64 {
+    let len = ev.doc.as_str(s).len()
+    if len < SHORT_TEXT {
+        return fknip.text.byte_to_utf16(ev.doc.as_str(s), bytes)
+    }
+    let at = known_text(mut ev, s)
+    if ev.texts[at].units == len {
+        return if bytes > len { len } else { bytes }
+    }
+    let place = fknip.text.place_at_byte(ev.doc.as_str(s), bytes, ev.texts[at].place)
+    ev.texts[at].place = place
+    place.units
+}
+
+/// The character at UTF-16 position `i` of string `s`; `undefined` past the end. Half of a
+/// surrogate pair has no UTF-8 form: both halves are the whole character, and the second one
+/// is remembered so that `joined` does not write it twice.
+priv fn string_at(mut ev: Evaluator, s: u32, i: u64) -> u32 {
+    let place = place_of_unit(mut ev, s, i)
+    let b: [u8] = ev.doc.as_str(s)
+    if place.bytes >= b.len() {
+        return 0
+    }
+    let len = char_len(b[place.bytes])
+    let half = ev.doc.add_substr(s, place.bytes, place.bytes + len)
+    if place.units < i {
+        let _ = ev.second_halves.insert(half)
+    }
+    half
+}
+
+/// The string `a + b`.
+priv fn joined(mut ev: Evaluator, a: u32, b: u32) -> u32 {
+    if ev.second_halves.len() > 0 && ev.second_halves.contains(b) && ev.doc.as_str(a).ends_with(ev.doc.as_str(b)) {
+        return a
+    }
+    ev.doc.add_joined(a, b)
+}

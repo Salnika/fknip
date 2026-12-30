@@ -1,0 +1,137 @@
+namespace fknip.plugins.tsdown
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("tsdown ") {
+            out.push(line[7..].clone())
+        }
+    }
+    out
+}
+
+test "tsdown: a JSON configuration: entries, externals, a command" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"tsdown":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/tsdown.config.json", r#"{"entry":["a.ts",{"b":"b.ts","c":["c.ts","d.ts"]},["e.ts"]],"deps":{"neverBundle":["react",1]},"onSuccess":"after-tool x"}"#)?
+        assert inputs_found([])? == [
+            "entry:a.ts production",
+            "entry:b.ts production",
+            "entry:c.ts production",
+            "entry:d.ts production",
+            "entry:e.ts production",
+            "dependency:react optional",
+            "binary:after-tool dir=/p",
+            "entry:/p/tsdown.config.json",
+        ]
+    }
+}
+
+test "tsdown: a section of package.json with several builds" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"tsdown":"1"},"tsdown":[{"entry":"a.ts","onSuccess":"t1"},{"entry":"","deps":{"neverBundle":"vue"},"onSuccess":"t1"},{"entry":{"x":"x.ts"}}]}"#)?
+        assert inputs_found([])? == [
+            "entry:a.ts production",
+            "binary:t1 dir=/p",
+            "dependency:vue optional",
+            "binary:t1 dir=/p",
+            "entry:x.ts production",
+        ]
+    }
+}
+
+test "tsdown: a module is read from its syntax tree" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"tsdown":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/tsdown.config.ts", "import {defineConfig} from 'tsdown';export default defineConfig([{entry:{m:'src/m.ts'},onSuccess:'t2 --x',deps:{neverBundle:['react',/x/]}},{entry:['src/n.ts'],onSuccess:async()=>{}},{entry:'src/o.ts'}])")?
+        assert inputs_found([])? == [
+            "entry:src/m.ts production",
+            "entry:src/n.ts production",
+            "entry:src/o.ts production",
+            "dependency:react optional",
+            "binary:t2 dir=/p",
+            "entry:/p/tsdown.config.ts",
+        ]
+    }
+}
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","tsdown":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "tsdown: command lines" {
+    provide { std.sys.MemFs } {
+        assert script_uses("tsdown src/a.ts src/b.ts")? == [
+            "binary:tsdown",
+            "entry:src/a.ts production",
+            "entry:src/b.ts production",
+        ]
+        assert script_uses("tsdown create x.ts")? == [
+            "binary:tsdown",
+        ]
+        assert script_uses("tsdown migrate")? == [
+            "binary:tsdown",
+        ]
+        assert script_uses("tsdown --sourcemap inline src/a.ts")? == [
+            "binary:tsdown",
+            "entry:src/a.ts production",
+        ]
+        assert script_uses("tsdown --sourcemap src/a.ts")? == [
+            "binary:tsdown",
+            "entry:src/a.ts production",
+        ]
+        assert script_uses("tsdown --watch src src/a.ts")? == [
+            "binary:tsdown",
+            "entry:src/a.ts production",
+        ]
+        assert script_uses("tsdown --watch --minify src/a.ts")? == [
+            "binary:tsdown",
+            "entry:src/a.ts production",
+        ]
+        assert script_uses("tsdown --entry src/a.ts --entry src/b.ts")? == [
+            "binary:tsdown",
+            "entry:src/a.ts production",
+            "entry:src/b.ts production",
+        ]
+        assert script_uses("tsdown --entry.lib src/lib.ts --entry.cli src/cli.ts")? == [
+            "binary:tsdown",
+            "entry:src/lib.ts production",
+            "entry:src/cli.ts production",
+        ]
+        assert script_uses("tsdown --external react --external vue --deps.never-bundle a --deps.neverBundle b")? == [
+            "binary:tsdown",
+            "dependency:b optional",
+            "dependency:a optional",
+            "dependency:react optional",
+            "dependency:vue optional",
+        ]
+        assert script_uses("tsdown --publint --attw")? == [
+            "binary:tsdown",
+            "dependency:publint optional",
+            "dependency:@arethetypeswrong/core optional",
+        ]
+        assert script_uses(r#"tsdown --on-success "touch x""#)? == [
+            "binary:tsdown",
+            "binary:touch",
+        ]
+        assert script_uses(r#"tsdown --onSuccess "node ./after.js""#)? == [
+            "binary:tsdown",
+            "binary:node",
+            "deferResolveEntry:./after.js optional",
+        ]
+        assert script_uses("tsdown -c conf/tsdown.ts a.ts")? == [
+            "binary:tsdown",
+            "config:conf/tsdown.ts plugin=tsdown",
+            "entry:a.ts production",
+        ]
+    }
+}

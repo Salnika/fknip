@@ -1,0 +1,63 @@
+namespace fknip.plugins.filesystem_routing
+
+priv const DEFAULT_DIR: str = "src/routes"
+priv const DEFAULT_EXTENSIONS: [str; 5] = ["js", "jsx", "ts", "tsx", "tsrx"]
+
+/// The route files that match `pattern` below `dir`, whose path may hold characters that
+/// mean something in a pattern.
+priv fn add_routes(ctx: fknip.plugins.Ctx, dir: str, pattern: str, mut out: fknip.plugins.Inputs) {
+    let escaped = fknip.glob.escape(fknip.vfs.relative(ctx.cwd, dir))
+    out.production_entry(fknip.vfs.join(fknip.vfs.join(ctx.cwd, escaped), pattern))
+}
+
+/// The `extensions` option of a call, each once; the default ones when it is not a list
+/// or holds something that is not a string.
+priv fn extensions_of(file: fknip.plugins.ConfigSource, options: u32) -> Vec<str> {
+    let value = fknip.plugins.find_property(file, options, "extensions")
+    let use_defaults = file.ast.kind(value) != .ArrayExpression
+    let extensions: Vec<str> = []
+    for element in fknip.plugins.elements(file, value) {
+        match fknip.plugins.string_value(file, element) {
+            .Some(ext) => {
+                if !fknip.plugins.is_one_of(ext, extensions) {
+                    extensions.push(ext)
+                }
+            },
+            .None => {
+                use_defaults = true
+            },
+        }
+    }
+    if use_defaults {
+        for ext in DEFAULT_EXTENSIONS {
+            if !fknip.plugins.is_one_of(ext, extensions) {
+                extensions.push(ext.clone())
+            }
+        }
+    }
+    extensions
+}
+
+/// knip: `resolveFromAST`: the route files in the directory each call of the plugin
+/// names.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    if ctx.options.entry is .Some(_) {
+        return
+    }
+    let root = fknip.plugins.vite.root_of(file, ctx.cwd)
+    let calls = fknip.plugins.find_imported_calls(file, ["filesystem-routing/vite"])
+    if calls.len() == 0 {
+        add_routes(ctx, root, "$DEFAULT_DIR/**/*.{${fknip.plugins.join_strs(DEFAULT_EXTENSIONS, ",")}}", mut out)
+        return
+    }
+    for call in calls {
+        let options = fknip.plugins.argument(file, call, 0)
+        let dir = fknip.plugins.string_value(file, fknip.plugins.find_property(file, options, "dir")) ?? DEFAULT_DIR
+        let extensions = extensions_of(file, options)
+        if extensions.len() == 0 {
+            continue
+        }
+        let suffix = if extensions.len() == 1 { extensions[0].clone() } else { "{${fknip.plugins.join_strs(extensions, ",")}}" }
+        add_routes(ctx, fknip.vfs.to_absolute(dir, root), "**/*.$suffix", mut out)
+    }
+}

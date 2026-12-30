@@ -1,0 +1,163 @@
+namespace fknip.plugins.railway
+
+/// What the top level of a `railway/iac` file declares.
+priv struct Declarations {
+    /// The local names of `service`.
+    services: Vec<str> = []
+    /// The local names of `github`, `image` and `template`, and which of them each is.
+    source_names: Vec<str> = []
+    source_types: Vec<str> = []
+    /// The variables and the expressions they start with.
+    variables: Map<str, u32> = Map.new()
+}
+
+/// Reads the imports and the variables of the file.
+priv fn declarations(file: fknip.plugins.ConfigSource) -> Declarations {
+    let ast = file.ast
+    let out = Declarations {}
+    for node in fknip.plugins.program_body(file) {
+        if ast.kind(node) == .ImportDeclaration && fknip.plugins.string_or_empty(file, ast.child(node, .Source)) == "railway/iac" {
+            for specifier in ast.list(node, .Specifiers) {
+                let imported = ast.child(specifier, .Imported)
+                if ast.kind(specifier) != .ImportSpecifier || ast.kind(imported) != .Identifier {
+                    continue
+                }
+                let name = ast.name(file.src, imported)
+                let local = ast.name(file.src, ast.child(specifier, .Local))
+                if name == "service" {
+                    out.services.push(local.to_owned())
+                } else if name == "github" || name == "image" || name == "template" {
+                    out.source_names.push(local.to_owned())
+                    out.source_types.push(name.to_owned())
+                }
+            }
+        } else if ast.kind(node) == .VariableDeclaration {
+            for declaration in ast.list(node, .Declarations) {
+                let id = ast.child(declaration, .Id)
+                let init = ast.child(declaration, .Init)
+                if ast.kind(id) == .Identifier && init != 0 {
+                    out.variables.insert(ast.name(file.src, id).to_owned(), init)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// knip's `resolveBinding`: the expression a variable stands for, through variables that
+/// name other variables.
+priv fn resolve_variable(file: fknip.plugins.ConfigSource, known: Declarations, start: u32) -> u32 {
+    let seen: Vec<str> = []
+    let node = start
+    while file.ast.kind(node) == .Identifier {
+        let name = file.ast.name(file.src, node).to_owned()
+        if seen.contains(name) {
+            break
+        }
+        let .Some(value) = known.variables.lookup(name) else {
+            break
+        }
+        seen.push(name)
+        node = value
+    }
+    node
+}
+
+/// Whether the service is built from something else than this repository: an image, a
+/// template, or a GitHub repository that is not one of `local_names`.
+priv fn is_external(file: fknip.plugins.ConfigSource, known: Declarations, source: u32, local_names: [str]) -> bool {
+    let ast = file.ast
+    let is_call = ast.kind(source) == .CallExpression
+    let repository = fknip.plugins.first_property_value(file, source, "repo") ?? ""
+    let source_type: Option<str> = .None
+    let callee = ast.child(source, .Callee)
+    if is_call && ast.kind(callee) == .Identifier {
+        for i in 0..known.source_names.len() {
+            if ast.is_ident(file.src, callee, known.source_names[i]) {
+                source_type = .Some(known.source_types[i].clone())
+            }
+        }
+    }
+    if source_type is .None {
+        source_type = fknip.plugins.first_property_value(file, source, "type")
+    }
+    let kind = match source_type {
+        .Some(name) => name,
+        .None => {
+            if repository.len() > 0 {
+                "github"
+            } else if (fknip.plugins.first_property_value(file, source, "image") ?? "").len() > 0 {
+                "image"
+            } else if (fknip.plugins.first_property_value(file, source, "template") ?? "").len() > 0 {
+                "template"
+            } else {
+                ""
+            }
+        },
+    }
+    if kind == "image" || kind == "template" {
+        return true
+    }
+    if kind != "github" || local_names.len() == 0 {
+        return false
+    }
+    let name = github_repository(if is_call { fknip.plugins.string_or_empty(file, fknip.plugins.argument(file, source, 0)) } else { repository })
+    name.len() > 0 && !fknip.plugins.is_one_of(name, local_names)
+}
+
+/// knip's `getCommands`: a command, or a list of them.
+priv fn add_commands(file: fknip.plugins.ConfigSource, node: u32, mut commands: Vec<str>) {
+    let command = fknip.plugins.string_or_empty(file, node)
+    if command.len() > 0 {
+        commands.push(command)
+        return
+    }
+    for item in fknip.plugins.string_values(file, node) {
+        commands.push(item.clone())
+    }
+}
+
+/// The directory of the repository a service lives in; empty for the workspace's own.
+priv fn root_directory(file: fknip.plugins.ConfigSource, service: u32, source: u32) -> str {
+    let settings = if file.ast.kind(source) == .CallExpression { fknip.plugins.argument(file, source, 1) } else { source }
+    if fknip.plugins.first_property_value(file, settings, "rootDirectory") is .Some(dir) {
+        return dir
+    }
+    if fknip.plugins.first_property_value(file, service, "root") is .Some(dir) {
+        return dir
+    }
+    fknip.plugins.first_property_value(file, service, "rootDirectory") ?? ""
+}
+
+/// knip: `resolveFromAST`: what the build, start and deploy commands of each
+/// `service("name", {...})` use, in the directory of the service.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let known = declarations(file)
+    let local_names = local_repositories(ctx)
+    for call in fknip.plugins.nodes_of_kind(file, .CallExpression) {
+        let callee = file.ast.child(call, .Callee)
+        let service = fknip.plugins.argument(file, call, 1)
+        if file.ast.kind(callee) != .Identifier || !fknip.plugins.is_one_of(file.ast.name(file.src, callee), known.services) || file.ast.kind(service) != .ObjectExpression {
+            continue
+        }
+        let source = resolve_variable(file, known, fknip.plugins.find_property(file, service, "source"))
+        if is_external(file, known, source, local_names) {
+            continue
+        }
+        let root = root_directory(file, service, source)
+        let cwd = if root.len() > 0 { fknip.vfs.join(ctx.cwd, root) } else { ctx.cwd.clone() }
+        let build = fknip.plugins.find_property(file, service, "build")
+        let deploy = fknip.plugins.find_property(file, service, "deploy")
+        let commands: Vec<str> = []
+        add_commands(file, build, mut commands)
+        add_commands(file, fknip.plugins.find_property(file, build, "buildCommand"), mut commands)
+        add_commands(file, fknip.plugins.find_property(file, service, "start"), mut commands)
+        add_commands(file, fknip.plugins.find_property(file, service, "preDeploy"), mut commands)
+        add_commands(file, fknip.plugins.find_property(file, deploy, "preDeployCommand"), mut commands)
+        let manifest_of = if ctx.manifests.find(cwd) is .Some(_) { cwd.clone() } else { "" }
+        let found = ctx.inputs_from_scripts(commands, fknip.plugins.ScriptRun { cwd: cwd.clone(), optional_binaries: true, manifest_of })
+        for input in move found {
+            out.push(fknip.plugins.in_dir(input, cwd))
+        }
+    }
+}

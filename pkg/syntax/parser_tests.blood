@@ -1,0 +1,110 @@
+namespace fknip.syntax
+
+// Whole trees for small sources, in the dump format of dump.blood. The expected values
+// are what oxc-parser gives: `node tools/layers/syntax/diff.cjs --blood-tests FILE` prints such a
+// test for a source file.
+
+test "parser: syntax error drops the tree" {
+    assert dump_of("// kept\nlet a = ;", .Js)
+        == "0 Program 0 0\ncomments Line:0:7\nmodule false\nerrors 1\n"
+}
+
+test "parser: comments before a fatal error are kept" {
+    assert dump_of("/* a */ b + ; /* c */", .Js)
+        == "0 Program 0 0\ncomments Block:0:7\nmodule false\nerrors 1\n"
+}
+
+test "parser: recoverable error keeps the tree" {
+    assert dump_of("({ a = 1 }); b", .Js)
+        == "0 Program 0 14\n1 ExpressionStatement 0 12\n2 ParenthesizedExpression 0 11\n3 ObjectExpression 1 10\n4 Property 3 8 kind=init shorthand\n5 Identifier 3 4 name=\"a\"\n5 Identifier 3 4 name=\"a\"\n1 ExpressionStatement 13 14\n2 Identifier 13 14 name=\"b\"\ncomments\nmodule false\nerrors 1\n"
+}
+
+test "parser: invalid assignment target" {
+    assert dump_of("a + b = c", .Js)
+        == "0 Program 0 0\ncomments\nmodule false\nerrors 1\n"
+}
+
+test "parser: unterminated string" {
+    assert dump_of("a; \"bc", .Js)
+        == "0 Program 0 6\n1 ExpressionStatement 0 2\n2 Identifier 0 1 name=\"a\"\ncomments\nmodule false\nerrors 1\n"
+}
+
+test "parser: lexer error at a statement boundary keeps the statements before" {
+    assert dump_of("a; b; /* c", .Js)
+        == "0 Program 0 10\n1 ExpressionStatement 0 2\n2 Identifier 0 1 name=\"a\"\n1 ExpressionStatement 3 5\n2 Identifier 3 4 name=\"b\"\ncomments\nmodule false\nerrors 1\n"
+}
+
+test "parser: empty file" {
+    assert dump_of("", .Js)
+        == "0 Program 0 0\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "parser: only comments" {
+    assert dump_of("// a\n/* b */", .Js)
+        == "0 Program 0 12\ncomments Line:0:4 Block:5:12\nmodule false\nerrors 0\n"
+}
+
+test "parser: module with html comment" {
+    assert dump_of("export {};\n<!-- a", .Js)
+        == "0 Program 0 17\n1 ExportNamedDeclaration 0 10\ncomments Line:11:17\nmodule true\nerrors 1\n"
+}
+
+test "parser: duplicate default export" {
+    assert dump_of("export default 1; export default 2", .Js)
+        == "0 Program 0 34\n1 ExportDefaultDeclaration 0 17\n2 Literal 15 16 num=\"1\"\n1 ExportDefaultDeclaration 18 34\n2 Literal 33 34 num=\"2\"\ncomments\nmodule true\nerrors 1\n"
+}
+
+test "parser: typescript only syntax in javascript" {
+    assert dump_of("let a: number", .Js)
+        == "0 Program 0 0\ncomments\nmodule false\nerrors 1\n"
+}
+
+test "parser: missing initializer" {
+    assert dump_of("const a: number;", .Ts)
+        == "0 Program 0 16\n1 VariableDeclaration 0 16 kind=const\n2 VariableDeclarator 6 15\n3 Identifier 6 15 name=\"a\"\n4 TSTypeAnnotation 7 15\n5 TSNumberKeyword 9 15\ncomments\nmodule false\nerrors 1\n"
+}
+
+test "parser: ambient initializer is fine without type" {
+    assert dump_of("declare const a = 1; declare const b: number", .Ts)
+        == "0 Program 0 44\n1 VariableDeclaration 0 20 kind=const declare\n2 VariableDeclarator 14 19\n3 Identifier 14 15 name=\"a\"\n3 Literal 18 19 num=\"1\"\n1 VariableDeclaration 21 44 kind=const declare\n2 VariableDeclarator 35 44\n3 Identifier 35 44 name=\"b\"\n4 TSTypeAnnotation 36 44\n5 TSNumberKeyword 38 44\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "parser: typescript modifiers in javascript are reported and left out" {
+    assert dump_of("class A implements B { public a; private b() {} c?; constructor(readonly d, public e = 1) {} }", .Js)
+        == "0 Program 0 94\n1 ClassDeclaration 0 94\n2 Identifier 6 7 name=\"A\"\n2 ClassBody 21 94\n3 PropertyDefinition 23 32\n4 Identifier 30 31 name=\"a\"\n3 MethodDefinition 33 47 kind=method\n4 Identifier 41 42 name=\"b\"\n4 FunctionExpression 42 47\n5 BlockStatement 45 47\n3 PropertyDefinition 48 51\n4 Identifier 48 49 name=\"c\"\n3 MethodDefinition 52 92 kind=constructor\n4 Identifier 52 63 name=\"constructor\"\n4 FunctionExpression 63 92\n5 Identifier 73 74 name=\"d\"\n5 AssignmentPattern 76 88\n6 Identifier 83 84 name=\"e\"\n6 Literal 87 88 num=\"1\"\n5 BlockStatement 90 92\ncomments\nmodule false\nerrors 6\n"
+}
+
+test "parser: assertions and import equals in javascript" {
+    assert dump_of("a as b; c satisfies d; import e = require(\"f\")", .Js)
+        == "0 Program 0 46\n1 ExpressionStatement 0 7\n2 TSAsExpression 0 6\n3 Identifier 0 1 name=\"a\"\n3 TSTypeReference 5 6\n4 Identifier 5 6 name=\"b\"\n1 ExpressionStatement 8 22\n2 TSSatisfiesExpression 8 21\n3 Identifier 8 9 name=\"c\"\n3 TSTypeReference 20 21\n4 Identifier 20 21 name=\"d\"\n1 TSImportEqualsDeclaration 23 46\n2 Identifier 30 31 name=\"e\"\n2 TSExternalModuleReference 34 46\n3 Literal 42 45 str=\"f\"\ncomments\nmodule true\nerrors 3\n"
+}
+
+test "parser: let before a name in a single statement is an expression" {
+    assert dump_of("if (a) let\nb", .Js)
+        == "0 Program 0 12\n1 IfStatement 0 10\n2 Identifier 4 5 name=\"a\"\n2 ExpressionStatement 7 10\n3 Identifier 7 10 name=\"let\"\n1 ExpressionStatement 11 12\n2 Identifier 11 12 name=\"b\"\ncomments\nmodule false\nerrors 0\n"
+}
+
+test "parser: lexical declaration as a single statement" {
+    assert dump_of("if (a) const b = 1; while (c) let [d] = e", .Js)
+        == "0 Program 0 41\n1 IfStatement 0 19\n2 Identifier 4 5 name=\"a\"\n2 VariableDeclaration 7 19 kind=const\n3 VariableDeclarator 13 18\n4 Identifier 13 14 name=\"b\"\n4 Literal 17 18 num=\"1\"\n1 WhileStatement 20 41\n2 Identifier 27 28 name=\"c\"\n2 VariableDeclaration 30 41 kind=let\n3 VariableDeclarator 34 41\n4 ArrayPattern 34 37\n5 Identifier 35 36 name=\"d\"\n4 Identifier 40 41 name=\"e\"\ncomments\nmodule false\nerrors 2\n"
+}
+
+test "parser: declare function with a body" {
+    assert dump_of("declare function f() {}\ndeclare namespace N { function g() {} }", .Ts)
+        == "0 Program 0 63\n1 TSDeclareFunction 0 23 declare\n2 Identifier 17 18 name=\"f\"\n2 BlockStatement 21 23\n1 TSModuleDeclaration 24 63 kind=namespace declare\n2 Identifier 42 43 name=\"N\"\n2 TSModuleBlock 44 63\n3 FunctionDeclaration 46 61\n4 Identifier 55 56 name=\"g\"\n4 BlockStatement 59 61\ncomments\nmodule false\nerrors 2\n"
+}
+
+test "parser: index signature needs a type" {
+    assert dump_of("let a: { [k: string] }", .Ts)
+        == "0 Program 0 0\ncomments\nmodule false\nerrors 1\n"
+}
+
+test "parser: arrow after a line break" {
+    assert dump_of("a\n=> b", .Js)
+        == "0 Program 0 6\n1 ExpressionStatement 0 6\n2 ArrowFunctionExpression 0 6 expression\n3 Identifier 0 1 name=\"a\"\n3 Identifier 5 6 name=\"b\"\ncomments\nmodule false\nerrors 1\n"
+}
+
+test "parser: private name in an object literal" {
+    assert dump_of("a = { #b: 1 }", .Js)
+        == "0 Program 0 13\n1 ExpressionStatement 0 13\n2 AssignmentExpression 0 13 op==\n3 Identifier 0 1 name=\"a\"\n3 ObjectExpression 4 13\n4 Property 6 11 kind=init\n5 PrivateIdentifier 6 8 name=\"b\"\n5 Literal 10 11 num=\"1\"\ncomments\nmodule false\nerrors 1\n"
+}

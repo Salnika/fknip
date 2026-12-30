@@ -1,0 +1,56 @@
+namespace fknip.plugins.oclif
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("oclif ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: commands as text, hooks and help class" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@oclif/core":"1"},"oclif":{"commands":"./dist/commands","plugins":["@oclif/plugin-help"],"devPlugins":["@oclif/plugin-x"],"helpClass":"./lib/help.js","hooks":{"init":"./dist/hooks/init.mjs","prerun":["./src/hooks/a",{"target":"./dist/hooks/b.cjs","identifier":"x"},{"identifier":"y"}],"x":{"target":"dist/hooks/c"}}}}"#)?
+        assert found()? == [
+            "oclif entry:{,src/}commands/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts} production",
+            "oclif entry:{,src/}commands/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts} production",
+            "oclif entry:/p/src/commands/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts} production",
+            "oclif dependency:@oclif/plugin-help production",
+            "oclif dependency:@oclif/plugin-x",
+            "oclif entry:/p/src/help.{js,mjs,cjs,ts,mts,cts} production",
+            "oclif entry:/p/src/hooks/init.{js,mjs,cjs,ts,mts,cts} production",
+            "oclif entry:/p/src/hooks/a.{js,mjs,cjs,ts,mts,cts} production",
+            "oclif entry:/p/src/hooks/b.{js,mjs,cjs,ts,mts,cts} production",
+            "oclif entry:/p/src/hooks/c.{js,mjs,cjs,ts,mts,cts} production",
+        ]
+    }
+}
+
+test "resolve_config: explicit commands" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"oclif":"1"},"oclif":{"commands":{"strategy":"explicit","target":"./dist/index.js","identifier":"COMMANDS"},"helpClass":{"target":"./dist/help"}}}"#)?
+        assert found()? == [
+            "oclif entry:{,src/}commands/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts} production",
+            "oclif entry:{,src/}commands/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts} production",
+            "oclif entry:/p/src/index.{js,mjs,cjs,jsx,ts,tsx,mts,cts} production",
+            "oclif entry:/p/src/help.{js,mjs,cjs,ts,mts,cts} production",
+        ]
+    }
+}
+
+test "resolve_config: pattern and single" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"oclif":"1"},"oclif":{"commands":{"strategy":"pattern","target":"./lib/cmds"}}}"#)?
+        fknip.plugins.fixture_put("/p/packages/a/package.json", "{}")?
+        assert found()? == [
+            "oclif entry:{,src/}commands/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts} production",
+            "oclif entry:{,src/}commands/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts} production",
+            "oclif entry:/p/src/cmds/**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts} production",
+        ]
+    }
+}

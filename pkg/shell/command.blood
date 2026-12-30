@@ -1,0 +1,114 @@
+namespace fknip.shell
+
+// What knip asks of a parsed script beyond the tree itself (its `util/scripts.ts`, and
+// the `args` and `redirects` getters of unbash's `Command`).
+
+/// Whether a node of this kind owns a script of its own: a `$(...)` or backtick
+/// substitution, a process substitution, a `$(...)` inside arithmetic.
+pub fn is_script_expansion(kind: Kind) -> bool {
+    kind == .CommandExpansion || kind == .ProcessSubstitution || kind == .ArithmeticCommandExpansion
+}
+
+/// The arguments of a `Command`: the words and assignments after its name, without the
+/// redirects (unbash's `args`).
+pub fn Script.args(s: Script, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for item in s.suffix(n) {
+        let kind = s.kind(item)
+        if kind == .Word || kind == .Assignment {
+            out.push(item)
+        }
+    }
+    out
+}
+
+/// The `Word` arguments of a `Command` (knip's `getCommandWords`): `args` without the
+/// assignments.
+pub fn Script.command_words(s: Script, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for item in s.suffix(n) {
+        if s.kind(item) == .Word {
+            out.push(item)
+        }
+    }
+    out
+}
+
+/// The redirects of a `Command`: those before its name, then those after it (unbash's
+/// `redirects`).
+pub fn Script.command_redirects(s: Script, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for item in s.prefix(n) {
+        if s.kind(item) != .Assignment {
+            out.push(item)
+        }
+    }
+    for item in s.suffix(n) {
+        let kind = s.kind(item)
+        if kind != .Word && kind != .Assignment {
+            out.push(item)
+        }
+    }
+    out
+}
+
+/// The `Command` nodes of one script under `root`, in source order (knip's
+/// `collectCommands`). The scripts of substitutions are other execution contexts: the
+/// walk does not enter them.
+pub fn Script.collect_commands(s: Script, root: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let stack: Vec<u32> = [root]
+    while stack.len() > 0 {
+        let n = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let kind = s.kind(n)
+        if kind == .Command {
+            out.push(n)
+        }
+        if is_script_expansion(kind) {
+            continue
+        }
+        let kids = s.children(n)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    out
+}
+
+/// The values of words, as the argument vector a command receives.
+pub fn Script.word_values(s: Script, words: [u32]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words {
+        out.push(s.value(w).to_owned())
+    }
+    out
+}
+
+/// Writes an argument vector as a shell command (knip's `toShellCommand`): each element
+/// in single quotes, so the parser neither splits it nor acts on what it holds.
+pub fn to_shell_command(argv: [str]) -> str {
+    let out = ""
+    let first = true
+    for arg in argv {
+        if !first {
+            out.push(" ")
+        }
+        first = false
+        out.push("'")
+        let bytes: [u8] = arg
+        let run: u64 = 0
+        for i in 0..bytes.len() {
+            if bytes[i] == '\'' {
+                out.push(arg[run..i])
+                out.push("'\\''")
+                run = i + 1
+            }
+        }
+        out.push(arg[run..])
+        out.push("'")
+    }
+    out
+}

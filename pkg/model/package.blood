@@ -1,0 +1,8 @@
+/// Types shared by the layers of fknip: issues, per-file facts, plugin inputs, run options,
+/// package manifests. Plain data only: no file system access.
+Package {
+    name: "fknip.model"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "fknip.data" }]
+}

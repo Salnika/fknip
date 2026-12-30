@@ -1,0 +1,36 @@
+namespace fknip.plugins.marko
+
+/// The fields of a `marko-tag.json` that name a module.
+priv const TAG_FIELDS: [str; 7] = ["template", "renderer", "parse", "migrate", "transform", "analyze", "translate"]
+
+/// knip: `resolveConfig`: a `marko.json` starts a directory of tags; a `marko-tag.json`
+/// names the modules of one tag.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let patterns = meta().production
+    if ctx.truthy(config) && ctx.config_file_name == "marko.json" {
+        for pattern in patterns {
+            out.production_entry(fknip.vfs.join(ctx.config_file_dir, pattern))
+        }
+        return
+    }
+    out.production_entries(patterns)
+    for field in TAG_FIELDS {
+        for id in ctx.strs(ctx.get(config, field)) {
+            out.module(id)
+        }
+    }
+}
+
+/// knip: `registerCompilers`: `.marko` files, when Marko is a dependency. The compiler
+/// needs to know which package each tag comes from.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) needs { std.sys.Fs } {
+    if setup.has_dependency("marko") {
+        let taglibs = tag_packages(setup)
+        setup.register_with(".marko", 0, taglibs)
+    }
+}
+
+/// knip's Marko compiler; `data` is what `tag_packages` returned.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    compile_template(source, data)
+}

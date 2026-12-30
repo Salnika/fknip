@@ -1,0 +1,305 @@
+namespace fknip.eval
+
+// `Date`. A date holds its text in ISO form; its other parts are worked out from that.
+
+/// The parts of a date in UTC.
+@derive(Copy)
+priv struct DateParts {
+    year: i64
+    /// 0 for January.
+    month: i64
+    day: i64
+    hour: i64
+    minute: i64
+    second: i64
+    ms: i64
+    /// 0 for Sunday.
+    weekday: i64
+}
+
+priv const MS_PER_DAY: i64 = 86_400_000
+priv const DAY_NAMES: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+priv const MONTH_NAMES: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// Days from 1970-01-01 to a date of the Gregorian calendar; `month` counts from 0 and may
+/// be out of range.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year + floor_div(month, 12)
+    let m = month - floor_div(month, 12) * 12 + 1
+    if m <= 2 {
+        y -= 1
+    }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let shifted = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * shifted + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+/// The parts of the moment `ms` milliseconds after 1970.
+priv fn date_parts(ms: i64) -> DateParts {
+    let days = floor_div(ms, MS_PER_DAY)
+    let rest = ms - days * MS_PER_DAY
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 2 } else { mp - 10 }
+    let year = yoe + era * 400 + (if month < 2 { 1 } else { 0 })
+    let weekday = days + 4 - floor_div(days + 4, 7) * 7
+    DateParts { year, month, day, hour: rest / 3_600_000, minute: rest / 60_000 % 60, second: rest / 1000 % 60, ms: rest % 1000, weekday }
+}
+
+/// `n` with zeros before it, at least `width` digits.
+priv fn zero_padded(n: i64, width: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for _ in digits.len()..(if digits.len() > width { digits.len() } else { width }) {
+        out.push("0")
+    }
+    out.push(digits)
+    out
+}
+
+/// `date.toISOString()`.
+priv fn iso_text(ms: i64) -> str {
+    let p = date_parts(ms)
+    let year = if p.year >= 0 && p.year <= 9999 { zero_padded(p.year, 4) } else if p.year < 0 { "-${zero_padded(0 - p.year, 6)}" } else { "+${zero_padded(p.year, 6)}" }
+    "$year-${zero_padded(p.month + 1, 2)}-${zero_padded(p.day, 2)}T${zero_padded(p.hour, 2)}:${zero_padded(p.minute, 2)}:${zero_padded(p.second, 2)}.${zero_padded(p.ms, 3)}Z"
+}
+
+/// The digits of `b` from `at`, exactly `count` of them, as a number.
+priv fn digits_at(b: [u8], at: u64, count: u64) -> Option<i64> {
+    if at + count > b.len() {
+        return .None
+    }
+    let n: i64 = 0
+    for i in at..at + count {
+        if b[i] < '0' || b[i] > '9' {
+            return .None
+        }
+        n = n * 10 + (b[i] - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// The moment ISO text `s` names (`2026-01-31`, `2026-01-31T10:20:30.5Z`, `+02:00`), in
+/// milliseconds. `.None` for other forms, and for a local time when `is_utc` is false.
+priv fn parse_iso(s: str, is_utc: bool) -> Option<i64> {
+    let b: [u8] = s
+    let year = digits_at(b, 0, 4)?
+    let month: i64 = 1
+    let day: i64 = 1
+    let at: u64 = 4
+    if at < b.len() && b[at] == '-' {
+        month = digits_at(b, 5, 2)?
+        at = 7
+        if at < b.len() && b[at] == '-' {
+            day = digits_at(b, 8, 2)?
+            at = 10
+        }
+    }
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return .None
+    }
+    let ms = days_from_civil(year, month - 1, day) * MS_PER_DAY
+    if at == b.len() {
+        return .Some(ms)
+    }
+    if (b[at] != 'T' && b[at] != ' ') || at + 6 > b.len() || b[at + 3] != ':' {
+        return .None
+    }
+    let hour = digits_at(b, at + 1, 2)?
+    let minute = digits_at(b, at + 4, 2)?
+    at += 6
+    ms += hour * 3_600_000 + minute * 60_000
+    if at < b.len() && b[at] == ':' {
+        ms += digits_at(b, at + 1, 2)? * 1000
+        at += 3
+        if at < b.len() && b[at] == '.' {
+            at += 1
+            let scale: i64 = 100
+            while at < b.len() && b[at] >= '0' && b[at] <= '9' {
+                ms += (b[at] - '0').to_i64() * scale
+                scale = scale / 10
+                at += 1
+            }
+        }
+    }
+    if at == b.len() {
+        return if is_utc { .Some(ms) } else { .None }
+    }
+    if b[at] == 'Z' && at + 1 == b.len() {
+        return .Some(ms)
+    }
+    if (b[at] == '+' || b[at] == '-') && at + 6 == b.len() && b[at + 3] == ':' {
+        let offset = digits_at(b, at + 1, 2)? * 3_600_000 + digits_at(b, at + 4, 2)? * 60_000
+        return .Some(if b[at] == '+' { ms - offset } else { ms + offset })
+    }
+    .None
+}
+
+/// A date value for the moment `ms`.
+priv fn date_value(mut ev: Evaluator, ms: i64) -> u32 {
+    let iso = iso_text(ms)
+    let text = ev.doc.add_str(iso)
+    ev.doc.add_tagged(TAG_DATE, text, 0)
+}
+
+/// `new Date(...args)`; a date nobody knows when the evaluator cannot tell.
+priv fn make_date(mut ev: Evaluator, args: [u32]) -> u32 {
+    let first = arg(args, 0)
+    let k = ev.doc.kind(first)
+    if args.len() == 0 {
+        return if ev.is_script { date_value(mut ev, ev.host.now_ms.to_i64()) } else { ev.doc.add_tagged(TAG_DATE, 0, 0) }
+    }
+    if args.len() == 1 && k == .Num && std.f64.abs(ev.doc.as_num(first)) <= 8.64e15 {
+        return date_value(mut ev, std.f64.trunc(ev.doc.as_num(first)).to_i64())
+    }
+    if args.len() == 1 && k == .Str {
+        if parse_iso(ev.doc.as_str(first), ev.is_script && ev.host.is_utc) is .Some(ms) {
+            return date_value(mut ev, ms)
+        }
+    }
+    if args.len() == 1 && k == .Opaque && ev.doc.tag(first) == TAG_DATE {
+        return ev.doc.add_tagged(TAG_DATE, ev.doc.tag_a(first), 0)
+    }
+    if args.len() > 1 && ev.is_script && ev.host.is_utc {
+        let ms = utc_moment(mut ev, args)
+        if ms is .Some(moment) {
+            return date_value(mut ev, moment)
+        }
+    }
+    ev.doc.add_tagged(TAG_DATE, 0, 0)
+}
+
+/// `Date.UTC(year, month, day, hours, minutes, seconds, ms)`.
+priv fn utc_moment(mut ev: Evaluator, args: [u32]) -> Option<i64> {
+    let parts: Vec<i64> = []
+    for a in args {
+        let x = to_number(mut ev, a)
+        if !x.is_finite() || std.f64.abs(x) > 1e12 {
+            return .None
+        }
+        parts.push(x.to_i64())
+    }
+    let get = [0i64, 0, 1, 0, 0, 0, 0]
+    for i in 0..min_of(parts.len(), 7) {
+        get[i] = parts[i]
+    }
+    let year = if get[0] >= 0 && get[0] <= 99 { get[0] + 1900 } else { get[0] }
+    .Some((days_from_civil(year, get[1], 1) + get[2] - 1) * MS_PER_DAY + get[3] * 3_600_000 + get[4] * 60_000 + get[5] * 1000 + get[6])
+}
+
+/// The functions of `Date` itself.
+priv fn date_static(mut ev: Evaluator, key: u32, args: [u32]) -> u32 {
+    match key {
+        S_NOW => if ev.is_script { num(mut ev, ev.host.now_ms) } else { opaque_why(mut ev, "number: the current time") },
+        S_PARSE => {
+            let d = make_date(mut ev, [arg(args, 0)])
+            if moment_of(ev, d) is .Some(ms) { num(mut ev, ms.to_f64()) } else { opaque_why(mut ev, "number: a date") }
+        },
+        S_UTC => {
+            let ms = utc_moment(mut ev, args)
+            if ms is .Some(moment) { num(mut ev, moment.to_f64()) } else { opaque_why(mut ev, "number: a date") }
+        },
+        _ => NO_METHOD,
+    }
+}
+
+/// The moment of date value `d`, when it is known.
+priv fn moment_of(ev: Evaluator, d: u32) -> Option<i64> {
+    let text = ev.doc.tag_a(d)
+    if ev.doc.kind(text) != .Str {
+        return .None
+    }
+    parse_iso(ev.doc.as_str(text), true)
+}
+
+/// Calls method `key` of date `d`.
+priv fn date_method(mut ev: Evaluator, d: u32, key: u32, args: [u32]) -> u32 {
+    let name = ev.sym_names[key].clone()
+    let .Some(ms) = moment_of(ev, d) else {
+        if key == S_TO_STRING || key == S_VALUE_OF || key == S_TO_JSON {
+            return NO_METHOD
+        }
+        if name.starts_with("get") || name.starts_with("set") {
+            return opaque_why(mut ev, "number: a part of a date")
+        }
+        return opaque_why(mut ev, "a date")
+    }
+    if key == S_TO_ISO_STRING || key == S_TO_JSON {
+        return ev.doc.tag_a(d)
+    }
+    if key == S_GET_TIME || key == S_VALUE_OF {
+        return num(mut ev, ms.to_f64())
+    }
+    let p = date_parts(ms)
+    if name == "toUTCString" || name == "toGMTString" {
+        let out = "${DAY_NAMES[p.weekday.to_u64()][0..3]}, ${zero_padded(p.day, 2)} ${MONTH_NAMES[p.month.to_u64()][0..3]} ${zero_padded(p.year, 4)} ${clock_text(p)} GMT"
+        return ev.doc.add_str(out)
+    }
+    let is_utc = name.starts_with("getUTC")
+    if !is_utc && !(ev.is_script && ev.host.is_utc) {
+        return if name.starts_with("get") || name.starts_with("set") { opaque_why(mut ev, "number: a part of a date in local time") } else { opaque_why(mut ev, "a date in local time") }
+    }
+    let part = if is_utc { name[6..] } else if name.starts_with("get") { name[3..] } else { "" }
+    let n: i64 = match part {
+        "FullYear" => p.year,
+        "Month" => p.month,
+        "Date" => p.day,
+        "Day" => p.weekday,
+        "Hours" => p.hour,
+        "Minutes" => p.minute,
+        "Seconds" => p.second,
+        "Milliseconds" => p.ms,
+        "TimezoneOffset" => 0,
+        _ => 0 - 1_000_000,
+    }
+    if n != 0 - 1_000_000 {
+        return num(mut ev, n.to_f64())
+    }
+    let day = "${DAY_NAMES[p.weekday.to_u64()][0..3]} ${MONTH_NAMES[p.month.to_u64()][0..3]} ${zero_padded(p.day, 2)} ${zero_padded(p.year, 4)}"
+    let time = "${clock_text(p)} GMT+0000 (Coordinated Universal Time)"
+    if key == S_TO_STRING {
+        return ev.doc.add_str("$day $time")
+    }
+    if name == "toDateString" {
+        return ev.doc.add_str(day)
+    }
+    if name == "toTimeString" {
+        return ev.doc.add_str(time)
+    }
+    // Only the American form without options, which is what Node writes by default.
+    let locale = arg(args, 0)
+    if args.len() > 1 || !speaks_english(ev, locale) {
+        return opaque_why(mut ev, "a date in the words of a language")
+    }
+    let date = "${p.month + 1}/${p.day}/${p.year}"
+    let hour = if p.hour % 12 == 0 { 12 } else { p.hour % 12 }
+    let clock = "$hour:${zero_padded(p.minute, 2)}:${zero_padded(p.second, 2)} ${if p.hour < 12 { "AM" } else { "PM" }}"
+    if name == "toLocaleDateString" {
+        return ev.doc.add_str(date)
+    }
+    if name == "toLocaleTimeString" {
+        return ev.doc.add_str(clock)
+    }
+    if name == "toLocaleString" {
+        return ev.doc.add_str("$date, $clock")
+    }
+    opaque_why(mut ev, "a changed date")
+}
+
+/// `10:05:09`.
+priv fn clock_text(p: DateParts) -> str {
+    "${zero_padded(p.hour, 2)}:${zero_padded(p.minute, 2)}:${zero_padded(p.second, 2)}"
+}

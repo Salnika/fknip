@@ -1,0 +1,45 @@
+namespace fknip.config
+
+test "ignore pattern: a plain name is matched literally, a regex-like text as a regular expression" {
+    let plain = IgnorePattern.of("lodash")
+    assert plain.kind == .Literal
+    assert plain.matches("lodash") && !plain.matches("lodash-es")
+    let re = IgnorePattern.of("@types/.+")
+    assert re.kind == .Regex
+    assert re.matches("@types/node")
+    // Not anchored: JavaScript's `test` finds the expression anywhere.
+    assert re.matches("x@types/node")
+    assert !re.matches("@types/")
+    // What JavaScript refuses as an expression is matched literally.
+    let odd = IgnorePattern.of("g++")
+    assert odd.kind == .Literal
+    assert odd.matches("g++") && !odd.matches("g")
+}
+
+test "ignore pattern: values of a configuration" {
+    let doc = fknip.data.parse_json("[\"tsc\", {\"$$regexp\": \"^ESLINT\", \"flags\": \"i\"}, 5, \"\"]")?
+    let items = doc.items(doc.root)
+    let name = IgnorePattern.of_value(doc, items[0]) ?? IgnorePattern.of("?")
+    assert name.text == "tsc" && !name.is_regexp_value
+    let re = IgnorePattern.of_value(doc, items[1]) ?? IgnorePattern.of("?")
+    assert re.kind == .Regex && re.is_regexp_value && re.flags == "i"
+    assert re.matches("eslint-plugin-x")
+    assert IgnorePattern.of_value(doc, items[2]) is .None
+    let patterns: Vec<IgnorePattern> = [name, re]
+    assert find_match(patterns, "eslint") == .Some(1)
+    assert find_match(patterns, "tsc") == .Some(0)
+    assert find_match(patterns, "tsx") == .None
+}
+
+test "ignore pattern: the source JavaScript shows (values from Node)" {
+    assert IgnorePattern.of("lodash").source() == "lodash"
+    assert IgnorePattern.of("@org/.*").source() == "@org\\/.*"
+    assert IgnorePattern.of("^a\\/b/c$$").source() == "^a\\/b\\/c$$"
+    assert IgnorePattern.of("[/]x/+").source() == "[/]x\\/+"
+    assert IgnorePattern.of("a\nb+").source() == "a\\nb+"
+    assert IgnorePattern.of("a\\\nb+").source() == "a\\nb+"
+    assert IgnorePattern.of("a/b\\\\/c+").source() == "a\\/b\\\\\\/c+"
+    assert IgnorePattern.of("[a\\]/]/+").source() == "[a\\]/]\\/+"
+    assert IgnorePattern.of("(a/b)|[c/d]/e").source() == "(a\\/b)|[c/d]\\/e"
+    assert IgnorePattern.of_regexp("^a\\/b", "g").source() == "^a\\/b"
+}

@@ -1,0 +1,57 @@
+namespace fknip.cli
+
+/// What tells that a file was written: its time of modification and its size.
+@derive(Copy, Eq)
+priv struct FileState {
+    modified_ns: i64
+    len: u64
+}
+
+/// The files of a watch scope at one moment: comparing two of them finds what changed,
+/// where the system cannot tell.
+pub struct FileSnapshot {
+    priv files: Map<str, FileState> = Map.new()
+}
+
+/// Looks at every file of the scope.
+pub fn FileSnapshot.take(mut scope: WatchScope) -> FileSnapshot needs { std.sys.Fs } {
+    let snapshot = FileSnapshot {}
+    let pending: Vec<str> = [scope.root.clone()]
+    while pending.len() > 0 {
+        let dir: str = pending.pop() ?? ""
+        for entry in fknip.vfs.read_dir(dir) {
+            let path = fknip.vfs.entry_path(dir, entry.name)
+            if scope.leaves_out(path) {
+                continue
+            }
+            if entry.kind == .Dir {
+                pending.push(path)
+                continue
+            }
+            if (try std.sys.Fs.stat(path)) is .Ok(found) {
+                snapshot.files.insert(path, FileState { modified_ns: found.modified.ns, len: found.len })
+            }
+        }
+    }
+    snapshot
+}
+
+/// What changed between `before` and `after`.
+pub fn FileSnapshot.changes(before: FileSnapshot, after: FileSnapshot) -> Vec<Change> {
+    let out: Vec<Change> = []
+    after.files.for_each { path, state =>
+        if before.files.get_view(path) is .Some(old) {
+            if old != state {
+                out.push(Change { kind: .Modified, path: path.clone() })
+            }
+        } else {
+            out.push(Change { kind: .Added, path: path.clone() })
+        }
+    }
+    for path in before.files.keys_view() {
+        if !after.files.contains(path) {
+            out.push(Change { kind: .Deleted, path: path.clone() })
+        }
+    }
+    out
+}

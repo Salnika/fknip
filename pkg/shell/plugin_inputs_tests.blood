@@ -1,0 +1,132 @@
+namespace fknip.shell
+
+/// Two plugins for the tests: `runner` (a configuration file option, an entry file, a
+/// module option, a command option) and `wrap` (runs the rest of its command line).
+priv struct TestPlugins {
+    specs: Vec<ArgsSpec>
+}
+
+priv fn test_plugins() -> TestPlugins {
+    TestPlugins {
+        specs: [
+            ArgsSpec { plugin: "runner", id: 0, positional: true, config_flag: true, pass_to_config: true, resolve: ["plugin"], from_args: ["exec"], node_import_args: true },
+            ArgsSpec { plugin: "wrap", id: 1, booleans: ["quiet"], wraps_command: true, config: [ConfigArg { name: "settings", transform: true }] },
+        ],
+    }
+}
+
+impl PluginArgs for TestPlugins {
+    fn args_of(p: TestPlugins, binary: str) -> Option<view ArgsSpec> {
+        match binary {
+            "runner" => .Some(p.specs[0]),
+            "wrap" => .Some(p.specs[1]),
+            _ => .None,
+        }
+    }
+    fn is_plugin_name(p: TestPlugins, name: str) -> bool {
+        name == "runner" || name == "wrap" || name == "plain"
+    }
+    fn filter_args(p: TestPlugins, spec: ArgsSpec, args: [str]) -> Vec<str> {
+        []
+    }
+    fn wrapped_command(p: TestPlugins, spec: ArgsSpec, parsed: ParsedArgs, args: [str], cwd: str, facts: PathFacts) -> WrappedCommand {
+        let words: Vec<str> = []
+        if parsed.positional_indices.len() > 0 {
+            for i in parsed.positional_indices[0]..args.len() {
+                words.push(args[i].clone())
+            }
+        }
+        .Words(words)
+    }
+    fn positionals(p: TestPlugins, spec: ArgsSpec, parsed: ParsedArgs) -> Vec<ArgValue> {
+        []
+    }
+    fn resolve_inputs(p: TestPlugins, spec: ArgsSpec, parsed: ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: PathFacts) -> Vec<fknip.model.Input> {
+        []
+    }
+    fn config_path(p: TestPlugins, spec: ArgsSpec, option: str, value: str) -> str {
+        "$value/settings.json"
+    }
+    fn probe_paths(p: TestPlugins, spec: ArgsSpec, parsed: ParsedArgs, cwd: str) -> Vec<str> {
+        []
+    }
+}
+
+/// The inputs of `script` run in `/w`, and whether knip would have failed.
+priv fn plugin_check(script: str, record: bool, mut analyzer: Analyzer) -> str needs { std.sys.Fs } {
+    let options = ScriptOptions { cwd: "/w", root_cwd: "/w", containing_file_path: "/w/package.json", record_config_args: record }
+    let resolver = fknip.resolve.Resolver.new()
+    show_inputs(inputs_from_scripts(test_plugins(), [script.clone()], options, fknip.model.Manifest.empty(), ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "plugin inputs: options that name files, modules and commands" {
+    provide { std.sys.MemFs } {
+        let a = Analyzer.new()
+        assert plugin_check("runner file.js", false, mut a) == "binary runner\nentryPath file.js optional\n"
+        assert plugin_check("runner --config conf.js", false, mut a) == "binary runner\nconfig conf.js plugin=runner\n"
+        assert plugin_check("runner --plugin ./p.js --import tsx", false, mut a) == "binary runner\nmodule ./p.js\nmodule tsx\n"
+        assert plugin_check("runner --exec 'other --flag'", false, mut a) == "binary runner\nbinary other\n"
+        assert plugin_check("wrap --quiet runner file.js", false, mut a) == "binary wrap\nbinary runner\nentryPath file.js optional\n"
+        assert plugin_check("wrap --settings dir tool", false, mut a) == "binary wrap\nbinary tool\nconfig dir/settings.json plugin=wrap\n"
+    }
+}
+
+test "plugin inputs: a plugin without args reads its command like any binary" {
+    provide { std.sys.MemFs } {
+        let a = Analyzer.new()
+        assert plugin_check("plain --flag", false, mut a) == "binary plain\n"
+        assert is_wrapper(test_plugins(), "wrap")
+        assert is_wrapper(test_plugins(), "runner")
+        assert !is_wrapper(test_plugins(), "plain")
+        assert is_wrapper(test_plugins(), "cross-env")
+    }
+}
+
+test "plugin inputs: command lines are recorded for the plugin's configuration" {
+    provide { std.sys.MemFs } {
+        let a = Analyzer.new()
+        assert plugin_check("runner --mode docs && cd sub && runner --mode sub; cd $$X; runner --mode lost", true, mut a) == "binary runner\nbinary cd\nbinary runner dir=/w\nbinary cd\nbinary runner dir=/w\n"
+        assert a.config_args.len() == 2
+        assert a.config_args[0].plugin == "runner"
+        assert a.config_args[0].cwd == "/w"
+        let modes = a.config_args[0].args.texts("mode")
+        assert modes.len() == 1 && modes[0] == "docs"
+        assert a.config_args[1].cwd == "/w/sub"
+        let b = Analyzer.new()
+        let _ = plugin_check("runner --mode docs", false, mut b)
+        assert b.config_args.len() == 0
+    }
+}
+
+test "plugin inputs: an option given as an object is where knip fails" {
+    provide { std.sys.MemFs } {
+        let a = Analyzer.new()
+        assert plugin_check("program && runner --config.a=1", false, mut a) == ""
+        assert a.crashed
+        a.crashed = false
+        assert plugin_check("toString && program", false, mut a) == "binary program\n"
+        assert plugin_check("valueOf && program", false, mut a) == ""
+        assert !a.crashed
+    }
+}
+
+test "manifest table: the nearest workspace at or above a directory" {
+    let table = ManifestTable.new()
+    assert table.find("/w") is .None
+    table.add("/w", fknip.model.Manifest.empty())
+    table.add("/w/packages/a", fknip.model.Manifest.empty())
+    table.add_missing("/w/packages/b")
+    assert (table.find("/w") ?? 9) == 0
+    assert (table.find("/w/src/deep") ?? 9) == 0
+    assert (table.find("/w/packages/a/src") ?? 9) == 1
+    assert (table.find("/w/packages/ab") ?? 9) == 0
+    assert table.find("/w/packages/b/src") is .None
+    assert table.find("/other") is .None
+}
+
+test "package scripts: which scripts run in production" {
+    assert is_production_script("start") is .Some(true)
+    assert is_production_script("postinstall") is .Some(false)
+    assert is_production_script("test") is .Some(false)
+    assert is_production_script(":private") is .None
+}

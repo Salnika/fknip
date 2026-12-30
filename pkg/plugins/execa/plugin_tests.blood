@@ -1,0 +1,64 @@
+namespace fknip.plugins.execa
+
+/// The per-file analysis with this visitor only.
+priv struct ExecaVisitor {}
+
+impl fknip.extract.Host for ExecaVisitor {
+    fn wants(_h: Self, kind: fknip.syntax.Kind) -> bool {
+        visitor_kinds().contains(kind)
+    }
+    fn visit(_h: Self, ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut ctx: fknip.extract.VisitContext) {
+        visit(ast, src, path, n, mut ctx)
+    }
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// The commands `source` runs, in recorded order.
+priv fn commands(source: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let scratch = fknip.extract.Scratch.new()
+        let facts = fknip.extract.analyze(mut scratch, ExecaVisitor {}, "/p/a.ts", source, fknip.extract.Params {}) { _specifier, _from =>
+            fknip.model.Resolved { found: true, path: "/p/x.ts" }
+        }
+        facts.scripts
+    }
+}
+
+// The expected values are the real knip's for the same text.
+
+test "visit: commands in tagged templates" {
+    assert commands(r#"await $`one ${x} --flag`
+await $({ cwd: 'y' })`two`
+$sync`three "a b"`
+execaNode`four.js ${y}`
+other`five`
+$`sixteen \n x`
+$.b`seventeen`
+"#) == ["one $$__knip__ --flag", "two", "three \"a b\"", "node four.js $$__knip__", "sixteen \\n x"]
+}
+
+test "visit: a whole command as one argument" {
+    assert commands(r#"execaCommand('six --a')
+execaCommandSync(`seven ${z} b`)
+execaCommand(name)
+"#) == ["six --a", "seven $$__knip__ b"]
+}
+
+test "visit: a program and its arguments; unsafe or unknown words are left open" {
+    assert commands(r#"execa('eight', ['a', 'b c', d, ...rest, 'e/f'], { cwd: '/' })
+execaSync('nine')
+execaNode('ten.js', ['x'])
+execa(process.execPath, ['eleven.js'])
+execa('bad name', ['x'])
+execa(process['execPath'], ['twelve.js'])
+$sync('thirteen', ['v'])
+a.execa('fourteen')
+execa()
+execa(`fifteen`, [`t`, , 'u'])
+"#) == ["eight a $$__knip__ $$__knip__ e/f", "nine", "node ten.js x", "node eleven.js", "thirteen v", "fifteen t $$__knip__ u"]
+}

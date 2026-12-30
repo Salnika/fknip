@@ -1,0 +1,84 @@
+namespace fknip.report
+
+/// One workflow command: `::level file=..,line=..,endLine=..,col=..,endColumn=..,title=..::message`.
+priv fn annotation(level: str, message: str, file: str, line: u32, col: u32, title: str) -> str {
+    "::${level} file=${file},line=${line},endLine=${line},col=${col},endColumn=${col},title=✂️ Knip / ${title}::${message}"
+}
+
+/// The GitHub Actions reporter (knip: `reporters/github-actions.ts`): every issue and
+/// every hint as a workflow command that annotates the file in a pull request.
+pub fn report_github_actions(results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) {
+    let cwd = options.cwd
+    let lines: Vec<str> = []
+    let kinds = included_kinds(options)
+    let multiple = kinds.len() > 1
+    for kind in kinds {
+        let k = results.issues.of(kind)
+        let refs = k.flatten()
+        if refs.len() == 0 {
+            continue
+        }
+        sort_refs(k, mut refs) { a, b =>
+            let by_file = fknip.text.compare(a.file_path, b.file_path)
+            if by_file != Ordering.Equal { by_file } else { a.at.line.cmp(b.at.line) }
+        }
+        if multiple {
+            lines.push("${kind.title()} (${refs.len()})")
+        }
+        for r in refs {
+            let issue = k.at(r)
+            if issue.is_fixed || issue.severity == fknip.model.Severity.Off {
+                continue
+            }
+            let level = if issue.severity == fknip.model.Severity.Error { "error" } else { "warning" }
+            let file = fknip.vfs.relative(cwd, issue.file_path)
+            let message = if kind == fknip.model.IssueType.Files { issue.symbol.clone() } else { "${issue.symbol} in ${file}" }
+            let line: u32 = if issue.at.is_set() { issue.at.line } else { 1 }
+            let col: u32 = if issue.at.is_set() { issue.at.col } else { 1 }
+            lines.push(annotation(level, message, file, line, col, issue.kind.title()))
+        }
+    }
+    if !options.is_disable_config_hints && results.configuration_hints.len() > 0 {
+        lines.push("Configuration hints (${results.configuration_hints.len()})")
+        let order: Vec<u32> = []
+        for i in 0..results.configuration_hints.len() {
+            order.push(i.to_u32())
+        }
+        order.sort_by { a, b =>
+            let o = fknip.text.compare(results.configuration_hints[a.to_u64()].file_path, results.configuration_hints[b.to_u64()].file_path)
+            if o == Ordering.Equal { a.cmp(b) } else { o }
+        }
+        let level = if options.is_treat_config_hints_as_errors { "error" } else { "notice" }
+        for i in order {
+            let hint = results.configuration_hints[i.to_u64()]
+            let file = if hint.file_path != "" {
+                fknip.vfs.relative(cwd, hint.file_path)
+            } else if options.config_file_path != "" {
+                fknip.vfs.relative(cwd, options.config_file_path)
+            } else {
+                "knip.json"
+            }
+            let message = "${hint_message(env.style, hint, file, options.config_file_path)}: ${hint_identifier_text(hint)}"
+            lines.push(annotation(level, message, file, 1, 1, "Configuration hints"))
+        }
+    }
+    if !options.is_disable_tag_hints && results.tag_hints.len() > 0 {
+        lines.push("Tag hints (${results.tag_hints.len()})")
+        let order: Vec<u32> = []
+        for i in 0..results.tag_hints.len() {
+            order.push(i.to_u32())
+        }
+        order.sort_by { a, b =>
+            let o = fknip.text.compare(results.tag_hints[a.to_u64()].file_path, results.tag_hints[b.to_u64()].file_path)
+            if o == Ordering.Equal { a.cmp(b) } else { o }
+        }
+        let level = if options.is_treat_tag_hints_as_errors { "error" } else { "notice" }
+        for i in order {
+            let hint = results.tag_hints[i.to_u64()]
+            let file = fknip.vfs.relative(cwd, hint.file_path)
+            let message = "Unused tag in ${file}: ${hint.identifier} → ${hint.tag_name}"
+            lines.push(annotation(level, message, file, 1, 1, "Tag hints"))
+        }
+    }
+    sink.write(std.text.join(lines, "\n"))
+}

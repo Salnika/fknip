@@ -1,0 +1,106 @@
+namespace fknip.glob
+
+// Listing directories before the walks ask for them. A walk reads one directory after the
+// other; on a large project most of its time is spent there, and threads can share it.
+
+/// A level with fewer directories than this is read without threads.
+priv const FEW_DIRECTORIES: u64 = 12
+
+/// Reads into `tree` the listings of `roots` (absolute directories) and of every directory
+/// below them that `gitignore` does not ignore, level by level. Directories that are
+/// listed already are not read again.
+pub fn list_ahead(mut tree: fknip.vfs.Tree, mut gitignore: Gitignore, roots: [str]) needs { std.sys.Fs, std.tasks.Tasks } {
+    let level: Vec<str> = []
+    for root in roots {
+        if !level.contains(root) {
+            level.push(root.clone())
+        }
+    }
+    while level.len() > 0 {
+        let unread: Vec<str> = []
+        for dir in level {
+            if !tree.is_listed(dir) {
+                unread.push(dir.clone())
+            }
+        }
+        let at: u64 = 0
+        for entries in move read_directories(unread) {
+            tree.adopt(unread[at], entries)
+            at += 1
+        }
+        let next: Vec<str> = []
+        for dir in level {
+            let .Some(entries) = tree.peek(dir) else {
+                continue
+            }
+            let has_rules = false
+            if fknip.vfs.find_entry(entries, ".gitignore") is .Some(i) {
+                has_rules = entries[i].kind == .File
+            }
+            let node = gitignore.dir(dir, .Some(has_rules))
+            for e in entries {
+                if e.kind == .Dir && !gitignore.node_ignores(node, e.name, true) {
+                    next.push(child(dir, e.name))
+                }
+            }
+        }
+        level = next
+    }
+}
+
+/// The listings of `dirs`, in the same order.
+priv fn read_directories(dirs: [str]) -> Vec<Vec<fknip.vfs.Entry>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<Vec<fknip.vfs.Entry>> = Vec.with_capacity(dirs.len())
+    let width = std.tasks.Tasks.width()
+    if dirs.len() < FEW_DIRECTORIES || width < 2 {
+        for dir in dirs {
+            out.push(fknip.vfs.read_dir(dir))
+        }
+        return out
+    }
+    let next = std.sync.Atomic.new<u64>(0)
+    let found = std.tasks.run_workers<Vec<ReadListing>>(width) { _worker =>
+        let mine: Vec<ReadListing> = []
+        loop {
+            let at = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if at >= dirs.len() {
+                break
+            }
+            mine.push(ReadListing { at, entries: fknip.vfs.read_dir(dirs[at]) })
+        }
+        mine
+    }
+    for _ in dirs {
+        out.push([])
+    }
+    for listings in move found {
+        for listing in move listings {
+            out[listing.at] = listing.entries
+        }
+    }
+    out
+}
+
+/// A listing a thread read, with the place of its directory in the level.
+priv struct ReadListing {
+    at: u64
+    entries: Vec<fknip.vfs.Entry>
+}
+
+/// The directory below which pattern `pattern` (relative to `cwd`) can match at any depth:
+/// what stands before its first glob segment, when a `**` follows; `.None` for a pattern
+/// that looks at a known depth only, or that takes matches away.
+pub fn deep_base(pattern: str, cwd: str) -> Option<str> {
+    if pattern.len() == 0 || pattern.starts_with("!") || !std.text.contains(pattern, "**") {
+        return .None
+    }
+    let sc = scan_tokens(normalize_pattern(pattern, cwd))
+    let base: str = cwd.clone()
+    for i in 0..sc.parts.len() {
+        if i >= sc.tokens.len() || sc.tokens[i].is_glob || sc.tokens[i].backslashes {
+            break
+        }
+        base = fknip.vfs.join(base, sc.parts[i])
+    }
+    .Some(base)
+}

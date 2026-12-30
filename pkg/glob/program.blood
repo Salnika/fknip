@@ -1,0 +1,1365 @@
+namespace fknip.glob
+
+// The matcher. A regular expression tree (`regex_syntax.blood`) becomes a short program,
+// and `run` executes it over the bytes of a path: a backtracking matcher with operations
+// for what globs are made of (`*`, `**`, the dot guards, literal alternatives), so the
+// usual patterns run as a few scans and compare calls. It allocates nothing per path.
+//
+// JavaScript matches UTF-16 code units, the paths here are UTF-8. A position is a byte
+// offset at a unit boundary: a character boundary, or the middle of a four-byte character
+// (its two units take two bytes each).
+
+/// A program larger than this many operations is not built; the pattern matches nothing.
+priv const MAX_OPS: u64 = 60000
+
+/// A capture or loop slot that holds no position.
+priv const UNSET: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// What can follow a scanning operation is not known.
+priv const NEED_ANY: u32 = 0
+/// The text that follows a scanning operation starts with one known byte.
+priv const NEED_BYTE: u32 = 1
+/// Only the end of the path can follow a scanning operation.
+priv const NEED_END: u32 = 2
+/// Either that byte or the end of the text.
+priv const NEED_BYTE_OR_END: u32 = 3
+
+@derive(Copy, Eq)
+priv enum OpKind {
+    /// The whole expression matched.
+    Match
+    /// The body of a lookahead matched.
+    LookEnd
+    /// The body of a lookbehind matched, if it ends where the lookbehind stands.
+    BehindEnd
+    /// One byte: `a`.
+    Byte
+    /// The bytes `lits[a .. a + b]`.
+    Lit
+    /// The same, with ASCII letters in either case (`lits` holds them in lower case).
+    LitFold
+    /// One code unit `a`; `b` is 1 when case is ignored.
+    Unit
+    /// One unit that is no line terminator.
+    Any
+    /// One unit that is not `/`.
+    NotSlash
+    /// One unit of the set `sets[a]`.
+    Set
+    /// The start of the path.
+    Bol
+    /// The end of the path.
+    Eol
+    /// A word boundary; `a` is 1 for "not at a word boundary".
+    WordEdge
+    /// Try the next operation; when that fails, continue at `a`.
+    Split
+    /// Continue at `a`.
+    Jump
+    /// One of the `b` literals listed in `alts` from index `a`.
+    LitSet
+    /// The head of a loop: try the body (next operation), then the exit `a`. `b` is the
+    /// slot that remembers where the iteration started.
+    Star
+    /// The end of a loop body: back to the head `a`, unless the iteration matched nothing.
+    StarEnd
+    /// Record the position in slot `a`.
+    Save
+    /// The text captured between slots `a` and `b`; `c` is 1 when case is ignored.
+    Backref
+    /// A lookahead: its body follows, the rest continues at `a`; `b` is 1 when negated.
+    Look
+    /// A lookbehind, laid out like a lookahead.
+    Behind
+    /// The one-unit operation that follows, `a` to `b` times; the rest continues after it.
+    Rep
+    /// `[^/]*?`
+    StarNotSlash
+    /// `**`: `a` is 1 for the `dot` form.
+    Globstar
+    /// `(?!\.)`
+    NotDot
+    /// `(?=.)`
+    OneChar
+    /// `(?!(?:^|\/)\.{1,2}(?:\/|$))`
+    NoDots
+    /// `(?!\.{1,2}(?:\/|$))`
+    NoDotsSlash
+    /// `(?!\.{0,1}(?:\/|$))`
+    NoDotSlash
+}
+
+@derive(Copy)
+priv struct Op {
+    kind: OpKind
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+}
+
+/// A set of code units: a bitmap for 0..127 and ranges for the rest.
+@derive(Copy)
+priv struct UnitSet {
+    negated: bool
+    fold: bool
+    low: u64
+    high: u64
+    first: u32
+    count: u32
+}
+
+/// A compiled regular expression.
+priv struct Program {
+    ops: Vec<Op> = []
+    lits: Vec<u8> = []
+    sets: Vec<UnitSet> = []
+    ranges: Vec<u32> = []
+    alts: Vec<u32> = []
+    /// Capture and loop slots the matcher needs.
+    slots: u32 = 0
+    /// True when the program matches nothing: the expression was invalid or too large.
+    never: bool = false
+    /// The literal operation every match ends with (`Lit`, `Byte` or `LitSet`), when
+    /// there is one: a path that does not end that way is refused without running the
+    /// program. `NO_TAIL` otherwise.
+    tail: u32 = NO_TAIL
+    /// The literal may be followed by one `/` (picomatch's trailing `\/?`).
+    tail_slash: bool = false
+}
+
+priv const NO_TAIL: u32 = 0xFFFFFFFF
+
+/// What a match in progress remembers besides its position.
+priv struct Scratch {
+    slots: [u64; 16]
+    /// Slots past the sixteenth; empty for every sane pattern.
+    extra: Vec<u64>
+    /// Where the lookbehind being tried has to end.
+    behind: u64
+}
+
+priv fn slot_get(st: Scratch, i: u32) -> u64 {
+    if i < 16 {
+        st.slots[i.to_u64()]
+    } else {
+        st.extra[i.to_u64() - 16]
+    }
+}
+
+priv fn slot_set(mut st: Scratch, i: u32, v: u64) {
+    if i < 16 {
+        st.slots[i.to_u64()] = v
+    } else {
+        st.extra[i.to_u64() - 16] = v
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Code units over UTF-8
+
+/// The bytes the code unit at `pos` takes.
+priv fn unit_len(s: [u8], pos: u64) -> u64 {
+    let c = s[pos]
+    if c < 0x80 {
+        1
+    } else if c < 0xE0 {
+        // A two-byte character, or (0x80..0xBF) the second half of a four-byte one.
+        2
+    } else if c < 0xF0 {
+        3
+    } else {
+        2
+    }
+}
+
+/// The code unit at `pos`.
+priv fn unit_at(s: [u8], pos: u64) -> u32 {
+    let c = s[pos].to_u32()
+    if c < 0x80 {
+        return c
+    }
+    if c < 0xC0 {
+        if pos < 2 {
+            return 0xFFFD
+        }
+        let cp = code_point_at(s, pos - 2)
+        if cp < 0x10000 {
+            return 0xFFFD
+        }
+        return 0xDC00 + ((cp - 0x10000) & 0x3FF)
+    }
+    let cp = code_point_at(s, pos)
+    if cp < 0x10000 {
+        return cp
+    }
+    0xD800 + ((cp - 0x10000) >> 10)
+}
+
+/// The unit boundary before `pos` (which is greater than 0).
+priv fn unit_before(s: [u8], pos: u64) -> u64 {
+    let q = pos - 1
+    while q > 0 && s[q] >= 0x80 && s[q] < 0xC0 {
+        q -= 1
+    }
+    if s[q] >= 0xF0 && pos == q + 4 {
+        return q + 2
+    }
+    q
+}
+
+/// True when a JavaScript line terminator starts at `pos`: `.` does not match it.
+priv fn is_line_end(s: [u8], pos: u64) -> bool {
+    let c = s[pos]
+    if c == '\n' || c == '\r' {
+        return true
+    }
+    c == 0xE2 && pos + 2 < s.len() && s[pos + 1] == 0x80 && (s[pos + 2] == 0xA8 || s[pos + 2] == 0xA9)
+}
+
+/// JavaScript's case folding for a regular expression without the `u` flag: the upper
+/// case of one code unit, unless that is more than one unit or turns a non-ASCII unit
+/// into an ASCII one.
+priv fn js_upper(u: u32) -> u32 {
+    if u < 0x80 {
+        if u >= 0x61 && u <= 0x7A {
+            return u - 32
+        }
+        return u
+    }
+    if u >= 0xD800 && u <= 0xDFFF {
+        return u
+    }
+    let .Some(c) = std.text.Char.check(u) else { return u }
+    let up: u32 = std.text.upper_char(c)
+    if up < 0x80 || up > 0xFFFF {
+        return u
+    }
+    up
+}
+
+/// True when ignoring case changes what the unit matches.
+priv fn has_case(u: u32) -> bool {
+    if u < 0x80 {
+        return (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A)
+    }
+    if u >= 0xD800 && u <= 0xDFFF {
+        return false
+    }
+    let .Some(c) = std.text.Char.check(u) else { return false }
+    let up: u32 = std.text.upper_char(c)
+    let low: u32 = std.text.lower_char(c)
+    up != u || low != u
+}
+
+priv fn set_holds(p: Program, set: UnitSet, unit: u32) -> bool {
+    if unit < 64 {
+        return (set.low >> unit) & 1 == 1
+    }
+    if unit < 128 {
+        return (set.high >> (unit - 64)) & 1 == 1
+    }
+    let first = set.first.to_u64()
+    for i in 0..set.count.to_u64() {
+        if unit >= p.ranges[first + 2 * i] && unit <= p.ranges[first + 2 * i + 1] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn set_has(p: Program, id: u32, unit: u32) -> bool {
+    let set = p.sets[id.to_u64()]
+    let found = set_holds(p, set, unit)
+    if !found && set.fold && unit >= 0x80 && !(unit >= 0xD800 && unit <= 0xDFFF) {
+        // The other cases of the unit. (ASCII letters were closed when the set was built.)
+        if std.text.Char.check(unit) is .Some(c) {
+            let up: u32 = std.text.upper_char(c)
+            let low: u32 = std.text.lower_char(c)
+            if up >= 0x80 && up <= 0xFFFF && set_holds(p, set, up) {
+                found = true
+            } else if low >= 0x80 && low <= 0xFFFF && set_holds(p, set, low) {
+                found = true
+            } else if up >= 0x80 && up <= 0xFFFF {
+                if std.text.Char.check(up) is .Some(uc) {
+                    let again: u32 = std.text.lower_char(uc)
+                    if again >= 0x80 && again <= 0xFFFF && set_holds(p, set, again) {
+                        found = true
+                    }
+                }
+            }
+        }
+    }
+    found != set.negated
+}
+
+/// The length of the unit at `pos` when it satisfies the one-unit operation `op`, else 0.
+priv fn unit_step(p: Program, s: [u8], op: Op, pos: u64) -> u64 {
+    if pos >= s.len() {
+        return 0
+    }
+    match op.kind {
+        .NotSlash => if s[pos] == '/' { 0 } else { unit_len(s, pos) },
+        .Any => if is_line_end(s, pos) { 0 } else { unit_len(s, pos) },
+        .Set => if set_has(p, op.a, unit_at(s, pos)) { unit_len(s, pos) } else { 0 },
+        .Unit => {
+            let u = unit_at(s, pos)
+            let same = if op.b == 1 { js_upper(u) == js_upper(op.a) } else { u == op.a }
+            if same { unit_len(s, pos) } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+/// True when `\.{1,2}(?:\/|$)` matches at `at`: a `.` or `..` path segment.
+priv fn dots_segment_at(s: [u8], at: u64) -> bool {
+    let n = s.len()
+    if at >= n || s[at] != '.' {
+        return false
+    }
+    if at + 1 == n || s[at + 1] == '/' {
+        return true
+    }
+    s[at + 1] == '.' && (at + 2 == n || s[at + 2] == '/')
+}
+
+/// True when the guard inside `**` refuses to step over the unit at `pos`.
+priv fn globstar_blocked(s: [u8], pos: u64, dots: bool) -> bool {
+    if dots {
+        return (pos == 0 && dots_segment_at(s, 0)) || (s[pos] == '/' && dots_segment_at(s, pos + 1))
+    }
+    (pos == 0 && s[0] == '.') || (s[pos] == '/' && pos + 1 < s.len() && s[pos + 1] == '.')
+}
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+// ---------------------------------------------------------------------------------------
+// Running a program
+
+/// Runs the program from operation `start_pc` at byte `start_pos`. True when it reaches
+/// `Match` (or the end of the lookaround body it was started in).
+priv fn run(p: Program, s: [u8], start_pc: u64, start_pos: u64, mut st: Scratch) -> bool {
+    let pc = start_pc
+    let pos = start_pos
+    let n = s.len()
+    while true {
+        let op = p.ops[pc]
+        match op.kind {
+            .Match => {
+                return true
+            },
+            .LookEnd => {
+                return true
+            },
+            .BehindEnd => {
+                return pos == st.behind
+            },
+            .Byte => {
+                if pos >= n || s[pos].to_u32() != op.a {
+                    return false
+                }
+                pos += 1
+                pc += 1
+            },
+            .Lit => {
+                let len = op.b.to_u64()
+                if pos + len > n {
+                    return false
+                }
+                let off = op.a.to_u64()
+                for i in 0..len {
+                    if s[pos + i] != p.lits[off + i] {
+                        return false
+                    }
+                }
+                pos += len
+                pc += 1
+            },
+            .LitFold => {
+                let len = op.b.to_u64()
+                if pos + len > n {
+                    return false
+                }
+                let off = op.a.to_u64()
+                for i in 0..len {
+                    if ascii_lower(s[pos + i]) != p.lits[off + i] {
+                        return false
+                    }
+                }
+                pos += len
+                pc += 1
+            },
+            .Unit => {
+                let k = unit_step(p, s, op, pos)
+                if k == 0 {
+                    return false
+                }
+                pos += k
+                pc += 1
+            },
+            .Any => {
+                if pos >= n || is_line_end(s, pos) {
+                    return false
+                }
+                pos += unit_len(s, pos)
+                pc += 1
+            },
+            .NotSlash => {
+                if pos >= n || s[pos] == '/' {
+                    return false
+                }
+                pos += unit_len(s, pos)
+                pc += 1
+            },
+            .Set => {
+                let k = unit_step(p, s, op, pos)
+                if k == 0 {
+                    return false
+                }
+                pos += k
+                pc += 1
+            },
+            .Bol => {
+                if pos != 0 {
+                    return false
+                }
+                pc += 1
+            },
+            .Eol => {
+                if pos != n {
+                    return false
+                }
+                pc += 1
+            },
+            .WordEdge => {
+                let before = pos > 0 && is_word_byte(s[pos - 1])
+                let after = pos < n && is_word_byte(s[pos])
+                if (before != after) == (op.a == 1) {
+                    return false
+                }
+                pc += 1
+            },
+            .Split => {
+                if run(p, s, pc + 1, pos, mut st) {
+                    return true
+                }
+                pc = op.a.to_u64()
+            },
+            .Jump => {
+                pc = op.a.to_u64()
+            },
+            .LitSet => {
+                let first = op.a.to_u64()
+                for k in 0..op.b.to_u64() {
+                    let off = p.alts[first + 2 * k].to_u64()
+                    let len = p.alts[first + 2 * k + 1].to_u64()
+                    if pos + len > n {
+                        continue
+                    }
+                    let same = for i in 0..len {
+                        if s[pos + i] != p.lits[off + i] {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if same && run(p, s, pc + 1, pos + len, mut st) {
+                        return true
+                    }
+                }
+                return false
+            },
+            .Star => {
+                let saved = slot_get(st, op.b)
+                slot_set(mut st, op.b, pos)
+                if run(p, s, pc + 1, pos, mut st) {
+                    return true
+                }
+                slot_set(mut st, op.b, saved)
+                pc = op.a.to_u64()
+            },
+            .StarEnd => {
+                if pos == slot_get(st, op.b) {
+                    return false
+                }
+                pc = op.a.to_u64()
+            },
+            .Save => {
+                let old = slot_get(st, op.a)
+                slot_set(mut st, op.a, pos)
+                if run(p, s, pc + 1, pos, mut st) {
+                    return true
+                }
+                slot_set(mut st, op.a, old)
+                return false
+            },
+            .Backref => {
+                let from = slot_get(st, op.a)
+                let to = slot_get(st, op.b)
+                if from != UNSET && to != UNSET && to > from {
+                    let len = to - from
+                    if pos + len > n {
+                        return false
+                    }
+                    for i in 0..len {
+                        let x = s[from + i]
+                        let y = s[pos + i]
+                        if x != y && !(op.c == 1 && ascii_lower(x) == ascii_lower(y)) {
+                            return false
+                        }
+                    }
+                    pos += len
+                }
+                pc += 1
+            },
+            .Look => {
+                let found = run(p, s, pc + 1, pos, mut st)
+                if found == (op.b == 1) {
+                    return false
+                }
+                pc = op.a.to_u64()
+            },
+            .Behind => {
+                let saved = st.behind
+                st.behind = pos
+                let found = false
+                let from = pos
+                while true {
+                    if run(p, s, pc + 1, from, mut st) {
+                        found = true
+                        break
+                    }
+                    if from == 0 {
+                        break
+                    }
+                    from = unit_before(s, from)
+                }
+                st.behind = saved
+                if found == (op.b == 1) {
+                    return false
+                }
+                pc = op.a.to_u64()
+            },
+            .Rep => {
+                let atom = p.ops[pc + 1]
+                let count: u32 = 0
+                while count < op.a {
+                    let k = unit_step(p, s, atom, pos)
+                    if k == 0 {
+                        return false
+                    }
+                    pos += k
+                    count += 1
+                }
+                let need = atom.c & 0xFF
+                let need_byte = (atom.c >> 8).to_u8()
+                while true {
+                    let here = if need == NEED_BYTE {
+                        pos < n && s[pos] == need_byte
+                    } else if need == NEED_END {
+                        pos == n
+                    } else if need == NEED_BYTE_OR_END {
+                        pos == n || s[pos] == need_byte
+                    } else {
+                        true
+                    }
+                    if here && run(p, s, pc + 2, pos, mut st) {
+                        return true
+                    }
+                    if count >= op.b {
+                        return false
+                    }
+                    let k = unit_step(p, s, atom, pos)
+                    if k == 0 {
+                        return false
+                    }
+                    pos += k
+                    if op.b != RE_INF {
+                        count += 1
+                    }
+                }
+            },
+            .StarNotSlash => {
+                if op.b == NEED_BYTE {
+                    let want = op.c.to_u8()
+                    if want == '/' {
+                        // `*` cannot cross a slash: the next one is the only place to go on.
+                        let at = std.bytes.find_byte(s, pos, n, '/')
+                        if at >= n {
+                            return false
+                        }
+                        pos = at
+                        pc += 1
+                    } else {
+                        let i = pos
+                        while i < n {
+                            let c = s[i]
+                            if c == want && run(p, s, pc + 1, i, mut st) {
+                                return true
+                            }
+                            if c == '/' {
+                                return false
+                            }
+                            i += 1
+                        }
+                        return false
+                    }
+                } else if op.b == NEED_END {
+                    if std.bytes.find_byte(s, pos, n, '/') < n {
+                        return false
+                    }
+                    pos = n
+                    pc += 1
+                } else if op.b == NEED_BYTE_OR_END {
+                    let want = op.c.to_u8()
+                    if want == '/' {
+                        // The next slash or, without one, the end: nowhere else to go on.
+                        pos = std.bytes.find_byte(s, pos, n, '/')
+                        pc += 1
+                    } else {
+                        let i = pos
+                        while i < n {
+                            let c = s[i]
+                            if c == want && run(p, s, pc + 1, i, mut st) {
+                                return true
+                            }
+                            if c == '/' {
+                                return false
+                            }
+                            i += 1
+                        }
+                        pos = n
+                        pc += 1
+                    }
+                } else {
+                    while true {
+                        if run(p, s, pc + 1, pos, mut st) {
+                            return true
+                        }
+                        if pos >= n || s[pos] == '/' {
+                            return false
+                        }
+                        pos += unit_len(s, pos)
+                    }
+                }
+            },
+            .Globstar => {
+                let dots = op.a == 1
+                let want = op.c.to_u8()
+                let wants_byte = op.b == NEED_BYTE || op.b == NEED_BYTE_OR_END
+                while true {
+                    if wants_byte && pos > 0 {
+                        // Step over the bytes where the rest cannot start and the guard
+                        // has nothing to say.
+                        while pos < n {
+                            let c = s[pos]
+                            if c == want || c == '/' || c >= 0x80 || c == '\n' || c == '\r' {
+                                break
+                            }
+                            pos += 1
+                        }
+                    }
+                    let here = if op.b == NEED_BYTE {
+                        pos < n && s[pos] == want
+                    } else if op.b == NEED_END {
+                        pos == n
+                    } else if op.b == NEED_BYTE_OR_END {
+                        pos == n || s[pos] == want
+                    } else {
+                        true
+                    }
+                    if here && run(p, s, pc + 1, pos, mut st) {
+                        return true
+                    }
+                    if pos >= n {
+                        return false
+                    }
+                    let c = s[pos]
+                    // Only the start of the text and a slash can be refused by the guard.
+                    if (c == '/' || pos == 0) && globstar_blocked(s, pos, dots) {
+                        return false
+                    }
+                    if c >= 0x80 {
+                        if is_line_end(s, pos) {
+                            return false
+                        }
+                        pos += unit_len(s, pos)
+                    } else {
+                        if c == '\n' || c == '\r' {
+                            return false
+                        }
+                        pos += 1
+                    }
+                }
+            },
+            .NotDot => {
+                if pos < n && s[pos] == '.' {
+                    return false
+                }
+                pc += 1
+            },
+            .OneChar => {
+                if pos >= n || is_line_end(s, pos) {
+                    return false
+                }
+                pc += 1
+            },
+            .NoDots => {
+                if (pos == 0 && dots_segment_at(s, 0)) || (pos < n && s[pos] == '/' && dots_segment_at(s, pos + 1)) {
+                    return false
+                }
+                pc += 1
+            },
+            .NoDotsSlash => {
+                if dots_segment_at(s, pos) {
+                    return false
+                }
+                pc += 1
+            },
+            .NoDotSlash => {
+                if pos >= n || s[pos] == '/' {
+                    return false
+                }
+                if s[pos] == '.' && (pos + 1 == n || s[pos + 1] == '/') {
+                    return false
+                }
+                pc += 1
+            },
+        }
+    }
+    false
+}
+
+/// True when `s[0..end]` ends with the literal of the program's tail operation.
+priv fn ends_with_tail(p: Program, s: [u8], end: u64) -> bool {
+    let op = p.ops[p.tail.to_u64()]
+    if op.kind == OpKind.Byte {
+        return end > 0 && s[end - 1].to_u32() == op.a
+    }
+    if op.kind == OpKind.Lit {
+        return ends_with_lit(p, s, end, op.a.to_u64(), op.b.to_u64())
+    }
+    let first = op.a.to_u64()
+    for k in 0..op.b.to_u64() {
+        if ends_with_lit(p, s, end, p.alts[first + 2 * k].to_u64(), p.alts[first + 2 * k + 1].to_u64()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ends_with_lit(p: Program, s: [u8], end: u64, off: u64, len: u64) -> bool {
+    if len > end {
+        return false
+    }
+    let from = end - len
+    for i in 0..len {
+        if s[from + i] != p.lits[off + i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Finds the literal every match must end with: the operation right before the final
+/// end-of-text test (or before an optional `/` there), provided nothing jumps past it.
+priv fn find_tail(mut p: Program) {
+    let n = p.ops.len()
+    if n < 3 || p.ops[n - 1].kind != OpKind.Match || p.ops[n - 2].kind != OpKind.Eol {
+        return
+    }
+    let e = n - 2
+    let l = e - 1
+    let slash = false
+    if e >= 3 {
+        let r = p.ops[e - 2]
+        let u = p.ops[e - 1]
+        if r.kind == OpKind.Rep && r.a == 0 && r.b == 1 && u.kind == OpKind.Unit && u.a == '/' && u.b == 0 {
+            slash = true
+            l = e - 3
+        }
+    }
+    let kind = p.ops[l].kind
+    if kind != OpKind.Lit && kind != OpKind.Byte && kind != OpKind.LitSet {
+        return
+    }
+    for pc in 0..n {
+        let op = p.ops[pc]
+        let jumps = op.kind == OpKind.Split || op.kind == OpKind.Jump || op.kind == OpKind.Star || op.kind == OpKind.Look || op.kind == OpKind.Behind
+        if jumps && op.a.to_u64() > l {
+            return
+        }
+    }
+    p.tail = l.to_u32()
+    p.tail_slash = slash
+}
+
+/// True when the program matches the whole of `s`.
+priv fn program_matches(p: Program, s: [u8]) -> bool {
+    if p.never {
+        return false
+    }
+    if p.tail != NO_TAIL {
+        let n = s.len()
+        let ok = ends_with_tail(p, s, n)
+        if !ok && p.tail_slash && n > 0 && s[n - 1] == '/' {
+            ok = ends_with_tail(p, s, n - 1)
+        }
+        if !ok {
+            return false
+        }
+    }
+    let st = Scratch { slots: [UNSET; 16], extra: [], behind: 0 }
+    if p.slots > 16 {
+        st.extra = Vec.filled((p.slots - 16).to_u64(), UNSET)
+    }
+    run(p, s, 0, 0, mut st)
+}
+
+// ---------------------------------------------------------------------------------------
+// Building a program
+
+priv struct Lower {
+    prog: Program = Program {}
+    nocase: bool = false
+    /// True when captures are recorded: the expression holds a back reference.
+    captures: bool = false
+    /// The slots taken by captures: two per group, before the loop slots.
+    capture_slots: u32 = 0
+    loops: u32 = 0
+    ok: bool = true
+}
+
+priv fn op_push(mut lw: Lower, op: Op) -> u64 {
+    let at = lw.prog.ops.len()
+    lw.prog.ops.push(op)
+    if at > MAX_OPS {
+        lw.ok = false
+    }
+    at
+}
+
+/// Adds an operation whose index nobody needs.
+priv fn op_emit(mut lw: Lower, op: Op) {
+    let _ = op_push(mut lw, op)
+}
+
+priv fn push_utf8(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xC0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push((0xE0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn is_high_surrogate(u: u32) -> bool {
+    u >= 0xD800 && u <= 0xDBFF
+}
+
+priv fn is_low_surrogate(u: u32) -> bool {
+    u >= 0xDC00 && u <= 0xDFFF
+}
+
+/// Emits the pending literal bytes as one operation and empties the buffer.
+priv fn flush_literal(mut lw: Lower, mut buf: Vec<u8>) {
+    let len = buf.len()
+    if len == 0 {
+        return
+    }
+    let fold = false
+    if lw.nocase {
+        for c in buf {
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+                fold = true
+            }
+        }
+    }
+    if len == 1 && !fold {
+        op_emit(mut lw, Op { kind: .Byte, a: buf[0].to_u32() })
+    } else {
+        let off = lw.prog.lits.len().to_u32()
+        for c in buf {
+            lw.prog.lits.push(if fold { ascii_lower(c) } else { c })
+        }
+        op_emit(mut lw, Op { kind: if fold { .LitFold } else { .Lit }, a: off, b: len.to_u32() })
+    }
+    buf.clear()
+}
+
+/// Emits operations for a run of literal code units.
+priv fn emit_units(mut lw: Lower, units: Vec<u32>) {
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u < 0x80 {
+            buf.push(u.to_u8())
+            i += 1
+        } else if is_high_surrogate(u) && i + 1 < units.len() && is_low_surrogate(units[i + 1]) {
+            push_utf8(mut buf, 0x10000 + ((u - 0xD800) << 10) + (units[i + 1] - 0xDC00))
+            i += 2
+        } else if is_high_surrogate(u) || is_low_surrogate(u) {
+            flush_literal(mut lw, mut buf)
+            op_emit(mut lw, Op { kind: .Unit, a: u })
+            i += 1
+        } else if lw.nocase && has_case(u) {
+            flush_literal(mut lw, mut buf)
+            op_emit(mut lw, Op { kind: .Unit, a: u, b: 1 })
+            i += 1
+        } else {
+            push_utf8(mut buf, u)
+            i += 1
+        }
+    }
+    flush_literal(mut lw, mut buf)
+}
+
+/// Builds the matching form of a class and returns the operation for one unit of it.
+priv fn class_op(mut lw: Lower, t: ReTree, class_id: u32) -> Op {
+    let class = t.classes[class_id.to_u64()]
+    let first = class.first.to_u64()
+    let count = class.count.to_u64()
+    if class.negated && count == 1 && t.ranges[first] == 0x2F && t.ranges[first + 1] == 0x2F {
+        return Op { kind: .NotSlash }
+    }
+    let low: u64 = 0
+    let high: u64 = 0
+    let range_first = lw.prog.ranges.len().to_u32()
+    let range_count: u32 = 0
+    for i in 0..count {
+        let lo = t.ranges[first + 2 * i]
+        let hi = t.ranges[first + 2 * i + 1]
+        let c = lo
+        let one: u64 = 1
+        while c <= hi && c < 128 {
+            if c < 64 {
+                low |= one << c
+            } else {
+                high |= one << (c - 64)
+            }
+            c += 1
+        }
+        if hi >= 128 {
+            lw.prog.ranges.push(if lo < 128 { 128 } else { lo })
+            lw.prog.ranges.push(hi)
+            range_count += 1
+        }
+    }
+    if lw.nocase {
+        // Letters stand for both of their cases: bits 1..26 of `high` are A-Z, 33..58 a-z.
+        let upper = (high >> 1) & 0x3FFFFFF
+        let lower = (high >> 33) & 0x3FFFFFF
+        let both = upper | lower
+        high |= (both << 1) | (both << 33)
+    }
+    let id = lw.prog.sets.len().to_u32()
+    lw.prog.sets.push(UnitSet { negated: class.negated, fold: lw.nocase, low, high, first: range_first, count: range_count })
+    Op { kind: .Set, a: id }
+}
+
+/// The node itself, or the node inside groups that only wrap it.
+priv fn unwrap_group(lw: Lower, t: ReTree, id: u32) -> u32 {
+    let at = id
+    while true {
+        let n = t.nodes[at.to_u64()]
+        if n.kind == ReKind.Group && (n.b == 0 || !lw.captures) {
+            at = n.a
+        } else {
+            break
+        }
+    }
+    at
+}
+
+/// Collects the code units of a node that can only match one fixed text. False when the
+/// node is anything else.
+priv fn literal_units(lw: Lower, t: ReTree, id: u32, mut units: Vec<u32>) -> bool {
+    let n = t.nodes[unwrap_group(lw, t, id).to_u64()]
+    if n.kind == ReKind.Empty {
+        return true
+    }
+    if n.kind == ReKind.Unit {
+        if lw.nocase && has_case(n.a) {
+            return false
+        }
+        units.push(n.a)
+        return true
+    }
+    if n.kind == ReKind.Concat {
+        for k in 0..n.b {
+            if !literal_units(lw, t, t.kids[(n.a + k).to_u64()], mut units) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Appends the UTF-8 bytes of `units`. False when a surrogate half stands alone.
+priv fn units_to_bytes(units: Vec<u32>, mut out: Vec<u8>) -> bool {
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if is_high_surrogate(u) && i + 1 < units.len() && is_low_surrogate(units[i + 1]) {
+            push_utf8(mut out, 0x10000 + ((u - 0xD800) << 10) + (units[i + 1] - 0xDC00))
+            i += 2
+        } else if is_high_surrogate(u) || is_low_surrogate(u) {
+            return false
+        } else {
+            push_utf8(mut out, u)
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn emit_alt(mut lw: Lower, t: ReTree, n: ReNode) {
+    // Alternatives that are all fixed texts become one operation.
+    let all_literal = true
+    let bytes: Vec<u8> = []
+    let spans: Vec<u32> = []
+    for k in 0..n.b {
+        let units: Vec<u32> = []
+        let from = bytes.len()
+        if !literal_units(lw, t, t.kids[(n.a + k).to_u64()], mut units) || !units_to_bytes(units, mut bytes) {
+            all_literal = false
+            break
+        }
+        spans.push(from.to_u32())
+        spans.push((bytes.len() - from).to_u32())
+    }
+    if all_literal {
+        let base = lw.prog.lits.len().to_u32()
+        for c in bytes {
+            lw.prog.lits.push(c)
+        }
+        let first = lw.prog.alts.len().to_u32()
+        for k in 0..n.b.to_u64() {
+            lw.prog.alts.push(base + spans[2 * k])
+            lw.prog.alts.push(spans[2 * k + 1])
+        }
+        op_emit(mut lw, Op { kind: .LitSet, a: first, b: n.b })
+        return
+    }
+    let jumps: Vec<u64> = []
+    for k in 0..n.b {
+        let kid = t.kids[(n.a + k).to_u64()]
+        if k + 1 < n.b {
+            let split = op_push(mut lw, Op { kind: .Split })
+            emit(mut lw, t, kid)
+            jumps.push(op_push(mut lw, Op { kind: .Jump }))
+            lw.prog.ops[split].a = lw.prog.ops.len().to_u32()
+        } else {
+            emit(mut lw, t, kid)
+        }
+        if !lw.ok {
+            return
+        }
+    }
+    let end = lw.prog.ops.len().to_u32()
+    for j in jumps {
+        lw.prog.ops[j].a = end
+    }
+}
+
+priv fn emit_concat(mut lw: Lower, t: ReTree, n: ReNode) {
+    let units: Vec<u32> = []
+    for k in 0..n.b {
+        let kid = t.kids[(n.a + k).to_u64()]
+        let kn = t.nodes[kid.to_u64()]
+        if kn.kind == ReKind.Unit {
+            units.push(kn.a)
+            continue
+        }
+        if units.len() > 0 {
+            emit_units(mut lw, units)
+            units.clear()
+        }
+        emit(mut lw, t, kid)
+        if !lw.ok {
+            return
+        }
+    }
+    if units.len() > 0 {
+        emit_units(mut lw, units)
+    }
+}
+
+priv fn emit_repeat(mut lw: Lower, t: ReTree, n: ReNode) {
+    let min = n.b
+    let max = n.c
+    if max == 0 {
+        return
+    }
+    let inner = unwrap_group(lw, t, n.a)
+    let kid = t.nodes[inner.to_u64()]
+    // One unit repeated: a single operation, no loop.
+    if kid.kind == ReKind.Unit || kid.kind == ReKind.Any || kid.kind == ReKind.Class {
+        op_emit(mut lw, Op { kind: .Rep, a: min, b: max })
+        if kid.kind == ReKind.Unit {
+            op_emit(mut lw, Op { kind: .Unit, a: kid.a, b: if lw.nocase && has_case(kid.a) { 1 } else { 0 } })
+        } else if kid.kind == ReKind.Any {
+            op_emit(mut lw, Op { kind: .Any })
+        } else {
+            let op = class_op(mut lw, t, kid.a)
+            op_emit(mut lw, op)
+        }
+        return
+    }
+    for _ in 0..min {
+        emit(mut lw, t, n.a)
+        if !lw.ok {
+            return
+        }
+    }
+    if max == RE_INF {
+        let slot = lw.capture_slots + lw.loops
+        lw.loops += 1
+        let head = op_push(mut lw, Op { kind: .Star, b: slot })
+        emit(mut lw, t, n.a)
+        op_emit(mut lw, Op { kind: .StarEnd, a: head.to_u32(), b: slot })
+        lw.prog.ops[head].a = lw.prog.ops.len().to_u32()
+        return
+    }
+    let splits: Vec<u64> = []
+    for _ in min..max {
+        splits.push(op_push(mut lw, Op { kind: .Split }))
+        emit(mut lw, t, n.a)
+        if !lw.ok {
+            return
+        }
+    }
+    let end = lw.prog.ops.len().to_u32()
+    for sp in splits {
+        lw.prog.ops[sp].a = end
+    }
+}
+
+priv fn emit(mut lw: Lower, t: ReTree, id: u32) {
+    if !lw.ok {
+        return
+    }
+    let n = t.nodes[id.to_u64()]
+    match n.kind {
+        .Empty => {},
+        .Unit => {
+            let units: Vec<u32> = [n.a]
+            emit_units(mut lw, units)
+        },
+        .Any => {
+            op_emit(mut lw, Op { kind: .Any })
+        },
+        .Class => {
+            let op = class_op(mut lw, t, n.a)
+            op_emit(mut lw, op)
+        },
+        .Bol => {
+            op_emit(mut lw, Op { kind: .Bol })
+        },
+        .Eol => {
+            op_emit(mut lw, Op { kind: .Eol })
+        },
+        .WordEdge => {
+            op_emit(mut lw, Op { kind: .WordEdge, a: 0 })
+        },
+        .NotWordEdge => {
+            op_emit(mut lw, Op { kind: .WordEdge, a: 1 })
+        },
+        .Group => {
+            if lw.captures && n.b != 0 {
+                op_emit(mut lw, Op { kind: .Save, a: 2 * (n.b - 1) })
+                emit(mut lw, t, n.a)
+                op_emit(mut lw, Op { kind: .Save, a: 2 * (n.b - 1) + 1 })
+            } else {
+                emit(mut lw, t, n.a)
+            }
+        },
+        .Look => {
+            let head = op_push(mut lw, Op { kind: if n.c == 1 { .Behind } else { .Look }, b: n.b })
+            emit(mut lw, t, n.a)
+            op_emit(mut lw, Op { kind: if n.c == 1 { .BehindEnd } else { .LookEnd } })
+            lw.prog.ops[head].a = lw.prog.ops.len().to_u32()
+        },
+        .Backref => {
+            op_emit(mut lw, Op { kind: .Backref, a: 2 * (n.a - 1), b: 2 * (n.a - 1) + 1, c: if lw.nocase { 1 } else { 0 } })
+        },
+        .Alt => emit_alt(mut lw, t, n),
+        .Concat => emit_concat(mut lw, t, n),
+        .Repeat => emit_repeat(mut lw, t, n),
+        .StarNotSlash => {
+            op_emit(mut lw, Op { kind: .StarNotSlash })
+        },
+        .Globstar => {
+            op_emit(mut lw, Op { kind: .Globstar, a: 0 })
+        },
+        .GlobstarDots => {
+            op_emit(mut lw, Op { kind: .Globstar, a: 1 })
+        },
+        .NotDot => {
+            op_emit(mut lw, Op { kind: .NotDot })
+        },
+        .OneChar => {
+            op_emit(mut lw, Op { kind: .OneChar })
+        },
+        .NoDots => {
+            op_emit(mut lw, Op { kind: .NoDots })
+        },
+        .NoDotsSlash => {
+            op_emit(mut lw, Op { kind: .NoDotsSlash })
+        },
+        .NoDotSlash => {
+            op_emit(mut lw, Op { kind: .NoDotSlash })
+        },
+    }
+}
+
+/// What the text has to look like where the operations from `from` on start matching:
+/// `NEED_BYTE` or `NEED_BYTE_OR_END` with the byte in the bits above the low eight,
+/// `NEED_END`, or `NEED_ANY`.
+priv fn first_need(p: Program, from: u64) -> u32 {
+    first_need_within(p, from, 0)
+}
+
+/// What two alternatives need together.
+priv fn either_need(x: u32, y: u32) -> u32 {
+    let xk = x & 0xFF
+    let yk = y & 0xFF
+    if xk == NEED_ANY || yk == NEED_ANY {
+        return NEED_ANY
+    }
+    if xk == NEED_END && yk == NEED_END {
+        return NEED_END
+    }
+    if xk == NEED_END {
+        return NEED_BYTE_OR_END | (y & 0xFFFFFF00)
+    }
+    if yk == NEED_END {
+        return NEED_BYTE_OR_END | (x & 0xFFFFFF00)
+    }
+    if (x >> 8) != (y >> 8) {
+        return NEED_ANY
+    }
+    if xk == NEED_BYTE && yk == NEED_BYTE {
+        return x
+    }
+    NEED_BYTE_OR_END | (x & 0xFFFFFF00)
+}
+
+priv fn first_need_within(p: Program, from: u64, depth: u64) -> u32 {
+    let pc = from
+    let steps: u64 = 0
+    while pc < p.ops.len() && steps < 64 {
+        steps += 1
+        let op = p.ops[pc]
+        match op.kind {
+            .Jump => {
+                pc = op.a.to_u64()
+            },
+            .NotDot => {
+                pc += 1
+            },
+            .OneChar => {
+                pc += 1
+            },
+            .NoDots => {
+                pc += 1
+            },
+            .NoDotsSlash => {
+                pc += 1
+            },
+            .NoDotSlash => {
+                pc += 1
+            },
+            .WordEdge => {
+                pc += 1
+            },
+            .Look => {
+                pc = op.a.to_u64()
+            },
+            .Split => {
+                if depth >= 6 {
+                    return NEED_ANY
+                }
+                let x = first_need_within(p, pc + 1, depth + 1)
+                if x == NEED_ANY {
+                    return NEED_ANY
+                }
+                return either_need(x, first_need_within(p, op.a.to_u64(), depth + 1))
+            },
+            .Byte => {
+                return NEED_BYTE | (op.a << 8)
+            },
+            .Lit => {
+                return NEED_BYTE | (p.lits[op.a.to_u64()].to_u32() << 8)
+            },
+            .Eol => {
+                return NEED_END
+            },
+            .Rep => {
+                // An optional or repeated ASCII unit, such as the `/?` picomatch ends many
+                // expressions with.
+                let atom = p.ops[pc + 1]
+                if atom.kind != OpKind.Unit || atom.b != 0 || atom.a >= 0x80 || depth >= 6 {
+                    return NEED_ANY
+                }
+                let x = NEED_BYTE | (atom.a << 8)
+                if op.a > 0 {
+                    return x
+                }
+                return either_need(x, first_need_within(p, pc + 2, depth + 1))
+            },
+            _ => {
+                return NEED_ANY
+            },
+        }
+    }
+    NEED_ANY
+}
+
+/// Tells every scanning operation what has to follow it, so it can skip the positions
+/// where the rest cannot match.
+priv fn assign_needs(mut p: Program) {
+    for pc in 0..p.ops.len() {
+        let kind = p.ops[pc].kind
+        if kind == OpKind.StarNotSlash || kind == OpKind.Globstar {
+            let need = first_need(p, pc + 1)
+            p.ops[pc].b = need & 0xFF
+            p.ops[pc].c = need >> 8
+        } else if kind == OpKind.Rep {
+            p.ops[pc + 1].c = first_need(p, pc + 2)
+        }
+    }
+}
+
+/// Compiles a parsed regular expression. `nocase` is the `i` flag.
+priv fn compile_program(t: ReTree, nocase: bool) -> Program {
+    if !t.valid {
+        return Program { never: true }
+    }
+    let lw = Lower { nocase, captures: t.backrefs }
+    if t.backrefs {
+        lw.capture_slots = 2 * t.groups
+    }
+    emit(mut lw, t, t.root)
+    op_emit(mut lw, Op { kind: .Match })
+    if !lw.ok {
+        return Program { never: true }
+    }
+    let prog = lw.prog
+    prog.slots = lw.capture_slots + lw.loops
+    assign_needs(mut prog)
+    find_tail(mut prog)
+    prog
+}

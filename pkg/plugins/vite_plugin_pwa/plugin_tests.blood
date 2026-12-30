@@ -1,0 +1,37 @@
+namespace fknip.plugins.vite_plugin_pwa
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("vite-plugin-pwa ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: the options of the Vite plugin" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vite-plugin-pwa":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", "import {VitePWA as P} from 'vite-plugin-pwa';export default {plugins:[P({strategies:'injectManifest',srcDir:'src',filename:'w.ts'}),P({strategies:'injectManifest'}),P({strategies:'generateSW',srcDir:'n'}),P()]}")?
+        assert found([])? == [
+            "vite-plugin-pwa deferResolveEntry:/p/src/w.ts production",
+            "vite-plugin-pwa deferResolveEntry:/p/public/sw.js production",
+            "vite-plugin-pwa entry:/p/vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: the `pwa` section of a Nuxt configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@vite-pwa/nuxt":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/nuxt.config.ts", "export default defineNuxtConfig({pwa:{strategies:'injectManifest',srcDir:'service'},x:{pwa:{strategies:'injectManifest'}},y:{pwa:[{strategies:'injectManifest'}]}})")?
+        assert found([])? == [
+            "vite-plugin-pwa deferResolveEntry:/p/service/sw.js production",
+            "vite-plugin-pwa deferResolveEntry:/p/public/sw.js production",
+            "vite-plugin-pwa entry:/p/nuxt.config.ts",
+        ]
+    }
+}

@@ -1,0 +1,150 @@
+namespace fknip.extract
+
+// The compilers knip has built in, and the rule that turns each on for a workspace
+// (knip's `compilers/index.ts`).
+
+/// A built-in compiler: it turns a non-JavaScript file into JavaScript text whose
+/// imports are the files and packages the original loads.
+@derive(Copy, Eq)
+pub enum Builtin {
+    Mdx,
+    Scss,
+    Less,
+    Stylus,
+    Tsrx,
+}
+
+/// The packages whose presence turns the TSRX compiler on.
+priv const TSRX_DEPENDENCIES: [str; 6] = ["@tsrx/core", "@tsrx/react", "@tsrx/preact", "@tsrx/vue", "@tsrx/solid", "@tsrx/ripple"]
+
+/// The built-in compilers in knip's order.
+priv const BUILTINS: [Builtin; 5] = [Builtin.Mdx, Builtin.Scss, Builtin.Less, Builtin.Stylus, Builtin.Tsrx]
+
+/// The file extensions the compiler handles.
+pub fn Builtin.extensions(b: Builtin) -> Vec<str> {
+    match b {
+        .Mdx => [".mdx"],
+        .Scss => [".sass", ".scss"],
+        .Less => [".less"],
+        .Stylus => [".styl", ".stylus"],
+        .Tsrx => [".tsrx"],
+    }
+}
+
+/// The packages of which one must be a dependency of the workspace for the compiler to
+/// be on without being asked for.
+pub fn Builtin.dependencies(b: Builtin) -> Vec<str> {
+    let out: Vec<str> = []
+    match b {
+        .Mdx => {
+            for d in MDX_DEPENDENCIES {
+                out.push(d.clone())
+            }
+        },
+        .Scss => {
+            for d in SCSS_DEPENDENCIES {
+                out.push(d.clone())
+            }
+        },
+        .Less => {
+            for d in LESS_DEPENDENCIES {
+                out.push(d.clone())
+            }
+        },
+        .Stylus => {
+            for d in STYLUS_DEPENDENCIES {
+                out.push(d.clone())
+            }
+        },
+        .Tsrx => {
+            for d in TSRX_DEPENDENCIES {
+                out.push(d.clone())
+            }
+        },
+    }
+    out
+}
+
+/// Runs the compiler on the text of a file.
+pub fn Builtin.compile(b: Builtin, source: str) -> str {
+    match b {
+        .Mdx => compile_mdx(source),
+        .Scss => compile_scss(source),
+        .Less => compile_less(source),
+        .Stylus => compile_stylus(source),
+        .Tsrx => collect_imports(source),
+    }
+}
+
+/// knip's `normalizeCompilerExtension`: the extension with exactly one leading dot
+/// (`scss`, `.scss` and `..scss` are all `.scss`).
+pub fn normalize_compiler_extension(ext: str) -> str {
+    let b: [u8] = ext
+    let i: u64 = 0
+    while i < b.len() && b[i] == '.' {
+        i += 1
+    }
+    let out = "."
+    out.push(ext[i..])
+    out
+}
+
+/// The built-in compilers that are on in one workspace, by file extension.
+pub struct BuiltinCompilers {
+    priv by_ext: Map<str, Builtin> = Map.new()
+}
+
+/// knip's `getIncludedCompilers`, for the built-in part.
+///
+/// - `enabled`: the extensions the configuration sets to `true` (`compilers: { scss:
+///   true }`), normalized: their built-in compiler is on whatever the dependencies.
+/// - `custom`: the extensions the configuration gives its own compiler function,
+///   normalized: no built-in compiler for those.
+/// - `dependencies`: the names of the packages the workspace depends on. A built-in
+///   compiler is on when one of its packages is among them.
+/// - `referenced` receives each of those packages that is present: the compiler uses
+///   it, so it is not an unused dependency.
+pub fn included_compilers(enabled: [str], custom: [str], dependencies: Set<str>, mut referenced: Vec<str>) -> BuiltinCompilers {
+    let out = BuiltinCompilers {}
+    for b in BUILTINS {
+        let has_dependency = false
+        for d in b.dependencies() {
+            if dependencies.contains(d) {
+                has_dependency = true
+                referenced.push(d.clone())
+            }
+        }
+        for ext in b.extensions() {
+            let is_enabled = false
+            for e in enabled {
+                if e == ext {
+                    is_enabled = true
+                }
+            }
+            let is_custom = false
+            for e in custom {
+                if e == ext {
+                    is_custom = true
+                }
+            }
+            if is_enabled || (!is_custom && has_dependency) {
+                out.by_ext.insert(ext.clone(), b)
+            }
+        }
+    }
+    out
+}
+
+/// The built-in compiler that is on for the extension `ext` (with its dot).
+pub fn BuiltinCompilers.for_extension(c: BuiltinCompilers, ext: str) -> Option<Builtin> {
+    c.by_ext.lookup_str(ext)
+}
+
+/// The extensions that have a built-in compiler on, in knip's order.
+pub fn BuiltinCompilers.extensions(c: BuiltinCompilers) -> Vec<str> {
+    let out: Vec<str> = []
+    for ext in c.by_ext.keys_view() {
+        out.push(ext.clone())
+    }
+    out
+}

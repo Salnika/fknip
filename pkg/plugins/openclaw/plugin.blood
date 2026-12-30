@@ -1,0 +1,78 @@
+namespace fknip.plugins.openclaw
+
+/// knip: `isEnabled`: `package.json` has an `openclaw` key.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool {
+    o.manifest.doc.has(o.manifest.doc.root, "openclaw")
+}
+
+/// knip: `isLoadConfig`: `openclaw.plugin.json` is read by `resolve_from_ast` only.
+pub fn is_load_config(ctx: fknip.plugins.Ctx) -> bool {
+    ctx.config_file_name == "package.json"
+}
+
+/// knip's `toHookEntries`: the handler file in each hook directory.
+priv fn add_hooks(ctx: fknip.plugins.Ctx, hooks: u32, mut out: fknip.plugins.Inputs) {
+    for hook in ctx.strs(hooks) {
+        let dir: view str = fknip.text.trim(hook)
+        while dir.ends_with("/") {
+            dir = dir[0..dir.len() - 1]
+        }
+        if dir.len() > 0 {
+            out.production_entry("$dir/{handler,index}.{ts,js}")
+        }
+    }
+}
+
+/// knip: `resolveConfig`: the files the `openclaw` section of `package.json` names, and
+/// what its asset scripts run.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let channel = ctx.get(config, "channel")
+    let files: Vec<u32> = []
+    for key in ["extensions", "runtimeExtensions", "setupEntry", "runtimeSetupEntry", "providerCatalogEntry"] {
+        files.push(ctx.get(config, key))
+    }
+    files.push(ctx.get_path(channel, ["configuredState", "specifier"]))
+    files.push(ctx.get_path(channel, ["persistedAuthState", "specifier"]))
+    for value in files {
+        for path in ctx.strs(value) {
+            out.push(fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_entry_path(path), ctx.cwd)))
+        }
+    }
+    add_hooks(ctx, ctx.get(config, "hooks"), mut out)
+    for asset in ctx.items(ctx.get_path(config, ["build", "staticAssets"])) {
+        let source = ctx.get(asset, "source")
+        if ctx.is_str(source) {
+            out.production_entry(ctx.str(source))
+        }
+    }
+    let scripts: Vec<str> = []
+    for key in ["build", "copy"] {
+        let script = ctx.get_path(config, ["assetScripts", key.clone()])
+        if ctx.is_str(script) {
+            scripts.push(ctx.str(script))
+        }
+    }
+    let found = ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun {})
+    for input in move found {
+        if input.kind == .Entry || input.kind == .DeferResolveEntry {
+            out.push(fknip.plugins.in_production(move input))
+        } else {
+            out.push(input)
+        }
+    }
+}
+
+/// knip: `resolveFromAST`: the provider catalogs `openclaw.plugin.json` names. The JSON
+/// text is read as a TypeScript expression, so comments and trailing commas are fine.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if ctx.config_file_name != "openclaw.plugin.json" {
+        return
+    }
+    let path = "${ctx.config_file_path}.ts"
+    let src = "(${fknip.vfs.strip_bom(ctx.read_file(ctx.config_file_path))}\n)"
+    let ast = fknip.syntax.Ast.new()
+    fknip.syntax.parse(src, fknip.syntax.Lang.of_path(path), mut ast)
+    for entry in fknip.plugins.collect_property_values(fknip.plugins.ConfigSource { ast, src, path }, "providerCatalogEntry") {
+        out.push(fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_entry_path(entry), ctx.cwd)))
+    }
+}

@@ -1,0 +1,192 @@
+namespace fknip.cli
+
+// The end of a run that has a preprocessor or a reporter written in JavaScript (knip: the
+// last part of `run-cli.ts`): the preprocessors change the results one after the other,
+// then the reporters, built in or not, print what is left.
+
+/// True when the options name a script to run.
+pub fn uses_scripts(options: fknip.model.Options) -> bool {
+    if options.preprocessor.len() > 0 {
+        return true
+    }
+    for name in options.reporter {
+        if !fknip.report.is_reporter(name) {
+            return true
+        }
+    }
+    false
+}
+
+/// The results of a run, as fknip holds them and as the scripts see them. Whoever changes
+/// one of the two tells the other.
+priv struct SharedResults {
+    native: ReadBack
+    /// The object of the scripts; 0 until a script needs it.
+    data: u32 = 0
+    /// A script changed `data` since `native` was read.
+    is_stale: bool = false
+}
+
+/// Runs the preprocessors, `--fix` and the reporters. `stale` is how many suppressions no
+/// longer apply, `catalogs` are the catalogs of the project, for `--fix`. Returns the exit
+/// status.
+pub fn report_with_scripts(move results: fknip.report.Results, facts: RunFacts, options: fknip.model.Options, process: Process, stale: u64, catalogs: [fknip.report.CatalogSource], mut sink: fknip.report.Sink) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { fknip.report.Error } {
+    let run = ScriptRun.new(process)
+    let shared = SharedResults { native: ReadBack { results, options: options.clone() } }
+    match try run_scripts(mut run, mut shared, facts, options, process, stale, catalogs, mut sink) {
+        .Ok(status) => status,
+        .Err(stop) => match stop {
+            .Refused(e) => fail e,
+            .Crashed(line) => {
+                sink.warn(line)
+                1
+            },
+            .Exited(status) => status,
+        },
+    }
+}
+
+priv fn run_scripts(mut run: ScriptRun, mut shared: SharedResults, facts: RunFacts, options: fknip.model.Options, process: Process, stale: u64, catalogs: [fknip.report.CatalogSource], mut sink: fknip.report.Sink) -> u8 needs { std.sys.Fs, std.sys.Process } fails { ScriptStop } {
+    let has_config_load_errors = shared.native.results.has_config_load_errors
+    if options.preprocessor.len() > 0 {
+        preprocess(mut run, mut shared, facts, options, mut sink)?
+    }
+    if options.is_fix {
+        read_changes(mut run, mut shared, options, "preprocessor")?
+        if (try fknip.report.fix(mut shared.native.results, options, catalogs, process.cwd, process.env.lookup("HOME") ?? "")) is .Err(e) {
+            fail ScriptStop.Refused(e)
+        }
+        if shared.data != 0 {
+            mark_fixed(mut run.ev, shared.data, shared.native.results)
+        }
+    }
+    run_all_reporters(mut run, mut shared, facts, options, process, mut sink)?
+    if stale > 0 {
+        sink.warn(fknip.report.stale_suppressions_message(stale))
+    }
+    read_changes(mut run, mut shared, options, "reporter")?
+    if shared.native.status_error.len() > 0 {
+        fail ScriptStop.Crashed(shared.native.status_error.clone())
+    }
+    // The scripts decide what is reported and how much of it there is; the rules, the
+    // limits and what counts as an error stay those of the run.
+    let settings = options.clone()
+    settings.included = shared.native.options.included.clone()
+    shared.native.results.has_config_load_errors = has_config_load_errors
+    let status = fknip.report.exit_status(shared.native.results, settings, stale)
+    run.finish(mut sink)?
+    if print_rejections(mut run.ev, false, options.cwd, process, mut sink) {
+        return 2
+    }
+    status
+}
+
+/// Runs the preprocessors in the order given: each gets what the one before it returned.
+priv fn preprocess(mut run: ScriptRun, mut shared: SharedResults, facts: RunFacts, options: fknip.model.Options, mut sink: fknip.report.Sink) needs { std.sys.Fs } fails { ScriptStop } {
+    let functions: Vec<u32> = []
+    for name in options.preprocessor {
+        functions.push(run.load(name, "preprocessor", mut sink)?)
+    }
+    let data = results_value(mut run.ev, shared.native.results, options, facts)
+    let nowhere = ""
+    for i in 0..functions.len() {
+        if functions[i] == fknip.data.UNDEFINED {
+            fail ScriptStop.Crashed("TypeError: preprocessor is not a function")
+        }
+        data = run.call(functions[i], data, "preprocessor", options.preprocessor[i], false, mut nowhere, mut sink)?
+    }
+    if run.ev.doc.is_nullish(data) {
+        // The first property knip reads.
+        let what = if run.ev.doc.is_undefined(data) { "undefined" } else { "null" }
+        fail ScriptStop.Crashed("TypeError: Cannot read properties of $what (reading '${if options.is_fix { "issues" } else { "cwd" }}')")
+    }
+    shared.data = data
+    shared.is_stale = true
+}
+
+/// Reads what scripts changed, when they did.
+priv fn read_changes(mut run: ScriptRun, mut shared: SharedResults, options: fknip.model.Options, role: str) needs { std.sys.Fs } fails { ScriptStop } {
+    if !shared.is_stale {
+        return
+    }
+    shared.native = read_results(mut run.ev, shared.data, options)
+    shared.is_stale = false
+    if shared.native.unknown.len() > 0 {
+        fail refusal(role, "", "the results have ${shared.native.unknown}")
+    }
+}
+
+/// Runs the reporters in the order given, each to standard output or to its file. All the
+/// scripts are loaded before the first reporter prints.
+priv fn run_all_reporters(mut run: ScriptRun, mut shared: SharedResults, facts: RunFacts, options: fknip.model.Options, process: Process, mut sink: fknip.report.Sink) needs { std.sys.Fs } fails { ScriptStop } {
+    let names = fknip.report.selected_reporters(options)
+    let cwd = shared.native.options.cwd.clone()
+    if shared.is_stale {
+        read_changes(mut run, mut shared, options, "preprocessor")?
+        cwd = shared.native.options.cwd.clone()
+    }
+    let targets = match try fknip.report.output_targets(names, options.output_file, cwd) {
+        .Ok(targets) => targets,
+        .Err(e) => fail ScriptStop.Refused(e),
+    }
+    let functions: Vec<u32> = []
+    for name in names {
+        if fknip.report.is_reporter(name) {
+            functions.push(fknip.data.UNDEFINED)
+            continue
+        }
+        let path = if fknip.vfs.is_internal(name) && !fknip.vfs.is_absolute(name) { fknip.vfs.resolve(process.cwd, name) } else { name.clone() }
+        functions.push(run.load(path, "reporter", mut sink)?)
+    }
+    let env = process.report_env()
+    for i in 0..names.len() {
+        let target = fknip.report.target_of(targets, names[i])
+        let file_text = ""
+        if fknip.report.is_reporter(names[i]) {
+            read_changes(mut run, mut shared, options, "reporter")?
+            if shared.native.report_error.len() > 0 {
+                fail ScriptStop.Crashed(shared.native.report_error.clone())
+            }
+            let printed = fknip.report.Sink {}
+            if (try fknip.report.run_reporter(names[i], mut shared.native.results, shared.native.options, env, mut printed)) is .Err(e) {
+                fail ScriptStop.Refused(e)
+            }
+            sink.err.push(printed.err)
+            if target is .None {
+                sink.out.push(printed.out)
+            } else {
+                file_text = printed.out.clone()
+            }
+            if shared.data != 0 {
+                mark_reported(mut run.ev, shared.data, shared.native.results)
+            }
+        } else {
+            if functions[i] == fknip.data.UNDEFINED {
+                fail ScriptStop.Crashed("TypeError: reporters[i] is not a function")
+            }
+            if shared.data == 0 {
+                shared.data = results_value(mut run.ev, shared.native.results, options, facts)
+            }
+            let argument = reporter_options(mut run.ev, shared.data, target is .Some(_))
+            let _ = run.call(functions[i], argument, "reporter", names[i], target is .Some(_), mut file_text, mut sink)?
+            shared.is_stale = true
+        }
+        if target is .Some(path) {
+            if (try fknip.report.write_report(path, file_text)) is .Err(e) {
+                fail ScriptStop.Refused(e)
+            }
+        }
+    }
+}
+
+/// What a reporter is called with: a copy of `data` that also has `write`. What is inside
+/// is shared with the other reporters. `to_file` is true when it writes to a file.
+priv fn reporter_options(mut ev: fknip.eval.Evaluator, data: u32, to_file: bool) -> u32 {
+    let write = ev.output_function(if to_file { "write" } else { "writeStdout" })
+    ev.doc.begin_object()
+    if ev.doc.is_object(data) {
+        ev.doc.spread_entries(data)
+    }
+    ev.doc.entry("write", write)
+    ev.doc.end_object()
+}

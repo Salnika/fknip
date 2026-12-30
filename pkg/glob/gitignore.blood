@@ -1,0 +1,483 @@
+namespace fknip.glob
+
+// The gitignore engine, with globster's semantics (its `createGitignore`): the rules of
+// `.git/info/exclude` and of every `.gitignore` between the git root and a directory
+// decide whether an entry of that directory is ignored. Rules are followed level by
+// level: each directory keeps, for every rule still alive, the set of segments the rule
+// has reached there.
+//
+// What it does not support, as globster: `core.excludesFile` (the user's global ignore
+// file), and `$GIT_DIR` set in the environment. git itself is never run.
+
+/// A rule and the segments it has reached in one directory.
+@derive(Copy)
+priv struct RuleItem {
+    rule: u32
+    /// Bit `p` is set when segment `p` of the rule is to be matched by an entry here.
+    positions: u64
+    /// The last segment is among them: the rule can match an entry of this directory.
+    is_final: bool
+    /// Going down a level never changes the positions (a rule such as `**/name`).
+    stationary: bool
+}
+
+/// The rules alive in a directory, strongest first.
+priv struct RuleChain {
+    items: Vec<RuleItem> = []
+    /// The rules that can match an entry of the directory, as an index in `verdicts`.
+    verdict: u32 = 0
+    /// Some item is not stationary.
+    progressing: bool = false
+}
+
+/// A run of rules that say the same thing (ignore, or do not), prepared for testing a
+/// name: literal names are looked up, the other rules are tried one by one.
+priv struct RuleGroup {
+    negated: bool
+    names: Set<str> = Set.new()
+    /// Literal names of rules that match directories only.
+    dir_names: Set<str> = Set.new()
+    /// The rules whose last segment is not a literal name.
+    wild: Vec<u32> = []
+}
+
+/// The rules that can match an entry of a directory, strongest first, as groups. Many
+/// directories share one: it is kept under the list of its rules.
+priv struct Verdict {
+    groups: Vec<RuleGroup> = []
+}
+
+@derive(Copy)
+priv struct DirNode {
+    chain: u32
+    /// The directory itself is ignored: so is everything in it.
+    ignored: bool
+}
+
+/// The ignore rules that apply below one directory, the scope.
+pub struct Gitignore {
+    priv cwd: str
+    priv root: str
+    priv root_prefix: str
+    priv exclude_file: Option<str>
+    priv exclude: Exclude
+    priv rules: Vec<Rule>
+    priv chains: Vec<RuleChain>
+    priv verdicts: Vec<Verdict>
+    priv verdict_ids: Map<str, u32>
+    priv nodes: Vec<DirNode>
+    priv by_path: Map<str, u32>
+}
+
+/// What `find_git_root` found.
+priv struct GitRoot {
+    root: str
+    git_dir: Option<str>
+}
+
+/// The parent directory of the absolute path `path` (`/` for a top-level entry).
+priv fn parent_of(path: str) -> view str from { path } {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != '/' {
+        i -= 1
+    }
+    if i <= 1 {
+        return path[0..1]
+    }
+    path[0..i - 1]
+}
+
+/// The part of `path` after its last slash.
+priv fn name_of(path: str) -> view str from { path } {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != '/' {
+        i -= 1
+    }
+    path[i..]
+}
+
+/// Looks for `.git` in `cwd` and its ancestors, the nearest first. Without one the root is
+/// the root of the file system.
+priv fn find_git_root(cwd: str) -> GitRoot needs { std.sys.Fs } {
+    let dir: str = cwd.clone()
+    loop {
+        let dot_git: str = if dir == "/" { "/.git" } else { "$dir/.git" }
+        let kind = fknip.vfs.stat_kind(dot_git)
+        if kind is .Some(.Dir) {
+            return GitRoot { root: dir, git_dir: .Some(dot_git) }
+        }
+        if kind is .Some(.File) {
+            // A worktree or submodule: the file says where the git directory is.
+            let text = fknip.vfs.read_text(dot_git) ?? ""
+            let target = gitdir_line(text)
+            if target.len() == 0 {
+                return GitRoot { root: dir, git_dir: .None }
+            }
+            let git_dir = fknip.vfs.to_absolute(target, dir)
+            return GitRoot { root: dir, git_dir: .Some(git_dir) }
+        }
+        let parent: str = parent_of(dir).to_owned()
+        if parent == dir {
+            return GitRoot { root: dir, git_dir: .None }
+        }
+        dir = parent
+    }
+}
+
+/// The path after `gitdir:` in the text of a `.git` file; empty when there is none.
+priv fn gitdir_line(text: str) -> str {
+    let key = "gitdir:"
+    let b: [u8] = text
+    let line_start: u64 = 0
+    while line_start < b.len() {
+        let line_end = std.bytes.find_byte(b, line_start, b.len(), '\n')
+        if line_end - line_start >= key.len() && text[line_start..line_start + key.len()] == key {
+            let from = line_start + key.len()
+            while from < b.len() && (b[from] == ' ' || b[from] == '\t' || b[from] == '\n' || b[from] == '\r') {
+                from += 1
+            }
+            let to = std.bytes.find_byte(b, from, b.len(), '\n')
+            while to > from && (b[to - 1] == ' ' || b[to - 1] == '\t' || b[to - 1] == '\r') {
+                to -= 1
+            }
+            if to > from {
+                return text[from..to].clone()
+            }
+        }
+        line_start = line_end + 1
+    }
+    ""
+}
+
+/// The directory that holds the `.git` entry nearest to `dir` (itself or an ancestor), or
+/// the root of the file system when there is none. `dir` is an absolute path.
+pub fn git_root(dir: str) -> str needs { std.sys.Fs } {
+    find_git_root(fknip.vfs.normalize(dir)).root
+}
+
+/// The engine for the scope `directory` (an absolute path). Entries that `exclude` names
+/// are ignored everywhere. The scope itself and its ancestors are never reported as
+/// ignored. Rule files are read when a directory is first asked about.
+pub fn Gitignore.create(directory: str, exclude: Exclude) -> Gitignore needs { std.sys.Fs } {
+    let cwd = fknip.vfs.normalize(directory)
+    let found = find_git_root(cwd)
+    let exclude_file: Option<str> = .None
+    if found.git_dir is .Some(git_dir) {
+        let common = ""
+        if fknip.vfs.stat_kind("$git_dir/commondir") is .Some(.File) {
+            if fknip.vfs.read_text("$git_dir/commondir") is .Some(text) {
+                let trimmed: [u8] = std.bytes.trim_ascii(text)
+                common = std.text.from_utf8_lossy(trimmed)
+            }
+        }
+        let base: str = if common.len() > 0 { fknip.vfs.to_absolute(common, git_dir) } else { git_dir.clone() }
+        exclude_file = .Some("$base/info/exclude")
+    }
+    let root_prefix: str = if found.root.ends_with("/") { found.root.clone() } else { "${found.root}/" }
+    let g = Gitignore {
+        cwd,
+        root: found.root.clone(),
+        root_prefix,
+        exclude_file,
+        exclude,
+        rules: [],
+        chains: [],
+        verdicts: [],
+        verdict_ids: Map.new(),
+        nodes: [],
+        by_path: Map.new(),
+    }
+    // Chain 0 and verdict 0 hold no rule.
+    g.chains.push(RuleChain {})
+    g.verdicts.push(Verdict {})
+    g.verdict_ids.insert("", 0)
+    g
+}
+
+/// The git root of the scope.
+pub fn Gitignore.root(g: Gitignore) -> view str from { g } {
+    g.root[0..]
+}
+
+/// The scope directory.
+pub fn Gitignore.cwd(g: Gitignore) -> view str from { g } {
+    g.cwd[0..]
+}
+
+/// True when `path` is `ancestor` or lies below it.
+priv fn same_or_ancestor(ancestor: str, path: str) -> bool {
+    if path == ancestor {
+        return true
+    }
+    if !path.starts_with(ancestor) {
+        return false
+    }
+    let b: [u8] = path
+    ancestor.ends_with("/") || (b.len() > ancestor.len() && b[ancestor.len()] == '/')
+}
+
+/// Adds to `positions` the segment after each `**` segment that is set, since `**` also
+/// stands for no level at all.
+priv fn close_positions(rule: Rule, positions: u64) -> u64 {
+    let out = positions
+    let one: u64 = 1
+    let n = rule.segments.len()
+    for p in 0..n {
+        if (out & (one << p)) != 0 && rule.segments[p].kind == .Globstar && p + 1 < n {
+            out = out | (one << (p + 1))
+        }
+    }
+    out
+}
+
+priv fn make_item(rule: Rule, id: u32, positions: u64) -> RuleItem {
+    let one: u64 = 1
+    let last = rule.segments.len() - 1
+    let first: u64 = 0
+    while (positions & (one << first)) == 0 {
+        first += 1
+    }
+    RuleItem {
+        rule: id,
+        positions,
+        is_final: (positions & (one << last)) != 0,
+        stationary: first + 1 >= last && rule.segments[first].kind == .Globstar,
+    }
+}
+
+/// The positions of `item` one level down, in the directory called `name`; 0 when the
+/// rule cannot match anything there.
+priv fn advance_positions(rule: Rule, item: RuleItem, name: str) -> u64 {
+    if item.stationary {
+        return item.positions
+    }
+    let one: u64 = 1
+    let n = rule.segments.len()
+    let out: u64 = 0
+    for p in 0..n {
+        if (item.positions & (one << p)) == 0 {
+            continue
+        }
+        if rule.segments[p].kind == .Globstar {
+            out = out | (one << p)
+        } else if p + 1 < n && segment_matches(rule.segments[p], name) {
+            out = out | (one << (p + 1))
+        }
+    }
+    if out == 0 {
+        return 0
+    }
+    close_positions(rule, out)
+}
+
+/// The chain of the directory `name` whose parent has the chain `parent` and whose own
+/// `.gitignore` gave the rules `from..to`.
+priv fn Gitignore.extend(mut g: Gitignore, parent: u32, name: str, from: u64, to: u64) -> u32 {
+    let parent_len = g.chains[parent.to_u64()].items.len()
+    if from == to {
+        let same = true
+        if g.chains[parent.to_u64()].progressing {
+            for k in 0..parent_len {
+                let item = g.chains[parent.to_u64()].items[k]
+                if !item.stationary && advance_positions(g.rules[item.rule.to_u64()], item, name) != item.positions {
+                    same = false
+                    break
+                }
+            }
+        }
+        if same {
+            return parent
+        }
+    }
+    let chain = RuleChain {}
+    let r = to
+    while r > from {
+        r -= 1
+        let positions = close_positions(g.rules[r], 1)
+        chain.items.push(make_item(g.rules[r], r.to_u32(), positions))
+    }
+    for k in 0..parent_len {
+        let item = g.chains[parent.to_u64()].items[k]
+        let positions = advance_positions(g.rules[item.rule.to_u64()], item, name)
+        if positions == 0 {
+            continue
+        }
+        if positions == item.positions {
+            chain.items.push(item)
+        } else {
+            chain.items.push(make_item(g.rules[item.rule.to_u64()], item.rule, positions))
+        }
+    }
+    let finals: Vec<u32> = []
+    let key: str = ""
+    for item in chain.items {
+        if item.is_final {
+            finals.push(item.rule)
+            key.push("${item.rule},")
+        }
+        if !item.stationary {
+            chain.progressing = true
+        }
+    }
+    if g.verdict_ids.get_view(key) is .Some(id) {
+        chain.verdict = id
+    } else {
+        g.verdicts.push(make_verdict(g.rules, finals))
+        chain.verdict = (g.verdicts.len() - 1).to_u32()
+        g.verdict_ids.insert(key, chain.verdict)
+    }
+    g.chains.push(chain)
+    (g.chains.len() - 1).to_u32()
+}
+
+/// Groups the rules `finals` (strongest first) into runs that say the same thing.
+priv fn make_verdict(rules: [Rule], finals: [u32]) -> Verdict {
+    let v = Verdict {}
+    for id in finals {
+        let rule = rules[id.to_u64()]
+        if v.groups.len() == 0 || v.groups[v.groups.len() - 1].negated != rule.negated {
+            v.groups.push(RuleGroup { negated: rule.negated })
+        }
+        let at = v.groups.len() - 1
+        let seg = rule.segments[rule.segments.len() - 1]
+        if seg.kind == .Literal {
+            if rule.dir_only {
+                v.groups[at].dir_names.insert(seg.literal.clone())
+            } else {
+                v.groups[at].names.insert(seg.literal.clone())
+            }
+        } else {
+            v.groups[at].wild.push(id)
+        }
+    }
+    v
+}
+
+/// Reads a rule file into `g.rules`. `present` is what is already known about the file
+/// being there; unknown means look. A `.gitignore` that is a symbolic link is not read.
+priv fn Gitignore.load(mut g: Gitignore, path: str, present: Option<bool>, no_follow: bool) needs { std.sys.Fs } {
+    if present is .Some(false) {
+        return
+    }
+    if present is .None {
+        let kind = if no_follow { fknip.vfs.lstat_kind(path) } else { fknip.vfs.stat_kind(path) }
+        if !(kind is .Some(.File)) {
+            return
+        }
+    }
+    let content = if no_follow { fknip.vfs.read_text_nofollow(path) } else { fknip.vfs.read_text(path) }
+    if content is .Some(text) {
+        parse_rules(text, mut g.rules)
+    }
+}
+
+/// The node of the directory `path` (absolute, normalized), made on first use.
+/// `has_gitignore` says whether the directory is known to hold a regular file called
+/// `.gitignore` (from a listing); `.None` when that is not known.
+pub fn Gitignore.dir(mut g: Gitignore, path: str, has_gitignore: Option<bool>) -> u32 needs { std.sys.Fs } {
+    if g.by_path.get_view(path) is .Some(id) {
+        return id
+    }
+    let node = DirNode { chain: 0, ignored: false }
+    if path == g.root {
+        let from = g.rules.len()
+        if g.exclude_file is .Some(file) {
+            let file_path: str = file.clone()
+            g.load(file_path, .None, false)
+        }
+        let own: str = "${g.root_prefix}.gitignore"
+        g.load(own, has_gitignore, true)
+        let to = g.rules.len()
+        node.chain = g.extend(0, "", from, to)
+    } else if path.starts_with(g.root_prefix) {
+        let parent_path: str = parent_of(path).to_owned()
+        let parent = g.dir(parent_path, .None)
+        let name: str = name_of(path).to_owned()
+        if g.node_ignores(parent, name, true) && !same_or_ancestor(path, g.cwd) {
+            node.ignored = true
+        } else {
+            let from = g.rules.len()
+            g.load("$path/.gitignore", has_gitignore, true)
+            let to = g.rules.len()
+            let parent_chain = g.nodes[parent.to_u64()].chain
+            node.chain = g.extend(parent_chain, name, from, to)
+        }
+    }
+    g.nodes.push(node)
+    let id = (g.nodes.len() - 1).to_u32()
+    g.by_path.insert(path.clone(), id)
+    id
+}
+
+/// True when the entry `name` of the directory with the node `node` is ignored. `is_dir`
+/// says the entry is a directory (a symbolic link is not).
+pub fn Gitignore.node_ignores(g: Gitignore, node: u32, name: str, is_dir: bool) -> bool {
+    let n = g.nodes[node.to_u64()]
+    if n.ignored || g.exclude.excludes(name) {
+        return true
+    }
+    let verdict = g.chains[n.chain.to_u64()].verdict
+    if verdict == 0 {
+        return false
+    }
+    // The first group with a rule that matches decides.
+    for group in g.verdicts[verdict.to_u64()].groups {
+        if group.names.len() > 0 && group.names.contains_str(name) {
+            return !group.negated
+        }
+        if is_dir && group.dir_names.len() > 0 && group.dir_names.contains_str(name) {
+            return !group.negated
+        }
+        for id in group.wild {
+            let rule = g.rules[id.to_u64()]
+            if rule.dir_only && !is_dir {
+                continue
+            }
+            if segment_matches(rule.segments[rule.segments.len() - 1], name) {
+                return !group.negated
+            }
+        }
+    }
+    false
+}
+
+/// True when the absolute path `path` is ignored. The scope and its ancestors never are.
+pub fn Gitignore.is_ignored(mut g: Gitignore, path: str, is_dir: bool) -> bool needs { std.sys.Fs } {
+    let parent: str = parent_of(path).to_owned()
+    let node = g.dir(parent, .None)
+    let name: str = name_of(path).to_owned()
+    g.node_ignores(node, name, is_dir) && !same_or_ancestor(path, g.cwd)
+}
+
+/// Like `is_ignored`, for a path whose kind the caller does not know: when the answer
+/// depends on it (a rule such as `build/`), the file system is asked whether `path` is a
+/// directory (a symbolic link is not).
+pub fn Gitignore.is_ignored_path(mut g: Gitignore, path: str) -> bool needs { std.sys.Fs } {
+    let parent: str = parent_of(path).to_owned()
+    let node = g.dir(parent, .None)
+    let name: str = name_of(path).to_owned()
+    let ignored = g.node_ignores(node, name, false)
+    if ignored != g.node_ignores(node, name, true) && fknip.vfs.lstat_kind(path) is .Some(.Dir) {
+        ignored = !ignored
+    }
+    ignored && !same_or_ancestor(path, g.cwd)
+}
+
+/// An engine without rules, for a walk that does not use one.
+priv fn unused_gitignore() -> Gitignore {
+    Gitignore {
+        cwd: "/",
+        root: "/",
+        root_prefix: "/",
+        exclude_file: .None,
+        exclude: .None,
+        rules: [],
+        chains: [],
+        verdicts: [],
+        verdict_ids: Map.new(),
+        nodes: [],
+        by_path: Map.new(),
+    }
+}

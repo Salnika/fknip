@@ -1,0 +1,443 @@
+namespace fknip.config
+
+// knip shows the message of JavaScript's `JSON.parse` when a `package.json` is broken.
+// This file finds that message for a text: it walks the text the way V8's JSON parser
+// does and words the first problem the way V8 does.
+
+/// What V8's JSON parser calls the thing at the reading position.
+@derive(Copy, Eq)
+priv enum JsonToken { Number, Text, LeftBrace, RightBrace, LeftBracket, RightBracket, Colon, Comma, True, False, Null, Illegal, End }
+
+/// The reading state: the text as UTF-16 code units, the position, and the message once
+/// a problem was found.
+priv struct JsonScan {
+    source: str
+    units: Vec<u32>
+    /// See `unit_offsets`.
+    offsets: Vec<u64>
+    at: u64 = 0
+    message: Option<str> = Option.None
+}
+
+/// The UTF-16 code units of `text`.
+priv fn utf16_units(text: str) -> Vec<u32> {
+    let b: [u8] = text
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i].to_u32()
+        if c < 0x80 {
+            out.push(c)
+            i += 1
+        } else if c < 0xE0 && i + 1 < b.len() {
+            out.push(((c & 0x1F) << 6) | (b[i + 1].to_u32() & 0x3F))
+            i += 2
+        } else if c < 0xF0 && i + 2 < b.len() {
+            out.push(((c & 0x0F) << 12) | ((b[i + 1].to_u32() & 0x3F) << 6) | (b[i + 2].to_u32() & 0x3F))
+            i += 3
+        } else if i + 3 < b.len() {
+            let point = ((c & 0x07) << 18) | ((b[i + 1].to_u32() & 0x3F) << 12) | ((b[i + 2].to_u32() & 0x3F) << 6) | (b[i + 3].to_u32() & 0x3F)
+            let rest = point - 0x10000
+            out.push(0xD800 + (rest >> 10))
+            out.push(0xDC00 + (rest & 0x3FF))
+            i += 4
+        } else {
+            out.push(0xFFFD)
+            i += 1
+        }
+    }
+    out
+}
+
+/// The byte offset in the text of every code unit of `units`, and one more for the end.
+/// Both halves of a surrogate pair get the offset of their character.
+priv fn unit_offsets(units: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for u in units {
+        out.push(at)
+        if u < 0x80 {
+            at += 1
+        } else if u < 0x800 {
+            at += 2
+        } else if u >= 0xD800 && u < 0xDC00 {
+            // The second half adds the four bytes.
+        } else if u >= 0xDC00 && u < 0xE000 {
+            at += 4
+        } else {
+            at += 3
+        }
+    }
+    out.push(at)
+    out
+}
+
+/// Appends code units `from..to` of the text to `out`. Half of a surrogate pair becomes
+/// U+FFFD, which is what Node writes for it.
+priv fn JsonScan.push_units(s: JsonScan, mut out: str, from: u64, to: u64) {
+    let a = from
+    let b = if to > s.units.len() { s.units.len() } else { to }
+    if a >= b {
+        return
+    }
+    if s.units[a] >= 0xDC00 && s.units[a] < 0xE000 {
+        out.push("\u{FFFD}")
+        a += 1
+    }
+    let cut = a < b && s.units[b - 1] >= 0xD800 && s.units[b - 1] < 0xDC00
+    if cut {
+        b -= 1
+    }
+    if a < b {
+        // The offset after a low surrogate is the end of its character.
+        let end = if s.units[b - 1] >= 0xDC00 && s.units[b - 1] < 0xE000 { s.offsets[b - 1] + 4 } else { s.offsets[b] }
+        out.push(s.source[s.offsets[a]..end])
+    }
+    if cut {
+        out.push("\u{FFFD}")
+    }
+}
+
+priv fn JsonScan.unit(s: JsonScan) -> u32 {
+    if s.at < s.units.len() { s.units[s.at] } else { std.u32.MAX }
+}
+
+priv fn is_json_digit(c: u32) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn token_of(c: u32) -> JsonToken {
+    if c == std.u32.MAX {
+        return .End
+    }
+    if c == '"' {
+        return .Text
+    }
+    if c == '-' || is_json_digit(c) {
+        return .Number
+    }
+    if c == '{' { return .LeftBrace }
+    if c == '}' { return .RightBrace }
+    if c == '[' { return .LeftBracket }
+    if c == ']' { return .RightBracket }
+    if c == ':' { return .Colon }
+    if c == ',' { return .Comma }
+    if c == 't' { return .True }
+    if c == 'f' { return .False }
+    if c == 'n' { return .Null }
+    .Illegal
+}
+
+priv fn JsonScan.skip_space(mut s: JsonScan) {
+    while s.at < s.units.len() {
+        let c = s.units[s.at]
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+            break
+        }
+        s.at += 1
+    }
+}
+
+/// The token at the position, after white space.
+priv fn JsonScan.peek(mut s: JsonScan) -> JsonToken {
+    s.skip_space()
+    token_of(s.unit())
+}
+
+/// ` at position P (line L column C)` for the reading position.
+priv fn JsonScan.place(s: JsonScan) -> str {
+    let line: u64 = 1
+    let line_start: u64 = 0
+    let i: u64 = 0
+    while i < s.at && i < s.units.len() {
+        let c = s.units[i]
+        if c == '\r' && i + 1 < s.at && s.units[i + 1] == '\n' {
+            i += 1
+        }
+        if c == '\n' || c == '\r' {
+            line += 1
+            line_start = i + 1
+        }
+        i += 1
+    }
+    " at position ${s.at} (line $line column ${s.at - line_start + 1})"
+}
+
+priv fn JsonScan.is_special(s: JsonScan) -> bool {
+    let whole = s.source
+    whole == "NaN" || whole == "Infinity" || whole == "undefined" || whole == "[object Object]"
+}
+
+/// Records the problem at the reading position: `specific` when the parser knows what it
+/// wanted there, otherwise what V8 says about a token nothing wanted.
+priv fn JsonScan.report(mut s: JsonScan, token: JsonToken, specific: str) {
+    if s.message is .Some(_) {
+        return
+    }
+    if specific.len() > 0 {
+        s.message = .Some("$specific${s.place()}")
+        return
+    }
+    if token == .End {
+        s.message = .Some("Unexpected end of JSON input")
+        return
+    }
+    if token == .Number {
+        s.message = .Some("Unexpected number in JSON${s.place()}")
+        return
+    }
+    if token == .Text {
+        s.message = .Some("Unexpected string in JSON${s.place()}")
+        return
+    }
+    let size = s.units.len()
+    let out = ""
+    if s.is_special() {
+        out.push("\"")
+        s.push_units(mut out, 0, size)
+        out.push("\" is not valid JSON")
+        s.message = .Some(out)
+        return
+    }
+    out.push("Unexpected token '")
+    s.push_units(mut out, s.at, s.at + 1)
+    out.push("', ")
+    // V8 shows the whole text when it is short, else ten code units on each side.
+    let from: u64 = 0
+    let to = size
+    if size >= 21 {
+        if s.at >= 10 {
+            from = s.at - 10
+            out.push("...")
+        }
+        if s.at + 10 < size {
+            to = s.at + 10
+        }
+    }
+    out.push("\"")
+    s.push_units(mut out, from, to)
+    out.push("\"")
+    if to < size {
+        out.push("...")
+    }
+    out.push(" is not valid JSON")
+    s.message = .Some(out)
+}
+
+priv fn hex_value(c: u32) -> bool {
+    is_json_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// Reads a string; the position is on its opening quote.
+priv fn JsonScan.text(mut s: JsonScan) {
+    s.at += 1
+    loop {
+        if s.at >= s.units.len() {
+            s.report(.Illegal, "Unterminated string in JSON")
+            return
+        }
+        let c = s.units[s.at]
+        if c == '"' {
+            s.at += 1
+            return
+        }
+        if c < 0x20 {
+            s.report(.Illegal, "Bad control character in string literal in JSON")
+            return
+        }
+        if c != '\\' {
+            s.at += 1
+            continue
+        }
+        s.at += 1
+        let e = s.unit()
+        if e == std.u32.MAX {
+            s.report(.End, "")
+            return
+        }
+        if e > 0xFF {
+            s.report(.Illegal, "")
+            return
+        }
+        if e == 'u' {
+            for _ in 0..4 {
+                s.at += 1
+                if !hex_value(s.unit()) {
+                    s.report(.Illegal, "Bad Unicode escape in JSON")
+                    return
+                }
+            }
+        } else if !(e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+            s.report(.Illegal, "Bad escaped character in JSON")
+            return
+        }
+        s.at += 1
+    }
+}
+
+/// Reads a number; the position is on its first character.
+priv fn JsonScan.number(mut s: JsonScan) {
+    let negative = false
+    if s.unit() == '-' {
+        negative = true
+        s.at += 1
+    }
+    if s.unit() == '0' {
+        s.at += 1
+        if is_json_digit(s.unit()) {
+            s.report(.Number, "")
+            return
+        }
+    } else {
+        let start = s.at
+        while is_json_digit(s.unit()) {
+            s.at += 1
+        }
+        if s.at == start {
+            s.report(.Illegal, "No number after minus sign in JSON")
+            return
+        }
+    }
+    if s.unit() == '.' {
+        s.at += 1
+        if !is_json_digit(s.unit()) {
+            s.report(.Illegal, "Unterminated fractional number in JSON")
+            return
+        }
+        while is_json_digit(s.unit()) {
+            s.at += 1
+        }
+    }
+    if s.unit() == 'e' || s.unit() == 'E' {
+        s.at += 1
+        if s.unit() == '-' || s.unit() == '+' {
+            s.at += 1
+        }
+        if !is_json_digit(s.unit()) {
+            s.report(.Illegal, "Exponent part is missing a number in JSON")
+            return
+        }
+        while is_json_digit(s.unit()) {
+            s.at += 1
+        }
+    }
+}
+
+/// Reads `true`, `false` or `null`; the position is on its first letter.
+priv fn JsonScan.literal(mut s: JsonScan, word: str) {
+    let w: [u8] = word
+    s.at += 1
+    for i in 1..w.len() {
+        if s.at >= s.units.len() {
+            s.report(.End, "")
+            return
+        }
+        if s.units[s.at] != w[i].to_u32() {
+            s.report(token_of(s.units[s.at]), "")
+            return
+        }
+        s.at += 1
+    }
+}
+
+/// Reads a property name and the colon after it; `wanted` is what V8 says when there is
+/// no string at the position.
+priv fn JsonScan.key(mut s: JsonScan, wanted: str) {
+    let token = s.peek()
+    if token != .Text {
+        s.report(token, wanted)
+        return
+    }
+    s.text()
+    if s.message is .Some(_) {
+        return
+    }
+    let after = s.peek()
+    if after != .Colon {
+        s.report(after, "Expected ':' after property name in JSON")
+        return
+    }
+    s.at += 1
+}
+
+/// The message of the `SyntaxError` JavaScript's `JSON.parse(text)` throws (Node 24, V8
+/// 13): `Expected property name or '}' in JSON at position 2 (line 1 column 3)`,
+/// `Unexpected token 'x', "x" is not valid JSON`, `Unexpected end of JSON input`...
+/// `.None` when the text is valid JSON.
+pub fn json_parse_error(text: str) -> Option<str> {
+    let units = utf16_units(text)
+    let offsets = unit_offsets(units)
+    let s = JsonScan { source: "$text", units: units, offsets: offsets }
+    // One entry per open container: true for an object.
+    let open: Vec<bool> = []
+    loop {
+        let token = s.peek()
+        let is_container = false
+        match token {
+            .Number => s.number(),
+            .Text => s.text(),
+            .True => s.literal("true"),
+            .False => s.literal("false"),
+            .Null => s.literal("null"),
+            .LeftBrace => {
+                s.at += 1
+                if s.peek() == .RightBrace {
+                    s.at += 1
+                } else {
+                    s.key("Expected property name or '}' in JSON")
+                    open.push(true)
+                    is_container = true
+                }
+            },
+            .LeftBracket => {
+                s.at += 1
+                if s.peek() == .RightBracket {
+                    s.at += 1
+                } else {
+                    open.push(false)
+                    is_container = true
+                }
+            },
+            _ => s.report(token, ""),
+        }
+        if s.message is .Some(m) {
+            return .Some("$m")
+        }
+        if is_container {
+            continue
+        }
+        // A value ended: close containers until one goes on, or the text ends.
+        let goes_on = false
+        while !goes_on {
+            let next = s.peek()
+            if open.len() == 0 {
+                if next == .End {
+                    return .None
+                }
+                s.report(next, "Unexpected non-whitespace character after JSON")
+                break
+            }
+            let in_object = open[open.len() - 1]
+            if next == .Comma {
+                s.at += 1
+                if in_object {
+                    s.key("Expected double-quoted property name in JSON")
+                }
+                goes_on = true
+            } else if in_object && next == .RightBrace || !in_object && next == .RightBracket {
+                s.at += 1
+                open.pop() ?? false
+            } else if in_object {
+                s.report(next, "Expected ',' or '}' after property value in JSON")
+                break
+            } else {
+                s.report(next, "Expected ',' or ']' after array element in JSON")
+                break
+            }
+        }
+        if s.message is .Some(m) {
+            return .Some("$m")
+        }
+    }
+    .None
+}

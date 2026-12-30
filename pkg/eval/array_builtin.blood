@@ -1,0 +1,565 @@
+namespace fknip.eval
+
+// `Array` and the methods of arrays.
+
+priv fn is_array_method(key: u32) -> bool {
+    (key >= S_MAP && key <= S_COPY_WITHIN) || key == S_KEYS || key == S_VALUES || key == S_ENTRIES
+}
+
+/// The items of array `arr`, copied.
+priv fn items_of(ev: Evaluator, arr: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(ev.doc.len(arr))
+    for i in 0..ev.doc.len(arr) {
+        out.push(ev.doc.item(arr, i))
+    }
+    out
+}
+
+/// What a callback's answer counts as in a test: an unknown answer counts as true, so
+/// that `filter` keeps what it cannot judge.
+priv fn passes(mut ev: Evaluator, v: u32) -> bool {
+    doubt_if_unknown(mut ev, v)
+    is_unknown(ev, v) || is_truthy(ev, v)
+}
+
+/// `Array.isArray`, `Array.from`, `Array.of`.
+priv fn array_static(mut ev: Evaluator, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = arg(args, 0)
+    if key == S_IS_ARRAY {
+        if is_unknown(ev, first) {
+            return first
+        }
+        return boolean(ev.doc.kind(first) == .Array)
+    }
+    if key == S_OF {
+        return new_array(mut ev, args)
+    }
+    if key == S_FROM {
+        if is_unknown(ev, first) {
+            return first
+        }
+        let items: Vec<u32> = []
+        if ev.doc.kind(first) == .Object && ev.is_script && is_callable(ev, get_member(mut ev, first, S_KEY_SYMBOL_ITERATOR)?) {
+            spread_into(mut ev, first, mut items)?
+        } else if ev.doc.kind(first) == .Object {
+            let n = to_number(mut ev, ev.doc.get(first, "length"))
+            let count = index_of_num(std.f64.trunc(n)) ?? 0
+            if count > 1_000_000 {
+                abort(mut ev, "huge array")?
+            }
+            for i in 0..count {
+                let name = "$i"
+                items.push(ev.doc.get(first, name))
+            }
+        } else {
+            spread_into(mut ev, first, mut items)?
+        }
+        let f = arg(args, 1)
+        if f != 0 {
+            for i in 0..items.len() {
+                let index = num_u(mut ev, i)
+                items[i] = call_value(mut ev, f, 0, [items[i], index])?
+            }
+        }
+        return new_array(mut ev, items)
+    }
+    NO_METHOD
+}
+
+priv fn array_method(mut ev: Evaluator, arr: u32, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if key == S_NEXT && ev.is_script {
+        // An iterator is the array of what it has not given yet.
+        let done = ev.doc.len(arr) == 0
+        let value = if done { ev.returns.lookup(arr) ?? 0 } else { ev.doc.item(arr, 0) }
+        if done {
+            ev.returns.insert(arr, 0)
+        }
+        if args.len() > 0 && args[0] != 0 {
+            doubt_why(mut ev, "a value sent to a generator")
+        }
+        if !done {
+            remove_item(mut ev, arr, 0)
+        }
+        ev.doc.begin_object()
+        ev.doc.entry("value", value)
+        ev.doc.entry("done", boolean(done))
+        return ev.doc.end_object()
+    }
+    if key == S_TO_ARRAY || key == S_TAKE || key == S_DROP {
+        // Methods of iterators, which are arrays here.
+        let items = items_of(ev, arr)
+        let n = index_of_num(to_number(mut ev, arg(args, 0))) ?? 0
+        let at = min_of(n, items.len())
+        let kept: [u32] = if key == S_TAKE { items[0..at] } else if key == S_DROP { items[at..] } else { items[0..] }
+        return new_array(mut ev, kept)
+    }
+    if !is_array_method(key) {
+        return NO_METHOD
+    }
+    let first = arg(args, 0)
+    // The `this` of the callback, for the methods that take one after it.
+    let this_arg = arg(args, 1)
+    let len = ev.doc.len(arr)
+    match key {
+        S_MAP => {
+            let out: Vec<u32> = Vec.with_capacity(len)
+            for i in 0..len {
+                if i >= ev.doc.len(arr) {
+                    break
+                }
+                let index = num_u(mut ev, i)
+                out.push(call_value(mut ev, first, this_arg, [ev.doc.item(arr, i), index, arr])?)
+            }
+            new_array(mut ev, out)
+        },
+        S_FOR_EACH => {
+            for i in 0..len {
+                if i >= ev.doc.len(arr) {
+                    break
+                }
+                let index = num_u(mut ev, i)
+                call_value(mut ev, first, this_arg, [ev.doc.item(arr, i), index, arr])?
+            }
+            0
+        },
+        S_FILTER => {
+            let out: Vec<u32> = []
+            for i in 0..len {
+                if i >= ev.doc.len(arr) {
+                    break
+                }
+                let item = ev.doc.item(arr, i)
+                let index = num_u(mut ev, i)
+                let r = call_value(mut ev, first, this_arg, [item, index, arr])?
+                if passes(mut ev, r) {
+                    out.push(item)
+                }
+            }
+            new_array(mut ev, out)
+        },
+        S_FLAT_MAP => {
+            let out: Vec<u32> = []
+            for i in 0..len {
+                if i >= ev.doc.len(arr) {
+                    break
+                }
+                let index = num_u(mut ev, i)
+                let r = call_value(mut ev, first, this_arg, [ev.doc.item(arr, i), index, arr])?
+                if ev.doc.kind(r) == .Array {
+                    for j in 0..ev.doc.len(r) {
+                        out.push(ev.doc.item(r, j))
+                    }
+                } else {
+                    out.push(r)
+                }
+            }
+            new_array(mut ev, out)
+        },
+        S_FLAT => {
+            let depth = arg_int(mut ev, args, 0, 1)
+            let out: Vec<u32> = []
+            flatten(mut ev, arr, if depth > 64 { 64 } else { depth }, mut out)?
+            new_array(mut ev, out)
+        },
+        S_REDUCE => {
+            let i: u64 = 0
+            let acc = arg(args, 1)
+            if args.len() < 2 {
+                if len == 0 {
+                    throw_error(mut ev, S_TYPE_ERROR, "Reduce of empty array with no initial value")?
+                }
+                acc = ev.doc.item(arr, 0)
+                i = 1
+            }
+            while i < ev.doc.len(arr) {
+                let index = num_u(mut ev, i)
+                acc = call_value(mut ev, first, 0, [acc, ev.doc.item(arr, i), index, arr])?
+                i += 1
+            }
+            acc
+        },
+        S_REDUCE_RIGHT => {
+            let i = len
+            let acc = arg(args, 1)
+            if args.len() < 2 {
+                if len == 0 {
+                    throw_error(mut ev, S_TYPE_ERROR, "Reduce of empty array with no initial value")?
+                }
+                acc = ev.doc.item(arr, len - 1)
+                i = len - 1
+            }
+            while i > 0 {
+                i -= 1
+                if i >= ev.doc.len(arr) {
+                    continue
+                }
+                let index = num_u(mut ev, i)
+                acc = call_value(mut ev, first, 0, [acc, ev.doc.item(arr, i), index, arr])?
+            }
+            acc
+        },
+        S_FIND => search(mut ev, arr, first, this_arg, false, false)?,
+        S_FIND_INDEX => search(mut ev, arr, first, this_arg, true, false)?,
+        S_FIND_LAST => search(mut ev, arr, first, this_arg, false, true)?,
+        S_FIND_LAST_INDEX => search(mut ev, arr, first, this_arg, true, true)?,
+        S_SOME => {
+            let unknown: u32 = 0
+            for i in 0..len {
+                if i >= ev.doc.len(arr) {
+                    break
+                }
+                let index = num_u(mut ev, i)
+                let r = call_value(mut ev, first, this_arg, [ev.doc.item(arr, i), index, arr])?
+                if is_unknown(ev, r) {
+                    unknown = r
+                } else if is_truthy(ev, r) {
+                    return fknip.data.TRUE
+                }
+            }
+            if unknown != 0 { unknown } else { fknip.data.FALSE }
+        },
+        S_EVERY => {
+            let unknown: u32 = 0
+            for i in 0..len {
+                if i >= ev.doc.len(arr) {
+                    break
+                }
+                let index = num_u(mut ev, i)
+                let r = call_value(mut ev, first, this_arg, [ev.doc.item(arr, i), index, arr])?
+                if is_unknown(ev, r) {
+                    unknown = r
+                } else if !is_truthy(ev, r) {
+                    return fknip.data.FALSE
+                }
+            }
+            if unknown != 0 { unknown } else { fknip.data.TRUE }
+        },
+        S_INCLUDES => {
+            let from = clamp_index(arg_int(mut ev, args, 1, 0), len)
+            let unknown: u32 = 0
+            for i in from..len {
+                let item = ev.doc.item(arr, i)
+                if same_value_zero(ev, item, first) {
+                    return fknip.data.TRUE
+                }
+                if is_unknown(ev, item) {
+                    unknown = item
+                }
+            }
+            if is_unknown(ev, first) {
+                return first
+            }
+            if unknown != 0 { unknown } else { fknip.data.FALSE }
+        },
+        S_INDEX_OF => {
+            let from = clamp_index(arg_int(mut ev, args, 1, 0), len)
+            for i in from..len {
+                if strict_equals(ev, ev.doc.item(arr, i), first) {
+                    return num_u(mut ev, i)
+                }
+            }
+            num(mut ev, 0.0 - 1.0)
+        },
+        S_LAST_INDEX_OF => {
+            let i = len
+            while i > 0 {
+                i -= 1
+                if strict_equals(ev, ev.doc.item(arr, i), first) {
+                    return num_u(mut ev, i)
+                }
+            }
+            num(mut ev, 0.0 - 1.0)
+        },
+        S_CONCAT => {
+            let out = items_of(ev, arr)
+            for a in args {
+                if ev.doc.kind(a) == .Array {
+                    for j in 0..ev.doc.len(a) {
+                        out.push(ev.doc.item(a, j))
+                    }
+                } else {
+                    out.push(a)
+                }
+            }
+            new_array(mut ev, out)
+        },
+        S_SLICE => {
+            let from = clamp_index(arg_int(mut ev, args, 0, 0), len)
+            let to = clamp_index(arg_int(mut ev, args, 1, len.to_i64()), len)
+            let out: Vec<u32> = []
+            for i in from..to {
+                out.push(ev.doc.item(arr, i))
+            }
+            new_array(mut ev, out)
+        },
+        S_SPLICE => splice(mut ev, arr, args, true),
+        S_TO_SPLICED => splice(mut ev, arr, args, false),
+        S_PUSH => {
+            for a in args {
+                ev.doc.append(arr, a)
+            }
+            check_memory(mut ev)?
+            num_u(mut ev, ev.doc.len(arr))
+        },
+        S_POP => {
+            if len == 0 {
+                return 0
+            }
+            let last = ev.doc.item(arr, len - 1)
+            ev.doc.truncate(arr, len - 1)
+            last
+        },
+        S_SHIFT => {
+            if len == 0 {
+                return 0
+            }
+            let items = items_of(ev, arr)
+            let head = items[0]
+            ev.doc.replace_items(arr, items[1..])
+            head
+        },
+        S_UNSHIFT => {
+            let items: Vec<u32> = []
+            for a in args {
+                items.push(a)
+            }
+            for i in 0..len {
+                items.push(ev.doc.item(arr, i))
+            }
+            ev.doc.replace_items(arr, items)
+            check_memory(mut ev)?
+            num_u(mut ev, items.len())
+        },
+        S_JOIN => {
+            let sep = if ev.doc.is_undefined(first) { "," } else { text_arg(mut ev, first) }
+            if is_unknown(ev, first) {
+                return first
+            }
+            join_array(mut ev, arr, sep, 0)
+        },
+        S_REVERSE => {
+            let items = items_of(ev, arr)
+            items.reverse()
+            ev.doc.replace_items(arr, items)
+            arr
+        },
+        S_TO_REVERSED => {
+            let items = items_of(ev, arr)
+            items.reverse()
+            new_array(mut ev, items)
+        },
+        S_SORT => {
+            let items = items_of(ev, arr)
+            sort_items(mut ev, mut items, first)?
+            ev.doc.replace_items(arr, items)
+            arr
+        },
+        S_TO_SORTED => {
+            let items = items_of(ev, arr)
+            sort_items(mut ev, mut items, first)?
+            new_array(mut ev, items)
+        },
+        S_FILL => {
+            let from = clamp_index(arg_int(mut ev, args, 1, 0), len)
+            let to = clamp_index(arg_int(mut ev, args, 2, len.to_i64()), len)
+            for i in from..to {
+                ev.doc.set_item(arr, i, first)
+            }
+            arr
+        },
+        S_AT => {
+            let i = arg_int(mut ev, args, 0, 0)
+            let at = if i < 0 { i + len.to_i64() } else { i }
+            if at < 0 || at.to_u64() >= len {
+                return 0
+            }
+            ev.doc.item(arr, at.to_u64())
+        },
+        S_WITH => {
+            let i = arg_int(mut ev, args, 0, 0)
+            let at = if i < 0 { i + len.to_i64() } else { i }
+            if at < 0 || at.to_u64() >= len {
+                throw_error(mut ev, S_RANGE_ERROR, "Invalid index : $i")?
+            }
+            let items = items_of(ev, arr)
+            items[at.to_u64()] = arg(args, 1)
+            new_array(mut ev, items)
+        },
+        S_KEYS => {
+            let out: Vec<u32> = []
+            for i in 0..len {
+                out.push(num_u(mut ev, i))
+            }
+            new_array(mut ev, out)
+        },
+        S_VALUES => {
+            let items = items_of(ev, arr)
+            new_array(mut ev, items)
+        },
+        S_ENTRIES => {
+            let out: Vec<u32> = []
+            for i in 0..len {
+                let index = num_u(mut ev, i)
+                out.push(new_array(mut ev, [index, ev.doc.item(arr, i)]))
+            }
+            new_array(mut ev, out)
+        },
+        _ => opaque_why(mut ev, "unsupported array method"),
+    }
+}
+
+/// `find`, `findIndex`, `findLast`, `findLastIndex`. A test whose answer is unknown makes
+/// the result unknown, unless an earlier item passed for certain.
+priv fn search(mut ev: Evaluator, arr: u32, f: u32, this_arg: u32, want_index: bool, backwards: bool) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let len = ev.doc.len(arr)
+    for step in 0..len {
+        let i = if backwards { len - 1 - step } else { step }
+        if i >= ev.doc.len(arr) {
+            continue
+        }
+        let item = ev.doc.item(arr, i)
+        let index = num_u(mut ev, i)
+        let r = call_value(mut ev, f, this_arg, [item, index, arr])?
+        if is_unknown(ev, r) {
+            return r
+        }
+        if is_truthy(ev, r) {
+            return if want_index { index } else { item }
+        }
+    }
+    if want_index { num(mut ev, 0.0 - 1.0) } else { 0 }
+}
+
+priv fn flatten(mut ev: Evaluator, arr: u32, depth: i64, mut out: Vec<u32>) fails { Signal } {
+    // An array reached by many paths is copied once per path: the work is counted.
+    charge(mut ev, 1 + ev.doc.len(arr) / 4)?
+    for i in 0..ev.doc.len(arr) {
+        let item = ev.doc.item(arr, i)
+        if depth > 0 && ev.doc.kind(item) == .Array {
+            flatten(mut ev, item, depth - 1, mut out)?
+        } else {
+            out.push(item)
+        }
+    }
+}
+
+/// `arr.splice(start, count, ...items)`; `in_place` false for `toSpliced`, which answers
+/// the new array where `splice` answers what it took out.
+priv fn splice(mut ev: Evaluator, arr: u32, args: [u32], in_place: bool) -> u32 {
+    let len = ev.doc.len(arr)
+    let from = clamp_index(arg_int(mut ev, args, 0, 0), len)
+    let count = if args.len() == 0 {
+        0
+    } else if args.len() == 1 {
+        len - from
+    } else {
+        let c = arg_int(mut ev, args, 1, 0)
+        if c < 0 { 0 } else if c.to_u64() > len - from { len - from } else { c.to_u64() }
+    }
+    let kept: Vec<u32> = []
+    let removed: Vec<u32> = []
+    for i in 0..from {
+        kept.push(ev.doc.item(arr, i))
+    }
+    for i in from..from + count {
+        removed.push(ev.doc.item(arr, i))
+    }
+    for i in 2..args.len() {
+        kept.push(args[i])
+    }
+    for i in from + count..len {
+        kept.push(ev.doc.item(arr, i))
+    }
+    if in_place {
+        ev.doc.replace_items(arr, kept)
+        return new_array(mut ev, removed)
+    }
+    new_array(mut ev, kept)
+}
+
+/// Sorts `items` as `Array.prototype.sort` does: stable, `undefined` last, by comparator
+/// `f` or, without one, by the text of the items.
+priv fn sort_items(mut ev: Evaluator, mut items: Vec<u32>, f: u32) needs { std.sys.Fs } fails { Signal } {
+    let defined: Vec<u32> = []
+    let undefined: u64 = 0
+    for item in items {
+        if ev.doc.is_undefined(item) {
+            undefined += 1
+        } else {
+            defined.push(item)
+        }
+    }
+    let keys: Vec<u32> = []
+    if f == 0 {
+        for item in defined {
+            keys.push(to_str(mut ev, item))
+        }
+    }
+    // Merge sort over positions, bottom up.
+    let n = defined.len()
+    let order: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i.to_u32())
+    }
+    let other: Vec<u32> = Vec.filled(n, 0u32)
+    let width: u64 = 1
+    while width < n {
+        let lo: u64 = 0
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + 2 * width < n { lo + 2 * width } else { n }
+            let a = lo
+            let b = mid
+            let k = lo
+            while a < mid && b < hi {
+                let x = order[a].to_u64()
+                let y = order[b].to_u64()
+                let after = if f == 0 {
+                    text_after(ev, keys[x], keys[y])
+                } else {
+                    let r = call_value(mut ev, f, 0, [defined[x], defined[y]])?
+                    to_number(mut ev, r) > 0.0
+                }
+                if after {
+                    other[k] = order[b]
+                    b += 1
+                } else {
+                    other[k] = order[a]
+                    a += 1
+                }
+                k += 1
+            }
+            while a < mid {
+                other[k] = order[a]
+                a += 1
+                k += 1
+            }
+            while b < hi {
+                other[k] = order[b]
+                b += 1
+                k += 1
+            }
+            lo = hi
+        }
+        let swap = order
+        order = other
+        other = swap
+        width *= 2
+    }
+    items.clear()
+    for i in 0..n {
+        items.push(defined[order[i].to_u64()])
+    }
+    for _ in 0..undefined {
+        items.push(0)
+    }
+}
+
+/// True when string value `a` sorts after string value `b`. Unknown values keep their
+/// places.
+priv fn text_after(ev: Evaluator, a: u32, b: u32) -> bool {
+    if ev.doc.kind(a) != .Str || ev.doc.kind(b) != .Str {
+        return false
+    }
+    utf16_order(ev.doc.as_str(a), ev.doc.as_str(b)) == .Greater
+}

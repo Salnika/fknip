@@ -1,0 +1,192 @@
+namespace fknip.vfs
+
+/// Writes raw bytes, valid UTF-8 or not, to `path`.
+priv fn write_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// `read_text(path)`, or the text `<none>` when there is nothing to read.
+priv fn read_or_none(path: str) -> str needs { std.sys.Fs } {
+    read_text(path) ?? "<none>"
+}
+
+test "file: read_text gives the text, or none for what cannot be read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/dir")?
+        std.sys.write_text("/p/a.ts", "export const a = 1\n")?
+        std.sys.write_text("/p/empty", "")?
+        assert read_or_none("/p/a.ts") == "export const a = 1\n"
+        assert read_or_none("/p/empty") == ""
+        assert read_text("/p/missing.ts").is_none()
+        assert read_text("/p/dir").is_none()
+        assert read_text("/p/a.ts/x").is_none()
+        assert read_text("").is_none()
+    }
+}
+
+test "file: read_text follows a symbolic link" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/a.ts", "a")?
+        std.sys.Fs.symlink("/p/a.ts", "/p/link")?
+        std.sys.Fs.symlink("/p/gone", "/p/dangling")?
+        assert read_or_none("/p/link") == "a"
+        assert read_text("/p/dangling").is_none()
+    }
+}
+
+// The expected texts are what Node's `Buffer.from(bytes).toString('utf8')` gives.
+test "file: read_text replaces broken UTF-8 the way Node does" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        write_bytes("/p/1", [0x61, 0xFF, 0x62])?
+        assert read_or_none("/p/1") == "a\u{FFFD}b"
+        write_bytes("/p/2", [0xE2, 0x82, 0x62])?
+        assert read_or_none("/p/2") == "\u{FFFD}b"
+        write_bytes("/p/3", [0xF0, 0x9F, 0x98])?
+        assert read_or_none("/p/3") == "\u{FFFD}"
+        write_bytes("/p/4", [0xC0, 0x80])?
+        assert read_or_none("/p/4") == "\u{FFFD}\u{FFFD}"
+        write_bytes("/p/5", [0xED, 0xA0, 0x80])?
+        assert read_or_none("/p/5") == "\u{FFFD}\u{FFFD}\u{FFFD}"
+        write_bytes("/p/6", [0xF4, 0x90, 0x80, 0x80])?
+        assert read_or_none("/p/6") == "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+        write_bytes("/p/7", [0x80])?
+        assert read_or_none("/p/7") == "\u{FFFD}"
+        write_bytes("/p/8", [0xE2, 0x28, 0xA1])?
+        assert read_or_none("/p/8") == "\u{FFFD}(\u{FFFD}"
+        write_bytes("/p/9", [0xF0, 0x28, 0x8C, 0xBC])?
+        assert read_or_none("/p/9") == "\u{FFFD}(\u{FFFD}\u{FFFD}"
+        write_bytes("/p/10", [0xF8, 0x88, 0x80, 0x80, 0x80])?
+        assert read_or_none("/p/10") == "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+        write_bytes("/p/11", [0x61, 0xC3])?
+        assert read_or_none("/p/11") == "a\u{FFFD}"
+        write_bytes("/p/12", [0xC3, 0xA9, 0xC3])?
+        assert read_or_none("/p/12") == "é\u{FFFD}"
+    }
+}
+
+test "file: read_text keeps a byte order mark, strip_bom drops it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        write_bytes("/p/bom.ts", [0xEF, 0xBB, 0xBF, 0x65, 0x78])?
+        let text = read_or_none("/p/bom.ts")
+        assert text.len() == 5
+        assert text == "\u{FEFF}ex"
+        assert has_bom(text)
+        assert strip_bom(text) == "ex"
+        assert !has_bom("ex")
+        assert strip_bom("ex") == "ex"
+        assert strip_bom("") == ""
+        assert strip_bom("\u{FEFF}") == ""
+        // Only a leading mark is one.
+        assert strip_bom("a\u{FEFF}") == "a\u{FEFF}"
+        assert strip_bom("\u{FEFF}\u{FEFF}x") == "\u{FEFF}x"
+    }
+}
+
+test "file: read_text_nofollow reads a file and refuses a link" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/dir")?
+        std.sys.write_text("/p/.gitignore", "dist\n")?
+        std.sys.Fs.symlink("/p/.gitignore", "/p/link")?
+        std.sys.Fs.symlink("/p/dir", "/p/linkdir")?
+        std.sys.write_text("/p/dir/.gitignore", "build\n")?
+        assert (read_text_nofollow("/p/.gitignore") ?? "<none>") == "dist\n"
+        assert read_text_nofollow("/p/link").is_none()
+        assert read_text_nofollow("/p/missing").is_none()
+        assert read_text_nofollow("/p/dir").is_none()
+        // Only the last segment must not be a link.
+        assert (read_text_nofollow("/p/linkdir/.gitignore") ?? "<none>") == "build\n"
+        write_bytes("/p/bad", [0x61, 0xFF])?
+        assert (read_text_nofollow("/p/bad") ?? "<none>") == "a\u{FFFD}"
+    }
+}
+
+test "file: kinds with and without following links" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/dir")?
+        std.sys.write_text("/p/a.ts", "a")?
+        std.sys.Fs.symlink("/p/a.ts", "/p/link-file")?
+        std.sys.Fs.symlink("/p/dir", "/p/link-dir")?
+        std.sys.Fs.symlink("/p/gone", "/p/link-dangling")?
+        assert stat_kind("/p/a.ts") == Option.Some(EntryKind.File)
+        assert stat_kind("/p/dir") == Option.Some(EntryKind.Dir)
+        assert stat_kind("/p/link-file") == Option.Some(EntryKind.File)
+        assert stat_kind("/p/link-dir") == Option.Some(EntryKind.Dir)
+        assert stat_kind("/p/link-dangling").is_none()
+        assert stat_kind("/p/missing").is_none()
+        assert lstat_kind("/p/a.ts") == Option.Some(EntryKind.File)
+        assert lstat_kind("/p/dir") == Option.Some(EntryKind.Dir)
+        assert lstat_kind("/p/link-file") == Option.Some(EntryKind.Symlink)
+        assert lstat_kind("/p/link-dir") == Option.Some(EntryKind.Symlink)
+        assert lstat_kind("/p/link-dangling") == Option.Some(EntryKind.Symlink)
+        assert lstat_kind("/p/missing").is_none()
+        assert is_file("/p/a.ts") && !is_dir("/p/a.ts")
+        assert is_dir("/p/dir") && !is_file("/p/dir")
+        assert is_file("/p/link-file") && !is_dir("/p/link-file")
+        assert is_dir("/p/link-dir") && !is_file("/p/link-dir")
+        assert !is_file("/p/link-dangling") && !is_dir("/p/link-dangling")
+        assert !is_file("/p/missing") && !is_dir("/p/missing")
+        assert !is_file("") && !is_dir("")
+    }
+}
+
+test "file: real_path resolves links and gives the input back when it cannot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/real/sub")?
+        std.sys.write_text("/p/real/sub/x.ts", "x")?
+        std.sys.Fs.symlink("/p/real", "/p/alias")?
+        std.sys.Fs.symlink("/p/gone", "/p/dangling")?
+        assert real_path("/p/real/sub/x.ts") == "/p/real/sub/x.ts"
+        assert real_path("/p/alias/sub/x.ts") == "/p/real/sub/x.ts"
+        assert real_path("/p/alias") == "/p/real"
+        assert real_path("/p/alias/sub/../sub/./x.ts") == "/p/real/sub/x.ts"
+        assert real_path("/p/alias/sub/missing.ts") == "/p/alias/sub/missing.ts"
+        assert real_path("/p/dangling") == "/p/dangling"
+        assert real_path("/nope/x") == "/nope/x"
+        assert real_path("") == ""
+    }
+}
+
+// The same questions on the real disk, where the system layer answers through libc.
+test "file: links and kinds on the real disk" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("fknip-vfs-file")?
+        let root = real_path(tmp.path())
+        defer std.test.TempDir.close_quiet(move tmp)
+        seed_repo_at(root)?
+
+        assert real_path(join(root, "link-dir/deep/x.ts")) == join(root, "src/deep/x.ts")
+        assert real_path(join(root, "link-file")) == join(root, "src/index.ts")
+        assert real_path(join(root, "link-dir/deep/missing.ts")) == join(root, "link-dir/deep/missing.ts")
+        assert real_path(join(root, "link-dangling")) == join(root, "link-dangling")
+        assert real_path(join(root, "a.ts/")) == join(root, "a.ts/")
+        // A relative path is resolved against the working directory.
+        assert is_absolute(real_path(".")) && is_dir(real_path("."))
+
+        assert stat_kind(join(root, "link-dir")) == Option.Some(EntryKind.Dir)
+        assert lstat_kind(join(root, "link-dir")) == Option.Some(EntryKind.Symlink)
+        assert stat_kind(join(root, "link-file")) == Option.Some(EntryKind.File)
+        assert lstat_kind(join(root, "link-file")) == Option.Some(EntryKind.Symlink)
+        assert stat_kind(join(root, "link-dangling")).is_none()
+        assert lstat_kind(join(root, "link-dangling")) == Option.Some(EntryKind.Symlink)
+        assert is_file(join(root, "link-file")) && is_dir(join(root, "link-dir"))
+        assert is_dir(join(root, "src/")) && is_dir(join(root, "link-dir/"))
+        assert !is_file(join(root, "a.ts/")) && !is_dir(join(root, "a.ts/"))
+        // A device is neither a file nor a directory, but it is there.
+        assert stat_kind("/dev/null") == Option.Some(EntryKind.Other)
+        assert lstat_kind("/dev/null") == Option.Some(EntryKind.Other)
+        assert !is_file("/dev/null") && !is_dir("/dev/null")
+
+        assert (read_text(join(root, "link-file")) ?? "<none>") == "export {}"
+        assert (read_text(join(root, "é.ts")) ?? "<none>") == "e"
+        assert read_text(join(root, "src")).is_none()
+        assert read_text(join(root, "link-dangling")).is_none()
+        assert (read_text_nofollow(join(root, ".gitignore")) ?? "<none>") == "dist\n"
+        assert (read_text_nofollow(join(root, "link-dir/index.ts")) ?? "<none>") == "export {}"
+        assert read_text_nofollow(join(root, "link-file")).is_none()
+        assert read_text_nofollow(join(root, "src")).is_none()
+        assert read_text_nofollow("/dev/null").is_none()
+    }
+}

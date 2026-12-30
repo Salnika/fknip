@@ -1,0 +1,74 @@
+namespace fknip.plugins.mcp
+
+/// knip: `isEnabled`: one of the MCP configuration files exists.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool needs { std.sys.Fs } {
+    o.is_file(".mcp.json") || o.is_file(".cursor/mcp.json") || o.is_file(".vscode/mcp.json") || o.is_file(".codex/config.toml")
+}
+
+/// `text` with the variables that stand for the project directory replaced by `.`
+/// (knip: `/\$\{(?:workspaceFolder|CLAUDE_PROJECT_DIR(?::-[^}]*)?)\}/g`).
+priv fn without_project_dir(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < text.len() {
+        let .Ok(start) = try text[from..].find("$${") else {
+            break
+        }
+        let open = from + start
+        let .Ok(length) = try text[open..].find("}") else {
+            break
+        }
+        let name = text[open + 2..open + length].clone()
+        if name == "workspaceFolder" || name == "CLAUDE_PROJECT_DIR" || name.starts_with("CLAUDE_PROJECT_DIR:-") {
+            out.push(text[from..open])
+            out.push(".")
+            from = open + length + 1
+        } else {
+            out.push(text[from..open + 2])
+            from = open + 2
+        }
+    }
+    out.push(text[from..])
+    out
+}
+
+/// knip: `resolveConfig`: what the command of each server uses. A server in a later
+/// section replaces the one with the same name.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let servers: Vec<u32> = []
+    for section in ["mcpServers", "servers", "mcp_servers"] {
+        let group = ctx.get(config, section)
+        for name in ctx.keys(group) {
+            let server = ctx.get(group, name)
+            let known = false
+            for i in 0..names.len() {
+                if names[i] == name {
+                    servers[i] = server
+                    known = true
+                }
+            }
+            if !known {
+                names.push(name.clone())
+                servers.push(server)
+            }
+        }
+    }
+    for server in servers {
+        let command = ctx.get(server, "command")
+        if !ctx.is_str(command) {
+            continue
+        }
+        let words: Vec<str> = [ctx.str(command)]
+        for word in ctx.items(ctx.get(server, "args")) {
+            words.push(if ctx.is_nullish(word) { "" } else { ctx.string_of(word) })
+        }
+        let script = without_project_dir(fknip.plugins.join_strs(words, " "))
+        let server_dir = ctx.str(ctx.get(server, "cwd"))
+        let dir = if server_dir.len() > 0 { fknip.vfs.to_absolute(without_project_dir(server_dir), ctx.cwd) } else { ctx.cwd.clone() }
+        let found = ctx.inputs_from_scripts([script], fknip.plugins.ScriptRun { optional_binaries: true, cwd: dir.clone() })
+        for input in move found {
+            out.push(fknip.plugins.in_dir(move input, dir))
+        }
+    }
+}

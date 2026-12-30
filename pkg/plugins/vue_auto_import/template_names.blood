@@ -1,0 +1,206 @@
+namespace fknip.plugins.vue_auto_import
+
+// The names a Vue 2 template takes from the component. The compiler of Vue 2 turns the
+// expressions of a template into a render function in which such a name is `_vm.name`;
+// knip collects those.
+
+/// Names of JavaScript itself, which a template does not take from the component.
+priv const TEMPLATE_GLOBALS: [str; 29] = [
+    "Infinity", "undefined", "NaN", "isFinite", "isNaN", "parseFloat", "parseInt", "decodeURI", "decodeURIComponent",
+    "encodeURI", "encodeURIComponent", "Math", "Number", "Date", "Array", "Object", "Boolean", "String", "RegExp",
+    "Map", "Set", "JSON", "Intl", "require", "arguments", "_c", "_self", "$$set", "$$delete",
+]
+
+/// A name bound inside an expression, and the bytes where it is.
+priv struct LocalName {
+    name: str
+    from: u32
+    to: u32
+}
+
+/// A node, and the innermost function around it (0 outside functions).
+@derive(Copy)
+priv struct NodeInFunction {
+    node: u32
+    function: u32
+}
+
+priv fn is_function(kind: fknip.syntax.Kind) -> bool {
+    kind == .ArrowFunctionExpression || kind == .FunctionExpression || kind == .FunctionDeclaration
+}
+
+/// The names the binding pattern `pattern` declares: `{ a, b: [c], ...d }`.
+priv fn pattern_names(a: fknip.syntax.Ast, src: str, pattern: u32, mut out: Vec<str>) {
+    let stack: Vec<u32> = [pattern]
+    while stack.len() > 0 {
+        let n = stack.pop() ?? 0
+        let kind = a.kind(n)
+        if kind == .Identifier {
+            out.push(a.name(src, n).to_owned())
+        } else if kind == .Property {
+            stack.push(a.child(n, .Value))
+        } else if kind == .AssignmentPattern {
+            stack.push(a.child(n, .Left))
+        } else if kind == .RestElement {
+            stack.push(a.child(n, .Argument))
+        } else if kind == .ObjectPattern || kind == .ArrayPattern {
+            a.each_child(n, { c => stack.push(c) })
+        }
+    }
+}
+
+/// Adds to `out` the names `src`, a JavaScript program, uses without declaring them, apart
+/// from `locals`. False when it has a syntax error.
+priv fn free_names(mut ast: fknip.syntax.Ast, src: str, locals: [str], mut out: Set<str>) -> bool {
+    fknip.syntax.parse(src, .Js, mut ast)
+    let a: view fknip.syntax.Ast = ast
+    if a.errors.len() > 0 {
+        return false
+    }
+    let used: Vec<u32> = []
+    let bound: Vec<LocalName> = []
+    let stack: Vec<NodeInFunction> = [NodeInFunction { node: a.root, function: 0 }]
+    let children: Vec<u32> = []
+    while stack.len() > 0 {
+        let top = stack.pop() ?? NodeInFunction { node: 0, function: 0 }
+        let n = top.node
+        let kind = a.kind(n)
+        if kind == .Identifier {
+            used.push(n)
+            continue
+        }
+        let function = top.function
+        let names: Vec<str> = []
+        if is_function(kind) {
+            pattern_names(a, src, a.child(n, .Id), mut names)
+            function = n
+            for p in a.list(n, .Params) {
+                pattern_names(a, src, p, mut names)
+            }
+        } else if kind == .VariableDeclarator || kind == .ClassDeclaration {
+            pattern_names(a, src, a.child(n, .Id), mut names)
+        } else if kind == .CatchClause {
+            pattern_names(a, src, a.child(n, .Param), mut names)
+        }
+        let scope = if function == 0 { a.root } else { function }
+        for name in move names {
+            bound.push(LocalName { name: move name, from: a.start(scope), to: a.end(scope) })
+        }
+        // A name that is only a label or the name of a property is not used.
+        let skipped = unused_name(a, n)
+        children.clear()
+        a.each_child(n, { c => children.push(c) })
+        for c in children {
+            if c != skipped {
+                stack.push(NodeInFunction { node: c, function })
+            }
+        }
+    }
+    for n in used {
+        let name = a.name(src, n)
+        let b: [u8] = name
+        if (b.len() == 2 && b[0] == '_') || fknip.plugins.is_one_of(name, TEMPLATE_GLOBALS) || fknip.plugins.is_one_of(name, locals) {
+            continue
+        }
+        let is_bound = false
+        for l in bound {
+            if l.from <= a.start(n) && a.end(n) <= l.to && l.name == name {
+                is_bound = true
+                break
+            }
+        }
+        if !is_bound && !out.contains_str(name) {
+            let _ = out.insert(name.to_owned())
+        }
+    }
+    true
+}
+
+/// The child of `n` that names something without using a variable; 0 when it has none.
+priv fn unused_name(a: fknip.syntax.Ast, n: u32) -> u32 {
+    let kind = a.kind(n)
+    if a.has_flag(n, fknip.syntax.FLAG_COMPUTED) {
+        return 0
+    }
+    if kind == .MemberExpression {
+        return a.child(n, .Property)
+    }
+    if kind == .Property || kind == .MethodDefinition || kind == .PropertyDefinition {
+        return a.child(n, .Key)
+    }
+    if kind == .LabeledStatement || kind == .BreakStatement || kind == .ContinueStatement {
+        return a.child(n, .Label)
+    }
+    0
+}
+
+/// The parts of a value with filters (`price | round(2) | currency`), as Vue 2 splits it
+/// (`parseFilters`): the expression, then each filter. A `|` inside a string, a template
+/// string, a regular expression or brackets, and `||`, do not count.
+priv fn split_filters(value: str) -> Vec<str> {
+    let b: [u8] = value
+    let n = b.len()
+    let out: Vec<str> = []
+    let quote: u8 = 0
+    let depth: i64 = 0
+    let from: u64 = 0
+    let previous: u8 = 0
+    for i in 0..n {
+        let c = b[i]
+        if quote != 0 {
+            if c == quote && previous != '\\' {
+                quote = 0
+            }
+            previous = c
+            continue
+        }
+        previous = c
+        if c == '|' && depth == 0 && (i + 1 >= n || b[i + 1] != '|') && (i == 0 || b[i - 1] != '|') {
+            out.push(fknip.text.trim(value[from..i]).to_owned())
+            from = i + 1
+        } else if c == '"' || c == '\'' || c == '`' {
+            quote = c
+        } else if c == '(' || c == '[' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            depth -= 1
+        } else if c == '/' {
+            let k = i
+            while k > 0 && b[k - 1] == ' ' {
+                k -= 1
+            }
+            if k == 0 || !can_end_operand(b[k - 1]) {
+                quote = '/'
+            }
+        }
+    }
+    out.push(fknip.text.trim(value[from..]).to_owned())
+    out
+}
+
+/// True for a character after which `/` divides (Vue: `/[\w).+\-_$\]]/`).
+priv fn can_end_operand(c: u8) -> bool {
+    is_alphanumeric(c) || c == '_' || c == ')' || c == '.' || c == '+' || c == '-' || c == '$' || c == ']'
+}
+
+/// Adds the names of a value that may have filters. The names of the filters themselves
+/// are looked up elsewhere; their arguments count.
+priv fn filtered_names(mut ast: fknip.syntax.Ast, value: str, locals: [str], mut out: Set<str>) -> bool {
+    let parts = split_filters(value)
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if i == 0 {
+            if !free_names(mut ast, "($part)", locals, mut out) {
+                return false
+            }
+            continue
+        }
+        if (try part.find("(")) is .Ok(at) {
+            let arguments: view str = part[at..]
+            if !free_names(mut ast, "_f$arguments", locals, mut out) {
+                return false
+            }
+        }
+    }
+    true
+}

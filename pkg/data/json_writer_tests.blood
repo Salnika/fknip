@@ -1,0 +1,39 @@
+namespace fknip.data
+
+test "json writer: compact" {
+    let d = Doc.new()
+    d.begin_object()
+    d.entry_str("s", "a\"b\\c\n\u{1}\u{7f}\u{2028}é😀/")
+    d.entry("n", d.add_num(1.5))
+    d.entry("i", d.add_int(-3))
+    d.entry("nan", d.add_num(std.f64.NAN))
+    d.entry("u", UNDEFINED)
+    d.entry("f", d.add_func(1))
+    d.entry("o", d.add_opaque())
+    d.entry("l", d.add_array([UNDEFINED, NULL, TRUE, d.add_func(2)]))
+    let v = d.end_object()
+    assert to_json(d, v) == "{\"s\":\"a\\\"b\\\\c\\n\\u0001\u{7f}\u{2028}é😀/\",\"n\":1.5,\"i\":-3,\"nan\":null,\"l\":[null,null,true,null]}"
+    assert to_json(d, UNDEFINED) == ""
+    assert to_json(d, NULL) == "null"
+}
+
+test "json writer: indented" {
+    let d = parse_json("{\"a\":[1,{\"b\":[]},{}],\"c\":\"x\"}")?
+    assert to_json_pretty(d, d.root, 2) == "{\n  \"a\": [\n    1,\n    {\n      \"b\": []\n    },\n    {}\n  ],\n  \"c\": \"x\"\n}"
+    assert to_json_pretty(d, d.root, 0) == to_json(d, d.root)
+    assert to_json_indented(d, d.root, "\t") == "{\n\t\"a\": [\n\t\t1,\n\t\t{\n\t\t\t\"b\": []\n\t\t},\n\t\t{}\n\t],\n\t\"c\": \"x\"\n}"
+    let e = parse_json("[1]")?
+    assert to_json_pretty(e, e.root, 40) == "[\n          1\n]"
+}
+
+test "json writer: strings and numbers alone" {
+    let out = std.bytes.Bytes.new()
+    write_json_string(mut out, "a\tb")
+    out.push_byte(' ')
+    write_json_number(mut out, -0.0)
+    out.push_byte(' ')
+    write_json_number(mut out, std.f64.INFINITY)
+    out.push_byte(' ')
+    write_json_number(mut out, 1e21)
+    assert (out.into_str() ?? "") == "\"a\\tb\" 0 null 1e+21"
+}

@@ -1,0 +1,42 @@
+namespace fknip.plugins.wxt
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: directories and modules" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"wxt":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/wxt.config.ts", r#"export default { root: "r", srcDir: "src", entrypointsDir: "../e", publicDir: "pub", modules: ["@wxt-dev/module-react", 3] };"#)?
+        assert found("wxt", [])? == [
+            "entry:/p/r/e/{*,*/index}.* production",
+            "entry:/p/r/src/app.config.ts production",
+            "alias:/* dir=/p/r",
+            "dependency:@wxt-dev/module-react",
+            "entry:/p/wxt.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: the default directories, no public directory" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"wxt":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/wxt.config.ts", r#"export default { publicDir: "" };"#)?
+        assert found("wxt", [])? == [
+            "entry:/p/entrypoints/{*,*/index}.* production",
+            "entry:/p/app.config.ts production",
+            "alias:/* dir=/p",
+            "entry:/p/wxt.config.ts",
+        ]
+    }
+}

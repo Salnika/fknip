@@ -1,0 +1,99 @@
+namespace fknip.plugins.rollup
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("rollup ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a package script uses, with `manifest` as its package.json. The expected values
+/// below are the real knip's for the same script.
+priv fn script_uses(script: str, manifest: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(manifest)?, "")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "resolve_from_ast: `input` as a text, a list or an object" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"rollup":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rollup.config.js", "export default [{input:'a.js'},{input:['b.js','c.js']},{input:{d:'d.js'}},{input:x}]")?
+        assert found([])? == [
+            "rollup entry:a.js production",
+            "rollup entry:b.js production",
+            "rollup entry:c.js production",
+            "rollup entry:d.js production",
+            "rollup entry:/p/rollup.config.js",
+        ]
+    }
+}
+
+test "command line: plugins of `--plugin`" {
+    let manifest = r#"{"name":"p","devDependencies":{"rollup-plugin-one":"1","two":"1","@rollup/plugin-three":"1","rollup-plugin-three":"1"}}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("rollup --plugin one,two,three,four", manifest)? == [
+            "binary:rollup",
+            "deferResolve:rollup-plugin-one",
+            "deferResolve:two",
+            "deferResolve:@rollup/plugin-three",
+            "deferResolve:@rollup/plugin-four",
+        ]
+        assert script_uses("rollup -p ./my.js -p rollup-plugin-x -p @scope/p", manifest)? == [
+            "binary:rollup",
+            "deferResolve:./my.js",
+            "deferResolve:rollup-plugin-x",
+            "deferResolve:@scope/p",
+        ]
+        assert script_uses(r#"rollup --configPlugin "typescript={tsconfig:'a'}" --plugin "{transform(){}}""#, manifest)? == [
+            "binary:rollup",
+            "deferResolve:@rollup/plugin-typescript",
+        ]
+        assert script_uses(r#"rollup -p "a={b:1},c""#, manifest)? == [
+            "binary:rollup",
+            "deferResolve:@rollup/plugin-a",
+        ]
+        assert script_uses("rollup --plugin=,", manifest)? == ["binary:rollup"]
+        assert script_uses(r#"rollup -p a\\b"#, manifest)? == [
+            "binary:rollup",
+            "deferResolve:a\\b",
+        ]
+    }
+}
+
+test "command line: files to bundle, and the script of `--watch.onEnd`" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("rollup src/a.js name=src/b.js -i src/c.js --input main=src/d.js", manifest)? == [
+            "binary:rollup",
+            "deferResolveEntry:src/a.js production dir=/p",
+            "deferResolveEntry:src/b.js production dir=/p",
+            "deferResolveEntry:src/c.js production dir=/p",
+            "deferResolveEntry:src/d.js production dir=/p",
+        ]
+        assert script_uses(r#"rollup -c rollup.x.js --watch.onEnd="node after.js""#, manifest)? == [
+            "binary:rollup",
+            "binary:node",
+            "deferResolveEntry:after.js optional",
+            "config:rollup.x.js plugin=rollup",
+        ]
+        assert script_uses(r#"rollup --watch.onEnd "node after.js" src/z.js"#, manifest)? == [
+            "binary:rollup",
+            "binary:node",
+            "deferResolveEntry:after.js optional",
+            "deferResolveEntry:src/z.js production dir=/p",
+        ]
+        assert script_uses("rollup 5 --input", manifest)? == [
+            "binary:rollup",
+            "deferResolveEntry:5 production dir=/p",
+        ]
+    }
+}

@@ -1,0 +1,639 @@
+namespace fknip_sh
+
+// The functions in the `args` of some knip plugins, ported from their `index.ts`: enough
+// of the frequent ones (node, tsx, ts-node, typescript, vite, webpack, esbuild, bun, c8,
+// nyc, dotenv, env, env-cmd, nx, sst, firebase, aws-cdk, start-server-and-test, retry-cli,
+// ava, mocha, playwright, biome, pm2, postcss, zx, ts-node-dev, electron-builder,
+// semantic-release) to exercise every kind of hook. Each returns `None` for a
+// plugin whose function is not ported.
+
+priv fn copy_strs(values: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values {
+        out.push(v.clone())
+    }
+    out
+}
+
+priv fn joined(values: [str], separator: str) -> str {
+    let out = ""
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(separator)
+        }
+        out.push(values[i])
+    }
+    out
+}
+
+priv fn is_one_of(value: str, list: [str]) -> bool {
+    for item in list {
+        if item == value {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether option `name` is absent (JavaScript: `parsed[name] === undefined`).
+priv fn is_undefined(parsed: fknip.shell.ParsedArgs, name: str) -> bool {
+    parsed.get(name).len() == 0
+}
+
+/// Whether option `name` was given more than once (a JavaScript array).
+priv fn parsed_is_list(parsed: fknip.shell.ParsedArgs, name: str) -> bool {
+    for entry in parsed.entries {
+        if entry.parent == 0 && entry.name == name {
+            return entry.list
+        }
+    }
+    false
+}
+
+priv fn positional_is(parsed: fknip.shell.ParsedArgs, i: u64, text: str) -> bool {
+    i < parsed.positionals.len() && parsed.positionals[i].kind == fknip.shell.ArgKind.Text && parsed.positionals[i].text == text
+}
+
+/// knip: `spawningArgs`: the arguments from the first positional on; what follows `--`
+/// when there is no positional.
+priv fn spawning_args(parsed: fknip.shell.ParsedArgs, args: [str]) -> Vec<str> {
+    if parsed.positional_indices.len() > 0 {
+        let from = parsed.positional_indices[0]
+        return if from < args.len() { copy_strs(args[from..]) } else { [] }
+    }
+    copy_strs(parsed.rest)
+}
+
+/// knip: the function `args`.
+priv fn hook_filter_args(plugin: str, args: [str]) -> Option<Vec<str>> {
+    match plugin {
+        "tsx" => .Some(if args.len() > 0 && args[0] == "watch" { copy_strs(args[1..]) } else { copy_strs(args) }),
+        "dotenv" => .Some(if args.len() > 0 && args[0] == "run" { copy_strs(args[1..]) } else { copy_strs(args) }),
+        "playwright" => {
+            let out: Vec<str> = []
+            for arg in args {
+                if arg != "install" && arg != "test" {
+                    out.push(arg.clone())
+                }
+            }
+            .Some(out)
+        },
+        "esbuild" => {
+            let out: Vec<str> = []
+            for arg in args {
+                if arg.starts_with("--inject:") {
+                    let rest = ""
+                    rest.push(arg[9..])
+                    out.push("--inject=$rest")
+                } else {
+                    out.push(arg.clone())
+                }
+            }
+            .Some(out)
+        },
+        "electron-builder" => {
+            // Without what matches `/^--?c(onfig)?\./`.
+            let out: Vec<str> = []
+            for arg in args {
+                if !(arg.starts_with("-c.") || arg.starts_with("--c.") || arg.starts_with("-config.") || arg.starts_with("--config.")) {
+                    out.push(arg.clone())
+                }
+            }
+            .Some(out)
+        },
+        "zx" => {
+            let out: Vec<str> = []
+            for i in 0..args.len() {
+                if args[i] != "false" || i == 0 || (args[i - 1] != "--install" && args[i - 1] != "-i") {
+                    out.push(args[i].clone())
+                }
+            }
+            .Some(out)
+        },
+        "ts-node-dev" => {
+            let out: Vec<str> = []
+            for i in 0..args.len() {
+                if args[i] != "--watch" && (i == 0 || args[i - 1] != "--watch") {
+                    out.push(args[i].clone())
+                }
+            }
+            .Some(out)
+        },
+        "postcss" => {
+            let out: Vec<str> = []
+            let in_use_list = false
+            for arg in args {
+                if !arg.starts_with("-") {
+                    if in_use_list && !arg.ends_with(".css") {
+                        out.push("--use")
+                    }
+                    out.push(arg.clone())
+                    continue
+                }
+                in_use_list = arg == "-u" || arg == "--use"
+                if !in_use_list {
+                    out.push(arg.clone())
+                }
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+/// knip: the function `fromArgs`.
+priv fn hook_wrapped_command(plugin: str, parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> Option<fknip.shell.WrappedCommand> {
+    match plugin {
+        "env-cmd" => {
+            let command = spawning_args(parsed, args)
+            if parsed.truthy("use-shell") {
+                return .Some(.Text(joined(command, " ")))
+            }
+            .Some(.Words(command))
+        },
+        "sst" => {
+            let first: str = if parsed.positionals.len() > 0 && parsed.positionals[0].kind == fknip.shell.ArgKind.Text { parsed.positionals[0].text.clone() } else { "" }
+            if !is_one_of(first, ["bind", "dev", "env", "shell"]) {
+                return .Some(.Words([]))
+            }
+            let command: Vec<str> = if parsed.positional_indices.len() > 1 {
+                let from = parsed.positional_indices[1]
+                if from < args.len() { copy_strs(args[from..]) } else { [] }
+            } else {
+                copy_strs(parsed.rest)
+            }
+            if first == "bind" || first == "env" {
+                return .Some(.Text(joined(command, " ")))
+            }
+            .Some(.Words(command))
+        },
+        "start-server-and-test" => {
+            let lines: Vec<str> = []
+            for v in parsed.positionals {
+                if v.kind == fknip.shell.ArgKind.Text && v.text.contains(" ") {
+                    lines.push(v.text.clone())
+                }
+            }
+            for arg in parsed.rest {
+                if arg.contains(" ") {
+                    lines.push(arg.clone())
+                }
+            }
+            .Some(.Text(joined(lines, "\n")))
+        },
+        "firebase" => {
+            if positional_is(parsed, 0, "emulators:exec") && parsed.positionals.len() > 1 && fknip_truthy(parsed.positionals[1]) {
+                if parsed.positionals[1].kind != fknip.shell.ArgKind.Text {
+                    return .None
+                }
+                return .Some(.Text(parsed.positionals[1].text.clone()))
+            }
+            .Some(.Words([]))
+        },
+        "varlock" => {
+            if positional_is(parsed, 0, "run") {
+                return .Some(.Words(copy_strs(parsed.rest)))
+            }
+            .Some(.Words([]))
+        },
+        "aws-cdk" => {
+            let app = parsed.get("app")
+            if app.len() == 1 && !parsed_is_list(parsed, "app") && app[0].kind == fknip.shell.ArgKind.Text && app[0].text.contains(" ") && !facts.is_dir(fknip.vfs.to_absolute(app[0].text, cwd)) {
+                return .Some(.Text(app[0].text.clone()))
+            }
+            .Some(.Words([]))
+        },
+        "dotenv" | "retry-cli" => .Some(.Words(spawning_args(parsed, args))),
+        "ava" => {
+            let values = parsed.get("node-arguments")
+            if values.len() == 0 || !fknip_truthy(values[values.len() - 1]) {
+                return .Some(.Words([]))
+            }
+            let last = values[values.len() - 1].text.clone()
+            .Some(.Text("node $last"))
+        },
+        "c8" => {
+            let first: str = if parsed.positionals.len() > 0 && parsed.positionals[0].kind == fknip.shell.ArgKind.Text { parsed.positionals[0].text.clone() } else { "" }
+            if is_one_of(first, ["check-coverage", "report"]) {
+                return .Some(.Words([]))
+            }
+            .Some(.Words(spawning_args(parsed, args)))
+        },
+        "nyc" => {
+            let first: str = if parsed.positionals.len() > 0 && parsed.positionals[0].kind == fknip.shell.ArgKind.Text { parsed.positionals[0].text.clone() } else { "" }
+            if is_one_of(first, ["check-coverage", "instrument", "merge", "report"]) {
+                return .Some(.Words([]))
+            }
+            .Some(.Words(spawning_args(parsed, args)))
+        },
+        "nx" => {
+            if !positional_is(parsed, 0, "exec") {
+                return .Some(.Words([]))
+            }
+            let out: Vec<str> = []
+            for i in 1..parsed.positionals.len() {
+                out.push(parsed.positionals[i].text.clone())
+            }
+            for arg in parsed.rest {
+                out.push(arg.clone())
+            }
+            .Some(.Words(out))
+        },
+        "env" => {
+            let command = spawning_args(parsed, args)
+            if parsed.truthy("chdir") {
+                return .Some(.Words([]))
+            }
+            let index = command.len()
+            for i in 0..command.len() {
+                if !is_env_assignment(command[i]) && !command[i].starts_with("$$(") {
+                    index = i
+                    break
+                }
+            }
+            if index == command.len() {
+                return .Some(.Words([]))
+            }
+            let out: Vec<str> = []
+            for i in 0..index {
+                if !command[i].starts_with("$$(") {
+                    out.push(to_shell_assignment(command[i]))
+                }
+            }
+            for i in index..command.len() {
+                out.push(command[i].clone())
+            }
+            .Some(.Words(out))
+        },
+        _ => .None,
+    }
+}
+
+/// JavaScript's truthiness of one value.
+priv fn fknip_truthy(v: fknip.shell.ArgValue) -> bool {
+    match v.kind {
+        .Bool => v.flag,
+        .Number => v.number != 0.0,
+        .Text => v.text.len() > 0,
+        .Object => true,
+    }
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// knip: `isEnvAssignment`, `/^\w+=/`.
+priv fn is_env_assignment(value: str) -> bool {
+    let b: [u8] = value
+    let i: u64 = 0
+    while i < b.len() && is_word_byte(b[i]) {
+        i += 1
+    }
+    i > 0 && i < b.len() && b[i] == '='
+}
+
+/// knip: `toShellAssignment`.
+priv fn to_shell_assignment(assignment: str) -> str {
+    let parts = assignment.split("=")
+    let name = parts[0].clone()
+    let value = ""
+    if assignment.len() > name.len() {
+        value.push(assignment[name.len() + 1..])
+    }
+    let out = "$name='"
+    out.push(value.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+/// knip: `toScripts` of the node plugin: the files `node` runs.
+priv fn node_scripts(parsed: fknip.shell.ParsedArgs) -> Vec<fknip.shell.ArgValue> {
+    let out: Vec<fknip.shell.ArgValue> = []
+    if !is_undefined(parsed, "eval") || !is_undefined(parsed, "print") || !is_undefined(parsed, "run") {
+        return out
+    }
+    let from: u64 = 0
+    let to = parsed.positionals.len()
+    if !parsed.truthy("test") {
+        from = if positional_is(parsed, 0, "inspect") { 1 } else { 0 }
+        to = if from + 1 < to { from + 1 } else { to }
+    }
+    for i in from..to {
+        if !parsed.positionals[i].text.starts_with("-") {
+            out.push(parsed.positionals[i].clone())
+        }
+    }
+    out
+}
+
+/// knip: the function `positional`.
+priv fn hook_positionals(plugin: str, parsed: fknip.shell.ParsedArgs) -> Option<Vec<fknip.shell.ArgValue>> {
+    match plugin {
+        "node" | "tsx" => .Some(node_scripts(parsed)),
+        "ts-node" => {
+            let out: Vec<fknip.shell.ArgValue> = []
+            if is_undefined(parsed, "eval") && parsed.positionals.len() > 0 {
+                out.push(parsed.positionals[0].clone())
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+/// knip: `toConfigPath` of the typescript plugin.
+priv fn tsconfig_path(value: str) -> str {
+    if value.ends_with(".json") {
+        return value.clone()
+    }
+    fknip.vfs.join(value, "tsconfig.json")
+}
+
+/// Whether `text` ends with `.` and one of `extensions`.
+priv fn has_extension(text: str, extensions: [str]) -> bool {
+    for ext in extensions {
+        if text.ends_with(ext) {
+            return true
+        }
+    }
+    false
+}
+
+/// knip: the function of a `config` entry.
+priv fn hook_config_path(plugin: str, value: str) -> Option<str> {
+    match plugin {
+        "typescript" | "tsrs" => .Some(tsconfig_path(value)),
+        "playwright" => {
+            if has_extension(value, [".js", ".ts", ".cjs", ".cts", ".mjs", ".mts"]) {
+                return .Some(value.clone())
+            }
+            let joined = fknip.vfs.join(value, "playwright.config")
+            .Some("./$joined")
+        },
+        "biome" => {
+            if has_extension(value, [".json", ".jsonc"]) {
+                return .Some(value.clone())
+            }
+            let joined = fknip.vfs.join(value, "biome")
+            .Some("./$joined")
+        },
+        _ => .None,
+    }
+}
+
+priv const BUN_TEST_PATTERN: str = "**/*{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"
+
+/// knip: `toPattern` of the bun plugin: what a `bun test` argument selects.
+priv fn bun_test_pattern(arg: str) -> str {
+    let b: [u8] = arg
+    for c in b {
+        if c == '*' || c == '{' || c == '?' {
+            return arg.clone()
+        }
+    }
+    let is_path = arg.starts_with("/") || arg.starts_with("./") || arg.starts_with("../")
+    if !is_path {
+        if arg == "." {
+            return BUN_TEST_PATTERN
+        }
+        if has_extension(arg, [".js", ".ts", ".jsx", ".tsx", ".cjs", ".cts", ".mjs", ".mts", ".cjsx", ".ctsx", ".mjsx", ".mtsx"]) {
+            return "**/*$arg"
+        }
+        return "**/*$arg*{/**/*,}{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"
+    }
+    // `/\.\w+$/`: an extension.
+    let i = b.len()
+    while i > 0 && is_word_byte(b[i - 1]) {
+        i -= 1
+    }
+    if i < b.len() && i > 0 && b[i - 1] == '.' {
+        return arg.clone()
+    }
+    let end = b.len()
+    while end > 0 && b[end - 1] == '/' {
+        end -= 1
+    }
+    let out = ""
+    out.push(arg[0..end])
+    out.push("/")
+    out.push(BUN_TEST_PATTERN)
+    out
+}
+
+/// knip: `builtInReporters` of the mocha plugin.
+priv fn mocha_suffix_list(extensions: [str]) -> str {
+    let out = "*.{"
+    out.push(joined(extensions, ","))
+    out.push("}")
+    out
+}
+
+priv const MOCHA_REPORTERS: [str; 32] = ["Base", "base", "Dot", "dot", "Doc", "doc", "TAP", "tap", "JSON", "json", "HTML", "html", "List", "list", "Min", "min", "Spec", "spec", "Nyan", "nyan", "XUnit", "xunit", "Markdown", "markdown", "Progress", "progress", "Landing", "landing", "JSONStream", "json-stream", "GithubActions", "github-actions"]
+
+/// What `mocha` is asked to run: its operands and the values of `--spec` and `--file`.
+priv fn mocha_specs(parsed: fknip.shell.ParsedArgs) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in parsed.positionals {
+        out.push(v.text.clone())
+    }
+    for arg in parsed.rest {
+        if !arg.starts_with("-") {
+            out.push(arg.clone())
+        }
+    }
+    for name in ["spec", "file"] {
+        for v in parsed.get(name) {
+            out.push(v.text.clone())
+        }
+    }
+    out
+}
+
+/// The paths whose kind the functions of a plugin need (knip calls `isDirectory`).
+priv fn hook_probe_paths(plugin: str, parsed: fknip.shell.ParsedArgs, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match plugin {
+        "aws-cdk" => {
+            for v in parsed.get("app") {
+                if v.kind == fknip.shell.ArgKind.Text {
+                    out.push(fknip.vfs.to_absolute(v.text, cwd))
+                }
+            }
+        },
+        "mocha" => {
+            for spec in mocha_specs(parsed) {
+                out.push(fknip.vfs.join(cwd, spec))
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// knip: `resolveInputs`.
+priv fn hook_resolve_inputs(plugin: str, parsed: fknip.shell.ParsedArgs, cwd: str, facts: fknip.shell.PathFacts) -> Option<Vec<fknip.model.Input>> {
+    let out: Vec<fknip.model.Input> = []
+    match plugin {
+        "mocha" => {
+            let extensions: Vec<str> = []
+            for v in parsed.get("extension") {
+                for part in v.text.split(",") {
+                    extensions.push(if part.starts_with(".") { "${part[1..]}" } else { part.clone() })
+                }
+            }
+            if extensions.len() == 0 {
+                extensions = ["js", "cjs", "mjs"]
+            }
+            let suffix = if extensions.len() == 1 { "*.${extensions[0]}" } else { mocha_suffix_list(extensions) }
+            let recursive = parsed.truthy("recursive")
+            for spec in mocha_specs(parsed) {
+                if facts.is_dir(fknip.vfs.join(cwd, spec)) {
+                    let pattern: str = if spec.ends_with("/") { "${spec[0..spec.len() - 1]}" } else { spec.clone() }
+                    pattern.push(if recursive { "/**/" } else { "/" })
+                    pattern.push(suffix)
+                    out.push(fknip.model.to_entry(pattern))
+                } else {
+                    out.push(fknip.model.to_entry(spec))
+                }
+            }
+            for v in parsed.get("ignore") {
+                out.push(fknip.model.to_entry("!${v.text}"))
+            }
+            let reporter = parsed.get("reporter")
+            if reporter.len() == 1 && !parsed_is_list(parsed, "reporter") && reporter[0].kind == fknip.shell.ArgKind.Text && !is_one_of(reporter[0].text, MOCHA_REPORTERS) {
+                out.push(fknip.model.to_module(reporter[0].text))
+            }
+        },
+        "zx" => {
+            if !(parsed.truthy("repl") || parsed.truthy("eval") || parsed.truthy("help") || parsed.truthy("version")) && parsed.positionals.len() > 0 {
+                if parsed.positionals[0].kind != fknip.shell.ArgKind.Text {
+                    return .None
+                }
+                out.push(fknip.model.to_module(parsed.positionals[0].text))
+            }
+        },
+        "node" | "tsx" => {
+            if parsed.truthy("test-reporter") {
+                for v in parsed.get("test-reporter") {
+                    if v.kind == fknip.shell.ArgKind.Text && v.text.len() > 0 && !is_one_of(v.text, ["spec", "tap", "dot", "junit", "lcov"]) {
+                        out.push(fknip.model.to_module(v.text))
+                    }
+                }
+            }
+        },
+        "typescript" | "tsrs" => {
+            if parsed.truthy("build") {
+                for v in parsed.positionals {
+                    let input = fknip.model.to_config("typescript", tsconfig_path(v.text))
+                    input.dir = cwd.clone()
+                    out.push(input)
+                }
+            }
+        },
+        "vite" => {
+            let ssr = parsed.get("ssr")
+            if positional_is(parsed, 0, "build") && ssr.len() == 1 && ssr[0].kind == fknip.shell.ArgKind.Text && ssr[0].text.len() > 0 {
+                let input = fknip.model.to_entry_path(ssr[0].text)
+                input.dir = cwd.clone()
+                input.production = true
+                out.push(input)
+            }
+        },
+        "webpack" => {
+            out.push(fknip.model.to_dependency("webpack-cli"))
+            if positional_is(parsed, 0, "serve") {
+                out.push(fknip.model.to_dependency("webpack-dev-server"))
+            }
+            let ids: Vec<str> = []
+            for v in parsed.positionals {
+                if fknip.vfs.is_internal(v.text) {
+                    ids.push(v.text.clone())
+                }
+            }
+            for v in parsed.get("entry") {
+                ids.push(v.text.clone())
+            }
+            for id in ids {
+                let input = fknip.model.to_entry_path(id)
+                input.dir = cwd.clone()
+                input.production = true
+                out.push(input)
+            }
+        },
+        "esbuild" => {
+            for v in parsed.positionals {
+                let input = fknip.model.to_entry(v.text)
+                input.production = true
+                out.push(input)
+            }
+            for v in parsed.get("inject") {
+                let input = fknip.model.to_entry_path(v.text)
+                input.dir = cwd.clone()
+                input.production = true
+                out.push(input)
+            }
+        },
+        "pm2" => {
+            for v in parsed.positionals {
+                if v.kind == fknip.shell.ArgKind.Text && (has_extension(v.text, [".json", ".yml", ".yaml", ".config.js", ".config.cjs", ".config.mjs"])) {
+                    let input = fknip.model.to_config("pm2", v.text)
+                    input.dir = cwd.clone()
+                    out.push(input)
+                }
+            }
+        },
+        "semantic-release" => {
+            let values = parsed.get("extends")
+            if values.len() == 1 && values[0].kind == fknip.shell.ArgKind.Text && values[0].text == "false" && !parsed_is_list(parsed, "extends") {
+                return .Some(out)
+            }
+            for v in values {
+                for part in v.text.split(",") {
+                    let id = "${part.trim()}"
+                    if fknip.vfs.is_internal(id) {
+                        let input = fknip.model.to_config("semantic-release", id)
+                        input.dir = cwd.clone()
+                        out.push(input)
+                    } else {
+                        out.push(fknip.model.to_dependency(id))
+                    }
+                }
+            }
+        },
+        "bun" => {
+            if parsed.positionals.len() == 0 {
+                out.push(fknip.model.to_entry(BUN_TEST_PATTERN))
+            }
+            for v in parsed.positionals {
+                out.push(fknip.model.to_entry(bun_test_pattern(v.text)))
+            }
+            for v in parsed.get("preload") {
+                out.push(fknip.model.to_module(v.text))
+            }
+        },
+        "playwright" => {
+            let values: Vec<str> = []
+            for name in ["reporter", "add-reporter"] {
+                for v in parsed.get(name) {
+                    if v.kind == fknip.shell.ArgKind.Text {
+                        values.push(v.text.clone())
+                    }
+                }
+            }
+            for value in values {
+                for id in value.split(",") {
+                    if !is_one_of(id, ["dot", "line", "list", "junit", "html", "blob", "json", "github", "null", "failures", "perfetto", "coverage"]) {
+                        let input = fknip.model.to_module(id)
+                        input.dir = cwd.clone()
+                        out.push(input)
+                    }
+                }
+            }
+        },
+        _ => {
+            return .None
+        },
+    }
+    .Some(out)
+}

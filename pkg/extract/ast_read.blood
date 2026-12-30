@@ -1,0 +1,250 @@
+namespace fknip.extract
+
+// Small questions about nodes that knip's helpers ask (`ast-nodes.ts`, `ast-helpers.ts`).
+
+/// knip's `isStringLiteral`: a string literal, or a template literal without `${}`.
+@inline
+priv fn is_text(a: fknip.syntax.Ast, n: u32) -> bool {
+    let node = a.nodes[n]
+    if node.kind == .Literal {
+        return node.op == fknip.syntax.LIT_STRING
+    }
+    node.kind == .TemplateLiteral && a.list_len(n, .Quasis) == 1 && a.list_len(n, .Expressions) == 0
+}
+
+/// knip's `getStringValue`: the text of a node `is_text` accepts; empty for other nodes.
+priv fn text_of(a: fknip.syntax.Ast, s: str, n: u32) -> view str from { a, s } {
+    let node = a.nodes[n]
+    if node.kind == .Literal {
+        return a.string_value(s, n)
+    }
+    if node.kind == .TemplateLiteral && a.list_len(n, .Quasis) == 1 && a.list_len(n, .Expressions) == 0 {
+        let q = a.list(n, .Quasis)[0]
+        if a.has_flag(q, fknip.syntax.FLAG_NO_COOKED) {
+            return a.template_raw(s, q)
+        }
+        return a.template_cooked(s, q)
+    }
+    ""
+}
+
+/// knip's `unwrapExpression`: the expression inside parentheses and type assertions.
+priv fn unwrap(a: fknip.syntax.Ast, n: u32) -> u32 {
+    let at = n
+    loop {
+        let k = a.nodes[at].kind
+        if at != 0 && (k == .ParenthesizedExpression || k == .TSAsExpression || k == .TSSatisfiesExpression || k == .TSNonNullExpression || k == .TSTypeAssertion) {
+            at = a.child(at, .Expression)
+        } else {
+            return at
+        }
+    }
+}
+
+@inline
+priv fn is_id(a: fknip.syntax.Ast, n: u32) -> bool {
+    a.nodes[n].kind == .Identifier
+}
+
+/// True when `n` is `object.property` written with a dot (optional chaining included).
+@inline
+priv fn is_dot_member(a: fknip.syntax.Ast, n: u32) -> bool {
+    a.nodes[n].kind == .MemberExpression && !a.has_flag(n, fknip.syntax.FLAG_COMPUTED)
+}
+
+/// True when `n` is the call `require("...")` with exactly one argument, a string.
+priv fn is_require_call(a: fknip.syntax.Ast, s: str, n: u32) -> bool {
+    if a.nodes[n].kind != .CallExpression || !a.is_ident(s, a.child(n, .Callee), "require") {
+        return false
+    }
+    let args = a.list(n, .Arguments)
+    args.len() == 1 && is_text(a, args[0])
+}
+
+/// The name a property key gives: an identifier's name or a string literal's value.
+/// Empty when the key is something else (knip: `undefined`).
+priv fn key_name(a: fknip.syntax.Ast, s: str, key: u32) -> view str from { a, s } {
+    let node = a.nodes[key]
+    if node.kind == .Identifier {
+        return a.name(s, key)
+    }
+    if node.kind == .Literal && node.op == fknip.syntax.LIT_STRING {
+        return a.string_value(s, key)
+    }
+    ""
+}
+
+/// The name of an import or export specifier side: identifier name or string value.
+@inline
+priv fn module_name(a: fknip.syntax.Ast, s: str, n: u32) -> view str from { a, s } {
+    key_name(a, s, n)
+}
+
+/// knip's `getMemberName`: the property of a member expression when it is known:
+/// `.name`, or `["text"]`.
+priv fn member_name(a: fknip.syntax.Ast, s: str, n: u32) -> view str from { a, s } {
+    let prop = a.child(n, .Property)
+    if !a.has_flag(n, fknip.syntax.FLAG_COMPUTED) {
+        if is_id(a, prop) {
+            return a.name(s, prop)
+        }
+        return ""
+    }
+    text_of(a, s, prop)
+}
+
+/// knip's `isNumericKey`: `value` is how JavaScript prints a finite number ("0", "12",
+/// "1.5", "-3", "1e+21"): `String(Number(value)) === value`.
+priv fn is_numeric_key(value: str) -> bool {
+    let b: [u8] = value
+    let n = b.len()
+    if n == 0 {
+        return false
+    }
+    if value == "NaN" || value == "Infinity" || value == "-Infinity" {
+        return false
+    }
+    let i: u64 = 0
+    if b[0] == '-' {
+        i = 1
+        if n == 1 {
+            return false
+        }
+        // "-0" prints as "0".
+        if n == 2 && b[1] == '0' {
+            return false
+        }
+    }
+    // Integer part: "0" or digits without a leading zero.
+    let int_start = i
+    while i < n && b[i] >= '0' && b[i] <= '9' {
+        i += 1
+    }
+    let int_len = i - int_start
+    if int_len == 0 {
+        return false
+    }
+    if int_len > 1 && b[int_start] == '0' {
+        return false
+    }
+    let frac_len: u64 = 0
+    if i < n && b[i] == '.' {
+        i += 1
+        let f = i
+        while i < n && b[i] >= '0' && b[i] <= '9' {
+            i += 1
+        }
+        frac_len = i - f
+        // No trailing zero and at least one digit.
+        if frac_len == 0 || b[i - 1] == '0' {
+            return false
+        }
+    }
+    if i < n && b[i] == 'e' {
+        // Exponent form is printed only from 1e21 up and below 1e-6, with one digit
+        // before the dot.
+        if int_len != 1 || b[int_start] == '0' {
+            return false
+        }
+        i += 1
+        if i >= n || (b[i] != '+' && b[i] != '-') {
+            return false
+        }
+        let negative = b[i] == '-'
+        i += 1
+        let e = i
+        let exp: u64 = 0
+        while i < n && b[i] >= '0' && b[i] <= '9' {
+            exp = exp * 10 + (b[i] - '0').to_u64()
+            if exp > 400 {
+                return false
+            }
+            i += 1
+        }
+        if i == e || b[e] == '0' || i != n {
+            return false
+        }
+        if negative {
+            return exp >= 7 && exp <= 324
+        }
+        return exp >= 21 && exp <= 308
+    }
+    if i != n {
+        return false
+    }
+    // Plain decimal form: up to 21 integer digits, and at most 17 significant digits can
+    // print back unchanged.
+    if int_len > 21 {
+        return false
+    }
+    let significant = int_len + frac_len
+    if significant > 15 {
+        // Long digit runs may not survive the round trip through a double; integers
+        // below 2^53 do.
+        if frac_len != 0 || int_len > 16 {
+            return false
+        }
+        let v: u64 = 0
+        for j in int_start..int_start + int_len {
+            v = v * 10 + (b[j] - '0').to_u64()
+        }
+        return v <= 9007199254740992
+    }
+    // "0.000001" is the smallest plain form; smaller values print with an exponent.
+    if frac_len > 0 && int_len == 1 && b[int_start] == '0' {
+        let zeros: u64 = 0
+        let f = int_start + 2
+        while f + zeros < n && b[f + zeros] == '0' {
+            zeros += 1
+        }
+        if zeros >= 6 {
+            return false
+        }
+    }
+    true
+}
+
+/// Appends to `out` the children of node `n` in visit order, last child first (so that
+/// popping `out` yields them in order). Each id is combined with `tag`.
+priv fn push_children(a: fknip.syntax.Ast, n: u32, mut out: Vec<u32>, tag: u32) {
+    let node = a.nodes[n]
+    if node.data == 0 || fknip.syntax.is_leaf_payload(node.kind) {
+        return
+    }
+    let k = std.arena.Ordinal.index(node.kind)
+    let lo = fknip.syntax.SHAPE_OFF[k].to_u64()
+    let hi = fknip.syntax.SHAPE_OFF[k + 1].to_u64()
+    let base = node.data.to_u64()
+    let first = out.len()
+    for i in lo..hi {
+        let enc = fknip.syntax.SHAPE[i]
+        if enc < 128 {
+            let c = a.extra[base + enc.to_u64() - 1]
+            if c != 0 {
+                out.push(c | tag)
+            }
+        } else {
+            let at = base + (enc & 127).to_u64() - 1
+            let from = a.extra[at].to_u64()
+            let to = from + a.extra[at + 1].to_u64()
+            for j in from..to {
+                let c = a.extra[j]
+                if c != 0 {
+                    out.push(c | tag)
+                }
+            }
+        }
+    }
+    let last = out.len()
+    if last > first + 1 {
+        let i = first
+        let j = last - 1
+        while i < j {
+            let t = out[i]
+            out[i] = out[j]
+            out[j] = t
+            i += 1
+            j -= 1
+        }
+    }
+}

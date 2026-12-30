@@ -1,0 +1,213 @@
+namespace fknip.plugins.next
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors. The patterns of
+/// the usual pages and routes are left out: a test of their own has them.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        let is_usual = line.starts_with("next entry:") && line.contains("{") && !line.contains(" dir=")
+        if (line.starts_with("next ") && !is_usual) || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let manifests = fknip.shell.ManifestTable.new()
+    let text = fknip.vfs.read_text("/p/package.json") ?? ""
+    manifests.add("/p", fknip.model.Manifest.of(fknip.data.parse_json_or_jsonc(text) ?? fknip.data.Doc.new(), "/p/package.json"))
+    let ctx = fknip.plugins.Ctx.new(move manifests)
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: loaders, aliases and handlers of the configuration value" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"next":"15","client-only":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/app/page.tsx", "")?
+        fknip.plugins.fixture_put("/p/src/pages/x.tsx", "")?
+        fknip.plugins.fixture_put("/p/next.config.mjs", "const make = () => ({ pageExtensions: ['tsx', 'mdx', 1], images: { loaderFile: './img.ts' }, cacheHandler: '/abs/cache.js', cacheHandlers: { a: './a.js', b: undefined, c: '/x/node_modules/y/z.js' },\n experimental: { turbo: { rules: { '*.old': ['old-loader'] }, resolveAlias: { old: './old.ts' } } },\n turbopack: { rules: { '*.svg': { loaders: ['@svgr/webpack', { loader: 'x-loader', options: {} }], as: '*.js' }, '*.md': ['raw-loader', { loaders: ['y-loader'] }], '*.a': { browser: { loaders: ['z'] } }, '*.b': 'plain-loader' } } })\nexport default (phase, { defaultConfig }) => phase === 'phase-production-build' && defaultConfig ? make() : {}\n")?
+        assert found()? == [
+            "next entry:/p/next-env.d.ts production",
+            "next deferResolve:@svgr/webpack",
+            "next deferResolve:x-loader",
+            "next deferResolve:raw-loader",
+            "next deferResolve:y-loader",
+            "next deferResolve:plain-loader",
+            "next deferResolve:./old.ts production dir=/p",
+            "next deferResolveEntry:/p/img.ts production",
+            "next deferResolveEntry:/abs/cache.js production",
+            "next deferResolveEntry:/p/a.js production",
+            "next entry:/p/next-env.d.ts production",
+            "next deferResolve:@svgr/webpack",
+            "next deferResolve:x-loader",
+            "next deferResolve:raw-loader",
+            "next deferResolve:y-loader",
+            "next deferResolve:plain-loader",
+            "next deferResolve:./old.ts production dir=/p",
+            "next entry:/p/next.config.mjs",
+            "next ignore:server-only",
+        ]
+    }
+}
+
+test "resolve_config: what the aliases of Turbopack stand for" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"next":"15"}}"#)?
+        fknip.plugins.fixture_put("/p/next.config.mjs", "const o = { resolveAlias: { a: './a.ts', b: { browser: './b.ts', default: 'no' }, c: ['./c1.ts', './c2.ts', 'c-pkg'], d: { browser: ['./d.ts'] }, e: '@vercel/turbopack-next/internal', f: './f/*', g: 'pkg/*', h: 3, i: 'lodash-es', '': ['./empty.ts'] } }\nexport default { turbopack: o }\n")?
+        assert found()? == [
+            "next entry:/p/next-env.d.ts production",
+            "next deferResolve:./a.ts production dir=/p",
+            "next deferResolve:./b.ts production dir=/p",
+            "next deferResolve:c-pkg production dir=/p",
+            "next deferResolve:pkg/* production dir=/p",
+            "next deferResolve:lodash-es production dir=/p",
+            "next deferResolve:./empty.ts production dir=/p",
+            "next alias:c dir=/p",
+            "next alias:d dir=/p",
+            "next entry:/p/next-env.d.ts production",
+            "next entry:/p/next.config.mjs",
+            "next ignore:client-only",
+            "next ignore:server-only",
+        ]
+    }
+}
+
+test "resolve_config: an async configuration function" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"next":"15"}}"#)?
+        fknip.plugins.fixture_put("/p/src/app/page.js", "")?
+        fknip.plugins.fixture_put("/p/next.config.ts", "export default async () => ({ pageExtensions: ['page.tsx'], cacheHandler: './c.js' })\n")?
+        assert found()? == [
+            "next entry:/p/next-env.d.ts production",
+            "next deferResolveEntry:/p/c.js production",
+            "next entry:/p/next-env.d.ts production",
+            "next deferResolveEntry:/p/c.js production",
+            "next entry:/p/next.config.ts",
+            "next ignore:client-only",
+            "next ignore:server-only",
+        ]
+    }
+}
+
+test "resolve_from_ast: a configuration that fails to load is read from its source" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"next":"15"}}"#)?
+        fknip.plugins.fixture_put("/p/next.config.js", "const withX = require('missing-package')\nconst base = { images: { loaderFile: './img.js' }, cacheHandler: `./cache.js`, cacheHandlers: { a: './h.js', b: x } }\nbase.y = 1\nlet config = base\nconst other = { pageExtensions: ['tsx', 'ts'], turbopack: process.env.A ? { resolveAlias: { a: './a.js', l: ['./l1.js', './l2.js', 'm'] } } : { resolveAlias: { 'b': { browser: './b.js' }, [k]: ['./computed.js'], ...x } }, experimental: { turbo: { rules: { '*.svg': { loaders: ['svg-loader', { loader: 'in-loader' }] }, '*.x': ['q', ['w']], '*.y': { loader: 'one' } }, resolveAlias: { no: './no.js' } } } }\nmodule.exports = withX(config)\n")?
+        assert found()? == [
+            "next entry:/p/next-env.d.ts production",
+            "next deferResolve:svg-loader",
+            "next deferResolve:in-loader",
+            "next deferResolve:q",
+            "next deferResolve:w",
+            "next deferResolve:one",
+            "next deferResolve:./a.js production dir=/p",
+            "next deferResolve:m production dir=/p",
+            "next deferResolve:./b.js production dir=/p",
+            "next alias:l dir=/p",
+            "next alias:k dir=/p",
+            "next deferResolveEntry:/p/img.js production",
+            "next deferResolveEntry:/p/cache.js production",
+            "next deferResolveEntry:/p/h.js production",
+            "next entry:/p/next.config.js",
+            "next ignore:client-only",
+            "next ignore:server-only",
+        ]
+    }
+}
+
+test "resolve_from_ast: the exported object of a typed ES module" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"next":"15"}}"#)?
+        fknip.plugins.fixture_put("/p/next.config.ts", "import x from 'missing-package'\nexport default x((() => { return { cacheHandler: './c.js', experimental: { turbo: { resolveAlias: { t: './t.js' } } } } }) satisfies Y)\n")?
+        assert found()? == [
+            "next entry:/p/next-env.d.ts production",
+            "next deferResolve:./t.js production dir=/p",
+            "next deferResolveEntry:/p/c.js production",
+            "next entry:/p/next.config.ts",
+            "next ignore:client-only",
+            "next ignore:server-only",
+        ]
+    }
+}
+
+test "resolve: applications the scripts name by their folder" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"next":"15"},"scripts":{"a":"next dev web","b":"next build ./web","d":"next lint x","e":"next dev","f":"next dev missing"}}"#)?
+        fknip.plugins.fixture_put("/p/web/pages/i.js", "")?
+        assert found()? == [
+            "next ignore:client-only",
+            "next ignore:server-only",
+            "next entry:{,src/}app/{,[(]*[)]/}{manifest,robots}.{js,ts} production dir=/p/web",
+            "next entry:{,src/}app/**/sitemap.{js,ts} production dir=/p/web",
+            "next entry:{,src/}app/**/{icon,apple-icon,opengraph-image,twitter-image}.{js,jsx,ts,tsx} production dir=/p/web",
+            "next entry:{,src/}{instrumentation,instrumentation-client,middleware,proxy}.{js,jsx,ts,tsx} production dir=/p/web",
+            "next entry:{,src/}app/global-{error,not-found}.{js,jsx,ts,tsx} production dir=/p/web",
+            "next entry:{,src/}app/**/{default,error,forbidden,loading,not-found,unauthorized}.{js,jsx,ts,tsx} production dir=/p/web",
+            "next entry:{,src/}app/**/{layout,page,route,template}.{js,jsx,ts,tsx} production dir=/p/web",
+            "next entry:pages/**/*.{js,jsx,ts,tsx} production dir=/p/web",
+            "next entry:!{,src/}app/**/_*/** production dir=/p/web",
+        ]
+    }
+}
+
+test "resolve: `entry` of the knip configuration replaces the applications of the scripts" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"next":"15"},"scripts":{"a":"next dev web"},"knip":{"next":{"entry":["x.js"]}}}"#)?
+        fknip.plugins.fixture_put("/p/web/pages/i.js", "")?
+        assert found()? == [
+            "next entry:x.js",
+            "next ignore:client-only",
+            "next ignore:server-only",
+        ]
+    }
+}
+
+test "resolve_inputs: the configuration file in the folder next is run on" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"next":"15"}}"#)?
+        assert used_by("next dev web --turbopack") == [
+            "binary:next",
+            "config:web/next.config plugin=next",
+        ]
+        assert used_by("next build ./web") == [
+            "binary:next",
+            "config:web/next.config plugin=next",
+        ]
+        assert used_by("next start") == [
+            "binary:next",
+        ]
+        assert used_by("next lint web") == [
+            "binary:next",
+        ]
+    }
+}
+
+test "resolve_config: the usual pages, routes and special files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"next":"15"}}"#)?
+        fknip.plugins.fixture_put("/p/next.config.mjs", "export default { pageExtensions: ['tsx', 'mdx'] }\n")?
+        fknip.plugins.fixture_put("/p/app/page.tsx", "")?
+        fknip.plugins.fixture_put("/p/src/pages/x.tsx", "")?
+        let lines = fknip.plugins.fixture_run([])?
+        for pattern in [
+            "app/{,[(]*[)]/}{manifest,robots}.{js,ts}",
+            "app/**/sitemap.{js,ts}",
+            "app/**/{icon,apple-icon,opengraph-image,twitter-image}.{js,jsx,ts,tsx}",
+            "{,src/}{instrumentation,instrumentation-client,middleware,proxy}.{tsx,mdx}",
+            "app/global-{error,not-found}.{tsx,mdx}",
+            "app/**/{default,error,forbidden,loading,not-found,unauthorized}.{tsx,mdx}",
+            "app/**/{layout,page,route,template}.{tsx,mdx}",
+            "src/pages/**/*.{tsx,mdx}",
+            "next-env.d.ts",
+        ] {
+            assert lines.contains("next entry:/p/$pattern production")
+        }
+    }
+}

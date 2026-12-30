@@ -1,0 +1,39 @@
+namespace fknip.plugins.prettier
+
+/// The plugins of one options object: a path is a module, a name a dependency.
+priv fn plugin_inputs(ctx: fknip.plugins.Ctx, options: u32, mut out: fknip.plugins.Inputs) {
+    let plugins = ctx.get(options, "plugins")
+    if !ctx.is_array(plugins) {
+        return
+    }
+    for plugin in ctx.items(plugins) {
+        if ctx.is_str(plugin) {
+            let name = ctx.str(plugin)
+            if fknip.vfs.is_internal(name) {
+                out.module(name)
+            } else {
+                out.dependency(name)
+            }
+        }
+    }
+}
+
+/// knip: `resolveConfig`. A configuration that is a text names a shared configuration.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    if ctx.is_str(config) {
+        let name = ctx.str(config)
+        out.module(name)
+        out.config("prettier", name)
+        return
+    }
+    plugin_inputs(ctx, config, mut out)
+    let overrides = ctx.get(config, "overrides")
+    if ctx.truthy(overrides) {
+        for item in ctx.items(overrides) {
+            let options = ctx.get(item, "options")
+            if ctx.truthy(options) {
+                plugin_inputs(ctx, options, mut out)
+            }
+        }
+    }
+}

@@ -1,0 +1,72 @@
+namespace fknip.plugins.karma
+
+/// Where Karma looks for its configuration when it is not told (knip: `configFiles`).
+pub const CONFIG_FILES: [str; 4] = ["karma.conf.js", "karma.conf.ts", ".config/karma.conf.js", ".config/karma.conf.ts"]
+
+/// knip's `inputsFromFrameworks`: the package of a test framework.
+pub fn framework_input(framework: str) -> fknip.model.Input {
+    fknip.model.to_dependency(if framework == "jasmine" { "jasmine-core" } else { framework })
+}
+
+/// knip's `inputsFromPlugins` for a list of plugin names or files.
+pub fn plugin_input(plugin: str) -> fknip.model.Input {
+    if fknip.vfs.is_internal(plugin) { fknip.model.to_entry_path(plugin) } else { fknip.model.to_dependency(plugin) }
+}
+
+/// Karma's configuration object: `set()` replaces what it holds (Karma merges).
+priv const CONFIG_OBJECT: str = "module.exports = () => { const holder = { set(value) { holder.config = value; } }; return holder; };"
+
+/// knip: `resolveConfig`: the frameworks, plugins and files the configuration function
+/// sets. Without `plugins` Karma loads every `karma-*` package.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    if !ctx.is_func(config) {
+        return
+    }
+    let make_holder = ctx.js_module("config-object", CONFIG_OBJECT)
+    let holder = ctx.call(make_holder, [])
+    let _ = ctx.ev.try_call(config, 0, [holder]) catch {
+        fknip.eval.LoadError { message } => fail fknip.plugins.LoadFailure { message }
+    }
+    let settings = ctx.get(holder, "config")
+
+    for framework in ctx.items(ctx.get(settings, "frameworks")) {
+        if ctx.is_str(framework) {
+            out.push(framework_input(ctx.str(framework)))
+        }
+    }
+    let plugins = ctx.get(settings, "plugins")
+    if ctx.truthy(plugins) {
+        for plugin in ctx.items(plugins) {
+            if ctx.is_str(plugin) {
+                out.push(plugin_input(ctx.str(plugin)))
+            }
+        }
+    } else {
+        for name in ctx.keys(ctx.get(ctx.manifest, "devDependencies")) {
+            if name.starts_with("karma-") {
+                out.dependency(name)
+            }
+        }
+    }
+    let base_path = fknip.vfs.to_absolute(ctx.str(ctx.get(settings, "basePath")), ctx.config_file_dir)
+    for file in ctx.items(ctx.get(settings, "files")) {
+        let pattern = if ctx.is_str(file) { file } else { ctx.get(file, "pattern") }
+        if ctx.is_str(pattern) {
+            out.entry(fknip.vfs.to_absolute(ctx.str(pattern), base_path))
+        }
+    }
+    for file in ctx.items(ctx.get(settings, "exclude")) {
+        if ctx.is_str(file) {
+            out.entry("!${fknip.vfs.to_absolute(ctx.str(file), base_path)}")
+        }
+    }
+}
+
+/// knip: `args.resolveInputs`: `karma start FILE` reads that configuration.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    if fknip.plugins.positional_is(parsed, 0, "start") && parsed.positionals.len() > 1 && fknip.plugins.arg_truthy(parsed.positionals[1]) {
+        out.push(fknip.model.to_config("karma", parsed.positionals[1].text))
+    }
+    out
+}

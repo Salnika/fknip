@@ -1,0 +1,19 @@
+namespace fknip.plugins.npm_package_json_lint
+
+/// knip: `resolveConfig`: the configurations `extends` names.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let extends = ctx.get(config, "extends")
+    if !ctx.truthy(extends) {
+        return
+    }
+    for item in ctx.one_or_many(extends) {
+        let id = ctx.str(item)
+        if !fknip.vfs.is_internal(id) {
+            out.dependency(id)
+        } else if id.starts_with("./") {
+            out.push(fknip.plugins.in_dir(fknip.model.to_module(id), ctx.cwd))
+        } else {
+            out.module(id)
+        }
+    }
+}

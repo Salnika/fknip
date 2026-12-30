@@ -1,0 +1,169 @@
+namespace fknip.plugins
+
+// The steps of one workspace around `run_plugins`, as the module graph layer needs them
+// (knip: the parts of `graph/build.ts` and `WorkspaceWorker` that ask the plugins).
+
+/// What the plugins say about a workspace before they run.
+pub struct WorkspaceSetup {
+    /// The plugins that are on, as ids in knip's order.
+    pub enabled: Vec<u64> = []
+    /// The extensions (with their dot) plugins registered a compiler for, in the order
+    /// registered.
+    pub compiler_extensions: Vec<str> = []
+    /// The extensions plugins registered an entry compiler for.
+    pub entry_compiler_extensions: Vec<str> = []
+    /// Source and output directories the plugins know of (knip: `resolveSourceMaps`).
+    pub out_dirs: Vec<fknip.resolve.OutDirMap> = []
+}
+
+/// The names of plugins, for a layer that knows them by name.
+pub fn plugin_names(ids: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        out.push(plugin_name(id))
+    }
+    out
+}
+
+/// knip's `worker.registerCompilers` and what `graph/build.ts` does with the result,
+/// for one workspace.
+///
+/// - `config`: the knip configuration of the workspace; `enabled`: its plugins.
+/// - `taken_extensions`: the extensions that have a compiler already in this workspace
+///   (the user's and knip's built-in ones): a plugin compiler for them is dropped.
+pub fn register_compilers(mut table: HostTable, registry: Registry, workspace: str, dir: str, root_cwd: str, manifest: fknip.model.Manifest, config: fknip.config.WorkspaceConfig, enabled: [u64], taken_extensions: [str], mut setup: WorkspaceSetup) needs { std.sys.Fs } {
+    let cs = CompilerSetup { cwd: dir.clone(), dependencies: workspace_dependencies(manifest) }
+    for name in manifest.all_dependencies.items_view() {
+        let _ = cs.all_dependencies.insert(name.clone())
+    }
+    for ext in taken_extensions {
+        let _ = cs.taken.insert(ext.clone())
+    }
+    for id in 0..fknip.config.PLUGIN_COUNT {
+        if plugin_hooks(id) & HOOK_REGISTER_COMPILERS == 0 {
+            continue
+        }
+        if plugin_setting(config, plugin_name(id)) == Setting.Off {
+            continue
+        }
+        if root_cwd != dir && registry.metas[id].is_root_only {
+            continue
+        }
+        cs.plugin = id.to_u32()
+        cs.plugin_enabled = false
+        for on in enabled {
+            if on == id {
+                cs.plugin_enabled = true
+            }
+        }
+        call_register_compilers(id, mut cs)
+    }
+    for c in cs.compilers {
+        setup.compiler_extensions.push(c.ext.clone())
+    }
+    for c in cs.entry_compilers {
+        setup.entry_compiler_extensions.push(c.ext.clone())
+    }
+    table.add_compilers(workspace, cs.compilers, cs.entry_compilers)
+}
+
+/// knip's `worker.resolveSourceMaps`: the source and output directories the enabled
+/// plugins know of.
+pub fn resolve_out_dirs(registry: Registry, dir: str, root_cwd: str, manifest: fknip.model.Manifest, config: fknip.config.WorkspaceConfig, dependencies: Set<str>, enabled: [u64]) -> Vec<fknip.resolve.OutDirMap> needs { std.sys.Fs } {
+    let out: Vec<fknip.resolve.OutDirMap> = []
+    for id in enabled {
+        if plugin_hooks(id) & HOOK_RESOLVE_OUT_DIRS != 0 {
+            call_resolve_out_dirs(id, EnableOptions { plugin: id, cwd: dir, root_cwd, manifest, dependencies, config, registry }, mut out)
+        }
+    }
+    out
+}
+
+/// knip's `getPluginProjectFilePatterns` without the workspace exclusions: the project
+/// patterns of the enabled plugins, the configured ones before the plugin's own.
+pub fn plugin_project_patterns(registry: Registry, config: fknip.config.WorkspaceConfig, enabled: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in enabled {
+        let configured = false
+        if config.plugin(plugin_name(id)) is .Some(i) {
+            if !config.plugins[i].is_switch {
+                configured = true
+                for pattern in config.plugins[i].project {
+                    out.push(pattern.clone())
+                }
+            }
+        }
+        if !configured {
+            for pattern in registry.metas[id].project {
+                out.push(pattern.clone())
+            }
+        }
+    }
+    out
+}
+
+/// knip's `getPluginConfigPatterns`: the configuration file patterns of the enabled
+/// plugins.
+pub fn plugin_config_patterns(registry: Registry, config: fknip.config.WorkspaceConfig, dir: str, enabled: [u64]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for id in enabled {
+        for pattern in config_file_patterns(registry, id, config, dir) {
+            out.push(pattern.clone())
+        }
+    }
+    out
+}
+
+/// The first step of a workspace (`index` is its position in `chief.workspaces`): which
+/// plugins are on, their compilers, their visitors, their output directories. Call it
+/// for every workspace in the order of `chief.workspaces`, before `run_workspace`.
+/// Nothing for a workspace without `package.json`.
+pub fn Runner.begin_workspace(mut r: Runner, chief: fknip.config.Chief, index: u64, taken_extensions: [str]) -> WorkspaceSetup needs { std.sys.Fs } {
+    let setup = WorkspaceSetup {}
+    let w: view fknip.config.Workspace = chief.workspaces[index]
+    let .Some(package) = w.package else {
+        return setup
+    }
+    let manifest: view fknip.model.Manifest = chief.packages[package].manifest
+    let dependencies = workspace_dependencies(manifest)
+    let in_ancestors: Vec<u64> = []
+    for ancestor in w.ancestors {
+        if r.enabled_by_workspace.get_view(ancestor) is .Some(ids) {
+            for id in ids {
+                in_ancestors.push(id)
+            }
+        }
+    }
+    setup.enabled = enabled_plugins(r.ctx.registry, w.dir, chief.cwd, manifest, w.config, dependencies, in_ancestors)
+    r.enabled_by_workspace.insert(w.name.clone(), setup.enabled.clone())
+    register_compilers(mut r.host, r.ctx.registry, w.name, w.dir, chief.cwd, manifest, w.config, setup.enabled, taken_extensions, mut setup)
+    setup.out_dirs = resolve_out_dirs(r.ctx.registry, w.dir, chief.cwd, manifest, w.config, dependencies, setup.enabled)
+    r.host.register_visitors(setup.enabled)
+    setup
+}
+
+/// The plugins `begin_workspace` found on in the workspace called `name`.
+pub fn Runner.enabled_in(r: Runner, name: str) -> Vec<u64> {
+    r.enabled_by_workspace.lookup(name) ?? []
+}
+
+/// `run_plugins` for the workspace at `index` of `chief.workspaces`, after
+/// `begin_workspace`. `config` is the configuration of the workspace with the compiler
+/// extensions in its default patterns (`chief.config_for_workspace(name, extensions)`).
+pub fn Runner.run_workspace(mut r: Runner, chief: fknip.config.Chief, index: u64, config: fknip.config.WorkspaceConfig, handle_input: fknip.model.Input -> Option<str>) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    let w: view fknip.config.Workspace = chief.workspaces[index]
+    let .Some(package) = w.package else {
+        return []
+    }
+    let manifest: view fknip.model.Manifest = chief.packages[package].manifest
+    let dependencies = workspace_dependencies(manifest)
+    let enabled = r.enabled_in(w.name)
+    let job = WorkspaceJob { name: w.name, dir: w.dir, config, manifest, enabled, dependencies }
+    run_plugins(mut r, chief, job, handle_input)
+}
+
+/// The view of the registered visitors and compilers that `fknip.extract` takes as its
+/// host, once every workspace has been set up.
+pub fn Runner.host(r: Runner, chief: fknip.config.Chief) -> PluginHost from { r, chief } {
+    PluginHost { table: r.host, chief }
+}

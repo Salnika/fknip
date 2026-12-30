@@ -1,0 +1,138 @@
+namespace fknip.shell
+
+// `vp`, the Vite+ command line, and `find -exec` (knip: `binaries/resolvers/vp.ts`,
+// `find.ts`).
+
+/// The tool a `vp` command stands for.
+priv fn vp_tool(command: str) -> str {
+    match command {
+        "build" | "dev" | "preview" => "vite",
+        "fmt" => "oxfmt",
+        "lint" => "oxlint",
+        "test" => "vitest",
+        _ => "",
+    }
+}
+
+priv fn vp_arg_options() -> ArgOptions {
+    ArgOptions {
+        strings: ["filter"],
+        booleans: ["fail-if-no-match", "parallel", "recursive", "report-summary", "reverse", "shell-mode", "transitive", "workspace-root"],
+        aliases: [
+            ArgAlias { name: "filter", others: ["F"] },
+            ArgAlias { name: "recursive", others: ["r"] },
+            ArgAlias { name: "shell-mode", others: ["c"] },
+            ArgAlias { name: "transitive", others: ["t"] },
+            ArgAlias { name: "workspace-root", others: ["w"] },
+        ],
+        store_positions: true,
+    }
+}
+
+priv fn vp_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, binary_name: str, all_words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let out: Vec<fknip.model.Input> = [command_binary(binary_name, ctx, "")]
+    // A leading `-C dir`, `-Cdir` or `-C=dir`.
+    let chdir = ""
+    let consumed: u64 = 0
+    if all_words.len() > 0 {
+        let first: view str = all_words[0].value
+        if first == "-C" {
+            if all_words.len() > 1 {
+                chdir = all_words[1].value.clone()
+            }
+            consumed = 2
+        } else if first.starts_with("-C") {
+            let fb: [u8] = first
+            let from: u64 = if fb.len() > 2 && fb[2] == '=' { 3 } else { 2 }
+            if from < fb.len() {
+                chdir = owned_text(first[from..])
+                consumed = 1
+            }
+        }
+    }
+    let words = if consumed < all_words.len() { all_words[consumed..] } else { all_words[0..0] }
+    let first_word: view str = if words.len() > 0 { words[0].value } else { "" }
+
+    if chdir.len() == 0 && first_word == "pack" {
+        let inputs = plugin_or_fallback_inputs(p, env, mut st, ctx, "tsdown", words[1..])?
+        for i in 1..inputs.len() {
+            if inputs[i].kind != .Config {
+                out.push(inputs[i].clone())
+            }
+        }
+        return out
+    }
+    let tool = if chdir.len() == 0 { vp_tool(first_word) } else { "" }
+    if tool.len() > 0 {
+        let inputs = plugin_or_fallback_inputs(p, env, mut st, ctx, tool, words)?
+        for i in 1..inputs.len() {
+            out.push(inputs[i].clone())
+        }
+        return out
+    }
+
+    let values = arg_values(words)
+    let parsed = parse_args(values, vp_arg_options())
+    if !positional_is(parsed, 0, "exec") || parsed.positional_indices.len() < 2 {
+        return out
+    }
+    let exec_index = parsed.positional_indices[0]
+    let command_index = parsed.positional_indices[1]
+    let between: Vec<str> = []
+    for i in exec_index + 1..command_index {
+        between.push(values[i].clone())
+    }
+    let exec_options = parse_args(between, vp_arg_options())
+    if exec_options.truthy("filter") {
+        return out
+    }
+    let dir = if exec_options.truthy("workspace-root") {
+        env.o.root_cwd.clone()
+    } else if chdir.len() > 0 {
+        fknip.vfs.to_absolute(chdir, ctx.cwd)
+    } else {
+        ""
+    }
+    let shell_mode = exec_options.truthy("shell-mode")
+    let script = ""
+    for i in command_index..words.len() {
+        if i > command_index {
+            script.push(" ")
+        }
+        script.push(if shell_mode { words[i].value } else { words[i].text })
+    }
+    let over = if dir.len() > 0 { Forward { cwd: dir.clone() } } else { Forward {} }
+    let inputs = from_args(p, env, mut st, ctx, [ScriptArg.of_text(script)], over)
+    if dir.len() > 0 {
+        default_dir(mut inputs, dir)?
+    }
+    Vec.append_move(mut out, move inputs)
+    out
+}
+
+/// `find ... -exec cmd {} ;` runs `cmd`.
+priv fn find_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, binary_name: str, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    let out: Vec<fknip.model.Input> = [command_binary(binary_name, ctx, "")]
+    let exec: Option<u64> = .None
+    for i in 0..words.len() {
+        if words[i].value == "-exec" || words[i].value == "-execdir" {
+            exec = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = exec else {
+        return out
+    }
+    let command: Vec<ScriptArg> = []
+    for i in at + 1..words.len() {
+        let value: view str = words[i].value
+        if value == ";" || value == "\\;" || value == "+" {
+            break
+        }
+        if value != "{}" {
+            command.push(ScriptArg { value: words[i].value.clone(), text: words[i].text.clone() })
+        }
+    }
+    Vec.append_move(mut out, from_args(p, env, mut st, ctx, command, Forward {}))
+    out
+}

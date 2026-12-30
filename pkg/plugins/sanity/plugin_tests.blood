@@ -1,0 +1,80 @@
+namespace fknip.plugins.sanity
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("sanity ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: app with entry and compiler" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"sanity":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/sanity.cli.ts", "import { defineCliConfig } from 'sanity/cli'\nexport default defineCliConfig({ app: { entry: './src/Main.tsx' }, reactCompiler: { target: '19', transform: 'oxc' }, api: { projectId: process.env.X } })\n")?
+        assert found()? == [
+            "sanity entry:sanity.blueprint.{ts,js,json}",
+            "sanity entry:sanity.config.{js,jsx,ts,tsx} production",
+            "sanity deferResolveEntry:./src/Main.tsx production",
+            "sanity dependency:oxc-transform-react",
+            "sanity entry:/p/sanity.cli.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: app without entry, compiler on" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"sanity":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/sanity.cli.js", "import { defineCliConfig } from 'sanity/cli'\nexport default defineCliConfig({ app: { organizationId: 'x' }, reactCompiler: true })\n")?
+        assert found()? == [
+            "sanity entry:sanity.blueprint.{ts,js,json}",
+            "sanity entry:sanity.config.{js,jsx,ts,tsx} production",
+            "sanity deferResolveEntry:./src/App production",
+            "sanity dependency:babel-plugin-react-compiler",
+            "sanity entry:/p/sanity.cli.js",
+        ]
+    }
+}
+
+test "resolve_from_ast: compiler with a target, configured entry" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"sanity":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/knip.json", r#"{"sanity":{"entry":["x.ts"]}}"#)?
+        fknip.plugins.fixture_put("/p/sanity.cli.ts", "import { defineCliConfig } from 'sanity/cli'\nexport default defineCliConfig({ reactCompiler: { target: '19' } })\n")?
+        assert found()? == [
+            "sanity entry:x.ts",
+            "sanity dependency:babel-plugin-react-compiler",
+            "sanity entry:/p/sanity.cli.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: defineApplication" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"sanity":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/sanity.cli.ts", "import { defineApplication as da, defineCliConfig } from 'sanity/cli'\nconst cfg = {}\ndefineCliConfig({ app: { entry: 'no' } })\nexport default da({ entry: './src/App2.tsx' })\n")?
+        assert found()? == [
+            "sanity entry:sanity.blueprint.{ts,js,json}",
+            "sanity entry:sanity.config.{js,jsx,ts,tsx} production",
+            "sanity deferResolveEntry:./src/App2.tsx production",
+            "sanity entry:/p/sanity.cli.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: static config that is not readable" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"sanity":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/sanity.cli.ts", "import { defineCliConfig } from 'sanity/cli'\nconst reactCompiler = true\nexport default defineCliConfig({ app: { entry }, reactCompiler: false })\n")?
+        assert found()? == [
+            "sanity entry:sanity.blueprint.{ts,js,json}",
+            "sanity entry:sanity.config.{js,jsx,ts,tsx} production",
+            "sanity entry:/p/sanity.cli.ts",
+        ]
+    }
+}

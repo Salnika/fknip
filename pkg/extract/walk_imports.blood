@@ -1,0 +1,430 @@
+namespace fknip.extract
+
+/// knip's `markNamespaceRef`: a namespace import is handed on as a value.
+priv fn mark_namespace_ref(mut w: Walk, name: str, pos: u32, static_included: bool) {
+    let id = name_find(w, name)
+    let .Some(import) = local_of(w, id) else { return }
+    if !import.is_namespace || !(import.is_dynamic || static_included) {
+        return
+    }
+    if is_shadowed(w, id, pos) {
+        return
+    }
+    let uses = uses_of_import(w, import)
+    if uses == NONE {
+        return
+    }
+    if import.is_dynamic {
+        use_opaque(mut w, uses)
+    } else {
+        use_ref(mut w, uses, name)
+    }
+}
+
+/// `mark_namespace_ref` for node `n` when it is an identifier.
+@inline
+priv fn mark_namespace_ref_node(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, static_included: bool) {
+    if n != 0 && is_id(a, n) {
+        mark_namespace_ref(mut w, a.name(s, n), a.start(n), static_included)
+    }
+}
+
+/// knip's `bindLocalImport`.
+priv fn bind_local(mut w: Walk, name: str, import: LocalImport, is_var: bool) {
+    let id = name_id(mut w, name)
+    if import.scope_end != 0 && !is_var {
+        w.scoped.push(ScopedImport { name: id, end: import.scope_end, prev: w.info[id].local })
+    }
+    local_set(mut w, id, import)
+}
+
+/// The innermost block scope as (start, end); end is 0 at the top level.
+@inline
+priv fn block_scope(w: Walk) -> Span {
+    let n = w.scope_starts.len()
+    if n == 0 {
+        return Span { start: 0, end: 0 }
+    }
+    Span { start: w.scope_starts[n - 1], end: w.scope_ends[n - 1] }
+}
+
+/// knip's `getPromiseAllElements`: the array node of `Promise.all([...])`, or 0.
+priv fn promise_all_array(a: fknip.syntax.Ast, s: str, n: u32) -> u32 {
+    if a.nodes[n].kind != .CallExpression {
+        return 0
+    }
+    let callee = a.child(n, .Callee)
+    if !is_dot_member(a, callee) || !a.is_ident(s, a.child(callee, .Object), "Promise") || a.name(s, a.child(callee, .Property)) != "all" {
+        return 0
+    }
+    let args = a.list(n, .Arguments)
+    if args.len() > 0 && a.nodes[args[0]].kind == .ArrayExpression {
+        return args[0]
+    }
+    0
+}
+
+/// The modifier for an import made while a `try` with a `catch` is open.
+@inline
+priv fn caught_flag(w: Walk) -> u32 {
+    if w.try_ends.len() > w.try_base { fknip.model.IMPORT_CAUGHT } else { fknip.model.IMPORT_NONE }
+}
+
+/// knip's `handleDynamicImportBinding`: `const x = await import("...")`,
+/// `const { a, b } = await import("...")`, `import("...").then(x => ...)`.
+priv fn dynamic_import_binding(mut w: Walk, a: fknip.syntax.Ast, s: str, id: u32, import_expr: u32, is_awaited: bool, caught: u32, scope: Span, is_var: bool, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    let _ = w.handled_imports.insert(a.start(import_expr))
+    let source = a.child(import_expr, .Source)
+    let specifier: view str = text_of(a, s, source)
+    let internal = internal_path(mut w, specifier, resolve)
+    let kind = a.nodes[id].kind
+    let flags = fknip.model.IMPORT_DYNAMIC | caught
+    if kind == .ObjectPattern {
+        for p in a.list(id, .Properties) {
+            let pk = a.nodes[p].kind
+            if pk == .Property {
+                let key = a.child(p, .Key)
+                let value = a.child(p, .Value)
+                let imported: view str = key_name(a, s, key)
+                let local: view str = if is_id(a, value) { a.name(s, value) } else { imported }
+                let alias: view str = if local != imported { local } else { s[0..0] }
+                let pos = if key != 0 { a.start(key) } else { a.start(p) }
+                let _ = add_import(mut w, s, specifier, imported, alias, "", pos, flags, NONE, NONE, resolve)
+                if internal != NONE && imported.len() > 0 && is_id(a, value) {
+                    let imported_id = name_id(mut w, imported)
+                    bind_local(mut w, a.name(s, value), LocalImport { imported: imported_id, path: internal, is_namespace: false, scope_start: scope.start, scope_end: scope.end }, is_var)
+                }
+            } else if pk == .RestElement && is_id(a, a.child(p, .Argument)) {
+                let name: view str = a.name(s, a.child(p, .Argument))
+                let _ = add_import(mut w, s, specifier, fknip.model.IMPORT_STAR, name, "", a.start(p), flags, NONE, NONE, resolve)
+                if internal != NONE {
+                    set_dynamic_namespace(mut w, name, internal, scope, is_var)
+                }
+            }
+        }
+    } else if kind == .Identifier && is_awaited {
+        let name: view str = a.name(s, id)
+        let _ = add_import(mut w, s, specifier, "default", name, "", a.start(source), flags, NONE, NONE, resolve)
+        if internal != NONE {
+            set_dynamic_namespace(mut w, name, internal, scope, is_var)
+        }
+    } else {
+        add_bare_import(mut w, s, specifier, a.start(source), flags | fknip.model.IMPORT_OPAQUE, resolve)
+    }
+}
+
+/// knip's `setDynamicNamespace`.
+priv fn set_dynamic_namespace(mut w: Walk, name: str, path: u32, scope: Span, is_var: bool) {
+    let star = name_id(mut w, fknip.model.IMPORT_STAR)
+    bind_local(mut w, name, LocalImport { imported: star, path, is_namespace: true, is_dynamic: true, scope_start: scope.start, scope_end: scope.end }, is_var)
+}
+
+/// knip's `addImportAlias`.
+priv fn add_import_alias(mut w: Walk, alias: str, id: u32, import: LocalImport) {
+    let alias_id = name_id(mut w, alias)
+    let head = w.info[alias_id].aliases
+    if head == NONE {
+        w.alias_names.push(alias_id)
+    }
+    let at = w.aliases.len().to_u32()
+    w.aliases.push(AliasRef { id, import, next: head })
+    w.info[alias_id].aliases = at
+}
+
+/// `registerAlias` inside knip's `handleVariableDeclarator`: `const alias = imported`.
+priv fn register_alias(mut w: Walk, a: fknip.syntax.Ast, s: str, alias: str, expr: u32) {
+    if expr == 0 || !is_id(a, expr) {
+        return
+    }
+    let name: view str = a.name(s, expr)
+    let id = name_find(w, name)
+    let .Some(import) = local_of(w, id) else { return }
+    if import.is_dynamic && is_shadowed(w, id, a.start(expr)) {
+        return
+    }
+    add_import_alias(mut w, alias, id, import)
+    if import.is_namespace {
+        let uses = uses_of_import(w, import)
+        if uses != NONE {
+            if import.is_dynamic {
+                use_opaque(mut w, uses)
+            } else {
+                use_ref(mut w, uses, name)
+            }
+        }
+    }
+}
+
+/// knip's `handleVariableDeclarator`: what a `const x = ...` binds to imports.
+priv fn variable_declarator(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, is_var: bool, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    let init = a.child(n, .Init)
+    if init == 0 {
+        return
+    }
+    let id = a.child(n, .Id)
+    let id_kind = a.nodes[id].kind
+    let init_kind = a.nodes[init].kind
+    let import_expr: u32 = 0
+    if init_kind == .AwaitExpression && a.nodes[a.child(init, .Argument)].kind == .ImportExpression {
+        import_expr = a.child(init, .Argument)
+    } else if init_kind == .ImportExpression {
+        import_expr = init
+    }
+    if import_expr != 0 && is_text(a, a.child(import_expr, .Source)) {
+        let awaited = init_kind == .AwaitExpression
+        let caught = if awaited { caught_flag(w) } else { fknip.model.IMPORT_NONE }
+        dynamic_import_binding(mut w, a, s, id, import_expr, awaited, caught, block_scope(w), is_var, resolve)
+        return
+    }
+
+    let required = unwrap(a, init)
+    if is_require_call(a, s, required) {
+        let arg = a.list(required, .Arguments)[0]
+        let specifier: view str = text_of(a, s, arg)
+        let tags = if w.current_var_decl != NONE { tags_at(w, w.current_var_decl) } else { NONE }
+        if id_kind == .ObjectPattern {
+            for p in a.list(id, .Properties) {
+                let pk = a.nodes[p].kind
+                if pk == .Property {
+                    let key = a.child(p, .Key)
+                    let value = a.child(p, .Value)
+                    let imported: view str = key_name(a, s, key)
+                    let local: view str = if is_id(a, value) { a.name(s, value) } else { imported }
+                    let alias: view str = if local != imported { local } else { s[0..0] }
+                    let pos = if key != 0 { a.start(key) } else { a.start(p) }
+                    let _ = add_import(mut w, s, specifier, imported, alias, "", pos, fknip.model.IMPORT_NONE, NONE, tags, resolve)
+                } else if pk == .RestElement && is_id(a, a.child(p, .Argument)) {
+                    let _ = add_import(mut w, s, specifier, fknip.model.IMPORT_STAR, a.name(s, a.child(p, .Argument)), "", a.start(p), fknip.model.IMPORT_NONE, NONE, tags, resolve)
+                }
+            }
+        } else if id_kind == .Identifier {
+            let _ = add_import(mut w, s, specifier, "default", a.name(s, id), "", a.start(arg), fknip.model.IMPORT_NONE, NONE, tags, resolve)
+        } else {
+            let _ = add_import(mut w, s, specifier, "", "", "", a.start(arg), fknip.model.IMPORT_SIDE_EFFECTS, NONE, tags, resolve)
+        }
+        return
+    }
+
+    let all = if init_kind == .AwaitExpression { promise_all_array(a, s, a.child(init, .Argument)) } else { 0u32 }
+    if all != 0 && id_kind == .ArrayPattern {
+        let imports = a.list(all, .Elements)
+        let bindings = a.list(id, .Elements)
+        for i in 0..imports.len() {
+            let imp = imports[i]
+            if a.nodes[imp].kind == .SpreadElement {
+                break
+            }
+            let binding = if i < bindings.len() { bindings[i] } else { 0u32 }
+            if a.nodes[imp].kind == .ImportExpression && is_text(a, a.child(imp, .Source)) {
+                let caught = caught_flag(w)
+                let bk = a.nodes[binding].kind
+                if bk == .ObjectPattern || bk == .Identifier {
+                    dynamic_import_binding(mut w, a, s, binding, imp, true, caught, block_scope(w), is_var, resolve)
+                } else {
+                    let _ = w.handled_imports.insert(a.start(imp))
+                    let source = a.child(imp, .Source)
+                    add_bare_import(mut w, s, text_of(a, s, source), a.start(source), fknip.model.IMPORT_DYNAMIC | fknip.model.IMPORT_SIDE_EFFECTS | caught, resolve)
+                }
+            }
+        }
+    }
+
+    if id_kind == .Identifier {
+        let alias: view str = a.name(s, id)
+        if init_kind == .ConditionalExpression {
+            register_alias(mut w, a, s, alias, a.child(init, .Consequent))
+            register_alias(mut w, a, s, alias, a.child(init, .Alternate))
+        } else if init_kind == .Identifier {
+            register_alias(mut w, a, s, alias, init)
+        }
+        if init_kind == .ObjectExpression {
+            for p in a.list(init, .Properties) {
+                let pk = a.nodes[p].kind
+                if pk == .SpreadElement && is_id(a, a.child(p, .Argument)) {
+                    let arg = a.child(p, .Argument)
+                    let name: view str = a.name(s, arg)
+                    let arg_id = name_find(w, name)
+                    if local_of(w, arg_id) is .Some(import) {
+                        if !(import.is_dynamic && is_shadowed(w, arg_id, a.start(arg))) {
+                            add_import_alias(mut w, alias, arg_id, import)
+                            if import.is_namespace {
+                                let uses = uses_of_import(w, import)
+                                if uses != NONE {
+                                    use_ref(mut w, uses, name)
+                                }
+                            }
+                        }
+                    }
+                }
+                if pk == .Property && !a.has_flag(p, fknip.syntax.FLAG_COMPUTED) && is_id(a, a.child(p, .Value)) && is_id(a, a.child(p, .Key)) {
+                    let value = a.child(p, .Value)
+                    let ns_name: view str = a.name(s, value)
+                    let ns_id = name_find(w, ns_name)
+                    if local_of(w, ns_id) is .Some(import) {
+                        if import.is_namespace && !(import.is_dynamic && is_shadowed(w, ns_id, a.start(value))) {
+                            let uses = uses_of_import(w, import)
+                            if uses != NONE {
+                                use_ref(mut w, uses, ns_name)
+                            }
+                            set_container(mut w, alias, a.name(s, a.child(p, .Key)), ns_id, import)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if id_kind == .ObjectPattern {
+        // `const { a, b } = imported` and `const { a } = imported.x.y`.
+        let root: u32 = 0
+        w.chain.clear()
+        if init_kind == .Identifier {
+            root = init
+        } else if is_dot_member(a, init) {
+            let cur = init
+            while is_dot_member(a, cur) && is_id(a, a.child(cur, .Property)) {
+                w.chain.push(a.child(cur, .Property))
+                cur = a.child(cur, .Object)
+            }
+            if is_id(a, cur) {
+                root = cur
+            } else {
+                w.chain.clear()
+            }
+        }
+        if root != 0 {
+            let root_name: view str = a.name(s, root)
+            if local_of(w, name_find(w, root_name)) is .Some(import) {
+                let uses = uses_of_import(w, import)
+                if uses != NONE {
+                    if import.is_dynamic && w.chain.len() == 0 {
+                        for p in a.list(id, .Properties) {
+                            let pk = a.nodes[p].kind
+                            if pk == .Property && is_id(a, a.child(p, .Key)) {
+                                use_name(mut w, uses, USE_IMPORT, a.name(s, a.child(p, .Key)))
+                            } else if pk == .RestElement {
+                                use_opaque(mut w, uses)
+                            }
+                        }
+                    } else if !import.is_dynamic {
+                        let prefix = ""
+                        if import.is_namespace {
+                            prefix.push(root_name)
+                        } else {
+                            prefix.push(name_text(w, import.imported))
+                        }
+                        let i = w.chain.len()
+                        while i > 0 {
+                            i -= 1
+                            prefix.push(".")
+                            prefix.push(a.name(s, w.chain[i]))
+                        }
+                        let is_ns_root = import.is_namespace && w.chain.len() == 0
+                        for p in a.list(id, .Properties) {
+                            let pk = a.nodes[p].kind
+                            if pk == .Property && is_id(a, a.child(p, .Key)) {
+                                use_member_ref(mut w, uses, prefix, a.name(s, a.child(p, .Key)))
+                            } else if pk == .RestElement && is_ns_root {
+                                use_opaque(mut w, uses)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for p in a.list(id, .Properties) {
+            let value = a.child(p, .Value)
+            if a.nodes[p].kind == .Property && a.nodes[value].kind == .AssignmentPattern {
+                let default_value = a.child(value, .Right)
+                if is_id(a, default_value) {
+                    let name: view str = a.name(s, default_value)
+                    let default_id = name_find(w, name)
+                    if local_of(w, default_id) is .Some(import) {
+                        let uses = uses_of_import(w, import)
+                        if uses != NONE {
+                            if import.is_namespace {
+                                use_opaque(mut w, uses)
+                            } else {
+                                use_ref(mut w, uses, name)
+                            }
+                        }
+                        let left = a.child(value, .Left)
+                        if is_id(a, left) {
+                            add_import_alias(mut w, a.name(s, left), default_id, import)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `nsContainers.get(container).set(key, ref)`: `const container = { key: ns }`.
+priv fn set_container(mut w: Walk, container: str, key: str, id: u32, import: LocalImport) {
+    let container_id = name_id(mut w, container)
+    let key_id = name_id(mut w, key)
+    let at = w.info[container_id].containers
+    let head = at
+    while at != NONE {
+        if w.containers[at].key == key_id {
+            w.containers[at].id = id
+            w.containers[at].import = import
+            return
+        }
+        at = w.containers[at].next
+    }
+    if head == NONE {
+        w.container_names.push(container_id)
+    }
+    let created = w.containers.len().to_u32()
+    w.containers.push(ContainerRef { key: key_id, id, import, accessed: false, next: head })
+    w.info[container_id].containers = created
+}
+
+/// knip's `handleImportThen`: `import("x").then(mod => ...)`.
+priv fn import_then(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    let callee = a.child(n, .Callee)
+    if !is_dot_member(a, callee) || a.name(s, a.child(callee, .Property)) != "then" {
+        return
+    }
+    let object = a.child(callee, .Object)
+    if a.nodes[object].kind != .ImportExpression || !is_text(a, a.child(object, .Source)) {
+        return
+    }
+    let args = a.list(n, .Arguments)
+    if args.len() == 0 {
+        return
+    }
+    let func = args[0]
+    let fk = a.nodes[func].kind
+    if fk != .ArrowFunctionExpression && fk != .FunctionExpression {
+        return
+    }
+    let params = a.list(func, .Params)
+    if params.len() == 0 {
+        return
+    }
+    let param = params[0]
+    let pk = a.nodes[param].kind
+    if pk != .Identifier && pk != .ObjectPattern {
+        return
+    }
+    let caught = if w.caught_imports.contains(a.start(object)) { fknip.model.IMPORT_CAUGHT } else { fknip.model.IMPORT_NONE }
+    let body = a.child(func, .Body)
+    let scope_node = if body != 0 { body } else { func }
+    dynamic_import_binding(mut w, a, s, param, object, true, caught, Span { start: a.start(scope_node), end: a.end(scope_node) }, false, resolve)
+}
+
+/// knip's `handleImportExpression`: an `import("x")` nothing else has claimed.
+priv fn import_expression(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    if w.handled_imports.contains(a.start(n)) {
+        return
+    }
+    let source = a.child(n, .Source)
+    let specifier: view str = text_of(a, s, source)
+    if specifier.len() > 0 {
+        let caught = if w.caught_imports.contains(a.start(n)) { fknip.model.IMPORT_CAUGHT } else { fknip.model.IMPORT_NONE }
+        add_bare_import(mut w, s, specifier, a.start(source), fknip.model.IMPORT_DYNAMIC | fknip.model.IMPORT_OPAQUE | caught, resolve)
+    }
+}

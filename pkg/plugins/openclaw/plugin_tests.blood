@@ -1,0 +1,51 @@
+namespace fknip.plugins.openclaw
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("openclaw ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: the files of the openclaw section, its hooks and asset scripts" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","openclaw":{"extensions":["./a.ts",1,"./b.ts"],"runtimeExtensions":"./c.ts","setupEntry":"./d.ts","runtimeSetupEntry":"./e.ts","providerCatalogEntry":"./f.ts","channel":{"configuredState":{"specifier":"./g.ts"},"persistedAuthState":{"specifier":"./h.ts"}},"hooks":[" ./hooks/x// ","/",""],"build":{"staticAssets":[{"source":"./public/w.js"},{}]},"assetScripts":{"build":"node scripts/build.js && tsc","copy":"tsx scripts/copy.ts"}}}"#)?
+        fknip.plugins.fixture_put("/p/scripts/build.js", "")?
+        fknip.plugins.fixture_put("/p/scripts/copy.ts", "")?
+        assert found()? == [
+            "openclaw deferResolveEntry:./a.ts production dir=/p",
+            "openclaw deferResolveEntry:./b.ts production dir=/p",
+            "openclaw deferResolveEntry:./c.ts production dir=/p",
+            "openclaw deferResolveEntry:./d.ts production dir=/p",
+            "openclaw deferResolveEntry:./e.ts production dir=/p",
+            "openclaw deferResolveEntry:./f.ts production dir=/p",
+            "openclaw deferResolveEntry:./g.ts production dir=/p",
+            "openclaw deferResolveEntry:./h.ts production dir=/p",
+            "openclaw entry:./hooks/x/{handler,index}.{ts,js} production",
+            "openclaw entry:./public/w.js production",
+            "openclaw binary:node",
+            "openclaw deferResolveEntry:scripts/build.js optional production",
+            "openclaw binary:tsc",
+            "openclaw binary:tsx",
+            "openclaw deferResolveEntry:scripts/copy.ts optional production",
+        ]
+    }
+}
+
+test "resolve_from_ast: provider catalogs of openclaw.plugin.json" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","openclaw":{}}"#)?
+        fknip.plugins.fixture_put("/p/openclaw.plugin.json", "\u{FEFF}{ // c\n \"providerCatalogEntry\": \"./x.ts\", \"y\": { \"providerCatalogEntry\": [\"./z.ts\"] }, }\n// end")?
+        assert found()? == [
+            "openclaw deferResolveEntry:./x.ts production dir=/p",
+            "openclaw deferResolveEntry:./z.ts production dir=/p",
+            "openclaw entry:/p/openclaw.plugin.json",
+        ]
+    }
+}

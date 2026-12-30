@@ -1,0 +1,441 @@
+namespace fknip.graph
+
+// The last step of a workspace (knip: `build` from `worker.runPlugins` to the end of
+// the workspace loop): the inputs of the plugins are placed, the entry and project
+// patterns are searched, and the files found get their roles.
+
+priv const DEFAULT_GROUP: str = "default"
+priv const UNSCOPED_GROUP: str = "unscoped"
+
+/// The groups of entry patterns of a workspace, in first-seen order, each with the
+/// directory its patterns were resolved from when that is not the workspace directory.
+priv struct EntryGroups {
+    names: Vec<str> = []
+    bases: Vec<str> = []
+    scoped: Vec<str> = []
+}
+
+priv fn entry_group_set(mut g: EntryGroups, group: str, base: str) {
+    for i in 0..g.names.len() {
+        if g.names[i] == group {
+            g.bases[i] = base.clone()
+            return
+        }
+    }
+    g.names.push(group.clone())
+    g.bases.push(base.clone())
+}
+
+/// knip's `rebasePattern`: a pattern written for the directory `base`, as seen from `dir`.
+priv fn rebase_pattern(pattern: str, base: str, dir: str) -> str {
+    let negated = pattern.starts_with("!")
+    let id: str = if negated { "${pattern[1..]}" } else { pattern.clone() }
+    let rebased = fknip.vfs.relative(dir, if fknip.vfs.is_absolute(id) { id } else { fknip.vfs.join(base, id) })
+    if negated { "!$rebased" } else { rebased }
+}
+
+/// knip's `expandIgnorePatterns`: each pattern, and everything below it.
+priv fn expand_ignore_patterns(patterns: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for pattern in patterns {
+        out.push(pattern.clone())
+        if pattern != "*" && pattern != "**" {
+            out.push("$pattern/**")
+        }
+    }
+    out
+}
+
+/// What the placing of the inputs of a workspace collects.
+priv struct PlacedInputs {
+    groups: EntryGroups = EntryGroups {}
+    entry: PatternGroups = PatternGroups {}
+    entry_skip_exports: PatternGroups = PatternGroups {}
+    production: PatternGroups = PatternGroups {}
+    production_skip_exports: PatternGroups = PatternGroups {}
+    project: Vec<str> = []
+}
+
+/// knip's `addWorkspaceEntry`: an entry file of the workspace; a file whose extension
+/// has no compiler counts when a plugin registered an entry compiler for it.
+priv fn add_workspace_entry(mut a: Analysis, path: str, exports: EntryExports) {
+    if fknip.vfs.is_in_node_modules(path) {
+        return
+    }
+    let file = a.files.intern(path)
+    if !a.principal.has_accepted_extension(path) {
+        let ext: view str = fknip.vfs.extname(path)
+        let has_compiler = false
+        for e in a.current.entry_compiler_extensions {
+            if e == ext {
+                has_compiler = true
+            }
+        }
+        if !has_compiler {
+            return
+        }
+        let _ = a.principal.entry_compiled.add(file)
+    }
+    a.principal.record_entry(file, exports)
+}
+
+/// knip's `addEntryPattern`.
+priv fn add_entry_pattern(mut a: Analysis, chief: fknip.config.Chief, mut placed: PlacedInputs, which: u8, input: fknip.model.Input, unscoped: str) {
+    let index = a.current.index
+    let dir: str = chief.workspaces[index].dir.clone()
+    let group: str = ""
+    let pattern: str = ""
+    if input.dir.len() > 0 && input.dir != dir {
+        group = "${if input.group.len() > 0 { input.group.clone() } else { DEFAULT_GROUP.clone() }}:${input.dir}"
+        entry_group_set(mut placed.groups, group, input.dir)
+        pattern = rebase_pattern(input.specifier, input.dir, dir)
+    } else {
+        pattern = if fknip.vfs.is_absolute(input.specifier) { fknip.vfs.relative(dir, input.specifier) } else { input.specifier.clone() }
+        let from_config_file = input.containing_file_path.len() > 0 && input.containing_file_path != chief.workspaces[index].manifest_path
+        let is_scoped = !from_config_file && pattern.starts_with("**/")
+        group = if input.group.len() > 0 { input.group.clone() } else if is_scoped { DEFAULT_GROUP.clone() } else { unscoped.clone() }
+        if is_scoped {
+            let known = false
+            for g in placed.groups.scoped {
+                if g == group {
+                    known = true
+                }
+            }
+            if !known {
+                placed.groups.scoped.push(group.clone())
+            }
+        }
+        // The root also hands a pattern inside another workspace to that workspace.
+        if chief.workspaces[index].name == fknip.model.ROOT_WORKSPACE_NAME && input.group.len() == 0 {
+            let specifier = fknip.vfs.to_absolute(input.specifier, dir)
+            if chief.find_workspace_by_file_path(specifier) is .Some(owner) {
+                if owner != index {
+                    let handed = input.clone()
+                    handed.specifier = specifier
+                    handed.dir = ""
+                    a.pending_inputs[owner].push(handed)
+                }
+            }
+        }
+    }
+    match which {
+        0 => pattern_group_add(mut placed.entry, group, pattern),
+        1 => pattern_group_add(mut placed.entry_skip_exports, group, pattern),
+        2 => pattern_group_add(mut placed.production, group, pattern),
+        _ => pattern_group_add(mut placed.production_skip_exports, group, pattern),
+    }
+}
+
+/// The last step of a workspace. `inputs` is what its plugins and package scripts
+/// returned (knip: the result of `worker.runPlugins`), `patterns` what its enabled
+/// plugins say about project and configuration files.
+pub fn Analysis.finish_workspace(mut a: Analysis, chief: fknip.config.Chief, move inputs: Vec<fknip.model.Input>, patterns: PluginPatterns) needs { std.sys.Fs, std.tasks.Tasks } {
+    let index = a.current.index
+    let w: view fknip.config.Workspace = chief.workspaces[index]
+    let name: str = w.name.clone()
+    let dir: str = w.dir.clone()
+    let .Some(config) = std.mem.replace(mut a.current.config, Option.None) else {
+        return
+    }
+    let all_inputs = std.mem.replace(mut a.current.inputs, [])
+    for found in move inputs {
+        let input = found
+        input.skip_exports_analysis = if input.allow_include_exports { fknip.model.Tri.No } else { fknip.model.Tri.Yes }
+        all_inputs.push(input)
+    }
+
+    let negated_workspaces = chief.negated_workspace_patterns(name)
+    let ignored_workspaces = chief.ignored_workspaces_for(name)
+    let unscoped: str = if negated_workspaces.len() > 0 { UNSCOPED_GROUP.clone() } else { DEFAULT_GROUP.clone() }
+    let placed = PlacedInputs {}
+    entry_group_set(mut placed.groups, DEFAULT_GROUP, "")
+    entry_group_set(mut placed.groups, unscoped, "")
+    pattern_group_add_group(mut placed.entry, DEFAULT_GROUP)
+    pattern_group_add_group(mut placed.entry_skip_exports, DEFAULT_GROUP)
+    pattern_group_add_group(mut placed.production, DEFAULT_GROUP)
+    pattern_group_add_group(mut placed.production_skip_exports, DEFAULT_GROUP)
+    let ignored_matcher = chief.ignored_workspace_matcher(name)
+    let is_production = a.options.is_production
+
+    for input in all_inputs {
+        if input.group.len() > 0 {
+            entry_group_set(mut placed.groups, input.group, "")
+        }
+        if input.is_listed && (input.production || !is_production) && !fknip.glob.is_dynamic(input.specifier) {
+            let file_path = fknip.vfs.to_absolute(without_production_mark(input.specifier), dir)
+            if a.glob.is_git_ignored(file_path) {
+                if fknip.vfs.stat_kind(file_path) is .Some(_) {
+                    add_workspace_entry(mut a, file_path, .Skip)
+                }
+                continue
+            }
+        }
+        match input.kind {
+            .Catalog => a.counselor.add_reference(input.catalog_name, input.specifier),
+            .Entry => {
+                let skip = input.skip_exports_analysis == .Yes
+                let which: u8 = if input.production { if skip { 3 } else { 2 } } else if skip { 1 } else { 0 }
+                add_entry_pattern(mut a, chief, mut placed, which, input, unscoped)
+            },
+            .Project => {
+                let pattern: str = if fknip.vfs.is_absolute(input.specifier) { fknip.vfs.relative(dir, input.specifier) } else { input.specifier.clone() }
+                let known = false
+                for p in placed.project {
+                    if p == pattern {
+                        known = true
+                    }
+                }
+                if !known {
+                    placed.project.push(pattern)
+                }
+            },
+            .Alias => {
+                let base: str = if input.dir.len() > 0 { input.dir.clone() } else { dir.clone() }
+                fknip.resolve.add_scoped_paths(mut a.scoped_paths, [input.specifier.clone()], [input.prefixes.clone()], base, dir)
+            },
+            .Ignore => {
+                if input.issue_type is .Some(kind) {
+                    if kind == .Dependencies || kind == .Unlisted {
+                        a.deputy.add_ignored_dependencies(name, input.specifier)
+                    } else if kind == .Binaries {
+                        a.deputy.add_ignored_binaries(name, input.specifier)
+                    } else if kind == .Unresolved {
+                        a.deputy.add_ignored_unresolved(name, input.specifier)
+                    }
+                }
+            },
+            .Config => {},
+            _ => {
+                let ws: u64 = index
+                if input.containing_file_path.len() > 0 {
+                    if chief.find_workspace_by_file_path(input.containing_file_path) is .Some(found) {
+                        ws = found
+                    }
+                }
+                let owner = chief.workspaces[ws].manifest_path.clone()
+                if a.handle_input(chief, input, ws, owner) is .Some(resolved) {
+                    if input.kind == .DeferResolveEntry && ignored_matcher.matches(chief, resolved) {
+                        continue
+                    }
+                    if is_production && !input.production {
+                        if !input.optional {
+                            a.collector.add_referenced_file(resolved)
+                        }
+                    } else {
+                        add_workspace_entry(mut a, resolved, if input.skip_exports_analysis == .No { EntryExports.Include } else { EntryExports.Skip })
+                    }
+                }
+            },
+        }
+    }
+
+    // In production mode a file that only development patterns reach is no entry.
+    let development: Vec<fknip.glob.Matcher> = []
+    if is_production {
+        for round in 0..2 {
+            let map: view PatternGroups = if round == 0 { placed.entry } else { placed.entry_skip_exports }
+            for g in 0..map.patterns.len() {
+                let included: Vec<str> = []
+                let excluded: Vec<str> = []
+                for pattern in map.patterns[g] {
+                    if pattern.starts_with("!") {
+                        excluded.push(without_production_mark("${pattern[1..]}"))
+                    } else {
+                        included.push(development_pattern(a.options.cwd, name, pattern))
+                    }
+                }
+                if included.len() == 0 {
+                    continue
+                }
+                let ignore: Vec<str> = []
+                for pattern in expand_ignore_patterns(excluded) {
+                    ignore.push(development_pattern(a.options.cwd, name, pattern))
+                }
+                development.push(fknip.glob.Matcher.compile_with_ignore(included, ignore, fknip.glob.Options.dot()))
+            }
+        }
+    }
+
+    let user_entry_patterns = if is_production { production_entry_file_patterns(config, negated_workspaces) } else { entry_file_patterns(config, negated_workspaces) }
+    let has_explicit_entries = false
+    for pattern in config.entry {
+        if !is_default_pattern(.Entry, pattern) {
+            has_explicit_entries = true
+        }
+    }
+    let user_entry_paths = a.glob.glob(dir, user_entry_patterns, !has_explicit_entries, "entry paths")
+
+    for g in 0..placed.groups.names.len() {
+        let group: str = placed.groups.names[g].clone()
+        let base: str = placed.groups.bases[g].clone()
+        let group_mark = if group == DEFAULT_GROUP { "" } else { " - $group" }
+        let is_scoped = false
+        for s in placed.groups.scoped {
+            if s == group {
+                is_scoped = true
+            }
+        }
+        {
+            let found: Vec<str> = []
+            if !is_production {
+                pattern_group_extend(placed.entry, group, mut found)
+            }
+            pattern_group_extend(placed.production, group, mut found)
+            let group_patterns = plugin_entry_file_patterns(found, is_scoped, base, name, negated_workspaces, ignored_workspaces)
+            for file_path in a.glob.glob(dir, group_patterns, true, "entry paths from plugins$group_mark") {
+                if is_development_path(development, a.options.cwd, file_path) {
+                    continue
+                }
+                add_workspace_entry(mut a, file_path, .Unsaid)
+            }
+        }
+        {
+            let found: Vec<str> = []
+            if !is_production {
+                pattern_group_extend(placed.entry_skip_exports, group, mut found)
+            }
+            pattern_group_extend(placed.production_skip_exports, group, mut found)
+            let group_patterns = plugin_entry_file_patterns(found, is_scoped, base, name, negated_workspaces, ignored_workspaces)
+            for file_path in a.glob.glob(dir, group_patterns, true, "entry paths from plugins (ignore exports)$group_mark") {
+                add_workspace_entry(mut a, file_path, .Skip)
+            }
+        }
+    }
+
+    if !is_production {
+        let minus_skipped = config.is_include_entry_exports
+        let hints = configuration_hints(.Entry, config, name, dir, w.config_key, user_entry_patterns, user_entry_paths, []) { path =>
+            match a.files.find(path) {
+                .Some(file) => a.principal.entry_paths.has(file) && !(minus_skipped && a.principal.skip_exports.has(file)),
+                .None => false,
+            }
+        }
+        for hint in move hints {
+            a.collector.add_configuration_hint(hint)
+        }
+    }
+
+    for file_path in user_entry_paths {
+        if is_development_path(development, a.options.cwd, file_path) {
+            continue
+        }
+        add_workspace_entry(mut a, file_path, if has_explicit_entries { EntryExports.Include } else { EntryExports.Unsaid })
+    }
+
+    let extensions = a.current.extensions.clone()
+    if a.current.has_tsc_sources {
+        let sources = std.mem.replace(mut a.current.tsc_source_paths, [])
+        if a.glob.debug.on {
+            a.glob.debug.events.push(fknip.model.DebugEvent { shape: .List, context: name.clone(), heading: "Using tsconfig files as project files", paths: sources.clone() })
+        }
+        for tsc_path in sources {
+            let file_path = fknip.vfs.real_path(tsc_path)
+            if !a.glob.is_git_ignored(file_path) && !ignored_matcher.matches(chief, file_path) {
+                a.principal.add_program(mut a.files, file_path)
+                a.principal.add_project(mut a.files, file_path)
+            }
+        }
+        if extensions.len() > 0 {
+            let ext_part: str = extensions[0].clone()
+            if extensions.len() > 1 {
+                ext_part = ".{"
+                for i in 0..extensions.len() {
+                    if i > 0 {
+                        ext_part.push(",")
+                    }
+                    ext_part.push(extensions[i][1..])
+                }
+                ext_part.push("}")
+            }
+            let tsconfig_dir = fknip.vfs.relative(dir, "${fknip.vfs.dirname(a.current.tsconfig_path)}")
+            let compiler_patterns: Vec<str> = []
+            if a.current.tsconfig.has_include {
+                for p in a.current.tsconfig.include {
+                    let pattern = fknip.vfs.join(fknip.vfs.join(tsconfig_dir, fknip.glob.scan(p).base), "**/*$ext_part")
+                    let known = false
+                    for k in compiler_patterns {
+                        if k == pattern {
+                            known = true
+                        }
+                    }
+                    if !known {
+                        compiler_patterns.push(pattern)
+                    }
+                }
+            } else {
+                compiler_patterns.push(fknip.vfs.join("", "**/*$ext_part"))
+            }
+            if a.current.tsconfig.has_exclude {
+                for p in a.current.tsconfig.exclude {
+                    compiler_patterns.push("!${fknip.vfs.join(tsconfig_dir, p)}")
+                }
+            }
+            for compiler_path in a.glob.glob(dir, compiler_patterns, true, "compiler extension paths") {
+                if !ignored_matcher.matches(chief, compiler_path) {
+                    a.principal.add_project(mut a.files, compiler_path)
+                }
+            }
+        }
+    } else {
+        let project_patterns: Vec<str> = []
+        if is_production {
+            project_patterns = production_project_file_patterns(config, patterns.config, patterns.project, negated_workspaces)
+        } else {
+            let extra: Vec<str> = []
+            pattern_group_extend(placed.production_skip_exports, DEFAULT_GROUP, mut extra)
+            if unscoped != DEFAULT_GROUP {
+                pattern_group_extend(placed.production_skip_exports, unscoped, mut extra)
+            }
+            for p in placed.project {
+                extra.push(p.clone())
+            }
+            for p in move plugin_project_file_patterns(patterns.project, negated_workspaces) {
+                extra.push(p)
+            }
+            project_patterns = project_file_patterns(config, extra, negated_workspaces)
+        }
+        let project_paths = a.glob.glob(dir, project_patterns, true, "project paths")
+
+        if !is_production {
+            let hints = configuration_hints(.Project, config, name, dir, w.config_key, config.project, project_paths, extensions) { path =>
+                match a.files.find(path) {
+                    .Some(file) => a.principal.project_paths.has(file),
+                    .None => false,
+                }
+            }
+            for hint in move hints {
+                a.collector.add_configuration_hint(hint)
+            }
+        }
+
+        for project_path in project_paths {
+            if is_development_path(development, a.options.cwd, project_path) {
+                a.collector.add_referenced_file(project_path)
+            }
+            a.principal.add_project(mut a.files, project_path)
+        }
+    }
+}
+
+/// A workspace pattern as the development matchers take it: relative to the run's
+/// directory, without its production mark.
+priv fn development_pattern(cwd: str, workspace_name: str, pattern: str) -> str {
+    let id = without_production_mark(pattern)
+    if fknip.vfs.is_absolute(id) {
+        return fknip.vfs.relative(cwd, id)
+    }
+    fknip.vfs.join(workspace_name, id)
+}
+
+priv fn is_development_path(matchers: [fknip.glob.Matcher], cwd: str, path: str) -> bool {
+    if matchers.len() == 0 {
+        return false
+    }
+    let relative = fknip.vfs.relative(cwd, path)
+    for m in matchers {
+        if m.matches(relative) {
+            return true
+        }
+    }
+    false
+}

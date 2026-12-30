@@ -1,0 +1,327 @@
+namespace fknip.graph
+
+priv fn deputy_test_options(production: bool, strict: bool) -> fknip.model.Options {
+    let options = fknip.model.Options { cwd: "/p", is_production: production, is_strict: strict }
+    for i in 0..fknip.model.ISSUE_TYPE_COUNT {
+        options.included.push(true)
+        options.rules.push(fknip.model.Severity.Error)
+    }
+    options
+}
+
+priv fn deputy_test_workspace(name: str, pkg_name: str, ancestors: [str]) -> fknip.config.Workspace {
+    let dir = if name == "." { "/p" } else { "/p/$name" }
+    fknip.config.Workspace {
+        name: name.clone(),
+        pkg_name: pkg_name.clone(),
+        dir: dir.clone(),
+        ancestors: ancestors.to_vec(),
+        aliases: [],
+        config: fknip.config.WorkspaceConfig { entry: [], project: [] },
+        manifest_path: "$dir/package.json",
+        package: .None,
+        ignore_members: [],
+        config_key: .None,
+    }
+}
+
+priv fn deputy_test_add(mut d: Deputy, name: str, text: str, ignores: fknip.config.Ignores) needs { std.sys.Fs } {
+    let dir = if name == "." { "/p" } else { "/p/$name" }
+    let path = "$dir/package.json"
+    let doc = fknip.data.parse_json(text) ?? fknip.data.Doc.new()
+    let manifest = fknip.model.Manifest.of(move doc, path)
+    let queries: Vec<InstalledQuery> = []
+    for package_name in d.packages_to_read(manifest) {
+        queries.push(InstalledQuery { dir: dir.clone(), name: package_name.clone() })
+    }
+    provide { std.tasks.Tasks.Deterministic } {
+        d.add_workspace(name, dir, path, text, manifest, ignores, read_installed_packages(queries))
+    }
+}
+
+priv fn deputy_test_item(text: str, key: str) -> fknip.config.IgnoreItem {
+    fknip.config.IgnoreItem { pattern: fknip.config.IgnorePattern.of(text), config_key: if key.len() > 0 { Option.Some(key.clone()) } else { Option.None } }
+}
+
+priv fn deputy_test_symbols(issues: [fknip.model.Issue]) -> str {
+    let out = ""
+    for issue in issues {
+        if out.len() > 0 {
+            out.push(" ")
+        }
+        out.push("${issue.workspace}:${issue.symbol}@${issue.at.line}:${issue.at.col}")
+    }
+    out
+}
+
+priv fn deputy_test_state(d: Deputy) -> str {
+    let out = std.bytes.Bytes.new()
+    d.state_json(mut out)
+    out.to_str() ?? ""
+}
+
+priv const DEPUTY_ROOT: str = "{\n  \"name\": \"root\",\n  \"private\": true,\n  \"dependencies\": {\n    \"used\": \"1\",\n    \"unused\": \"1\",\n    \"host\": \"1\",\n    \"peer\": \"1\",\n    \"typed\": \"1\",\n    \"knip\": \"1\"\n  },\n  \"devDependencies\": {\n    \"@types/used\": \"1\",\n    \"@types/typed\": \"1\",\n    \"@types/node\": \"1\",\n    \"dev\": \"1\",\n    \"used\": \"1\"\n  },\n  \"peerDependencies\": {\n    \"req\": \"1\",\n    \"opt\": \"1\"\n  },\n  \"peerDependenciesMeta\": { \"opt\": { \"optional\": true } },\n  \"optionalDependencies\": { \"@x/ghost\": \"1\" },\n  \"engines\": { \"vscode\": \"1\" }\n}\n"
+
+priv fn deputy_test_install() needs { std.sys.Fs } {
+    dep_meta_write("/p/node_modules/used/package.json", "{\"bin\":{\"used-cli\":\"x\"}}")
+    dep_meta_write("/p/node_modules/unused/package.json", "{}")
+    dep_meta_write("/p/node_modules/host/package.json", "{\"peerDependencies\":{\"peer\":\"*\",\"elsewhere\":\"*\"}}")
+    dep_meta_write("/p/node_modules/peer/package.json", "{}")
+    dep_meta_write("/p/node_modules/typed/package.json", "{\"types\":\"i.d.ts\"}")
+    dep_meta_write("/p/node_modules/dev/package.json", "{\"bin\":\"x\"}")
+}
+
+test "deputy: add_workspace keeps the lists of the manifest" {
+    provide { std.sys.MemFs } {
+        deputy_test_install()
+        let d = Deputy.new(deputy_test_options(false, false))
+        deputy_test_add(mut d, ".", DEPUTY_ROOT, fknip.config.Ignores {})
+        assert d.has_manifest(".")
+        assert !d.has_manifest("packages/a")
+        assert d.has_dependency(".", "dev")
+        assert !d.has_dependency(".", "req")
+        assert d.all_dependencies(".").contains("@x/ghost")
+        assert d.all_dependencies("nowhere").len() == 0
+        assert d.dependencies(".").len() == 10
+        assert d.dependencies("nowhere").len() == 0
+        let state = deputy_test_state(d)
+        assert state.contains("\"requiredPeerDependencies\":[\"req\"]")
+        assert state.contains("\"optionalPeerDependencies\":{\"$$set\":[\"opt\"]}")
+        assert state.contains("\"uninstalledOptionalDependencies\":{\"$$set\":[\"@x/ghost\"]}")
+        assert state.contains("\"engines\":{\"vscode\":\"1\"},\"isPrivate\":true")
+        assert state.contains("\"installedBinaries\":{\"$$map\":[[\".\",{\"$$map\":[[\"used-cli\",{\"$$set\":[\"used\"]}],[\"dev\",{\"$$set\":[\"dev\"]}]]}]]}")
+        assert state.contains("\"hasTypesIncluded\":{\"$$map\":[[\".\",{\"$$set\":[\"typed\"]}]]}")
+        assert state.contains("\"dependencyCache\":{\"$$map\":[[\".\",{\"$$set\":[\"used\",\"unused\",\"host\",\"peer\",\"typed\",\"knip\",\"@types/used\",\"@types/typed\",\"@types/node\",\"dev\"]}],[\"nowhere\",{\"$$set\":[]}]]}")
+    }
+}
+
+test "deputy: ignore lists follow the mode, drop repeats, keep configuration keys" {
+    provide { std.sys.MemFs } {
+        let ignores = fknip.config.Ignores {
+            dependencies: [deputy_test_item("a!", ""), deputy_test_item("b", "packages/*"), deputy_test_item("b", ""), deputy_test_item("@org/.*", "")],
+            binaries: [deputy_test_item("tsc!", "")],
+            unresolved: [deputy_test_item("x!", "")],
+        }
+        let d = Deputy.new(deputy_test_options(false, false))
+        deputy_test_add(mut d, ".", "{}", ignores)
+        let state = deputy_test_state(d)
+        assert state.contains("{\"ignoreDependencies\":[\"b\",{\"$$regexp\":\"@org\\\\/.*\",\"flags\":\"\"}],\"ignoreBinaries\":[],\"ignoreUnresolved\":[\"x!\"]")
+        assert state.contains("\"ignoreConfigKeys\":{\"ignoreDependencies\":{\"$$map\":[[\"b\",\"packages/*\"],[{\"$$regexp\":\"@org\\\\/.*\",\"flags\":\"\"},{\"$$undefined\":true}]]}")
+        let p = Deputy.new(deputy_test_options(true, false))
+        deputy_test_add(mut p, ".", "{}", ignores)
+        p.add_ignored_dependencies(".", "plugin-added")
+        let production = deputy_test_state(p)
+        assert production.contains("{\"ignoreDependencies\":[\"a\",\"b\",{\"$$regexp\":\"@org\\\\/.*\",\"flags\":\"\"},\"plugin-added\"],\"ignoreBinaries\":[\"tsc\"],\"ignoreUnresolved\":[\"x!\"],\"unusedIgnoreDependencies\":{\"$$set\":[\"a\",\"b\",{\"$$regexp\":\"@org\\\\/.*\",\"flags\":\"\"}]}")
+    }
+}
+
+test "deputy: external references are credited to the closest workspace that lists them" {
+    provide { std.sys.MemFs } {
+        deputy_test_install()
+        let d = Deputy.new(deputy_test_options(false, false))
+        deputy_test_add(mut d, ".", DEPUTY_ROOT, fknip.config.Ignores {})
+        deputy_test_add(mut d, "packages/a", "{\"name\":\"a\",\"private\":true,\"dependencies\":{\"own\":\"1\"}}", fknip.config.Ignores {})
+        d.set_workspace_pkg_names(["root", "a", "b"])
+        let root = deputy_test_workspace(".", "root", [])
+        let a = deputy_test_workspace("packages/a", "a", ["."])
+        // builtins, the runtime, the package itself
+        assert d.maybe_add_referenced_external_dependency(a, "fs", DependencyReference { specifier: "node:fs" })
+        assert d.maybe_add_referenced_external_dependency(a, "bun", DependencyReference { specifier: "bun" })
+        assert d.maybe_add_referenced_external_dependency(a, "a", DependencyReference { specifier: "a/sub" })
+        assert !d.is_referenced("packages/a", "a")
+        // listed by the workspace, then by an ancestor; the @types package comes along
+        assert d.maybe_add_referenced_external_dependency(a, "own", DependencyReference { specifier: "own" })
+        assert d.is_referenced("packages/a", "own")
+        assert d.maybe_add_referenced_external_dependency(a, "used", DependencyReference { specifier: "used" })
+        assert d.is_referenced(".", "used")
+        assert d.is_referenced(".", "@types/used")
+        assert !d.is_referenced("packages/a", "used")
+        // a package with its own types does not credit @types
+        assert d.maybe_add_referenced_external_dependency(root, "typed", DependencyReference { specifier: "typed" })
+        assert !d.is_referenced(".", "@types/typed")
+        // engines, other workspaces of a private package, peers of a listed host
+        assert d.maybe_add_referenced_external_dependency(root, "vscode", DependencyReference { specifier: "vscode" })
+        assert d.maybe_add_referenced_external_dependency(a, "b", DependencyReference { specifier: "b" })
+        assert d.is_referenced("packages/a", "b")
+        assert d.maybe_add_referenced_external_dependency(a, "elsewhere", DependencyReference { specifier: "elsewhere" })
+        assert d.is_referenced(".", "elsewhere")
+        assert !d.maybe_add_referenced_external_dependency(a, "elsewhere2", DependencyReference { specifier: "elsewhere2" })
+        // an unresolved peer of a host is not handled; an unknown package is noted and unlisted
+        let b = deputy_test_workspace("packages/b", "b", ["."])
+        assert !d.maybe_add_referenced_external_dependency(b, "elsewhere", DependencyReference { specifier: "elsewhere", is_resolved: fknip.model.Tri.No })
+        assert d.is_referenced("packages/b", "elsewhere")
+        assert !d.maybe_add_referenced_external_dependency(root, "nope", DependencyReference { specifier: "nope" })
+        assert d.is_referenced(".", "nope")
+    }
+}
+
+test "deputy: strict production mode counts dependencies and required peers only" {
+    provide { std.sys.MemFs } {
+        deputy_test_install()
+        let options = deputy_test_options(true, true)
+        options.is_fix = true
+        let d = Deputy.new(options)
+        deputy_test_add(mut d, ".", DEPUTY_ROOT, fknip.config.Ignores {})
+        deputy_test_add(mut d, "packages/a", "{\"name\":\"a\"}", fknip.config.Ignores {})
+        let root = deputy_test_workspace(".", "root", [])
+        let a = deputy_test_workspace("packages/a", "a", ["."])
+        // no ancestors in strict mode
+        assert !d.maybe_add_referenced_external_dependency(a, "used", DependencyReference { specifier: "used" })
+        assert !d.is_referenced(".", "used")
+        // devDependencies do not count for production code, they do for dev-only references
+        assert !d.maybe_add_referenced_external_dependency(root, "dev", DependencyReference { specifier: "dev" })
+        assert d.maybe_add_referenced_external_dependency(root, "dev", DependencyReference { specifier: "dev", is_dev_only: true })
+        assert d.maybe_add_referenced_external_dependency(root, "req", DependencyReference { specifier: "req" })
+        // an optional peer counts when the import is caught
+        assert !d.maybe_add_referenced_external_dependency(root, "opt", DependencyReference { specifier: "opt" })
+        assert d.maybe_add_referenced_external_dependency(root, "opt", DependencyReference { specifier: "opt", is_caught: true })
+        // a development reference is not noted in production mode; type-only ones are protected from --fix
+        assert d.maybe_add_referenced_external_dependency(root, "unused", DependencyReference { specifier: "unused", is_development: true, is_type_only: true })
+        assert !d.is_referenced(".", "unused")
+        assert deputy_test_state(d).contains("\"typeReferences\":{\"$$set\":[\"unused\"]}")
+        let issues = d.settle_dependency_issues()
+        let found = false
+        for issue in issues.dependencies {
+            if issue.symbol == "unused" {
+                found = true
+                assert !issue.is_fixable
+            }
+        }
+        assert found
+        // required peers are production dependencies in strict mode: `req` is referenced, placed from peerDependencies otherwise
+        assert !deputy_test_symbols(issues.dependencies).contains("req")
+        // nothing installed is looked at for devDependencies in production mode
+        assert !deputy_test_state(d).contains("[\"dev\",{\"$$set\":[\"dev\"]}]")
+    }
+}
+
+test "deputy: binaries are found in the workspace, its ancestors, or uninstalled optional dependencies" {
+    provide { std.sys.MemFs } {
+        deputy_test_install()
+        let d = Deputy.new(deputy_test_options(false, false))
+        deputy_test_add(mut d, ".", DEPUTY_ROOT, fknip.config.Ignores {})
+        deputy_test_add(mut d, "packages/a", "{\"name\":\"a\"}", fknip.config.Ignores {})
+        let a = deputy_test_workspace("packages/a", "a", ["."])
+        let used = d.maybe_add_referenced_binary(a, "used-cli", false)
+        assert used is .Some(_)
+        if used is .Some(list) {
+            assert list == ["used"]
+        }
+        assert d.is_referenced(".", "used")
+        let ghost = d.maybe_add_referenced_binary(a, "ghost", false)
+        if ghost is .Some(list) {
+            assert list == ["@x/ghost"]
+        }
+        assert ghost is .Some(_)
+        assert d.is_referenced(".", "@x/ghost")
+        assert d.maybe_add_referenced_binary(a, "nope", false) is .None
+        let options = deputy_test_options(false, false)
+        options.is_report_dependencies = false
+        let off = Deputy.new(options)
+        deputy_test_add(mut off, ".", DEPUTY_ROOT, fknip.config.Ignores {})
+        let none = off.maybe_add_referenced_binary(deputy_test_workspace(".", "root", []), "nope", false)
+        assert none is .Some(_)
+        if none is .Some(list) {
+            assert list.len() == 0
+        }
+        assert deputy_test_state(off).contains("\"hostDependencies\":{\"$$map\":[]},\"installedBinaries\":{\"$$map\":[]},\"hasTypesIncluded\":{\"$$map\":[]}")
+    }
+}
+
+test "deputy: settle reports unused dependencies with their place in the manifest" {
+    provide { std.sys.MemFs } {
+        deputy_test_install()
+        let d = Deputy.new(deputy_test_options(false, false))
+        deputy_test_add(mut d, ".", DEPUTY_ROOT, fknip.config.Ignores {})
+        d.add_referenced_dependency(".", "used")
+        d.add_referenced_dependency(".", "host")
+        d.add_referenced_dependency(".", "opt")
+        d.add_referenced_dependency(".", "typed")
+        d.add_referenced_dependency(".", "@types/used")
+        let issues = d.settle_dependency_issues()
+        // `peer` is a peer of the referenced `host`; `knip` is removed later, by the ignore step
+        assert deputy_test_symbols(issues.dependencies) == ".:unused@6:6 .:knip@10:6"
+        // @types/typed: `typed` has its own types. @types/node always counts. `used` is listed twice.
+        assert deputy_test_symbols(issues.dev_dependencies) == ".:@types/typed@14:6 .:dev@16:6 .:used@17:6"
+        assert deputy_test_symbols(issues.optional_peer_dependencies) == ".:opt@21:6"
+        assert issues.dependencies[0].file_path == "/p/package.json"
+        assert issues.dependencies[0].at.pos == 81
+    }
+}
+
+test "deputy: ignored issues are removed and unused ignore entries become hints" {
+    provide { std.sys.MemFs } {
+        deputy_test_install()
+        let d = Deputy.new(deputy_test_options(false, false))
+        let root_ignores = fknip.config.Ignores {
+            dependencies: [deputy_test_item("unused", ""), deputy_test_item("never", ""), deputy_test_item("^@org/", "")],
+            binaries: [deputy_test_item("rootbin", ""), deputy_test_item("idle", "")],
+            unresolved: [deputy_test_item("./gone", "")],
+        }
+        let a_ignores = fknip.config.Ignores {
+            dependencies: [deputy_test_item("mine", "packages/*")],
+            binaries: [],
+            unresolved: [deputy_test_item("#x", "packages/*")],
+        }
+        deputy_test_add(mut d, ".", DEPUTY_ROOT, root_ignores)
+        deputy_test_add(mut d, "packages/a", "{\"name\":\"a\",\"dependencies\":{\"unused\":\"1\",\"typescript\":\"1\"},\"devDependencies\":{\"typescript\":\"1\",\"knip\":\"1\"}}", a_ignores)
+        d.add_ignored_dependencies("packages/a", "from-plugin")
+        let c = fknip.report.Collector.new(deputy_test_options(false, false))
+        let found = d.settle_dependency_issues()
+        for issue in found.dependencies {
+            let _ = c.add_issue(issue.clone())
+        }
+        for issue in found.dev_dependencies {
+            let _ = c.add_issue(issue.clone())
+        }
+        let _ = c.add_issue(fknip.model.Issue { kind: .Unlisted, file_path: "/p/packages/a/x.ts", workspace: "packages/a", symbol: "from-plugin" })
+        let _ = c.add_issue(fknip.model.Issue { kind: .Unlisted, file_path: "/p/packages/a/x.ts", workspace: "packages/a", symbol: "@org/thing" })
+        let _ = c.add_issue(fknip.model.Issue { kind: .Unlisted, file_path: "/p/packages/a/x.ts", workspace: "packages/a", symbol: "stays" })
+        let _ = c.add_issue(fknip.model.Issue { kind: .Binaries, file_path: "/p/packages/a/package.json", workspace: "packages/a", symbol: "rootbin" })
+        let _ = c.add_issue(fknip.model.Issue { kind: .Binaries, file_path: "/p/packages/a/package.json", workspace: "packages/a", symbol: "otherbin" })
+        let _ = c.add_issue(fknip.model.Issue { kind: .Unresolved, file_path: "/p/packages/a/x.ts", workspace: "packages/a", symbol: "#x" })
+        let _ = c.add_issue(fknip.model.Issue { kind: .Unresolved, file_path: "/p/x.ts", workspace: ".", symbol: "./gone" })
+        let _ = c.add_issue(fknip.model.Issue { kind: .Unresolved, file_path: "/p/x.ts", workspace: ".", symbol: "./other" })
+        d.remove_ignored_issues(mut c)
+        let left = ""
+        for k in [fknip.model.IssueType.Dependencies, fknip.model.IssueType.DevDependencies, fknip.model.IssueType.Unlisted, fknip.model.IssueType.Binaries, fknip.model.IssueType.Unresolved] {
+            let n: u64 = 0
+            for f in c.issues.of(k).files {
+                for issue in f.issues {
+                    left.push("${issue.workspace}:${issue.symbol} ")
+                    n += 1
+                }
+            }
+            assert c.counters.kinds[std.arena.Ordinal.index(k)] == n
+            left.push("| ")
+        }
+        // dependencies: `unused` ignored in both workspaces (root list covers packages/a), knip and typescript never reported;
+        // devDependencies: typescript in packages/a stays (it duplicates a dependency)
+        assert left == ".:used .:host .:peer .:typed | .:@types/used .:@types/typed .:dev .:used packages/a:typescript | packages/a:stays | packages/a:otherbin | .:./other | "
+        let hints = ""
+        for h in d.configuration_hints() {
+            hints.push("${fknip.report.hint_type_name(h.kind)}:${fknip.report.hint_identifier_text(h)}@${h.workspace_name}[${h.config_key}] ")
+        }
+        assert hints == "ignoreDependencies:never@.[] ignoreBinaries:idle@.[] ignoreDependencies:mine@packages/a[packages/*] "
+    }
+}
+
+test "deputy: the ignore lists of a root outside the run still apply" {
+    provide { std.sys.MemFs } {
+        let d = Deputy.new(deputy_test_options(false, false))
+        deputy_test_add(mut d, "packages/a", "{\"name\":\"a\",\"dependencies\":{\"x\":\"1\",\"y\":\"1\"}}", fknip.config.Ignores {})
+        d.set_root_ignores(fknip.config.Ignores { dependencies: [deputy_test_item("x", ""), deputy_test_item("z", "")] })
+        let c = fknip.report.Collector.new(deputy_test_options(false, false))
+        for issue in d.settle_dependency_issues().dependencies {
+            let _ = c.add_issue(issue.clone())
+        }
+        d.remove_ignored_issues(mut c)
+        assert c.counters.kinds[std.arena.Ordinal.index(fknip.model.IssueType.Dependencies)] == 1
+        let hints = d.configuration_hints()
+        assert hints.len() == 1
+        assert hints[0].identifier == "z"
+        assert hints[0].workspace_name == "."
+        assert deputy_test_state(d).contains("\"rootIgnores\":{\"ignoreDependencies\":[\"x\",\"z\"],")
+        assert deputy_test_state(d).contains("\"unusedIgnoreDependencies\":{\"$$set\":[\"z\"]}")
+    }
+}

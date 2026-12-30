@@ -1,0 +1,12 @@
+namespace fknip.plugins.unplugin_vue_markdown
+
+/// knip: `registerCompilers`: `.md` files are Vue components.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) needs { std.sys.Fs } {
+    if setup.has_dependency("unplugin-vue-markdown") {
+        fknip.plugins.vue_auto_import.register_project_compiler(mut setup, ".md", 0)
+    }
+}
+
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.plugins.vue_auto_import.compile_markdown(data, source, path)
+}

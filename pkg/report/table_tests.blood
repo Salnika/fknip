@@ -1,0 +1,177 @@
+namespace fknip.report
+
+// The cases of knip's test/util/string.test.ts and test/util/table.test.ts, and Node's
+// `styleText` for the colours.
+
+test "ansi: truncate keeps the colour sequences" {
+    assert truncate("hello world", 8) == "hello w…"
+    assert truncate("short", 8) == "short"
+    assert truncate("\u{1b}[31mred\u{1b}[0m text", 5) == "\u{1b}[31mred\u{1b}[0m …"
+    assert truncate("\u{1b}[31mlong red text\u{1b}[0m", 8) == "\u{1b}[31mlong re…\u{1b}[0m"
+    assert truncate_start("hello world", 8) == "…o world"
+    assert truncate_start("short", 8) == "short"
+    assert truncate_start("\u{1b}[31mred\u{1b}[0m text", 7) == "\u{1b}[31m…d\u{1b}[0m text"
+    assert truncate_start("\u{1b}[31mlong red text\u{1b}[0m", 8) == "\u{1b}[31m…ed text\u{1b}[0m"
+}
+
+test "ansi: widths are UTF-16 units, half a character is U+FFFD" {
+    assert visible_len("é名") == 2
+    assert visible_len("🎉") == 2
+    assert visible_len("\u{1b}[90mab\u{1b}[39m") == 2
+    assert truncate("ab🎉cd", 5) == "ab🎉…"
+    assert truncate("ab🎉cd", 4) == "ab\u{FFFD}…"
+    assert truncate_start("ab🎉cd", 4) == "…\u{FFFD}cd"
+    assert strip_ansi("\u{1b}[33m\u{1b}[4mTitle\u{1b}[24m (3)\u{1b}[39m") == "Title (3)"
+    assert strip_ansi("plain") == "plain"
+}
+
+test "ansi: pad" {
+    assert pad("test", 8, "-", Align.Right) == "----test"
+    assert pad("\u{1b}[31mred\u{1b}[0m", 8, "-", Align.Right) == "-----\u{1b}[31mred\u{1b}[0m"
+    assert pad("test", 8, "-", Align.Center) == "--test--"
+    assert pad("\u{1b}[31mred\u{1b}[0m", 8, "-", Align.Center) == "--\u{1b}[31mred\u{1b}[0m---"
+    assert pad("test", 8, "-", Align.Left) == "test----"
+    assert pad("\u{1b}[31mred\u{1b}[0m", 8, "-", Align.Left) == "\u{1b}[31mred\u{1b}[0m-----"
+}
+
+test "style: colours nest the way Node's styleText does" {
+    let off = Style { on: false }
+    assert off.red("x") == "x"
+    let on = Style { on: true }
+    assert on.red("x") == "\u{1b}[31mx\u{1b}[39m"
+    assert on.yellow("${on.underline("T")} (3)") == "\u{1b}[33m\u{1b}[4mT\u{1b}[24m (3)\u{1b}[39m"
+    assert on.gray("a ${on.white_bright("k")} b") == "\u{1b}[90ma \u{1b}[97mk\u{1b}[90m b\u{1b}[39m"
+    assert on.gray("a ${on.white_bright("k")}") == "\u{1b}[90ma \u{1b}[97mk\u{1b}[39m\u{1b}[39m"
+    assert on.yellow_bright_underline("T") == "\u{1b}[93m\u{1b}[4mT\u{1b}[24m\u{1b}[39m"
+    assert Style.detect(.None, .None, true).on
+    assert !Style.detect(.None, .None, false).on
+    assert !Style.detect(.Some("1"), .None, true).on
+    assert Style.detect(.None, .Some("1"), false).on
+}
+
+test "table: column gaps and truncated values" {
+    let t = Table.new(72)
+    t.truncate("col-2", TruncateMode.Start)
+    t.row()
+    t.cell("col-1", "../../runtime/client/idle.prebuilt.js")
+    t.cell("col-2", "packages/astro/src/core/client-directive/default.ts:1:25")
+    t.row()
+    t.cell("col-1", "../../runtime/client/visible.prebuilt.js")
+    t.cell("col-2", "packages/astro/src/core/client-directive/default.ts:5:28")
+    assert t.to_text() == "../../runtime/client/idle.pre…  …c/core/client-directive/default.ts:1:25\n../../runtime/client/visible.…  …c/core/client-directive/default.ts:5:28"
+}
+
+test "table: one column cut at its start" {
+    let t = Table.new(40)
+    t.truncate("filePath", TruncateMode.Start)
+    t.row()
+    t.cell("filePath", "packages/astro/src/core/client-directive/default.ts")
+    t.row()
+    t.cell("filePath", "packages/astro/src/integrations/hooks.ts")
+    assert t.to_text() == "…ro/src/core/client-directive/default.ts\npackages/astro/src/integrations/hooks.ts"
+}
+
+test "table: empty cells, a column that is never cut" {
+    let t = Table.new(72)
+    t.truncate("col-3", TruncateMode.None)
+    t.truncate("col-4", TruncateMode.Start)
+    t.row()
+    t.cell("col-1", "renderFontFace")
+    t.cell_empty("col-2")
+    t.cell("col-3", "function")
+    t.cell("col-4", "packages/astro/src/assets/fonts/implementations/css-renderer.ts:15:17")
+    t.row()
+    t.cell("col-1", "telemetryNotice")
+    t.cell("col-2", "msg")
+    t.cell_empty("col-3")
+    t.cell("col-4", "packages/astro/src/core/messages.ts:123:17")
+    t.row()
+    t.cell("col-1", "normalizeInjectedTypeFilename")
+    t.cell_empty("col-2")
+    t.cell("col-3", "function")
+    t.cell("col-4", "packages/astro/src/integrations/hooks.ts:157:17")
+    assert t.to_text() == "renderFontFace           function  …mplementations/css-renderer.ts:15:17\ntelemetryNotice     msg            …es/astro/src/core/messages.ts:123:17\nnormalizeInjected…       function  …tro/src/integrations/hooks.ts:157:17"
+    let kept = Table.new(20)
+    kept.truncate("kept", TruncateMode.None)
+    kept.truncate("other", TruncateMode.End)
+    kept.row()
+    kept.cell("kept", "this-long-value-must-stay")
+    kept.cell("other", "also-quite-long")
+    assert kept.to_text().contains("this-long-value-must-stay")
+}
+
+test "table: header, numbers to the right, sorting" {
+    let t = Table.new(0)
+    t.with_header()
+    t.row()
+    t.cell("name", "fast")
+    t.cell_number("count", 0)
+    t.row()
+    t.cell("name", "slow")
+    t.cell_number("count", 42)
+    assert t.to_text() == "name  count\n----  -----\nfast      0\nslow     42"
+    assert t.to_text() == t.to_text()
+    let n = Table.new(0)
+    n.row()
+    n.cell_number("n", 1)
+    n.row()
+    n.cell_number("n", 3)
+    n.row()
+    n.cell_number("n", 2)
+    n.sort("n", SortOrder.Ascending)
+    assert n.to_text() == "1\n2\n3"
+    n.sort("n", SortOrder.Descending)
+    assert n.to_text() == "3\n2\n1"
+}
+
+test "codeowners: the last matching rule gives the owners" {
+    let c = Codeowners.parse("# Global owner as fallback\n*       @global-owner\n\n# File extensions\n*.js    @js-owner\n*.ts    @ts-owner\n\n# Directory patterns\n/docs/          @docs-team\n/src/lib/       @lib-team\n/apps/web/      @web-team\n**/tests/       @test-team\n\n# Specific files take precedence\n/src/lib/core.js    @core-team")
+    assert join_list(c.owners("README.md"), " ") == "@global-owner"
+    assert join_list(c.owners("utils.js"), " ") == "@js-owner"
+    assert join_list(c.owners("src/types.ts"), " ") == "@ts-owner"
+    assert join_list(c.owners("docs/api.md"), " ") == "@docs-team"
+    assert join_list(c.owners("src/lib/utils.js"), " ") == "@lib-team"
+    assert join_list(c.owners("src/lib/core.js"), " ") == "@core-team"
+    assert join_list(c.owners("apps/web/index.js"), " ") == "@web-team"
+    assert join_list(c.owners("src/tests/unit.js"), " ") == "@test-team"
+    let shallow = Codeowners.parse("/docs/*      @docs-shallow\n/api/        @api-deep")
+    assert join_list(shallow.owners("docs/readme.md"), " ") == "@docs-shallow"
+    assert shallow.owners("docs/guides/start.md").len() == 0
+    assert join_list(shallow.owners("api/v1/users.js"), " ") == "@api-deep"
+    let several = Codeowners.parse("*.js    @js-owner\n\n/src/   @lead-dev @senior-dev @architect\n")
+    assert join_list(several.owners("src/x.js"), " ") == "@lead-dev @senior-dev @architect"
+    assert (several.first_owner("src/x.js") ?? "") == "@lead-dev"
+    assert several.first_owner("x.md").is_none()
+}
+
+test "json layout: indentation and line breaks are kept" {
+    let doc = fknip.data.parse_json("{\"a\":{\"b\":1},\"c\":[]}")?
+    let two = json_layout("{\n  \"a\": 1\n}\n")
+    assert two.indent == "  " && two.newline == "\n"
+    assert json_text(doc, doc.root, two) == "{\n  \"a\": {\n    \"b\": 1\n  },\n  \"c\": []\n}\n"
+    let tabs = json_layout("{\r\n\t\"a\": 1\r\n}\r\n")
+    assert tabs.indent == "\t" && tabs.newline == "\r\n"
+    assert json_text(doc, doc.root, tabs) == "{\r\n\t\"a\": {\r\n\t\t\"b\": 1\r\n\t},\r\n\t\"c\": []\r\n}\r\n"
+    let one_line = json_layout("{\"a\":1}")
+    assert one_line.indent == "" && one_line.newline == ""
+    assert json_text(doc, doc.root, one_line) == "{\"a\":{\"b\":1},\"c\":[]}"
+    let empty = json_layout("{}\n")
+    assert empty.indent == "  " && empty.newline == "\n"
+    let blank_line = json_layout("{\n\n    \"a\": 1\n}")
+    assert blank_line.indent == "    " && blank_line.newline == "\n\n"
+}
+
+test "table: numbers printed in a form of their own sort by their value" {
+    let table = Table.new(0)
+    for n in [9i64, 100, 20] {
+        table.row()
+        table.cell("Name", "row")
+        table.cell_number_formatted("time", n, "${n}ms")
+    }
+    table.sort("time", SortOrder.Descending)
+    let rows: Vec<str> = []
+    for row in table.to_rows() {
+        rows.push(row.trim())
+    }
+    assert rows == ["row  100ms", "row   20ms", "row    9ms"]
+}

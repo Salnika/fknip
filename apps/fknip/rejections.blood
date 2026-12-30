@@ -1,0 +1,16 @@
+namespace fknip.cli
+
+/// Prints an error for every promise that the configuration files evaluated by `ev`
+/// rejected without a handler (knip: `listenForUnhandledRejections`); true when there was
+/// one. `names_file` tells whether the message says which file it probably comes from: knip
+/// knows for the configuration files of plugins, not for its own.
+pub fn print_rejections(mut ev: fknip.eval.Evaluator, names_file: bool, cwd: str, process: Process, mut sink: fknip.report.Sink) -> bool {
+    let rejections = ev.take_rejections()
+    let error = process.style.red("ERROR")
+    for r in rejections {
+        let origin: str = if names_file && r.file.len() > 0 { ", likely from ${fknip.vfs.to_relative(r.file, cwd)}" } else { "" }
+        sink.warn("$error: Unhandled rejection$origin (${fknip.config.shown_cause(r.message, cwd)})")
+        sink.warn("$error: Please fix or visit https://knip.dev/reference/known-issues")
+    }
+    rejections.len() > 0
+}

@@ -1,0 +1,139 @@
+namespace fknip.plugins.cucumber
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("cucumber ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let manifests = fknip.shell.ManifestTable.new()
+    let text = fknip.vfs.read_text("/p/package.json") ?? ""
+    manifests.add("/p", fknip.model.Manifest.of(fknip.data.parse_json_or_jsonc(text) ?? fknip.data.Doc.new(), "/p/package.json"))
+    let ctx = fknip.plugins.Ctx.new(move manifests)
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: one configuration in a module" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@cucumber/cucumber":"10"}}"#)?
+        fknip.plugins.fixture_put("/p/cucumber.mjs", "export default {\"import\":[\"steps\",\"features/*.mjs\"],\"require\":[\"support\",\"a.js\"],\"requireModule\":[\"ts-node/register\"],\"loader\":[\"tsx\"],\"format\":[\"progress\",\"json:x.json\",\"./my.js:out.txt\",[\"pretty\",\"x\"],[\"@cucumber/pretty-formatter\",\"a\"],\"\\\"@s/f\\\":\\\"x\\\"\",\"\\\"open\",\"message\"]}\n")?
+        fknip.plugins.fixture_put("/p/steps/a.js", "")?
+        fknip.plugins.fixture_put("/p/support/b.js", "")?
+        assert found()? == [
+            "cucumber entry:steps/**/*.@(js|cjs|mjs)",
+            "cucumber entry:features/*.mjs",
+            "cucumber entry:support/**/*.js",
+            "cucumber entry:a.js",
+            "cucumber deferResolve:ts-node/register",
+            "cucumber deferResolve:tsx dir=/p",
+            "cucumber deferResolve:./my.js dir=/p",
+            "cucumber deferResolve:@cucumber/pretty-formatter dir=/p",
+            "cucumber deferResolve:@s/f dir=/p",
+            r#"cucumber deferResolve:"open dir=/p"#,
+            "cucumber entry:/p/cucumber.mjs",
+        ]
+    }
+}
+
+test "resolve_config: profiles of a CommonJS module" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@cucumber/cucumber":"10"}}"#)?
+        fknip.plugins.fixture_put("/p/cucumber.js", "module.exports = { default: { requireModule: ['a'] }, ci: { requireModule: ['b'], import: ['x.mjs'] } }\n")?
+        assert found()? == [
+            "cucumber entry:features/**/*.@(js|cjs|mjs)",
+            "cucumber deferResolve:a",
+            "cucumber entry:x.mjs",
+            "cucumber deferResolve:b",
+            "cucumber entry:/p/cucumber.js",
+        ]
+    }
+}
+
+test "resolve_config: an option that is not a list is an error, as in knip" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@cucumber/cucumber":"10"}}"#)?
+        fknip.plugins.fixture_put("/p/cucumber.yml", "default:\n  import: steps/*.js\n")?
+        assert found()? == [
+            "cucumber entry:/p/cucumber.yml",
+            "error Error loading cucumber.yml ((intermediate value)(intermediate value)(intermediate value).map is not a function)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: profiles without a default one keep the usual support code" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@cucumber/cucumber":"10"}}"#)?
+        fknip.plugins.fixture_put("/p/cucumber.yml", "ci:\n  requireModule: [c]\n  import: []\n")?
+        assert found()? == [
+            "cucumber entry:features/**/*.@(js|cjs|mjs)",
+            "cucumber deferResolve:c",
+            "cucumber entry:/p/cucumber.yml",
+        ]
+    }
+}
+
+test "resolve_config: profiles of a JSON file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@cucumber/cucumber":"10"}}"#)?
+        fknip.plugins.fixture_put("/p/cucumber.json", r#"{"default":{"formatOptions":{},"format":["html:x.html"]}}"#)?
+        assert found()? == [
+            "cucumber entry:features/**/*.@(js|cjs|mjs)",
+            "cucumber entry:/p/cucumber.json",
+        ]
+    }
+}
+
+test "resolve_config: a profile written as arguments" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@cucumber/cucumber":"10"}}"#)?
+        fknip.plugins.fixture_put("/p/cucumber.cjs", "module.exports = '--require x.js'\n")?
+        assert found()? == [
+            "cucumber entry:features/**/*.@(js|cjs|mjs)",
+            "cucumber entry:/p/cucumber.cjs",
+        ]
+    }
+}
+
+test "args: support code and formatters of the command line" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@cucumber/cucumber":"10"},"scripts":{"t":"cucumber-js --import steps --import steps --import a.mjs --require support --require b.js --format @s/f:out --format html:x --format progress -f ./f.js"}}"#)?
+        fknip.plugins.fixture_put("/p/steps/a.js", "")?
+        fknip.plugins.fixture_put("/p/support/b.js", "")?
+        assert found()? == [
+            "cucumber entry:features/**/*.@(js|cjs|mjs)",
+        ]
+    }
+}
+
+test "resolve_inputs: support code and formatters" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@cucumber/cucumber":"10"}}"#)?
+        fknip.plugins.fixture_put("/p/steps/a.js", "")?
+        fknip.plugins.fixture_put("/p/support/b.js", "")?
+        assert used_by("cucumber-js --import steps --import steps --import a.mjs --require support --require b.js") == [
+            "binary:cucumber-js",
+            "entry:steps/**/*.@(js|cjs|mjs)",
+            "entry:a.mjs",
+            "entry:support/**/*.js",
+            "entry:b.js",
+        ]
+        assert used_by("cucumber-js --format @s/f:out --format html:x --format progress -f ./f.js") == [
+            "binary:cucumber-js",
+            "deferResolve:@s/f dir=/p",
+            "deferResolve:./f.js dir=/p",
+        ]
+    }
+}

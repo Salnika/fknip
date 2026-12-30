@@ -1,0 +1,79 @@
+namespace fknip.plugins.taskfile
+
+/// knip: `isEnabled`: a Taskfile exists (a `taskfile` section in the knip
+/// configuration switches the plugin on before this is asked).
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool needs { std.sys.Fs } {
+    for name in ["Taskfile.yml", "taskfile.yml", "Taskfile.yaml", "taskfile.yaml", "Taskfile.dist.yml", "taskfile.dist.yml", "Taskfile.dist.yaml", "taskfile.dist.yaml"] {
+        if o.is_file(name) {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `extractScriptsFromCommand`: the shell commands of an item of `cmds`: the
+/// text itself, `{ cmd }` or `{ defer }`. A command with a `for` loop counts twice, as in
+/// knip.
+priv fn add_command_scripts(ctx: fknip.plugins.Ctx, command: u32, mut scripts: Vec<str>) {
+    if ctx.is_str(command) {
+        scripts.push(ctx.str(command))
+        return
+    }
+    let cmd = ctx.get(command, "cmd")
+    if ctx.is_str(cmd) && ctx.truthy(cmd) {
+        scripts.push(ctx.str(cmd))
+    }
+    let defer_value = ctx.get(command, "defer")
+    let deferred = if ctx.is_str(defer_value) { defer_value } else { ctx.get(defer_value, "cmd") }
+    if ctx.truthy(defer_value) && ctx.is_str(deferred) {
+        scripts.push(ctx.str(deferred))
+    }
+    if ctx.truthy(ctx.get(command, "for")) && ctx.is_str(cmd) {
+        scripts.push(ctx.str(cmd))
+    }
+}
+
+/// knip's `extractScriptsFromTask`: the shell commands of a task: a text, a list of
+/// texts, or an object with `cmd` or `cmds`.
+priv fn task_scripts(ctx: fknip.plugins.Ctx, task: u32) -> Vec<str> {
+    if ctx.is_str(task) || ctx.is_array(task) {
+        return ctx.strs(task)
+    }
+    let scripts: Vec<str> = []
+    let cmd = ctx.get(task, "cmd")
+    if ctx.is_str(cmd) && ctx.truthy(cmd) {
+        scripts.push(ctx.str(cmd))
+    }
+    let cmds = ctx.get(task, "cmds")
+    if ctx.is_array(cmds) {
+        for command in ctx.items(cmds) {
+            add_command_scripts(ctx, command, mut scripts)
+        }
+    } else if ctx.is_str(cmds) && ctx.truthy(cmds) {
+        scripts.push(ctx.str(cmds))
+    }
+    scripts
+}
+
+/// knip: `resolveConfig`: the Taskfiles this one includes, and what the commands of its
+/// tasks use.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for include in ctx.values(ctx.get(config, "includes")) {
+        let path = ctx.str(if ctx.is_str(include) { include } else { ctx.get(include, "taskfile") })
+        if path.len() > 0 {
+            out.config("taskfile", path)
+        }
+    }
+    for task in ctx.values(ctx.get(config, "tasks")) {
+        for script in task_scripts(ctx, task) {
+            let found = ctx.inputs_from_scripts([script.clone()], fknip.plugins.ScriptRun { optional_binaries: true })
+            for input in move found {
+                if ctx.is_production {
+                    input.optional = true
+                }
+                input.dir = if input.kind == .Entry { ctx.cwd.clone() } else { ctx.config_file_dir.clone() }
+                out.push(move input)
+            }
+        }
+    }
+}

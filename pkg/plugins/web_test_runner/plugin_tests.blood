@@ -1,0 +1,113 @@
+namespace fknip.plugins.web_test_runner
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("web-test-runner ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a package script uses, with `manifest` as its package.json. The expected values
+/// below are the real knip's for the same script.
+priv fn script_uses(script: str, manifest: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(manifest)?, "")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "resolve_from_ast: a configuration held in variables" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@web/test-runner":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/web-test-runner.config.mjs", "const base={files:['old.js']};const a=b;const b={files:['t/*.js','!t/no.js'],groups:[{name:'g',files:'g/*.js'},{files:['t/*.js','/abs.js']},x]};export default a")?
+        assert found([])? == [
+            "web-test-runner entry:/p/t/*.js",
+            "web-test-runner entry:!/p/t/no.js",
+            "web-test-runner entry:/p/g/*.js",
+            "web-test-runner entry:/abs.js",
+            "web-test-runner entry:/p/web-test-runner.config.mjs",
+        ]
+    }
+}
+
+test "resolve_from_ast: `module.exports`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@web/test-runner":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/web-test-runner.config.cjs", "let c;c={files:'n'};module.exports={files:'one.js'};module.exports={files:'two.js'}")?
+        assert found([])? == [
+            "web-test-runner entry:/p/one.js",
+            "web-test-runner entry:/p/web-test-runner.config.cjs",
+        ]
+    }
+}
+
+test "resolve_from_ast: an object given to a function or returned" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@web/test-runner":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/web-test-runner.config.js", "export default f({files:['x.js']})")?
+        assert found([])? == [
+            "web-test-runner entry:/p/web-test-runner.config.js",
+        ]
+    }
+}
+
+test "command line: patterns of test files" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses(r#"wtr "test/**/*.js" "!test/no.js""#, manifest)? == [
+            "binary:wtr",
+            "entry:/p/test/**/*.js",
+            "entry:!/p/test/no.js",
+        ]
+        assert script_uses(r#"web-test-runner --files "a/*.js" --files b.js"#, manifest)? == [
+            "binary:web-test-runner",
+            "entry:/p/a/*.js",
+            "entry:/p/b.js",
+        ]
+        assert script_uses("wtr x.js -- y.js", manifest)? == [
+            "binary:wtr",
+            "entry:/p/x.js",
+            "entry:/p/y.js",
+        ]
+        assert script_uses("wtr 5 --watch t.js", manifest)? == [
+            "binary:wtr",
+            "entry:/p/5",
+            "entry:/p/t.js",
+        ]
+        assert script_uses("wtr /abs/t.js --node-resolve ../up.js", manifest)? == [
+            "binary:wtr",
+            "entry:/abs/t.js",
+            "entry:/up.js",
+        ]
+    }
+}
+
+test "command line: the package of the browser launcher" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("wtr --puppeteer", manifest)? == [
+            "binary:wtr",
+            "dependency:@web/test-runner-puppeteer",
+        ]
+        assert script_uses("wtr --playwright --puppeteer a.js", manifest)? == [
+            "binary:wtr",
+            "entry:/p/a.js",
+            "dependency:@web/test-runner-puppeteer",
+        ]
+        assert script_uses("wtr --playwright --browsers chromium", manifest)? == [
+            "binary:wtr",
+            "dependency:@web/test-runner-playwright",
+        ]
+        assert script_uses("wtr --config wtr.config.mjs", manifest)? == [
+            "binary:wtr",
+            "config:wtr.config.mjs plugin=web-test-runner",
+        ]
+    }
+}

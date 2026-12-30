@@ -1,0 +1,136 @@
+namespace fknip_data
+
+priv const USAGE: str = "usage: fknip-data [--format FORMAT] [--pretty N] [--errors] [--list FILE] FILE...\nPrints one line per file: what the reader made of it, as JSON, or ERROR.\nFORMAT is one of: json (default), jsonc, json5, yaml, toml,\n  json-or-jsonc (a .json file as knip loads it), rc (jsonc, then yaml), yaml-all (every document),\n  strip, strip-commas, strip-compact (the text without its JSON comments, as a JSON string),\n  pretty-N, pretty-tab (JSON printed again with an indent, as a JSON string).\n--list FILE reads the file names from FILE, one per line.\n"
+
+/// What the command line asked for.
+priv struct Options {
+    priv format: str
+    /// Spaces per indent level; 0 prints compact JSON on one line.
+    priv pretty: u64
+    /// Print the position and the message after `ERROR`.
+    priv errors: bool
+    priv files: Vec<str>
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let options = Options { format: "json", pretty: 0, errors: false, files: [] }
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--format" && i + 1 < args.len() {
+            options.format = args[i + 1].clone()
+            i += 1
+        } else if arg == "--pretty" && i + 1 < args.len() {
+            options.pretty = std.num.parse_u64(args[i + 1]) ?? 2
+            i += 1
+        } else if arg == "--errors" {
+            options.errors = true
+        } else if arg == "--list" && i + 1 < args.len() {
+            let listing = std.sys.Fs.read_text(args[i + 1]) ?? ""
+            for line in listing.lines() {
+                if line.len() > 0 {
+                    options.files.push(line.clone())
+                }
+            }
+            i += 1
+        } else if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.write_out(USAGE) ?? ()
+            return 0
+        } else {
+            options.files.push(arg.clone())
+        }
+        i += 1
+    }
+    if options.files.len() == 0 {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 2
+    }
+    let out = std.bytes.Bytes.new()
+    for path in options.files {
+        match try std.sys.Fs.read(path) {
+            .Ok(bytes) => {
+                // Node decodes a file the same way: bad UTF-8 becomes U+FFFD.
+                let text = std.text.from_utf8_lossy(bytes)
+                render(options, text, mut out)
+            },
+            .Err(_) => out.push_str("ERROR cannot read the file"),
+        }
+        out.push_byte('\n')
+        if out.len() > 65536 {
+            std.sys.Stdio.write_out(out) ?? ()
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
+
+/// Appends what `options.format` makes of `text`: for a reader the value as JSON, or
+/// `ERROR`; for the `strip` formats the stripped text as a JSON string.
+priv fn render(options: Options, text: str, mut out: std.bytes.Bytes) {
+    let format = options.format
+    if format == "strip" {
+        fknip.data.write_json_string(mut out, fknip.data.strip_json_comments(text, false))
+        return
+    }
+    if format == "strip-commas" {
+        fknip.data.write_json_string(mut out, fknip.data.strip_json_comments(text, true))
+        return
+    }
+    if format == "strip-compact" {
+        fknip.data.write_json_string(mut out, fknip.data.strip_json_comments_compact(text, true))
+        return
+    }
+    if format.starts_with("pretty-") {
+        // JSON read and printed again with an indent: `pretty-2`, `pretty-tab`.
+        match try fknip.data.parse_json(text) {
+            .Ok(doc) => {
+                let unit: view str = format[7..]
+                let pretty = if unit == "tab" {
+                    fknip.data.to_json_indented(doc, doc.root, "\t")
+                } else {
+                    fknip.data.to_json_pretty(doc, doc.root, std.num.parse_u64(unit) ?? 2)
+                }
+                fknip.data.write_json_string(mut out, pretty)
+            },
+            .Err(_) => out.push_str("ERROR"),
+        }
+        return
+    }
+    let read = if format == "json" {
+        try fknip.data.parse_json(text)
+    } else if format == "jsonc" {
+        try fknip.data.parse_jsonc(text)
+    } else if format == "json-or-jsonc" {
+        try fknip.data.parse_json_or_jsonc(text)
+    } else if format == "json5" {
+        try fknip.data.parse_json5(text)
+    } else if format == "yaml" {
+        try fknip.data.parse_yaml(text)
+    } else if format == "yaml-all" {
+        try fknip.data.parse_yaml_all(text)
+    } else if format == "rc" {
+        try fknip.data.parse_jsonc_or_yaml(text)
+    } else if format == "toml" {
+        try fknip.data.parse_toml(text)
+    } else {
+        let unknown: Result<fknip.data.Doc, fknip.data.Error> = .Err(fknip.data.Error { at: 0, line: 0, column: 0, message: "unknown format" })
+        unknown
+    }
+    match read {
+        .Ok(doc) => {
+            if options.pretty > 0 {
+                out.push_str(fknip.data.to_json_pretty(doc, doc.root, options.pretty))
+            } else {
+                fknip.data.write_json(doc, doc.root, mut out)
+            }
+        },
+        .Err(e) => {
+            out.push_str("ERROR")
+            if options.errors {
+                out.push_str(" ${e.line}:${e.column} (byte ${e.at}) ${e.message}")
+            }
+        },
+    }
+}

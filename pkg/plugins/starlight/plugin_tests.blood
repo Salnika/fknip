@@ -1,0 +1,39 @@
+namespace fknip.plugins.starlight
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: the files the integration is given" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@astrojs/starlight":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/astro.config.mjs", r#"import starlight from "@astrojs/starlight"; export default { integrations: [starlight({ components: { Head: "./src/Head.astro", X: y }, customCss: ["./a.css", "@fontsource/x"], routeMiddleware: "./src/mw.ts" })] };"#)?
+        assert found("starlight", [])? == [
+            "entry:./src/Head.astro production",
+            "entry:./a.css production",
+            "entry:@fontsource/x production",
+            "entry:./src/mw.ts production",
+            "entry:/p/astro.config.mjs",
+        ]
+    }
+}
+
+test "resolve_from_ast: no integration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@astrojs/starlight":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/astro.config.mjs", "export default {};")?
+        assert found("starlight", [])? == [
+            "entry:/p/astro.config.mjs",
+        ]
+    }
+}

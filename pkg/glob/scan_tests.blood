@@ -1,0 +1,62 @@
+namespace fknip.glob
+
+test "scan: base and glob" {
+    let s = scan("src/**/*.ts")
+    assert s.base == "src"
+    assert s.glob == "**/*.ts"
+    assert s.is_glob && !s.negated
+    // The plain scan stops at the first wildcard; reading on finds the `**`.
+    assert !s.is_globstar && scan_tokens("src/**/*.ts").is_globstar
+    let plain = scan("src/index.ts")
+    assert plain.base == "src/index.ts"
+    assert plain.glob == ""
+    assert !plain.is_glob
+    let neg = scan("!./lib/*.{js,ts}")
+    assert neg.negated
+    assert neg.prefix == "!./"
+    assert neg.base == "lib"
+    assert neg.glob == "*.{js,ts}"
+}
+
+test "scan: parts" {
+    let s = scan_tokens("src/{a,b/c}/**/*.ts")
+    assert std.text.join(s.parts, " | ") == "src | {a,b/c} | ** | *.ts"
+    assert s.tokens.len() == 4
+    assert !s.tokens[0].is_glob
+    assert s.tokens[1].is_brace
+    assert s.tokens[2].is_globstar
+}
+
+test "is_dynamic and escape" {
+    assert is_dynamic("src/*.ts")
+    assert is_dynamic("!src/index.ts")
+    assert is_dynamic("src/{a,b}.ts")
+    assert !is_dynamic("src/index.ts")
+    assert !is_dynamic("src/\\*.ts")
+    assert escape("src/[id]/(group)/page.tsx") == "src/\\[id\\]/\\(group\\)/page.tsx"
+    assert escape("a*b?c") == "a\\*b\\?c"
+    assert escape("!first") == "\\!first"
+    assert escape("not!first") == "not!first"
+    assert escape("plain/path.ts") == "plain/path.ts"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_matches(p: Pattern, paths: [str]) -> u64 {
+    let hits: u64 = 0
+    for path in paths {
+        if p.matches(path) {
+            hits += 1
+        }
+    }
+    hits
+}
+
+test "matching a path allocates nothing" {
+    let paths = ["src/index.ts", "src/lib/deep/util.test.ts", "README.md", ".config/x.ts", "packages/a/src/é.tsx", "a/b/c/d/e/f/g/h.d.ts"]
+    assert count_matches(Pattern.compile("**/*.ts", Options {}), paths) == 3
+    assert count_matches(Pattern.compile("**/*.{js,ts,tsx}", Options.dot()), paths) == 5
+    assert count_matches(Pattern.compile("!**/*.d.ts", Options {}), paths) == 5
+    assert count_matches(Pattern.compile("src/**/!(*.test).ts", Options {}), paths) == 1
+    assert count_matches(Pattern.compile("{src,packages}/**/[a-zé]*.ts?(x)", Options {}), paths) == 3
+    assert count_matches(Pattern.compile("@(src|lib)/**", Options {}), paths) == 2
+}

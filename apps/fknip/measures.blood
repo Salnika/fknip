@@ -1,0 +1,125 @@
+namespace fknip.cli
+
+/// What a run measures of itself (knip: `util/Performance.ts`), as asked with
+/// `--duration`, `--performance`, `--performance-fn`, `--memory` and `--memory-realtime`.
+/// Without these options every method returns at once: nothing is read, nothing is kept.
+pub struct Measures {
+    /// How long the parts of the run took; on for `--performance` and `--performance-fn`.
+    pub timings: fknip.model.Timings = fknip.model.Timings {}
+    /// The parts `--performance-fn` names; empty for all of them.
+    priv only: Vec<str> = []
+    priv has_memory: bool = false
+    /// Print each memory mark as it is taken instead of a table at the end.
+    priv is_realtime: bool = false
+    /// Print the total time: any of the options does.
+    priv has_total: bool = false
+    priv marks: Vec<MemoryMark> = []
+    /// When the program started and when the run did, on the clock of `std.perf.now_ns`.
+    priv process_start: u64 = 0
+    priv run_start: u64 = 0
+}
+
+/// Begins the measures `args` asks for, for a program that started at `process_start`.
+/// `argv` is the command line itself: `--performance-fn` can be there several times.
+pub fn Measures.begin(args: fknip.config.Args, argv: [str], process_start: u64, mut sink: fknip.report.Sink) -> Measures needs { std.sys.Fs, std.sys.Stdio } {
+    let only = part_names(argv)
+    let m = Measures {
+        timings: fknip.model.Timings { on: args.performance || only.len() > 0 },
+        only,
+        has_memory: args.memory || args.memory_realtime,
+        is_realtime: args.memory_realtime,
+        process_start,
+    }
+    m.has_total = args.duration || m.has_memory || m.timings.on
+    if m.is_realtime {
+        sink.write(memory_line_head())
+    }
+    m.mark("start", mut sink)
+    if m.has_total {
+        m.run_start = std.perf.now_ns()
+    }
+    m
+}
+
+/// The values of `--performance-fn` on a command line.
+priv fn part_names(argv: [str]) -> Vec<str> {
+    let names: Vec<str> = []
+    let prefix = "--performance-fn="
+    for i in 0..argv.len() {
+        if argv[i] == "--" {
+            break
+        }
+        if argv[i] == "--performance-fn" && i + 1 < argv.len() {
+            names.push(argv[i + 1].clone())
+        } else if argv[i].starts_with(prefix) {
+            names.push("${argv[i][prefix.len()..]}")
+        }
+    }
+    names
+}
+
+/// Notes the memory in use at this point of the run.
+pub fn Measures.mark(mut m: Measures, label: str, mut sink: fknip.report.Sink) needs { std.sys.Fs, std.sys.Stdio } {
+    if !m.has_memory {
+        return
+    }
+    let mark = MemoryMark.take(label)
+    if m.is_realtime {
+        sink.write(mark.line())
+        flush(mut sink)
+    }
+    m.marks.push(mark)
+}
+
+/// Ends the run and prints what was measured. `columns` is the width of the terminal.
+pub fn Measures.report(mut m: Measures, columns: u64, mut sink: fknip.report.Sink) needs { std.sys.Fs, std.sys.Stdio } {
+    if !m.has_total {
+        return
+    }
+    let end = std.perf.now_ns()
+    m.mark("end", mut sink)
+    let duration = end - m.run_start
+    if m.timings.on {
+        sink.write("\n${timings_table(m.timings, m.only, duration, columns)}")
+    }
+    if m.has_memory && !m.is_realtime {
+        sink.write("\n${memory_table(m.marks, columns)}")
+    }
+    sink.write("\nTotal running time: ${pretty_duration(duration)} (+${pretty_duration(m.run_start - m.process_start)} startup)")
+}
+
+/// The table of `--performance` (knip: `getTimerifiedFunctionsTable`): how many turns each
+/// part took, the shortest, the longest and the median one, their sum, and its share of the
+/// `duration` of the run. Parts contain one another and worker threads run side by side, so
+/// the shares do not add up to 100%. `only` names the parts to list; empty lists all.
+priv fn timings_table(timings: fknip.model.Timings, only: Vec<str>, duration: u64, columns: u64) -> str {
+    let table = fknip.report.Table.new(columns)
+    table.with_header()
+    for part in timings.parts {
+        if only.len() > 0 && !only.contains(part.name) {
+            continue
+        }
+        let turns = part.turns.clone()
+        turns.sort()
+        let sum: u64 = 0
+        for ns in turns {
+            sum += ns
+        }
+        let median = turns[(turns.len() - 1) / 2]
+        let share: f64 = if duration > 0 { sum.to_f64() / duration.to_f64() * 100.0 } else { 0.0 }
+        table.row()
+        table.cell("Name", part.name)
+        table.cell_number("size", turns.len().to_i64())
+        duration_cell(mut table, "min", turns[0])
+        duration_cell(mut table, "max", turns[turns.len() - 1])
+        duration_cell(mut table, "median", median)
+        duration_cell(mut table, "sum", sum)
+        table.cell_number_formatted("%", share.round().to_i64(), "${std.text.fmt_f64_fixed(share, 0)}%")
+    }
+    table.sort("sum", fknip.report.SortOrder.Descending)
+    table.to_text()
+}
+
+priv fn duration_cell(mut table: fknip.report.Table, column: str, ns: u64) {
+    table.cell_number_formatted(column, ns.to_i64(), precise_duration(ns))
+}

@@ -1,0 +1,16 @@
+namespace fknip.plugins.react_email
+
+/// knip: `args.resolveInputs`: the commands with a preview need the package that serves
+/// it (another one before version 6); `--dir` holds the emails.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    if fknip.plugins.is_one_of(fknip.plugins.positional_text(parsed, 0), ["build", "dev", "start"]) {
+        let is_since_v6 = (manifest.major("react-email") ?? 6) >= 6
+        out.push(fknip.model.to_dependency(if is_since_v6 { "@react-email/ui" } else { "@react-email/preview-server" }))
+    }
+    if parsed.truthy("dir") {
+        let dir = fknip.plugins.join_strs(parsed.texts("dir"), ",")
+        out.push(fknip.model.to_entry("$dir/**/*.tsx"))
+    }
+    out
+}

@@ -1,0 +1,30 @@
+namespace fknip.plugins.react_native
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("react-native ") {
+            out.push(line[13..].clone())
+        }
+    }
+    out
+}
+
+test "react-native: packages of the configuration and of the command line tool" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"react-native":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/react-native.config.js", "module.exports = { dependencies: { 'lib-a': { platforms: {} }, 'lib-b': null }, platforms: { windows: { npmPackageName: 'react-native-windows' }, ios: {}, tv: { npmPackageName: '' } } }")?
+        assert inputs_found([])? == [
+            "dependency:lib-a",
+            "dependency:lib-b",
+            "dependency:react-native-windows production",
+            "entry:/p/react-native.config.js",
+            "dependency:@react-native-community/cli optional",
+            "dependency:@react-native-community/cli-platform-android optional",
+            "dependency:@react-native-community/cli-platform-ios optional",
+        ]
+    }
+}

@@ -1,0 +1,302 @@
+namespace fknip.extract
+
+/// knip's `memberRefsInFile.push(root, path)`: `root.path` is read and `root` is not an
+/// import; an export named `root` with a member `path` is used in its own file.
+priv fn note_member_ref(mut w: Walk, root: str, path: str) {
+    if w.skip_exports {
+        return
+    }
+    let root_id = name_id(mut w, root)
+    let from = w.member_text.len().to_u32()
+    w.member_text.push(path)
+    w.member_refs.push(MemberRef { root: root_id, from, to: w.member_text.len().to_u32() })
+}
+
+/// `note_member_ref` for the path `first.second`.
+priv fn note_member_ref2(mut w: Walk, root: str, first: str, second: str) {
+    if w.skip_exports {
+        return
+    }
+    let root_id = name_id(mut w, root)
+    let from = w.member_text.len().to_u32()
+    w.member_text.push(first)
+    w.member_text.push(".")
+    w.member_text.push(second)
+    w.member_refs.push(MemberRef { root: root_id, from, to: w.member_text.len().to_u32() })
+}
+
+/// knip's `markWholeObjectRead`.
+@inline
+priv fn mark_whole_read(mut w: Walk, uses: u32, imported: u32) {
+    let name = own(name_text(w, imported))
+    use_name(mut w, uses, USE_ENUMERATED, name)
+}
+
+/// knip's `handleAwaitedImportMember`: `(await import("x")).member`.
+priv fn awaited_import_member(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, import_expr: u32, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    let source = a.child(import_expr, .Source)
+    let specifier: view str = text_of(a, s, source)
+    let member: view str = member_name(a, s, n)
+    if specifier.len() == 0 || member.len() == 0 || w.handled_imports.contains(a.start(import_expr)) {
+        return
+    }
+    let _ = w.handled_imports.insert(a.start(import_expr))
+    let _ = add_import(mut w, s, specifier, member, "", "", a.start(source), fknip.model.IMPORT_DYNAMIC | caught_flag(w), NONE, NONE, resolve)
+    let uses = uses_of_specifier(mut w, specifier, resolve)
+    if uses != NONE {
+        use_name(mut w, uses, USE_ENUMERATED, member)
+    }
+}
+
+/// knip's `handleMemberExpression`.
+priv fn member_expression(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    let object_node = a.child(n, .Object)
+    let property = a.child(n, .Property)
+    let computed = a.has_flag(n, fknip.syntax.FLAG_COMPUTED)
+    let object_kind = a.nodes[object_node].kind
+
+    // The common case first: `name.prop` where nothing is known about `name`.
+    if object_kind != .Identifier && object_kind != .MemberExpression {
+        let object = unwrap(a, object_node)
+        if is_require_call(a, s, object) && !w.handled_imports.contains(a.start(object)) {
+            let member: view str = member_name(a, s, n)
+            if member.len() > 0 {
+                let arg = a.list(object, .Arguments)[0]
+                let tags = if w.current_var_decl != NONE { tags_at(w, w.current_var_decl) } else { NONE }
+                let _ = add_import(mut w, s, text_of(a, s, arg), member, "", "", a.start(arg), fknip.model.IMPORT_NONE, NONE, tags, resolve)
+            }
+            return
+        }
+        if a.nodes[object].kind == .AwaitExpression && a.nodes[a.child(object, .Argument)].kind == .ImportExpression {
+            awaited_import_member(mut w, a, s, n, a.child(object, .Argument), resolve)
+        }
+        return
+    }
+
+    let property_is_id = is_id(a, property)
+    let inner_object = if object_kind == .MemberExpression { a.child(object_node, .Object) } else { 0u32 }
+    let inner_kind = a.nodes[inner_object].kind
+
+    if inner_kind == .MemberExpression && !computed && property_is_id {
+        let _ = w.chained.insert(object_node)
+    }
+
+    if object_kind == .Identifier {
+        let local: view str = a.name(s, object_node)
+        let local_id = name_find(w, local)
+        let shadowed = is_shadowed(w, local_id, a.start(object_node))
+        let import: Option<LocalImport> = if shadowed { .None } else { local_of(w, local_id) }
+        if import is .Some(imp) {
+            let uses = uses_of_import(w, imp)
+            if uses != NONE {
+                let member: view str = s[0..0]
+                let done = false
+                if !computed && property_is_id {
+                    member = a.name(s, property)
+                } else if computed && is_text(a, property) {
+                    let value: view str = text_of(a, s, property)
+                    if !imp.is_namespace && is_numeric_key(value) {
+                        mark_whole_read(mut w, uses, imp.imported)
+                        return
+                    }
+                    member = value
+                } else if computed && imp.is_namespace {
+                    use_opaque(mut w, uses)
+                    return
+                } else if computed {
+                    mark_whole_read(mut w, uses, imp.imported)
+                    return
+                }
+                if member.len() > 0 && !done {
+                    if imp.is_dynamic {
+                        use_name(mut w, uses, USE_IMPORT, member)
+                    } else {
+                        use_member_ref(mut w, uses, local, member)
+                    }
+                }
+            }
+        } else if !shadowed && !computed && property_is_id {
+            note_member_ref(mut w, local, a.name(s, property))
+        }
+
+        if local_id != NONE && w.info[local_id].aliases != NONE {
+            set_flag(mut w, local_id, NF_ACCESSED_ALIAS)
+            let member: view str = s[0..0]
+            let whole = false
+            if !computed && property_is_id {
+                member = a.name(s, property)
+            } else if computed && is_text(a, property) {
+                let value: view str = text_of(a, s, property)
+                if is_numeric_key(value) {
+                    whole = true
+                } else {
+                    member = value
+                }
+            } else if computed {
+                whole = true
+            }
+            let at = w.info[local_id].aliases
+            while at != NONE {
+                let alias = w.aliases[at]
+                at = alias.next
+                let uses = uses_of_import(w, alias.import)
+                if uses == NONE {
+                    continue
+                }
+                if whole {
+                    mark_whole_read(mut w, uses, alias.import.imported)
+                } else if member.len() > 0 {
+                    let alias_name = own(name_text(w, alias.id))
+                    use_member_ref(mut w, uses, alias_name, member)
+                }
+            }
+        }
+        return
+    }
+
+    // From here on the object is itself a member expression: `x.y.z`, `x.y[z]`, ...
+    let mid_node = a.child(object_node, .Property)
+    let object_is_dot = !a.has_flag(object_node, fknip.syntax.FLAG_COMPUTED)
+    let simple_object = object_is_dot && inner_kind == .Identifier && is_id(a, mid_node)
+
+    if computed && simple_object {
+        let root: view str = a.name(s, inner_object)
+        let root_id = name_find(w, root)
+        if !is_shadowed(w, root_id, a.start(inner_object)) {
+            if local_of(w, root_id) is .Some(imp) {
+                if imp.is_namespace {
+                    let uses = uses_of_import(w, imp)
+                    if uses != NONE {
+                        let mid: view str = a.name(s, mid_node)
+                        let has_value = is_text(a, property)
+                        let value: view str = text_of(a, s, property)
+                        if has_value && !is_numeric_key(value) {
+                            let path = ""
+                            path.push(mid)
+                            path.push(".")
+                            path.push(value)
+                            use_member_ref(mut w, uses, root, path)
+                        } else {
+                            use_name(mut w, uses, USE_ENUMERATED, mid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if simple_object && !computed && property_is_id {
+        let root: view str = a.name(s, inner_object)
+        let root_id = name_find(w, root)
+        if !is_shadowed(w, root_id, a.start(inner_object)) {
+            let mid: view str = a.name(s, mid_node)
+            let prop: view str = a.name(s, property)
+            if local_of(w, root_id) is .Some(imp) {
+                let uses = uses_of_import(w, imp)
+                if uses != NONE {
+                    if imp.is_dynamic {
+                        use_member_ref(mut w, uses, mid, prop)
+                    } else {
+                        use_member_ref(mut w, uses, root, mid)
+                        if !w.chained.contains(n) {
+                            let path = ""
+                            path.push(mid)
+                            path.push(".")
+                            path.push(prop)
+                            use_member_ref(mut w, uses, root, path)
+                        }
+                    }
+                }
+                if !imp.is_namespace {
+                    if local_of(w, name_find(w, mid)) is .Some(mid_import) {
+                        let mid_uses = uses_of_import(w, mid_import)
+                        if mid_uses != NONE {
+                            use_member_ref(mut w, mid_uses, mid, prop)
+                        }
+                    }
+                }
+            } else {
+                note_member_ref(mut w, root, mid)
+                note_member_ref2(mut w, root, mid, prop)
+            }
+        }
+    }
+
+    if inner_kind == .MemberExpression && !w.chained.contains(n) {
+        // The longest chain `root.a.b.c`: every prefix is a reference.
+        w.chain.clear()
+        let root = n
+        while is_dot_member(a, root) && is_id(a, a.child(root, .Property)) {
+            w.chain.push(a.child(root, .Property))
+            root = a.child(root, .Object)
+        }
+        if is_id(a, root) {
+            let root_name: view str = a.name(s, root)
+            let root_id = name_find(w, root_name)
+            if !is_shadowed(w, root_id, a.start(root)) {
+                let import = local_of(w, root_id)
+                let uses = if import is .Some(imp) { uses_of_import(w, imp) } else { NONE }
+                if uses != NONE || import is .None {
+                    let path = ""
+                    let i = w.chain.len()
+                    while i > 0 {
+                        i -= 1
+                        if path.len() > 0 {
+                            path.push(".")
+                        }
+                        path.push(a.name(s, w.chain[i]))
+                        if uses != NONE {
+                            use_member_ref(mut w, uses, root_name, path)
+                        } else {
+                            note_member_ref(mut w, root_name, path)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if simple_object {
+        let container = name_find(w, a.name(s, inner_object))
+        if container != NONE && w.info[container].containers != NONE {
+            let key = name_find(w, a.name(s, mid_node))
+            let at = w.info[container].containers
+            while at != NONE {
+                if w.containers[at].key == key {
+                    let entry = w.containers[at]
+                    let uses = uses_of_import(w, entry.import)
+                    if uses != NONE {
+                        let member: view str = member_name(a, s, n)
+                        if member.len() > 0 {
+                            let id_name = own(name_text(w, entry.id))
+                            use_member_ref(mut w, uses, id_name, member)
+                            w.containers[at].accessed = true
+                        }
+                    }
+                    break
+                }
+                at = w.containers[at].next
+            }
+        }
+    }
+}
+
+/// knip's `handleJSXMemberExpression`: `<ns.Component />`.
+priv fn jsx_member_expression(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32) {
+    let object = a.child(n, .Object)
+    let property = a.child(n, .Property)
+    if a.nodes[object].kind != .JSXIdentifier || a.nodes[property].kind != .JSXIdentifier {
+        return
+    }
+    let local: view str = a.name(s, object)
+    let member: view str = a.name(s, property)
+    if member.len() == 0 {
+        return
+    }
+    if local_of(w, name_find(w, local)) is .Some(imp) {
+        let uses = uses_of_import(w, imp)
+        if uses != NONE {
+            use_member_ref(mut w, uses, local, member)
+        }
+    }
+}

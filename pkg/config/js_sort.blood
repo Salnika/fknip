@@ -1,0 +1,128 @@
+namespace fknip.config
+
+/// Sorts `items` the way `Array.prototype.sort(compare)` does in V8 for an array of fewer
+/// than 64 items: it takes the run the array starts with (turned round when it descends)
+/// and inserts the other items one by one by binary search. With a comparator that
+/// contradicts itself, as knip's `byPathDepth` does for names with `*` segments, the
+/// result depends on these exact steps; with a consistent one this is a stable sort (as V8's
+/// is for any length).
+///
+/// `compare(a, b)` is negative when `a` goes first, positive when `b` does, 0 to keep the
+/// order.
+pub fn js_sort(mut items: Vec<str>, compare: (str, str) -> i64) {
+    let n = items.len()
+    if n < 2 {
+        return
+    }
+    let descending = compare(items[1], items[0]) < 0
+    let run: u64 = 2
+    while run < n {
+        let order = compare(items[run], items[run - 1])
+        if descending {
+            if order >= 0 {
+                break
+            }
+        } else if order < 0 {
+            break
+        }
+        run += 1
+    }
+    if descending {
+        let lo: u64 = 0
+        let hi = run - 1
+        while lo < hi {
+            items.swap(lo, hi)
+            lo += 1
+            hi -= 1
+        }
+    }
+    let start = run
+    while start < n {
+        let left: u64 = 0
+        let right = start
+        while left < right {
+            let mid = left + (right - left) / 2
+            if compare(items[start], items[mid]) < 0 {
+                right = mid
+            } else {
+                left = mid + 1
+            }
+        }
+        let at = start
+        while at > left {
+            items.swap(at, at - 1)
+            at -= 1
+        }
+        start += 1
+    }
+}
+
+/// How many `/`-separated segments `name` has, and whether one of them is `*` or `**`.
+priv fn segments(name: str) -> (u64, bool) {
+    let b: [u8] = name
+    let count: u64 = 1
+    let star = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= b.len() {
+        if i == b.len() || b[i] == '/' {
+            let len = i - from
+            if (len == 1 && b[from] == '*') || (len == 2 && b[from] == '*' && b[from + 1] == '*') {
+                star = true
+            }
+            if i < b.len() {
+                count += 1
+            }
+            from = i + 1
+        }
+        i += 1
+    }
+    (count, star)
+}
+
+/// knip's `byPathDepth`: orders workspace names and patterns from the root to the deepest
+/// path. Fewer segments go first; among equals a name with a `*` or `**` segment goes
+/// first, then the shorter text.
+pub fn by_path_depth(a: str, b: str) -> i64 {
+    let sa = segments(a)
+    let sb = segments(b)
+    if sa.0 != sb.0 {
+        return sa.0.to_i64() - sb.0.to_i64()
+    }
+    if sa.1 {
+        return -1
+    }
+    if sb.1 {
+        return 1
+    }
+    fknip.text.utf16_len(a).to_i64() - fknip.text.utf16_len(b).to_i64()
+}
+
+/// The order of JavaScript's `Array.prototype.sort()` without a comparator: by UTF-16
+/// code units. Negative when `a` sorts first, zero when they are equal.
+pub fn by_code_units(a: str, b: str) -> i64 {
+    let x: [u8] = a
+    let y: [u8] = b
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        if x[i] == y[i] {
+            continue
+        }
+        // Bytes order like code points. Code units do too, except that a character past
+        // U+FFFF (two surrogates, first byte 0xF0 or more) sorts before U+E000..U+FFFF
+        // (first byte 0xEE or 0xEF).
+        let high_x = x[i] >= 0xF0
+        let high_y = y[i] >= 0xF0
+        if high_x && !high_y && y[i] >= 0xEE {
+            return -1
+        }
+        if high_y && !high_x && x[i] >= 0xEE {
+            return 1
+        }
+        return if x[i] < y[i] { -1 } else { 1 }
+    }
+    if x.len() == y.len() {
+        return 0
+    }
+    if x.len() < y.len() { -1 } else { 1 }
+}

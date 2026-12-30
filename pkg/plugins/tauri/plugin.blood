@@ -1,0 +1,21 @@
+namespace fknip.plugins.tauri
+
+/// knip: `resolveConfig`: the commands Tauri runs before its own (`Tauri.toml` spells the
+/// keys with dashes): a text, or `{ script, cwd }`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let build = ctx.get(config, "build")
+    for keys in [("beforeDevCommand", "before-dev-command"), ("beforeBuildCommand", "before-build-command"), ("beforeBundleCommand", "before-bundle-command")] {
+        let camel = ctx.get(build, keys.0)
+        let command = if ctx.is_nullish(camel) { ctx.get(build, keys.1) } else { camel }
+        let script = ctx.str(if ctx.is_str(command) { command } else { ctx.get(command, "script") })
+        if script.len() == 0 {
+            continue
+        }
+        let cwd = ctx.str(ctx.get(command, "cwd"))
+        let dir = if cwd.len() > 0 { fknip.vfs.join(ctx.config_file_dir, cwd) } else { ctx.cwd.clone() }
+        let manifest_of = if ctx.manifests.find(dir) is .Some(_) { dir.clone() } else { "" }
+        for input in ctx.inputs_from_scripts([script], fknip.plugins.ScriptRun { cwd: dir.clone(), optional_binaries: true, manifest_of }) {
+            out.push(fknip.plugins.in_dir(input.clone(), dir))
+        }
+    }
+}

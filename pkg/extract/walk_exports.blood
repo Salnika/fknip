@@ -1,0 +1,441 @@
+namespace fknip.extract
+
+/// knip's `hasExplicitFunctionReturnType`.
+priv fn has_explicit_return_type(a: fknip.syntax.Ast, n: u32) -> bool {
+    let kind = a.nodes[n].kind
+    (kind == .ArrowFunctionExpression || kind == .FunctionExpression || kind == .FunctionDeclaration) && a.child(n, .ReturnType) != 0
+}
+
+/// A destructured export: `export const { a, ...rest } = init`, `export const [a] = init`.
+priv fn add_destructured_export(mut w: Walk, a: fknip.syntax.Ast, s: str, target: u32, init: u32, tags: u32) {
+    let name: view str = a.name(s, target)
+    add_plain_export(mut w, s, name, .Unknown, a.start(target), .None, tags)
+    let id = name_id(mut w, name)
+    if init != 0 {
+        let seen = new_seen(mut w)
+        collect_refs_in_type(mut w, a, s, init, id, false, seen, NONE)
+    }
+    set_flag(mut w, id, NF_DESTRUCTURED_EXPORT)
+}
+
+/// `findSpreads` inside knip's `handleExportNamed`: `export const x = { ...imported }`
+/// re-exports what it spreads. `path` is the dotted position of `object` in the export.
+/// Returns true when a spread of an import was found.
+priv fn find_spreads(mut w: Walk, a: fknip.syntax.Ast, s: str, object: u32, path: str, export_name: u32) -> bool {
+    let found = false
+    for p in a.list(object, .Properties) {
+        let kind = a.nodes[p].kind
+        if kind == .SpreadElement && is_id(a, a.child(p, .Argument)) {
+            let name: view str = a.name(s, a.child(p, .Argument))
+            if local_of(w, name_find(w, name)) is .Some(import) {
+                found = true
+                let uses = uses_of_import(w, import)
+                if uses != NONE {
+                    use_re_export_as(mut w, uses, name, path)
+                }
+                set_flag(mut w, export_name, NF_ACCESSED_ALIAS)
+            }
+        } else if kind == .Property && a.nodes[a.child(p, .Value)].kind == .ObjectExpression {
+            let key: view str = key_name(a, s, a.child(p, .Key))
+            if key.len() > 0 {
+                let nested = ""
+                nested.push(path)
+                nested.push(".")
+                nested.push(key)
+                // The depth is the nesting of object literals in the source.
+                if find_spreads(mut w, a, s, a.child(p, .Value), nested, export_name) {
+                    found = true
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The fix for an export specifier `{ a as b }`: remove the specifier.
+priv fn specifier_fix(w: Walk, s: str, a: fknip.syntax.Ast, spec: u32, is_type: bool) -> Option<fknip.model.Fix> {
+    if (w.fix_exports && !is_type) || (w.fix_types && is_type) {
+        return .Some(fknip.model.Fix {
+            start: unit_at(w, s, a.start(spec)),
+            end: unit_at(w, s, a.end(spec)),
+            flags: fknip.model.FIX_OBJECT_BINDING | fknip.model.FIX_EMPTY_DECLARATION,
+        })
+    }
+    .None
+}
+
+/// knip's `handleExportNamed`.
+priv fn export_named(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32) {
+    if w.skip_exports || in_namespace(w, a, n) {
+        return
+    }
+    let decl_is_type = a.has_flag(n, fknip.syntax.FLAG_TYPE_ONLY)
+    let export_start = a.start(n)
+    let decl_tags = tags_at(w, export_start)
+
+    if a.child(n, .Source) != 0 {
+        for spec in a.list(n, .Specifiers) {
+            let exported = a.child(spec, .Exported)
+            let local = a.child(spec, .Local)
+            let name: view str = if is_id(a, exported) { a.name(s, exported) } else if is_id(a, local) { a.name(s, local) } else { s[0..0] }
+            if name.len() == 0 {
+                continue
+            }
+            let is_type = decl_is_type || a.has_flag(spec, fknip.syntax.FLAG_TYPE_ONLY)
+            let fix = specifier_fix(w, s, a, spec, is_type)
+            let pos = if exported != 0 { a.start(exported) } else { a.start(spec) }
+            let spec_tags = tags_at(w, a.start(spec))
+            add_export(mut w, s, name, if is_type { fknip.model.SymbolType.Type } else { fknip.model.SymbolType.Unknown }, pos, [], fix, true, decl_tags, name, true)
+            if spec_tags != NONE {
+                // knip builds one set from the statement's tags and the specifier's.
+                let at = export_index(w, name)
+                let merged: Vec<str> = std.mem.take(mut w.facts.exports[at].tags)
+                tag_set_add_to(w, s, spec_tags, mut merged)
+                w.facts.exports[at].tags = merged
+            }
+        }
+        return
+    }
+
+    let decl = a.child(n, .Declaration)
+    if decl != 0 {
+        let kind = a.nodes[decl].kind
+        if kind == .VariableDeclaration {
+            let declarators = a.list(decl, .Declarations)
+            for d in declarators {
+                let id = a.child(d, .Id)
+                let init = a.child(d, .Init)
+                let id_kind = a.nodes[id].kind
+                if id_kind == .ObjectPattern {
+                    for p in a.list(id, .Properties) {
+                        let value = a.child(p, .Value)
+                        if a.nodes[p].kind == .RestElement {
+                            if is_id(a, a.child(p, .Argument)) {
+                                add_destructured_export(mut w, a, s, a.child(p, .Argument), init, decl_tags)
+                            }
+                        } else if is_id(a, value) {
+                            add_destructured_export(mut w, a, s, value, init, decl_tags)
+                        } else if a.nodes[value].kind == .AssignmentPattern && is_id(a, a.child(value, .Left)) {
+                            add_destructured_export(mut w, a, s, a.child(value, .Left), init, decl_tags)
+                        }
+                    }
+                } else if id_kind == .ArrayPattern {
+                    for el in a.list(id, .Elements) {
+                        if el == 0 {
+                            continue
+                        }
+                        if is_id(a, el) {
+                            add_destructured_export(mut w, a, s, el, init, decl_tags)
+                        } else if a.nodes[el].kind == .RestElement && is_id(a, a.child(el, .Argument)) {
+                            add_destructured_export(mut w, a, s, a.child(el, .Argument), init, decl_tags)
+                        }
+                    }
+                } else if id_kind == .Identifier {
+                    let name: view str = a.name(s, id)
+                    let name_ident = name_id(mut w, name)
+                    let fix: Option<fknip.model.Fix> = if declarators.len() == 1 { keyword_fix(w, s, export_start) } else { .None }
+                    let init_kind = a.nodes[init].kind
+                    let is_re_export = false
+                    if init_kind == .Identifier {
+                        if local_of(w, name_find(w, a.name(s, init))) is .Some(import) {
+                            is_re_export = true
+                            re_export_local(mut w, import, name)
+                        }
+                    }
+                    if init_kind == .ObjectExpression {
+                        if find_spreads(mut w, a, s, init, name, name_ident) {
+                            is_re_export = true
+                        }
+                    }
+                    add_export(mut w, s, name, .Unknown, a.start(id), [], fix, is_re_export, decl_tags, "", false)
+                    let annotation = a.child(id, .TypeAnnotation)
+                    if annotation != 0 {
+                        let seen = new_seen(mut w)
+                        collect_refs_in_type(mut w, a, s, annotation, name_ident, true, seen, NONE)
+                    } else if init != 0 {
+                        let seen = new_seen(mut w)
+                        collect_refs_in_type(mut w, a, s, init, name_ident, has_explicit_return_type(a, init), seen, NONE)
+                    }
+                    if !is_re_export && init_kind == .Identifier && !tag_set_has(w, s, decl_tags, fknip.model.ALIAS_TAG) {
+                        let local = name_id(mut w, a.name(s, init))
+                        w.export_aliases.push(ExportAlias { local, symbol: name_ident, pos: a.start(id) })
+                    }
+                }
+            }
+        } else if (kind == .FunctionDeclaration || kind == .TSDeclareFunction) && a.child(decl, .Id) != 0 {
+            let id = a.child(decl, .Id)
+            let name: view str = a.name(s, id)
+            add_plain_export(mut w, s, name, .Function, a.start(id), keyword_fix(w, s, export_start), decl_tags)
+            let name_ident = name_id(mut w, name)
+            let seen = new_seen(mut w)
+            collect_refs_in_type(mut w, a, s, decl, name_ident, has_explicit_return_type(a, decl), seen, NONE)
+        } else if kind == .ClassDeclaration && a.child(decl, .Id) != 0 {
+            let id = a.child(decl, .Id)
+            let name: view str = a.name(s, id)
+            add_plain_export(mut w, s, name, .Class, a.start(id), keyword_fix(w, s, export_start), decl_tags)
+            let name_ident = name_id(mut w, name)
+            let seen = new_seen(mut w)
+            collect_refs_in_type(mut w, a, s, decl, name_ident, true, seen, NONE)
+        } else if kind == .TSTypeAliasDeclaration {
+            let id = a.child(decl, .Id)
+            let name: view str = a.name(s, id)
+            add_plain_export(mut w, s, name, .Type, a.start(id), keyword_type_fix(w, s, export_start), decl_tags)
+            let name_ident = name_id(mut w, name)
+            let seen = new_seen(mut w)
+            collect_refs_in_type(mut w, a, s, a.child(decl, .TypeAnnotation), name_ident, false, seen, NONE)
+        } else if kind == .TSInterfaceDeclaration {
+            let id = a.child(decl, .Id)
+            let name: view str = a.name(s, id)
+            add_plain_export(mut w, s, name, .Interface, a.start(id), keyword_type_fix(w, s, export_start), decl_tags)
+            let name_ident = name_id(mut w, name)
+            let seen = new_seen(mut w)
+            collect_refs_in_type(mut w, a, s, a.child(decl, .Body), name_ident, false, seen, NONE)
+            for ext in a.list(decl, .Extends) {
+                let e = a.child(ext, .Expression)
+                if is_id(a, e) {
+                    let ref_id = name_id(mut w, a.name(s, e))
+                    add_ref_in_export(mut w, ref_id, name_ident)
+                }
+            }
+        } else if kind == .TSEnumDeclaration {
+            let id = a.child(decl, .Id)
+            let members = enum_members(mut w, a, s, decl)
+            add_export(mut w, s, a.name(s, id), .Enum, a.start(id), move members, keyword_type_fix(w, s, export_start), false, decl_tags, "", false)
+        } else if kind == .TSModuleDeclaration && a.nodes[decl].op != fknip.syntax.MODULE_GLOBAL && is_id(a, a.child(decl, .Id)) {
+            let id = a.child(decl, .Id)
+            let members = namespace_members(mut w, a, s, decl)
+            add_export(mut w, s, a.name(s, id), .Namespace, a.start(id), move members, keyword_fix(w, s, export_start), false, decl_tags, "", false)
+        }
+    }
+
+    for spec in a.list(n, .Specifiers) {
+        let exported = a.child(spec, .Exported)
+        let local = a.child(spec, .Local)
+        let local_name: view str = if is_id(a, local) { a.name(s, local) } else { s[0..0] }
+        let name: view str = if is_id(a, exported) { a.name(s, exported) } else { local_name }
+        let is_type = decl_is_type || a.has_flag(spec, fknip.syntax.FLAG_TYPE_ONLY)
+        let fix = specifier_fix(w, s, a, spec, is_type)
+        let import: Option<LocalImport> = if local_name.len() > 0 { local_of(w, name_find(w, local_name)) } else { .None }
+        let is_re_export = false
+        let is_binding_re_export = false
+        if import is .Some(imp) {
+            is_re_export = true
+            is_binding_re_export = !imp.is_dynamic
+            if name.len() > 0 {
+                re_export_local(mut w, imp, name)
+            }
+        }
+        if name.len() == 0 {
+            // `export { "a b" }`: knip files it under the key `undefined`, which nothing reads.
+            continue
+        }
+        let pos = if exported != 0 { a.start(exported) } else { a.start(spec) }
+        add_export(mut w, s, name, if is_type { fknip.model.SymbolType.Type } else { fknip.model.SymbolType.Unknown }, pos, [], fix, is_re_export, decl_tags, local_name, is_binding_re_export)
+        let name_ident = name_id(mut w, name)
+        set_flag(mut w, name_ident, NF_SPECIFIER_EXPORT)
+        if local_name.len() > 0 {
+            let local_id = name_id(mut w, local_name)
+            add_local_to_export(mut w, local_id, name_ident)
+        }
+    }
+}
+
+/// knip's `handleExportDefault`.
+priv fn export_default(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32) {
+    if w.skip_exports || in_namespace(w, a, n) {
+        return
+    }
+    let decl = a.child(n, .Declaration)
+    let kind = a.nodes[decl].kind
+    let id = a.child(decl, .Id)
+    let is_function = kind == .FunctionDeclaration || kind == .TSDeclareFunction
+    let is_named = kind == .TSInterfaceDeclaration || ((kind == .ClassDeclaration || is_function) && id != 0)
+    let node_start = a.start(n)
+    let start = node_start
+    if kind == .ClassDeclaration {
+        let decorators = a.list(decl, .Decorators)
+        if decorators.len() > 0 && a.start(decorators[0]) < start {
+            start = a.start(decorators[0])
+        }
+    }
+    let fix: Option<fknip.model.Fix> = if w.fix_exports || w.fix_types {
+        if is_named {
+            .Some(fknip.model.Fix { start: unit_at(w, s, node_start), end: unit_at(w, s, a.start(decl)), flags: 0 })
+        } else {
+            .Some(fknip.model.Fix { start: unit_at(w, s, start), end: unit_at(w, s, a.end(n)) + 1, flags: 0 })
+        }
+    } else {
+        .None
+    }
+    let default_id = name_id(mut w, "default")
+    let export_kind = fknip.model.SymbolType.Unknown
+    let pos = a.start(decl)
+    let binding: view str = "default"
+    let tags = tags_at(w, node_start)
+    if is_function {
+        export_kind = .Function
+        if id != 0 {
+            pos = a.start(id)
+            binding = a.name(s, id)
+        }
+        let seen = new_seen(mut w)
+        collect_refs_in_type(mut w, a, s, decl, default_id, has_explicit_return_type(a, decl), seen, NONE)
+    } else if kind == .ClassDeclaration {
+        export_kind = .Class
+        if id != 0 {
+            pos = a.start(id)
+            binding = a.name(s, id)
+        }
+        let seen = new_seen(mut w)
+        collect_refs_in_type(mut w, a, s, decl, default_id, true, seen, NONE)
+        if id != 0 {
+            let local = name_id(mut w, a.name(s, id))
+            add_local_to_export(mut w, local, default_id)
+        }
+    } else if kind == .TSInterfaceDeclaration {
+        export_kind = .Interface
+        pos = a.start(id)
+        binding = a.name(s, id)
+        let seen = new_seen(mut w)
+        collect_refs_in_type(mut w, a, s, a.child(decl, .Body), default_id, false, seen, NONE)
+    } else if kind == .Identifier {
+        let name: view str = a.name(s, decl)
+        let local = name_id(mut w, name)
+        let declared = w.info[local].decl_type
+        if declared != 0 {
+            export_kind = std.arena.Ordinal.of<fknip.model.SymbolType>((declared - 1).to_u64())
+        }
+        add_local_to_export(mut w, local, default_id)
+        if local_of(w, local) is .Some(import) {
+            re_export_local(mut w, import, "default")
+        } else if !tag_set_has(w, s, tags, fknip.model.ALIAS_TAG) {
+            w.export_aliases.push(ExportAlias { local, symbol: default_id, pos: a.start(decl) })
+        }
+    }
+    add_export(mut w, s, "default", export_kind, pos, [], fix, false, tags, binding, false)
+}
+
+/// knip's `handleExportAssignment`: `export = value`.
+priv fn export_assignment(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32) {
+    if w.skip_exports || in_namespace(w, a, n) {
+        return
+    }
+    let expr = a.child(n, .Expression)
+    let is_re_export = false
+    if is_id(a, expr) {
+        let name: view str = a.name(s, expr)
+        if local_of(w, name_find(w, name)) is .Some(import) {
+            is_re_export = true
+            let uses = uses_of_import(w, import)
+            if uses != NONE {
+                use_re_export_as(mut w, uses, name, "default")
+                use_ref(mut w, uses, name)
+            }
+        }
+    }
+    add_export(mut w, s, "default", .Unknown, a.start(expr), [], .None, is_re_export, tags_at(w, a.start(n)), "", false)
+}
+
+/// knip's `handleExpressionStatement`: bare references to destructured exports, and the
+/// CommonJS export forms of a JavaScript file (`module.exports = ...`, `exports.x = ...`).
+priv fn expression_statement(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    let expr = a.child(n, .Expression)
+    let expr_kind = a.nodes[expr].kind
+    if expr_kind == .Identifier {
+        let id = name_find(w, a.name(s, expr))
+        if has_flag(w, id, NF_DESTRUCTURED_EXPORT) {
+            set_flag(mut w, id, NF_BARE_EXPR_REF)
+        }
+        return
+    }
+    if !w.is_js || expr_kind != .AssignmentExpression || a.nodes[expr].op != fknip.syntax.OP_ASSIGN {
+        return
+    }
+    let left = a.child(expr, .Left)
+    if a.nodes[left].kind != .MemberExpression {
+        return
+    }
+    let right = a.child(expr, .Right)
+    let left_object = a.child(left, .Object)
+    let left_property = a.child(left, .Property)
+    let left_computed = a.has_flag(left, fknip.syntax.FLAG_COMPUTED)
+
+    let on_exports = a.is_ident(s, left_object, "exports") || (is_dot_member(a, left_object) && a.is_ident(s, a.child(left_object, .Object), "module") && a.name(s, a.child(left_object, .Property)) == "exports")
+    if on_exports {
+        let export_name: view str = if !left_computed && is_id(a, left_property) {
+            a.name(s, left_property)
+        } else if left_computed && is_text(a, left_property) {
+            text_of(a, s, left_property)
+        } else {
+            s[0..0]
+        }
+        if export_name.len() == 0 {
+            return
+        }
+        let is_re_export = false
+        if a.nodes[right].kind == .MemberExpression {
+            let object = unwrap(a, a.child(right, .Object))
+            if is_require_call(a, s, object) {
+                let arg = a.list(object, .Arguments)[0]
+                let member: view str = member_name(a, s, right)
+                if member.len() > 0 {
+                    let alias: view str = if export_name != member { export_name } else { s[0..0] }
+                    let _ = add_import(mut w, s, text_of(a, s, arg), member, alias, "", a.start(arg), fknip.model.IMPORT_RE_EXPORT, NONE, NONE, resolve)
+                    let _ = w.handled_imports.insert(a.start(object))
+                    is_re_export = true
+                }
+            }
+        }
+        if !w.skip_exports {
+            let fix = export_fix(w, s, a.start(n), a.end(n), 0, 0)
+            add_export(mut w, s, export_name, .Unknown, a.start(left_property), [], fix, is_re_export, NONE, "", false)
+        }
+        return
+    }
+
+    if !left_computed && a.is_ident(s, left_object, "module") && a.name(s, left_property) == "exports" {
+        let right_kind = a.nodes[right].kind
+        if right_kind == .ObjectExpression {
+            if w.skip_exports {
+                return
+            }
+            let props = a.list(right, .Properties)
+            let all_shorthand = props.len() > 0
+            for p in props {
+                if a.nodes[p].kind != .Property || !a.has_flag(p, fknip.syntax.FLAG_SHORTHAND) {
+                    all_shorthand = false
+                }
+            }
+            if all_shorthand {
+                for p in props {
+                    let key = a.child(p, .Key)
+                    if is_id(a, key) {
+                        let fix = export_fix(w, s, a.start(p), a.end(p), 0, fknip.model.FIX_OBJECT_BINDING)
+                        add_plain_export(mut w, s, a.name(s, key), .Unknown, a.start(key), fix, NONE)
+                    }
+                }
+            } else {
+                add_plain_export(mut w, s, "default", .Unknown, a.start(right), .None, NONE)
+            }
+            for p in props {
+                if a.nodes[p].kind != .SpreadElement {
+                    continue
+                }
+                let arg = a.child(p, .Argument)
+                if a.nodes[arg].kind == .CallExpression && a.is_ident(s, a.child(arg, .Callee), "require") {
+                    let args = a.list(arg, .Arguments)
+                    if args.len() > 0 && is_text(a, args[0]) {
+                        let _ = add_import(mut w, s, text_of(a, s, args[0]), fknip.model.IMPORT_STAR, "", "", a.start(args[0]), fknip.model.IMPORT_RE_EXPORT, NONE, NONE, resolve)
+                    }
+                }
+            }
+        } else if right_kind == .CallExpression && a.is_ident(s, a.child(right, .Callee), "require") {
+            let args = a.list(right, .Arguments)
+            if args.len() > 0 && is_text(a, args[0]) {
+                let _ = add_import(mut w, s, text_of(a, s, args[0]), fknip.model.IMPORT_STAR, "", "", a.start(args[0]), fknip.model.IMPORT_RE_EXPORT, NONE, NONE, resolve)
+            }
+        } else if !w.skip_exports {
+            add_plain_export(mut w, s, "default", .Unknown, a.start(right), .None, NONE)
+        }
+    }
+}

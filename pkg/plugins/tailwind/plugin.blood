@@ -1,0 +1,28 @@
+namespace fknip.plugins.tailwind
+
+/// knip: `registerCompilers`: `.css` files, when a Tailwind package is a dependency.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    for name in meta().enablers {
+        if setup.has_dependency(name) {
+            setup.register(".css", 0)
+            return
+        }
+    }
+}
+
+/// knip's compiler: the style sheets, plugins and files a style sheet names, as imports.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    compile_css(source)
+}
+
+/// knip: `args.resolveInputs`: the style sheet of `--input`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    if !parsed.truthy("input") {
+        return []
+    }
+    let out: Vec<fknip.model.Input> = []
+    for v in parsed.get("input") {
+        out.push(fknip.model.Input { production: true, dir: cwd.clone(), ..fknip.model.to_entry_path(v.text) })
+    }
+    out
+}

@@ -1,0 +1,133 @@
+namespace fknip.plugins.vite
+
+// knip's `vite/config-env.ts`: what a Vite configuration that is a function is called
+// with.
+
+/// The extensions of a Vite configuration file, in the order Vite tries them.
+pub const CONFIG_EXTENSIONS: [str; 6] = [".js", ".mjs", ".ts", ".cjs", ".mts", ".cts"]
+
+/// The argument of a configuration function (Vite's `ConfigEnv`).
+pub struct ConfigEnv {
+    /// `serve` or `build`.
+    pub command: str
+    pub mode: str
+    /// `Unset` for a build that may be either: knip then tries all three values.
+    pub is_ssr_build: fknip.model.Tri = fknip.model.Tri.Unset
+    pub is_preview: fknip.model.Tri = fknip.model.Tri.Unset
+}
+
+/// knip's `defaultEnvs`: when no script says how Vite is run.
+priv fn default_envs() -> Vec<ConfigEnv> {
+    [
+        ConfigEnv { command: "serve", mode: "development" },
+        ConfigEnv { command: "serve", mode: "production" },
+        ConfigEnv { command: "build", mode: "development" },
+        ConfigEnv { command: "build", mode: "production" },
+    ]
+}
+
+/// A switch that is set, on or off.
+priv fn tri_of(value: bool) -> fknip.model.Tri {
+    if value { .Yes } else { .No }
+}
+
+/// The value of a switch for a configuration function: `undefined` when it is not set.
+priv fn tri_value(value: fknip.model.Tri) -> u32 {
+    match value {
+        .Unset => fknip.data.UNDEFINED,
+        .Yes => fknip.data.TRUE,
+        .No => fknip.data.FALSE,
+    }
+}
+
+/// `env` as the object a configuration function gets.
+pub fn env_value(mut ctx: fknip.plugins.Ctx, env: ConfigEnv) -> u32 {
+    let command = ctx.add_str(env.command)
+    let mode = ctx.add_str(env.mode)
+    let is_ssr_build = tri_value(env.is_ssr_build)
+    ctx.add_object(["command", "mode", "isPreview", "isSsrBuild", "ssrBuild"], [command, mode, tri_value(env.is_preview), is_ssr_build, is_ssr_build])
+}
+
+/// knip's `findFileWithExtensions`: `base` with the first of `extensions` that gives a
+/// path that exists.
+pub fn find_with_extensions(mut ctx: fknip.plugins.Ctx, base: str, extensions: [str]) -> Option<str> needs { std.sys.Fs } {
+    for ext in extensions {
+        let candidate = "$base$ext"
+        if ctx.tree.exists(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// A positional argument as text; `.None` when there are not that many.
+priv fn positional(args: fknip.shell.ParsedArgs, i: u64) -> Option<str> {
+    if i < args.positionals.len() { .Some(args.positionals[i].text.clone()) } else { .None }
+}
+
+/// knip's `getConfigEnvs`: the environments the package scripts run the configuration
+/// file `ctx.config_file_path` in, when one of them asks for a mode of its own (`vite
+/// build --mode staging`); the four usual ones otherwise.
+pub fn config_envs(mut ctx: fknip.plugins.Ctx) -> Vec<ConfigEnv> needs { std.sys.Fs } {
+    let has_mode = false
+    let commands: Vec<fknip.shell.PluginCommand> = []
+    for command in ctx.config_args {
+        if command.args.truthy("mode") {
+            has_mode = true
+        }
+        commands.push(fknip.shell.PluginCommand { plugin: command.plugin.clone(), cwd: command.cwd.clone(), args: command.args.clone() })
+    }
+    if !has_mode {
+        return default_envs()
+    }
+    let default_config = find_with_extensions(mut ctx, fknip.vfs.join(ctx.config_file_dir, "vite.config"), CONFIG_EXTENSIONS) ?? ""
+    let envs: Vec<ConfigEnv> = []
+    let has_custom_mode = false
+    for command in commands {
+        let args = command.args
+        if args.truthy("help") || args.truthy("version") {
+            continue
+        }
+        let action = positional(args, 0) ?? ""
+        let is_build = action == "build"
+        let is_preview = action == "preview"
+        if args.has("config") {
+            let given = args.get("config")
+            if given.len() != 1 || given[0].kind != fknip.shell.ArgKind.Text || fknip.vfs.to_absolute(given[0].text, command.cwd) != ctx.config_file_path {
+                continue
+            }
+        } else {
+            // The directory Vite runs in: after the subcommand, or on its own.
+            let has_subcommand = is_build || is_preview || fknip.plugins.is_one_of(action, ["dev", "serve", "optimize"])
+            let root = positional(args, if has_subcommand { 1 } else { 0 }) ?? "."
+            if fknip.vfs.to_absolute(root, command.cwd) != ctx.config_file_dir || default_config != ctx.config_file_path {
+                continue
+            }
+        }
+        let default_mode = if is_build || is_preview { "production" } else { "development" }
+        let mode = default_mode.clone()
+        if args.has("mode") {
+            let given = args.get("mode")
+            if given.len() != 1 || given[0].kind != fknip.shell.ArgKind.Text || given[0].text.len() == 0 || given[0].text.contains("$$") {
+                continue
+            }
+            mode = given[0].text.clone()
+        }
+        let is_custom_mode = mode != default_mode
+        if is_custom_mode {
+            has_custom_mode = true
+        }
+        let is_ssr_build = if is_build && !is_custom_mode && !args.has("ssr") { fknip.model.Tri.Unset } else { tri_of(is_build && args.truthy("ssr")) }
+        let env = ConfigEnv { command: if is_build { "build" } else { "serve" }, mode, is_ssr_build, is_preview: tri_of(is_preview) }
+        let known = false
+        for other in envs {
+            if other.command == env.command && other.mode == env.mode && other.is_ssr_build == env.is_ssr_build && other.is_preview == env.is_preview {
+                known = true
+            }
+        }
+        if !known {
+            envs.push(env)
+        }
+    }
+    if has_custom_mode { envs } else { default_envs() }
+}

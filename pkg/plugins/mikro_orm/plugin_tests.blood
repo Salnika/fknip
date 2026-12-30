@@ -1,0 +1,61 @@
+namespace fknip.plugins.mikro_orm
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("mikro-orm ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: configuration paths in package.json" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@mikro-orm/core":"1"},"mikro-orm":{"configPaths":["./orm/a.config.ts","./orm/none.js"],"entities":["x"]}}"#)?
+        fknip.plugins.fixture_put("/p/orm/a.config.ts", "export default { entities: ['./dist/a.js', './dist/ent', './m/*.js', '/abs/e'], entitiesTs: './src/ent', baseDir: 'app' }")?
+        assert found()? == [
+            "mikro-orm entry:/p/app/dist/a.js production",
+            "mikro-orm entry:/p/app/dist/ent/**/*.{js,cjs,mjs,ts,cts,mts} production",
+            "mikro-orm entry:/p/app/m/*.js production",
+            "mikro-orm entry:/abs/e/**/*.{js,cjs,mjs,ts,cts,mts} production",
+            "mikro-orm entry:/p/app/src/ent/**/*.{js,cjs,mjs,ts,cts,mts} production",
+            "mikro-orm entry:/p/app/migrations/!(*.d).{js,ts,cjs} production",
+            "mikro-orm entry:/p/app/seeders/!(*.d).{js,ts} production",
+            "mikro-orm entry:/p/orm/a.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a function per context" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@mikro-orm/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/mikro-orm.config.ts", "export default [(name) => ({ contextName: name, entities: [name + '/x.ts', class X {}], migrations: { path: 'dist/m', pathTs: ['src/m', 'src/n'], glob: '*.ts' }, seeder: { path: './s', glob: '!(*.d).ts' } }), { migrations: { migrationsList: [] , path: 'no'} }, null, () => [{ baseDir: '/abs' }]]")?
+        assert found()? == [
+            "mikro-orm entry:/p/default/x.ts production",
+            "mikro-orm entry:/p/src/m/*.ts production",
+            "mikro-orm entry:/p/src/n/*.ts production",
+            "mikro-orm entry:/p/s/!(*.d).ts production",
+            "mikro-orm entry:/p/seeders/!(*.d).{js,ts} production",
+            "mikro-orm entry:/abs/migrations/!(*.d).{js,ts,cjs} production",
+            "mikro-orm entry:/abs/seeders/!(*.d).{js,ts} production",
+            "mikro-orm entry:/p/mikro-orm.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a promise" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@mikro-orm/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/mikro-orm.config.js", "module.exports = async () => ({ entities: 'src/e.cts' })")?
+        assert found()? == [
+            "mikro-orm entry:/p/src/e.cts production",
+            "mikro-orm entry:/p/migrations/!(*.d).{js,ts,cjs} production",
+            "mikro-orm entry:/p/seeders/!(*.d).{js,ts} production",
+            "mikro-orm entry:/p/mikro-orm.config.js",
+        ]
+    }
+}

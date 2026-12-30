@@ -1,0 +1,64 @@
+namespace fknip.extract
+
+/// knip's `stylePreprocessorImports`: the imports of the `<style lang="scss|sass|less|
+/// styl|stylus">` blocks of a component file (`.vue`, `.svelte`, `.astro`), found by
+/// the compiler of each language. The blocks of one language are read as one text.
+pub fn style_preprocessor_imports(text: str) -> str {
+    let out = ""
+    let .Some(styles) = compiled(STYLE_BLOCK) else {
+        return out
+    }
+    let scss = ""
+    let less = ""
+    let stylus = ""
+    let at: u64 = 0
+    while styles.captures(text, at) is .Some(caps) {
+        let .Some(whole) = caps[0] else {
+            break
+        }
+        at = after_match(whole)
+        let body = group_text(text, caps, 2)
+        if body.len() == 0 {
+            continue
+        }
+        let lang = style_lang(group_text(text, caps, 1).to_owned())
+        if lang == "scss" || lang == "sass" {
+            if scss.len() > 0 {
+                scss.push("\n")
+            }
+            scss.push(body)
+        } else if lang == "less" {
+            if less.len() > 0 {
+                less.push("\n")
+            }
+            less.push(body)
+        } else if lang == "styl" || lang == "stylus" {
+            if stylus.len() > 0 {
+                stylus.push("\n")
+            }
+            stylus.push(body)
+        }
+    }
+    if scss.len() > 0 {
+        out = compile_scss(scss)
+    }
+    if less.len() > 0 {
+        let imports = compile_less(less)
+        if imports.len() > 0 {
+            if out.len() > 0 {
+                out.push("\n")
+            }
+            out.push(imports)
+        }
+    }
+    if stylus.len() > 0 {
+        let imports = compile_stylus(stylus)
+        if imports.len() > 0 {
+            if out.len() > 0 {
+                out.push("\n")
+            }
+            out.push(imports)
+        }
+    }
+    out
+}

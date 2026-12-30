@@ -1,0 +1,76 @@
+namespace fknip.plugins
+
+/// Parses `src` as the file `/p/tool.config.ts` and gives the tree.
+priv fn ast_of(src: str) -> fknip.syntax.Ast {
+    let ast = fknip.syntax.Ast.new()
+    fknip.syntax.parse(src, fknip.syntax.Lang.of_path("/p/tool.config.ts"), mut ast)
+    ast
+}
+
+test "property_values: a string, an array of strings, the values of an object" {
+    let src = "export default { a: 'x', b: ['y', `z`, 1], c: { k: 'v' } }"
+    let ast = ast_of(src)
+    let file = ConfigSource { ast, src, path: "/p/tool.config.ts" }
+    let obj = file.ast.child(file.ast.list(file.ast.root, .Body)[0], .Declaration)
+    assert property_values(file, obj, "a") == ["x"]
+    assert property_values(file, obj, "b") == ["y", "z"]
+    assert property_values(file, obj, "c") == ["v"]
+    assert property_values(file, obj, "d").len() == 0
+    assert collect_property_values(file, "k") == ["v"]
+    assert (first_property_value(file, obj, "b") ?? "") == "y"
+}
+
+test "import_map and find_imported_calls: calls of what a module exports" {
+    let src = "import { defineConfig as dc } from 'tool'\nimport other from 'other'\nconst legacy = require('tool')\nexport default dc(() => ({ entry: 'src/a.ts' }))\nother({})\nlegacy({ entry: 'b' })\n"
+    let ast = ast_of(src)
+    let file = ConfigSource { ast, src, path: "/p/tool.config.ts" }
+    let map = import_map(file)
+    assert map.len() == 3
+    assert map[0].name == "dc" && map[0].source == "tool"
+    assert map[2].name == "legacy" && map[2].source == "tool"
+    let calls = find_imported_calls(file, ["tool"])
+    assert calls.len() == 2
+    let arg = find_imported_call_arg(file, ["tool"])
+    assert property_values(file, arg, "entry") == ["src/a.ts"]
+    assert find_imported_calls(file, ["missing"]).len() == 0
+    assert find_call_arg(file, "other") != 0
+}
+
+test "is_imported_as and has_import_specifier" {
+    let src = "import { FlatCompat as FC, type T } from '@eslint/eslintrc'\nconst { a: b } = require('m')\n"
+    let ast = ast_of(src)
+    let file = ConfigSource { ast, src, path: "/p/tool.config.ts" }
+    assert is_imported_as(file, "@eslint/eslintrc", "FlatCompat", "FC")
+    assert !is_imported_as(file, "@eslint/eslintrc", "FlatCompat", "FlatCompat")
+    assert is_imported_as(file, "m", "a", "b")
+    assert has_import_specifier(file, "@eslint/eslintrc", "FlatCompat")
+    assert !has_import_specifier(file, "@eslint/eslintrc", "Other")
+}
+
+test "static_config: a literal export is read without evaluation, anything else is not" {
+    let ctx = Ctx.new(fknip.shell.ManifestTable.new())
+    let shape = ctx.json("{\"extends\":true,\"overrides\":{\"extends\":true}}")
+    let src = "module.exports = { extends: ['a', 'b'], rules: { x: compute() }, overrides: [{ extends: 'c', files: f() }] }\n"
+    let ast = ast_of(src)
+    let file = ConfigSource { ast, src, path: "/p/tool.config.ts" }
+    let value = static_config(mut ctx, file, shape, "tool", "defineConfig").get()?
+    assert ctx.strs(ctx.get(value, "extends")) == ["a", "b"]
+    assert ctx.str(ctx.get(ctx.item(ctx.get(value, "overrides"), 0), "extends")) == "c"
+    assert !ctx.has(value, "rules")
+
+    let spread = "const base = {}\nexport default { ...base, extends: ['a'] }\n"
+    let ast2 = ast_of(spread)
+    assert static_config(mut ctx, ConfigSource { ast: ast2, src: spread, path: "/p/tool.config.ts" }, shape, "tool", "defineConfig") is .None
+}
+
+test "resolve_object_arg: an object, or the object a function returns" {
+    let src = "f({ a: 1 }); f(() => ({ a: 2 })); f(function () { return { a: 3 } }); f(x)"
+    let ast = ast_of(src)
+    let file = ConfigSource { ast, src, path: "/p/tool.config.ts" }
+    let calls = nodes_of_kind(file, .CallExpression)
+    assert calls.len() == 4
+    assert resolve_object_arg(file, argument(file, calls[0], 0)) != 0
+    assert resolve_object_arg(file, argument(file, calls[1], 0)) != 0
+    assert resolve_object_arg(file, argument(file, calls[2], 0)) != 0
+    assert resolve_object_arg(file, argument(file, calls[3], 0)) == 0
+}

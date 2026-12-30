@@ -1,0 +1,130 @@
+namespace fknip.glob
+
+// The walker and the gitignore engine against what globster answers on generated trees.
+// `testdata/globster.txt` is written by `node tools/layers/glob/diff.cjs --write-oracle`; the test
+// rebuilds its trees in the in-memory file system and asks the same questions.
+
+priv fn globster_fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in line.split("\t") {
+        let field: str = raw.clone()
+        out.push(oracle_field(field))
+    }
+    out
+}
+
+priv fn globster_engine(mut keys: Vec<str>, mut engines: Vec<Gitignore>, scope: str, letter: u8) -> u64 needs { std.sys.Fs } {
+    let key: str = if letter == 'G' { "G$scope" } else { "g$scope" }
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return i
+        }
+    }
+    keys.push(key)
+    engines.push(Gitignore.create(scope, if letter == 'G' { .NodeModulesAndGit } else { .None }))
+    engines.len() - 1
+}
+
+test "oracle: walks and ignore queries on generated trees give what globster gives" {
+    let text: str = ""
+    provide { std.sys.SystemFs } {
+        text = fknip.vfs.read_text("pkg/glob/testdata/globster.txt") ?? ""
+    }
+    assert text.len() > 0
+    provide { std.sys.MemFs } {
+        let rows: Vec<Vec<str>> = []
+        for line in text.split("\n") {
+            if line.len() == 0 {
+                continue
+            }
+            let f = globster_fields(line)
+            if f[0] == "F" {
+                let dir: str = fknip.vfs.dirname(f[1]).to_owned()
+                std.sys.Fs.make_dir_all(dir)?
+                let content: str = f[2][1..].clone()
+                std.sys.write_text(f[1], content)?
+            } else if f[0] == "S" {
+                let dir: str = fknip.vfs.dirname(f[1]).to_owned()
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.symlink(f[2], f[1])?
+            } else {
+                rows.push(f)
+            }
+        }
+        let tree = fknip.vfs.Tree.new()
+        let walker = Walker.new()
+        let keys: Vec<str> = []
+        let engines: Vec<Gitignore> = []
+        let walks: u64 = 0
+        let queries: u64 = 0
+        let bad: u64 = 0
+        for f in rows {
+            if f[0] == "R" {
+                queries += 1
+                let got = git_root(f[1])
+                if got != f[2] {
+                    bad += 1
+                    dbg("root of ${f[1]}: got $got, want ${f[2]}")
+                }
+            } else if f[0] == "I" {
+                queries += 1
+                let flags: [u8] = f[1]
+                let at = globster_engine(mut keys, mut engines, f[2], flags[0])
+                let got = if f[4] == "u" { engines[at].is_ignored_path(f[3]) } else { engines[at].is_ignored(f[3], f[4] == "d") }
+                if got != (f[5] == "1") {
+                    bad += 1
+                    if bad < 40 {
+                        dbg("ignored ${f[3]} (${f[4]}) in scope ${f[2]}: got $got")
+                    }
+                }
+            } else if f[0] == "G" {
+                walks += 1
+                let flags: [u8] = f[1]
+                let options = WalkOptions { cwd: f[2].clone() }
+                let letter: u8 = 0
+                for c in flags {
+                    if c == 'd' {
+                        options.dot = true
+                    } else if c == 'a' {
+                        options.absolute = true
+                    } else if c == 'o' {
+                        options.only_directories = true
+                    } else if c == 'n' {
+                        options.exclude = .NodeModules
+                    } else if c == 'N' {
+                        options.exclude = .NodeModulesAndGit
+                    } else if c == 'g' || c == 'G' {
+                        letter = c
+                    }
+                }
+                let count = std.text.parse_u64(f[4]) ?? 0
+                let patterns: Vec<str> = []
+                for i in 0..count {
+                    patterns.push(f[5 + i].clone())
+                }
+                let want: Vec<str> = []
+                let m = std.text.parse_u64(f[5 + count]) ?? 0
+                for i in 0..m {
+                    want.push(f[6 + count + i].clone())
+                }
+                let got: Vec<str> = []
+                if letter != 0 {
+                    let at = globster_engine(mut keys, mut engines, f[3], letter)
+                    got = walker.glob_ignoring(mut tree, mut engines[at], patterns, options)
+                } else {
+                    got = walker.glob(mut tree, patterns, options)
+                }
+                if got != want {
+                    bad += 1
+                    if bad < 40 {
+                        dbg("walk ${f[1]} in ${f[2]} of ${std.text.join(patterns, " ")}: got ${got.len()}, want ${want.len()}")
+                    }
+                }
+            }
+        }
+        dbg("walks: $walks, queries: $queries, differ: $bad")
+        assert walks > 300
+        assert queries > 8000
+        assert bad == 0
+    }
+}

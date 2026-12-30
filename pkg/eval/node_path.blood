@@ -1,0 +1,358 @@
+namespace fknip.eval
+
+// `node:path` for POSIX paths, as Node computes them (not the path functions of
+// `fknip.vfs`, which follow knip's own helpers).
+
+/// The segments of `path` between slashes, empty ones left out: `(start, end)` byte
+/// offsets, flat.
+priv fn path_spans(path: str) -> Vec<u64> {
+    let b: [u8] = path
+    let out: Vec<u64> = []
+    let start: u64 = 0
+    for i in 0..b.len() + 1 {
+        if i == b.len() || b[i] == '/' {
+            if i > start {
+                out.push(start)
+                out.push(i)
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// Resolves `.` and `..` segments of `path` and drops empty ones. `allow_above` keeps the
+/// leading `..` segments of a relative path.
+priv fn path_segments(path: str, allow_above: bool) -> str {
+    let spans = path_spans(path)
+    let kept: Vec<u64> = []
+    let i: u64 = 0
+    while i < spans.len() {
+        let segment = path[spans[i]..spans[i + 1]]
+        i += 2
+        if segment == "." {
+            continue
+        }
+        if segment == ".." {
+            let n = kept.len()
+            if n > 0 && path[kept[n - 2]..kept[n - 1]] != ".." {
+                kept.truncate(n - 2)
+            } else if allow_above {
+                kept.push(spans[i - 2])
+                kept.push(spans[i - 1])
+            }
+            continue
+        }
+        kept.push(spans[i - 2])
+        kept.push(spans[i - 1])
+    }
+    let out: str = ""
+    let k: u64 = 0
+    while k < kept.len() {
+        if k > 0 {
+            out.push("/")
+        }
+        out.push(path[kept[k]..kept[k + 1]])
+        k += 2
+    }
+    out
+}
+
+/// `path.normalize(p)`.
+priv fn path_normalize(path: str) -> str {
+    if path.len() == 0 {
+        return "."
+    }
+    let absolute = path.starts_with("/")
+    let trailing = path.ends_with("/")
+    let body = path_segments(path, !absolute)
+    if body.len() == 0 {
+        if absolute {
+            return "/"
+        }
+        return if trailing { "./" } else { "." }
+    }
+    let out: str = if absolute { "/" } else { "" }
+    out.push(body)
+    if trailing {
+        out.push("/")
+    }
+    out
+}
+
+/// `path.join(...parts)`.
+priv fn path_join(parts: [str]) -> str {
+    let joined: str = ""
+    for part in parts {
+        if part.len() == 0 {
+            continue
+        }
+        if joined.len() > 0 {
+            joined.push("/")
+        }
+        joined.push(part)
+    }
+    path_normalize(joined)
+}
+
+/// `path.resolve(...parts)` in working directory `cwd`.
+priv fn path_resolve(cwd: str, parts: [str]) -> str {
+    let resolved: str = ""
+    let absolute = false
+    let i = parts.len()
+    while !absolute {
+        let part: view str = if i > 0 { parts[i - 1] } else { cwd }
+        if part.len() > 0 {
+            let next: str = ""
+            next.push(part)
+            next.push("/")
+            next.push(resolved)
+            resolved = next
+            absolute = part.starts_with("/")
+        }
+        if i == 0 {
+            break
+        }
+        i -= 1
+    }
+    let body = path_segments(resolved, !absolute)
+    if absolute {
+        let out: str = "/"
+        out.push(body)
+        return out
+    }
+    if body.len() == 0 { "." } else { body }
+}
+
+/// `path.relative(from, to)` in working directory `cwd`.
+priv fn path_relative(cwd: str, from: str, to: str) -> str {
+    let a = path_resolve(cwd, [from.clone()])
+    let b = path_resolve(cwd, [to.clone()])
+    if a == b {
+        return ""
+    }
+    let from_spans = path_spans(a)
+    let to_spans = path_spans(b)
+    let same: u64 = 0
+    while same < from_spans.len() && same < to_spans.len() && a[from_spans[same]..from_spans[same + 1]] == b[to_spans[same]..to_spans[same + 1]] {
+        same += 2
+    }
+    let out: str = ""
+    let i = same
+    while i < from_spans.len() {
+        if out.len() > 0 {
+            out.push("/")
+        }
+        out.push("..")
+        i += 2
+    }
+    i = same
+    while i < to_spans.len() {
+        if out.len() > 0 {
+            out.push("/")
+        }
+        out.push(b[to_spans[i]..to_spans[i + 1]])
+        i += 2
+    }
+    out
+}
+
+/// The length of `path` without its trailing slashes; at least 1 for a path of slashes.
+priv fn path_end(path: str) -> u64 {
+    let b: [u8] = path
+    let end = b.len()
+    while end > 1 && b[end - 1] == '/' {
+        end -= 1
+    }
+    end
+}
+
+/// `path.dirname(p)`.
+priv fn path_dirname(path: str) -> str {
+    if path.len() == 0 {
+        return "."
+    }
+    let b: [u8] = path
+    let end = path_end(path)
+    let i = end
+    while i > 0 && b[i - 1] != '/' {
+        i -= 1
+    }
+    if i == 0 {
+        return "."
+    }
+    // `i - 1` is the last slash before the base name; the slashes before it go too.
+    let cut = i - 1
+    if cut == 0 {
+        return "/"
+    }
+    if cut == 1 && b[0] == '/' {
+        return "//"
+    }
+    let out: str = ""
+    out.push(path[0..cut])
+    out
+}
+
+/// `path.basename(p)`: the last segment.
+priv fn path_basename(path: str) -> view str from { path } {
+    let b: [u8] = path
+    if b.len() == 0 {
+        return path[0..0]
+    }
+    let end = path_end(path)
+    if end == 1 && b[0] == '/' {
+        return path[0..0]
+    }
+    let i = end
+    while i > 0 && b[i - 1] != '/' {
+        i -= 1
+    }
+    path[i..end]
+}
+
+/// `path.extname(p)`.
+priv fn path_extname(path: str) -> view str from { path } {
+    let base = path_basename(path)
+    if base == ".." {
+        return base[0..0]
+    }
+    let b: [u8] = base
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '.' {
+            if i == 0 {
+                break
+            }
+            return base[i..]
+        }
+    }
+    base[0..0]
+}
+
+/// The functions of `path`. An argument that is not a string makes the result unknown.
+priv fn path_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 {
+    let unknown = unknown_arg(ev, args)
+    if unknown != 0 {
+        return unknown
+    }
+    if key == S_FORMAT {
+        let o = arg(args, 0)
+        if ev.doc.kind(o) != .Object {
+            return opaque_why(mut ev, "path.format")
+        }
+        let dir = field_text(mut ev, o, "dir")
+        let root = field_text(mut ev, o, "root")
+        let base = field_text(mut ev, o, "base")
+        if base.len() == 0 {
+            base = field_text(mut ev, o, "name")
+            let ext = field_text(mut ev, o, "ext")
+            if ext.len() > 0 && !ext.starts_with(".") {
+                base.push(".")
+            }
+            base.push(ext)
+        }
+        let start = if dir.len() > 0 { dir } else { root.clone() }
+        if start.len() == 0 {
+            return text(mut ev, base)
+        }
+        let out = start.clone()
+        if start != root {
+            out.push("/")
+        }
+        out.push(base)
+        return text(mut ev, out)
+    }
+    let parts: Vec<str> = []
+    for a in args {
+        if ev.doc.kind(a) != .Str {
+            return opaque_why(mut ev, "path function with an argument that is not a string")
+        }
+        parts.push(owned(ev, a))
+    }
+    let first: str = if parts.len() > 0 { parts[0].clone() } else { "" }
+    match key {
+        S_JOIN => {
+            let t = path_join(parts)
+            text(mut ev, t)
+        },
+        S_RESOLVE => {
+            let t = path_resolve(ev.cwd, parts)
+            text(mut ev, t)
+        },
+        S_NORMALIZE => {
+            let t = path_normalize(first)
+            text(mut ev, t)
+        },
+        S_RELATIVE => {
+            let to: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+            let t = path_relative(ev.cwd, first, to)
+            text(mut ev, t)
+        },
+        S_DIRNAME => {
+            let t = path_dirname(first)
+            text(mut ev, t)
+        },
+        S_BASENAME => {
+            let base: str = ""
+            base.push(path_basename(first))
+            if parts.len() > 1 {
+                let suffix = parts[1].clone()
+                if suffix == first {
+                    return ev.empty_str
+                }
+                if suffix.len() > 0 && base.len() > suffix.len() && base.ends_with(suffix) {
+                    let cut: str = ""
+                    cut.push(base[0..base.len() - suffix.len()])
+                    return text(mut ev, cut)
+                }
+            }
+            text(mut ev, base)
+        },
+        S_EXTNAME => {
+            let t: str = ""
+            t.push(path_extname(first))
+            text(mut ev, t)
+        },
+        S_IS_ABSOLUTE => boolean(first.starts_with("/")),
+        S_TO_NAMESPACED_PATH => arg(args, 0),
+        S_PARSE => {
+            let root = if first.starts_with("/") { "/" } else { "" }
+            let base: str = ""
+            base.push(path_basename(first))
+            let ext: str = ""
+            ext.push(path_extname(first))
+            let name: str = ""
+            name.push(base[0..base.len() - ext.len()])
+            // `dir` is what is before the base name, without the slash between them.
+            let end = path_end(first)
+            let dir: str = ""
+            if end >= base.len() {
+                let before = end - base.len()
+                if before > 1 {
+                    dir.push(first[0..before - 1])
+                } else if before == 1 {
+                    dir.push(first[0..1])
+                }
+            }
+            ev.doc.begin_object()
+            ev.doc.entry_str("root", root)
+            ev.doc.entry_str("dir", dir)
+            ev.doc.entry_str("base", base)
+            ev.doc.entry_str("ext", ext)
+            ev.doc.entry_str("name", name)
+            ev.doc.end_object()
+        },
+        _ => NO_METHOD,
+    }
+}
+
+/// Property `name` of object `o` as text; empty when it is missing or not a string.
+priv fn field_text(mut ev: Evaluator, o: u32, name: str) -> str {
+    let v = ev.doc.get(o, name)
+    if ev.doc.kind(v) != .Str {
+        return ""
+    }
+    owned(ev, v)
+}

@@ -1,0 +1,40 @@
+namespace fknip.plugins.svgr
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: names of plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@svgr/cli":"1.0.0"},"svgr":{"plugins":["m"]}}"#)?
+        fknip.plugins.fixture_put("/p/.svgrrc.js", "module.exports = { plugins: ['@svgr/plugin-jsx', () => {}, '@svgr/plugin-svgo'] }")?
+        assert found("svgr", [])? == [
+            "svgr dependency:@svgr/plugin-jsx",
+            "svgr dependency:@svgr/plugin-svgo",
+            "svgr entry:/p/.svgrrc.js",
+            "svgr dependency:m",
+        ]
+    }
+}
+
+test "resolve_inputs: templates" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0","@svgr/cli":"1.0.0"},"gitHooks":{"h0":"svgr --template tpl.js --index-template ./idx.js --config-file c.json -- src","h1":"npx @svgr/cli --template t2.js x.svg"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:svgr",
+            "yorkie deferResolveEntry:tpl.js dir=/p",
+            "yorkie deferResolveEntry:./idx.js dir=/p",
+            "yorkie dependency:@svgr/cli optional",
+            "yorkie deferResolveEntry:t2.js dir=/p",
+        ]
+    }
+}

@@ -1,0 +1,83 @@
+namespace fknip.plugins.commitlint
+
+/// knip's `toExtendsSpecifier`: the package of a shared configuration: `x` is
+/// `commitlint-config-x`, `@scope` is `@scope/commitlint-config`.
+priv fn config_package(id: str) -> str {
+    if id.starts_with("@") {
+        return if id.contains("/") { id.clone() } else { "$id/commitlint-config" }
+    }
+    if id.starts_with("commitlint-config-") { id.clone() } else { "commitlint-config-$id" }
+}
+
+/// knip's `toPluginSpecifier`: the package of a plugin: `x` is `commitlint-plugin-x`,
+/// `@scope/x` is `@scope/commitlint-plugin-x`.
+priv fn plugin_package(id: str) -> str {
+    if !id.starts_with("@") {
+        return if id.starts_with("commitlint-plugin-") { id.clone() } else { "commitlint-plugin-$id" }
+    }
+    let .Ok(slash) = try id.find("/") else {
+        return "$id/commitlint-plugin"
+    }
+    let parts = id.split("/")
+    if parts[1].len() == 0 {
+        return "${id[0..slash]}/commitlint-plugin"
+    }
+    if parts[1] == "commitlint-plugin" || parts[1].starts_with("commitlint-plugin-") {
+        return id.clone()
+    }
+    "${id[0..slash]}/commitlint-plugin-${id[slash + 1..]}"
+}
+
+/// knip: `resolveConfig`: the configurations it extends, then the plugins, the formatter
+/// and the parser preset.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let packages: Vec<str> = []
+    for item in ctx.one_or_many(ctx.get(config, "extends")) {
+        let id = ctx.str(item)
+        if !ctx.is_str(item) {
+            continue
+        }
+        if fknip.vfs.is_internal(id) {
+            out.config("commitlint", id)
+        } else {
+            packages.push(config_package(id))
+        }
+    }
+    for item in ctx.one_or_many(ctx.get(config, "plugins")) {
+        if ctx.is_str(item) {
+            packages.push(plugin_package(ctx.str(item)))
+        }
+    }
+    for id in packages {
+        out.dependency(id)
+    }
+    let preset = ctx.get(config, "parserPreset")
+    for value in [ctx.get(config, "formatter"), preset] {
+        let id = ctx.str(value)
+        if !ctx.is_str(value) || (id.len() == 0 && value != preset) {
+            continue
+        }
+        if fknip.vfs.is_internal(id) {
+            out.module(id)
+        } else {
+            out.dependency(id)
+        }
+    }
+    let path = ctx.str(ctx.get(preset, "path"))
+    if path.len() > 0 {
+        out.dependency(path)
+    }
+}
+
+/// knip: `args.resolveInputs`: the configurations of `--extends`. `$(npm root -g)/x` is
+/// one that is installed globally.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for id in fknip.plugins.arg_texts(parsed, "extends") {
+        if id.starts_with("$$") {
+            continue
+        }
+        out.push(if fknip.vfs.is_internal(id) { fknip.model.to_config("commitlint", id) } else { fknip.model.to_dependency(config_package(id)) })
+    }
+    out
+}

@@ -1,0 +1,216 @@
+namespace fknip.graph
+
+/// What `is_referenced` found about one export.
+pub struct Reference {
+    /// Some file uses the export.
+    pub is_referenced: bool = false
+    /// The first entry file the export reaches through re-exports, if any.
+    pub entry_file: Option<u32> = Option.None
+    /// The names the export has at that entry file, in the order found.
+    pub entry_ids: Vec<str> = []
+}
+
+/// How far `is_referenced` looks.
+@derive(Copy)
+pub struct ReferenceScope {
+    /// Follow re-exports through entry files too.
+    pub traverse_entries: bool
+    /// A member that reaches an entry file through `export *` counts as used.
+    pub treat_star_at_entry_as_referenced: bool = false
+}
+
+/// The state of one search.
+priv struct ReferenceWalk {
+    scope: ReferenceScope
+    seen: Set<str> = Set.new()
+    found: Reference = Reference {}
+}
+
+/// Re-export chains longer than this are not followed (knip has no limit; a chain
+/// never comes close).
+priv const MAX_REFERENCE_DEPTH: u32 = 4000
+
+priv fn reference_is_complete(w: ReferenceWalk) -> bool {
+    w.found.is_referenced && (w.scope.traverse_entries || w.found.entry_file is .Some(_))
+}
+
+/// True when every ns_name import of the file is only used whole, never for a member
+/// (knip: `hasOnlyNsRefs`).
+priv fn has_only_namespace_refs(b: ImportedBy) -> bool {
+    if b.import_ns.len() == 0 {
+        return false
+    }
+    for ns in b.import_ns.ids {
+        if !b.refs.contains(ns) || b.has_member_ref(ns) {
+            return false
+        }
+    }
+    true
+}
+
+/// `alias` with the rest of a dotted name: `alias.rest`, or `alias` alone.
+priv fn dotted(head: str, rest: str) -> str {
+    if rest.len() == 0 { "$head" } else { "$head.$rest" }
+}
+
+priv fn reference_follow(g: ModuleGraph, entries: FileSet, mut w: ReferenceWalk, sources: [u32], id: str, via_star: bool, depth: u32) -> bool {
+    for source in sources {
+        if reference_walk(g, entries, mut w, source, id, via_star, depth + 1) {
+            return true
+        }
+    }
+    false
+}
+
+/// One step of knip's `isReferenced`: looks at who imports `id` of `file`, then follows
+/// the re-exports. Returns true when the search is complete.
+priv fn reference_walk(g: ModuleGraph, entries: FileSet, mut w: ReferenceWalk, file: u32, id: str, via_star: bool, depth: u32) -> bool {
+    let is_entry = entries.has(file)
+    if is_entry && w.found.entry_file is .None {
+        w.found.entry_file = .Some(file)
+    }
+    if w.found.entry_file is .Some(entry) {
+        if entry == file {
+            let known = false
+            for e in w.found.entry_ids {
+                if e == id {
+                    known = true
+                }
+            }
+            if !known {
+                w.found.entry_ids.push(id.clone())
+            }
+        }
+    }
+    if reference_is_complete(w) {
+        return true
+    }
+    if depth > MAX_REFERENCE_DEPTH {
+        return false
+    }
+
+    let ib: [u8] = id
+    let dot: u64 = ib.len()
+    for i in 0..ib.len() {
+        if ib[i] == '.' {
+            dot = i
+            break
+        }
+    }
+    let has_rest = dot < ib.len()
+    let identifier: str = "${id[..dot]}"
+    let rest: str = if has_rest { "${id[dot + 1..]}" } else { "" }
+
+    if !w.seen.insert("$file:$identifier") {
+        return false
+    }
+
+    if w.scope.treat_star_at_entry_as_referenced && is_entry && via_star && has_rest {
+        w.found.is_referenced = true
+        return reference_is_complete(w)
+    }
+
+    let .Some(at) = g.at(file) else {
+        return false
+    }
+    if identifier.len() == 0 {
+        return false
+    }
+    let node: view Node = g.nodes[at]
+    if is_entry && node.facts.skip_exports {
+        w.found.is_referenced = true
+        return reference_is_complete(w)
+    }
+    if !node.has_imported_by {
+        return false
+    }
+    let by: view ImportedBy = node.imported_by
+
+    if !w.found.is_referenced {
+        let is_loader_import = by.import.has(fknip.model.LOADER_DEFAULT)
+        let direct = ((by.import.has(fknip.model.OPAQUE) || (is_loader_import && node.export_at("default") is .None)) && !has_only_namespace_refs(by))
+            || (is_loader_import && identifier == "default")
+            || by.enumerated.contains(identifier)
+            || ((!has_rest || by.refs.contains(id)) && (by.import.has(identifier) || by.import_as.has(identifier)))
+        if direct {
+            w.found.is_referenced = true
+            if reference_is_complete(w) {
+                return true
+            }
+        }
+    }
+
+    if !w.found.is_referenced {
+        if by.import_as.at(identifier) is .Some(i) {
+            for alias in by.import_as.inner[i].ids {
+                if by.refs.contains(dotted(alias, rest)) {
+                    w.found.is_referenced = true
+                    break
+                }
+            }
+        }
+        if reference_is_complete(w) {
+            return true
+        }
+    }
+
+    for ns_name in by.import_ns.ids {
+        if !w.found.is_referenced && by.refs.contains("$ns_name.$id") {
+            w.found.is_referenced = true
+            if reference_is_complete(w) {
+                return true
+            }
+        }
+        if by.re_export_as.at(ns_name) is .Some(i) {
+            let aliases: view IdFiles = by.re_export_as.inner[i]
+            for k in 0..aliases.ids.len() {
+                if reference_follow(g, entries, mut w, aliases.files[k], "${aliases.ids[k]}.$id", via_star, depth) {
+                    return true
+                }
+            }
+        }
+        if by.re_export_ns.at(ns_name) is .Some(i) {
+            if reference_follow(g, entries, mut w, by.re_export_ns.files[i], "$ns_name.$id", via_star, depth) {
+                return true
+            }
+        }
+    }
+
+    if is_entry && !w.scope.traverse_entries {
+        return false
+    }
+
+    if by.re_export_as.at(identifier) is .Some(i) {
+        let aliases: view IdFiles = by.re_export_as.inner[i]
+        for k in 0..aliases.ids.len() {
+            if reference_follow(g, entries, mut w, aliases.files[k], dotted(aliases.ids[k], rest), via_star, depth) {
+                return true
+            }
+        }
+    }
+
+    if by.re_export.at(identifier) is .Some(i) {
+        if reference_follow(g, entries, mut w, by.re_export.files[i], id, via_star, depth) {
+            return true
+        }
+    } else if by.re_export.at(fknip.model.IMPORT_STAR) is .Some(i) {
+        if reference_follow(g, entries, mut w, by.re_export.files[i], id, true, depth) {
+            return true
+        }
+    }
+
+    for k in 0..by.re_export_ns.ids.len() {
+        if reference_follow(g, entries, mut w, by.re_export_ns.files[k], "${by.re_export_ns.ids[k]}.$id", true, depth) {
+            return true
+        }
+    }
+    false
+}
+
+/// Is the export `id` of `file` imported or referenced somewhere in the graph (knip:
+/// `isReferenced`)? `id` may name a member: `Enum.member`. `entries` are the entry files.
+pub fn is_referenced(g: ModuleGraph, entries: FileSet, file: u32, id: str, scope: ReferenceScope) -> Reference {
+    let w = ReferenceWalk { scope }
+    let _ = reference_walk(g, entries, mut w, file, id, false, 0)
+    w.found
+}

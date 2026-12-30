@@ -1,0 +1,14 @@
+namespace fknip.cli
+
+/// Writes what was gathered in `sink` to standard output and standard error, and empties
+/// it. A reader that went away is no failure.
+pub fn flush(mut sink: fknip.report.Sink) needs { std.sys.Stdio } {
+    if sink.out.len() > 0 {
+        std.sys.Stdio.write_out(sink.out) ?? ()
+        sink.out = ""
+    }
+    if sink.err.len() > 0 {
+        std.sys.Stdio.write_err_bytes(sink.err) ?? ()
+        sink.err = ""
+    }
+}

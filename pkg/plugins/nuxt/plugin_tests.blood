@@ -1,0 +1,145 @@
+namespace fknip.plugins.nuxt
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("nuxt ") {
+            out.push(line[5..].clone())
+        }
+    }
+    out
+}
+
+test "nuxt: the files the configuration names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"nuxt":"4"}}"#)?
+        fknip.plugins.fixture_put("/p/app/app.vue", "")?
+        fknip.plugins.fixture_put("/p/lib/x.ts", "")?
+        fknip.plugins.fixture_put("/p/nuxt.config.ts", "export default defineNuxtConfig({\n modules: ['@nuxt/ui', './modules/local', ['~~/lib/x', { a: 1 }], ['@pinia/nuxt'], () => {}],\n plugins: ['~/plugins/a.ts', { src: '@@/lib/x.ts', mode: 'client' }, { mode: 'server' }],\n serverHandlers: [{ route: '/a', handler: '#server/a.ts' }, { handler: '~/b.ts' }, { route: '/c' }],\n css: ['~/assets/a.css', 'tailwindcss/base.css'],\n dir: { layouts: 'l', middleware: 'm', pages: 'p', plugins: 'q', shared: 'common' },\n alias: { '#lib': '~~/lib', data: '../data/', one: './one.ts' },\n serverDir: 'srv',\n})")?
+        assert inputs_found([])? == [
+            "dependency:@nuxt/ui production",
+            "deferResolveEntry:./modules/local production",
+            "deferResolveEntry:/p/lib/x production",
+            "dependency:@pinia/nuxt production",
+            "deferResolve:/p/app/plugins/a.ts production dir=/p",
+            "deferResolve:/p/lib/x.ts production dir=/p",
+            "deferResolveEntry:/p/srv/a.ts production",
+            "deferResolveEntry:/p/app/b.ts production",
+            "entry:/p/app/app.config.{js,mjs,cjs,jsx,ts,mts,cts,tsx}",
+            "entry:/p/app/**/*.d.vue.ts",
+            "entry:/p/app/app.{vue,jsx,tsx} production",
+            "entry:/p/app/error.{vue,jsx,tsx} production",
+            "entry:/p/app/router.options.ts production",
+            "entry:/p/app/l/**/*.{vue,jsx,tsx} production",
+            "entry:/p/app/m/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/app/m/*/index.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/app/p/**/*.{vue,jsx,tsx} production",
+            "entry:/p/app/q/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/app/q/*/index.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/app/components/global/**/*.{vue,jsx,tsx} production",
+            "entry:/p/srv/api/**/*.ts production",
+            "entry:/p/srv/middleware/**/*.ts production",
+            "entry:/p/srv/plugins/**/*.ts production",
+            "entry:/p/srv/routes/**/*.ts production",
+            "entry:/p/srv/tasks/**/*.ts production",
+            "entry:/p/modules/**/*.{ts,vue} production",
+            "deferResolveEntry:/p/app/assets/a.css production",
+            "deferResolveEntry:tailwindcss/base.css production",
+            "alias:#shared",
+            "alias:#shared/* dir=/p",
+            "alias:#lib",
+            "alias:#lib/* dir=/p",
+            "alias:data",
+            "alias:data/* dir=/p",
+            "alias:one",
+            "entry:/p/nuxt.config.ts",
+            "ignore:^#build/",
+            "ignore:#components",
+            "ignore:#imports",
+            "ignore:^#internal/",
+            "ignore:#spa-template",
+        ]
+    }
+}
+
+test "nuxt: layers that are packages or downloads, generated types and aliases" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"nuxt":"4"}}"#)?
+        fknip.plugins.fixture_put("/p/.nuxt/tsconfig.json", "{\"compilerOptions\":{\"paths\":{\"#imports\":[\"./imports\"],\"#components\":[\"./components\"],\"~/*\":[\"../app/*\"]}}}")?
+        fknip.plugins.fixture_put("/p/.nuxt/module/a.d.ts", "import('../../lib/m'); declare const a: typeof import('../../lib/m'), b: typeof import('../../node_modules/x'), c: import('vue')")?
+        fknip.plugins.fixture_put("/p/nuxt.config.ts", "export default defineNuxtConfig({ srcDir: 'src', extends: ['./none', '@org/layer', 'github:a/b', ['~/deep', {}], { source: './none2' }, 1] })")?
+        assert inputs_found([])? == [
+            "entry:/p/src/app.config.{js,mjs,cjs,jsx,ts,mts,cts,tsx}",
+            "entry:/p/src/**/*.d.vue.ts",
+            "entry:/p/src/app.{vue,jsx,tsx} production",
+            "entry:/p/src/error.{vue,jsx,tsx} production",
+            "entry:/p/src/router.options.ts production",
+            "entry:/p/src/layouts/**/*.{vue,jsx,tsx} production",
+            "entry:/p/src/middleware/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/src/middleware/*/index.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/src/pages/**/*.{vue,jsx,tsx} production",
+            "entry:/p/src/plugins/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/src/plugins/*/index.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/src/components/global/**/*.{vue,jsx,tsx} production",
+            "entry:/p/server/api/**/*.ts production",
+            "entry:/p/server/middleware/**/*.ts production",
+            "entry:/p/server/plugins/**/*.ts production",
+            "entry:/p/server/routes/**/*.ts production",
+            "entry:/p/server/tasks/**/*.ts production",
+            "entry:/p/modules/**/*.{ts,vue} production",
+            "alias:#shared",
+            "alias:#shared/* dir=/p",
+            "dependency:./none",
+            "dependency:@org/layer production",
+            "dependency:~/deep",
+            "dependency:./none2",
+            "deferResolveEntry:/p/lib/m production",
+            "alias:~/* dir=/p/.nuxt",
+            "entry:/p/nuxt.config.ts",
+            "ignore:^#build/",
+            "ignore:#components",
+            "ignore:#imports",
+            "ignore:^#internal/",
+            "ignore:#spa-template",
+        ]
+    }
+}
+
+test "nuxt: one layer as a text" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"nuxt":"4"}}"#)?
+        fknip.plugins.fixture_put("/p/nuxt.config.ts", "export default defineNuxtConfig({ extends: '../elsewhere' })")?
+        assert inputs_found([])? == [
+            "entry:/p/app.config.{js,mjs,cjs,jsx,ts,mts,cts,tsx}",
+            "entry:/p/**/*.d.vue.ts",
+            "entry:/p/app.{vue,jsx,tsx} production",
+            "entry:/p/error.{vue,jsx,tsx} production",
+            "entry:/p/router.options.ts production",
+            "entry:/p/layouts/**/*.{vue,jsx,tsx} production",
+            "entry:/p/middleware/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/middleware/*/index.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/pages/**/*.{vue,jsx,tsx} production",
+            "entry:/p/plugins/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/plugins/*/index.{js,mjs,cjs,jsx,ts,mts,cts,tsx} production",
+            "entry:/p/components/global/**/*.{vue,jsx,tsx} production",
+            "entry:/p/server/api/**/*.ts production",
+            "entry:/p/server/middleware/**/*.ts production",
+            "entry:/p/server/plugins/**/*.ts production",
+            "entry:/p/server/routes/**/*.ts production",
+            "entry:/p/server/tasks/**/*.ts production",
+            "entry:/p/modules/**/*.{ts,vue} production",
+            "alias:#shared",
+            "alias:#shared/* dir=/p",
+            "dependency:../elsewhere",
+            "entry:/p/nuxt.config.ts",
+            "ignore:^#build/",
+            "ignore:#components",
+            "ignore:#imports",
+            "ignore:^#internal/",
+            "ignore:#spa-template",
+        ]
+    }
+}

@@ -1,0 +1,166 @@
+namespace fknip.plugins.mise
+
+/// How the scripts of one task are read.
+priv struct TaskScripts {
+    /// The directory the task runs in.
+    dir: str
+    /// The directory whose manifest has the package scripts; empty for the workspace of
+    /// the configuration.
+    manifest_of: str
+    /// `node_modules/.bin` of that directory is in the `PATH` of the task.
+    has_local_bin_path: bool
+}
+
+/// Knip fails on the script: nothing is reported for it.
+priv struct Unreadable {}
+
+/// Scripts nested deeper than this are not read.
+priv const MAX_DEPTH: u32 = 64
+
+/// What a task's script uses (knip: `getInputsFromMiseScript`). mise puts tools on the
+/// `PATH` itself, so a bare command says nothing about the dependencies of the project:
+/// only package managers, `node`, `find`, paths and, when `node_modules/.bin` is in the
+/// `PATH`, everything else count.
+priv fn task_script_inputs(mut ctx: fknip.plugins.Ctx, script: str, run: TaskScripts, has_local_bin: bool, depth: u32) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    let out: Vec<fknip.model.Input> = []
+    let s = fknip.shell.parse_script(script)
+    if s.failed || depth >= MAX_DEPTH {
+        return out
+    }
+    let functions: Vec<str> = []
+    if (try read_script(mut ctx, s, s.root, run, has_local_bin, depth, mut functions, mut out)) is .Err(_) {
+        out.clear()
+    }
+    out
+}
+
+/// Reads the commands of a `Script` node: the script or the body of a substitution.
+priv fn read_script(mut ctx: fknip.plugins.Ctx, s: fknip.shell.Script, script: u32, run: TaskScripts, has_local_bin: bool, depth: u32, mut functions: Vec<str>, mut out: Vec<fknip.model.Input>) needs { std.sys.Fs } fails { Unreadable } {
+    for statement in s.commands(script) {
+        let command = s.command(statement)
+        if s.kind(command) == .Function {
+            functions.push(s.value(s.name(command)).to_owned())
+        }
+    }
+    let commands: Vec<u32> = []
+    for statement in s.commands(script) {
+        for command in s.collect_commands(statement) {
+            commands.push(command)
+        }
+    }
+    for command in commands {
+        let text = ""
+        let cursor = s.start(command)
+        for child in s.children(command) {
+            read_expansions(mut ctx, s, child, command, run, has_local_bin, depth, mut functions, mut text, mut cursor, mut out)?
+        }
+        text.push(s.slice(cursor, s.end(command)))
+        read_command(mut ctx, s, command, text, run, has_local_bin, depth, functions, mut out)?
+    }
+}
+
+/// Reads the substitutions below `node` as scripts of their own and copies the source of
+/// `command` to `text` with a marker in the place of each; `cursor` is where the copy is.
+priv fn read_expansions(mut ctx: fknip.plugins.Ctx, s: fknip.shell.Script, node: u32, command: u32, run: TaskScripts, has_local_bin: bool, depth: u32, mut functions: Vec<str>, mut text: str, mut cursor: u32, mut out: Vec<fknip.model.Input>) needs { std.sys.Fs } fails { Unreadable } {
+    if !fknip.shell.is_script_expansion(s.kind(node)) {
+        for child in s.children(node) {
+            read_expansions(mut ctx, s, child, command, run, has_local_bin, depth, mut functions, mut text, mut cursor, mut out)?
+        }
+        return
+    }
+    if s.script(node) != 0 {
+        read_script(mut ctx, s, s.script(node), run, has_local_bin, depth, mut functions, mut out)?
+    }
+    if s.start(node) >= cursor && s.end(node) <= s.end(command) {
+        text.push(s.slice(cursor, s.start(node)))
+        text.push(fknip.extract.SCRIPT_INTERPOLATION)
+        cursor = s.end(node)
+    }
+}
+
+/// Reads one command, whose source with markers for its substitutions is `text`.
+priv fn read_command(mut ctx: fknip.plugins.Ctx, s: fknip.shell.Script, command: u32, text: str, run: TaskScripts, has_local_bin: bool, depth: u32, functions: Vec<str>, mut out: Vec<fknip.model.Input>) needs { std.sys.Fs } fails { Unreadable } {
+    let name = if s.name(command) != 0 { s.value(s.name(command)).to_owned() } else { "" }
+    if name.len() == 0 || functions.contains(name) {
+        return
+    }
+    let binary = fknip.resolve.extract_binary(name)
+    let is_package_command = fknip.shell.is_package_manager(binary)
+    let is_explicit = is_package_command || name.starts_with("./") || fknip.resolve.is_relative_node_modules_bin(name)
+    let is_local = has_local_bin
+    for item in s.prefix(command) {
+        if s.kind(item) == .Assignment && s.assignment_name(item) == "PATH" {
+            is_local = false
+        }
+    }
+    let counts = is_explicit || is_local || binary == "node" || binary == "find"
+    let is_wrapper = !is_package_command && fknip.shell.is_wrapper(ctx.registry, binary)
+    if !counts && !is_wrapper {
+        return
+    }
+
+    let inputs: Vec<fknip.model.Input> = []
+    if is_wrapper || binary == "find" {
+        let .Some(found) = wrapper_inputs(mut ctx, text, run) else {
+            return
+        }
+        // What the wrapper runs is read by the same rules, and comes first.
+        for forwarded in found.scripts {
+            for input in task_script_inputs(mut ctx, forwarded, run, is_local, depth + 1) {
+                out.push(input.clone())
+            }
+        }
+        if found.failed {
+            fail Unreadable {}
+        }
+        inputs = found.inputs
+        if binary == "cross-env" || binary == "cross-env-shell" {
+            // knip adds the modules of `NODE_OPTIONS`, all there is after the binary, twice.
+            for i in 1..inputs.len() {
+                inputs.push(inputs[i].clone())
+            }
+        }
+    } else {
+        inputs = ctx.inputs_from_scripts([text.clone()], fknip.plugins.ScriptRun { cwd: run.dir.clone(), manifest_of: run.manifest_of.clone() })
+    }
+    if !counts {
+        return
+    }
+
+    let own_binary: Option<u64> = .None
+    for i in 0..inputs.len() {
+        if inputs[i].kind == .Binary && inputs[i].specifier == binary {
+            own_binary = .Some(i)
+            break
+        }
+    }
+    for i in 0..inputs.len() {
+        let input = inputs[i].clone()
+        if own_binary is .Some(at) && at == i && !is_explicit {
+            if !is_local {
+                continue
+            }
+            input.optional = true
+        }
+        if input.specifier.len() > 0 && !input.specifier.contains(fknip.extract.SCRIPT_INTERPOLATION) {
+            out.push(input)
+        }
+    }
+}
+
+/// The inputs of a wrapper or of `find`, without those of the scripts it runs.
+priv fn wrapper_inputs(mut ctx: fknip.plugins.Ctx, text: str, run: TaskScripts) -> Option<fknip.shell.CommandInputs> needs { std.sys.Fs } {
+    let options = fknip.shell.ScriptOptions {
+        cwd: run.dir.clone(),
+        root_cwd: ctx.root_cwd.clone(),
+        containing_file_path: ctx.config_file_path.clone(),
+    }
+    let owner = if run.manifest_of.len() > 0 { run.manifest_of.clone() } else { ctx.cwd.clone() }
+    match ctx.manifests.find(owner) {
+        .Some(i) => fknip.shell.first_command_inputs(ctx.registry, text, options, ctx.manifests.manifests[i.to_u64()], ctx.manifests, mut ctx.resolver, mut ctx.analyzer),
+        .None => {
+            let empty = fknip.model.Manifest.empty()
+            fknip.shell.first_command_inputs(ctx.registry, text, options, empty, ctx.manifests, mut ctx.resolver, mut ctx.analyzer)
+        },
+    }
+}

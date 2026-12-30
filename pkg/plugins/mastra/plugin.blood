@@ -1,0 +1,55 @@
+namespace fknip.plugins.mastra
+
+/// The files `mastra dev` and `mastra build` find in the Mastra folder `dir`: the
+/// patterns of `meta()`, which are those of `src/mastra`, for another folder.
+priv fn production_patterns(dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pattern in meta().production {
+        out.push(pattern.replace("src/mastra", dir))
+    }
+    out
+}
+
+/// The items of `--tools a.ts,tools/*.ts`, a list of files, patterns and directories.
+priv fn tool_specifiers(parsed: fknip.shell.ParsedArgs) -> Vec<str> {
+    let out: Vec<str> = []
+    if parsed.truthy("tools") {
+        for text in parsed.texts("tools") {
+            for part in text.split(",") {
+                let specifier: view str = fknip.text.trim(part)
+                if specifier.len() > 0 {
+                    out.push(specifier.to_owned())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The paths `resolve_inputs` asks about: a tool may be a directory.
+pub fn probe_paths(parsed: fknip.shell.ParsedArgs, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for specifier in tool_specifiers(parsed) {
+        out.push(fknip.vfs.join(cwd, specifier))
+    }
+    out
+}
+
+/// knip: `args.resolveInputs`: the Mastra folder of `--dir` and the tools of `--tools`.
+/// (`mastra start --dir` names the build output instead.)
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    if !fknip.plugins.positional_is(parsed, 0, "dev") && !fknip.plugins.positional_is(parsed, 0, "build") {
+        return out
+    }
+    if parsed.truthy("dir") {
+        for pattern in production_patterns(fknip.plugins.join_strs(parsed.texts("dir"), ",")) {
+            out.push(fknip.model.to_production_entry(pattern))
+        }
+    }
+    for specifier in tool_specifiers(parsed) {
+        let is_dir = facts.is_dir(fknip.vfs.join(cwd, specifier))
+        out.push(fknip.model.to_production_entry(if is_dir { "$specifier/index.{js,ts}" } else { specifier.clone() }))
+    }
+    out
+}

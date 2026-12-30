@@ -1,0 +1,61 @@
+namespace fknip.extract
+
+// Which text of a file is analysed (knip's `SourceFileManager.loadSourceText`): the
+// file itself, what a compiler makes of it, or nothing.
+
+/// The extensions knip does not read as source unless a compiler is registered for
+/// them (`FOREIGN_FILE_EXTENSIONS`): style sheets, pages, images, fonts...
+priv const FOREIGN_EXTENSIONS: [str; 22] = [".avif", ".css", ".eot", ".gif", ".html", ".ico", ".jpeg", ".jpg", ".less", ".mp3", ".otf", ".png", ".sass", ".scss", ".sh", ".styl", ".stylus", ".svg", ".ttf", ".webp", ".woff", ".woff2"]
+
+/// True when files with the extension `ext` (with its dot) are analysed as empty unless
+/// a compiler handles them.
+pub fn is_foreign_extension(ext: str) -> bool {
+    for e in FOREIGN_EXTENSIONS {
+        if e == ext {
+            return true
+        }
+    }
+    false
+}
+
+/// The text to analyse for the file `path` whose content is `contents`.
+///
+/// One compiler is picked by the extension of the file, in knip's order: the built-in
+/// compiler that is on for the extension (`builtins`, see `included_compilers`), else
+/// the compiler a plugin registered for the extension or for this very file
+/// (`Host.compile`). Without a compiler the content itself is the text, except for the
+/// foreign extensions, which give an empty text.
+pub fn source_text<H: Host>(host: H, builtins: BuiltinCompilers, path: str, move contents: str) -> str {
+    let ext = own(fknip.vfs.extname(path))
+    if builtins.for_extension(ext) is .Some(b) {
+        return b.compile(contents)
+    }
+    if host.compile(ext, contents, path) is .Some(text) {
+        return text
+    }
+    if is_foreign_extension(ext) {
+        return ""
+    }
+    contents
+}
+
+/// Reads the file `path` and returns the text to analyse (see `source_text`). A foreign
+/// file without a compiler is not read at all; a file that cannot be read gives an empty
+/// text.
+pub fn load_source_text<H: Host>(host: H, builtins: BuiltinCompilers, path: str) -> str needs { std.sys.Fs } {
+    let ext = own(fknip.vfs.extname(path))
+    if is_foreign_extension(ext) && !(builtins.for_extension(ext) is .Some(_)) && !host.compiles(ext, path) {
+        return ""
+    }
+    let .Some(contents) = fknip.vfs.read_text(path) else {
+        return ""
+    }
+    source_text(host, builtins, path, move contents)
+}
+
+/// Reads, compiles when needed, and analyses the file `path`: `load_source_text`, then
+/// `analyze`.
+pub fn analyze_file<H: Host>(mut scratch: Scratch, host: H, builtins: BuiltinCompilers, path: str, params: Params, resolve: (view str, view str) -> fknip.model.Resolved) -> fknip.model.FileFacts needs { std.sys.Fs } {
+    let text = load_source_text(host, builtins, path)
+    analyze(mut scratch, host, path, text, params, resolve)
+}

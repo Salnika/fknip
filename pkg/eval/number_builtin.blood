@@ -1,0 +1,463 @@
+namespace fknip.eval
+
+// `Number`, `Math`, the methods of numbers, `parseInt` and `parseFloat`.
+
+priv fn is_number_method(key: u32) -> bool {
+    key == S_TO_FIXED || key == S_TO_PRECISION
+}
+
+/// `Math.PI` and the like; NaN for a name that is not a constant of `Math`.
+priv fn math_constant(key: u32) -> f64 {
+    match key {
+        S_PI => 3.141592653589793,
+        S_E => 2.718281828459045,
+        S_LN2 => 0.6931471805599453,
+        S_LN10 => 2.302585092994046,
+        S_SQRT2 => 1.4142135623730951,
+        S_SQRT1_2 => 0.7071067811865476,
+        S_LOG2_E => 1.4426950408889634,
+        S_LOG10_E => 0.4342944819032518,
+        _ => std.f64.NAN,
+    }
+}
+
+/// `Number.MAX_SAFE_INTEGER` and the like; NaN for a name that is not a constant.
+priv fn number_constant(key: u32) -> f64 {
+    match key {
+        S_MAX_SAFE_INTEGER => 9007199254740991.0,
+        S_MIN_SAFE_INTEGER => 0.0 - 9007199254740991.0,
+        S_MAX_VALUE => 1.7976931348623157e308,
+        S_MIN_VALUE => 5e-324,
+        S_EPSILON => 2.220446049250313e-16,
+        S_POSITIVE_INFINITY => std.f64.INFINITY,
+        S_NEGATIVE_INFINITY => std.f64.NEG_INFINITY,
+        _ => std.f64.NAN,
+    }
+}
+
+/// The static methods of `Number`.
+priv fn number_static(mut ev: Evaluator, key: u32, args: [u32]) -> u32 {
+    let first = arg(args, 0)
+    if is_unknown(ev, first) {
+        return first
+    }
+    let is_num = ev.doc.kind(first) == .Num
+    let x = if is_num { ev.doc.as_num(first) } else { std.f64.NAN }
+    match key {
+        S_IS_INTEGER => boolean(is_num && x.is_finite() && std.f64.trunc(x) == x),
+        S_IS_SAFE_INTEGER => boolean(is_num && x.is_finite() && std.f64.trunc(x) == x && std.f64.abs(x) <= 9007199254740991.0),
+        S_IS_NA_N => boolean(is_num && x.is_nan()),
+        S_IS_FINITE => boolean(is_num && x.is_finite()),
+        S_PARSE_INT => parse_int(mut ev, args),
+        S_PARSE_FLOAT => parse_float(mut ev, first),
+        _ => NO_METHOD,
+    }
+}
+
+/// `parseInt(text, radix)`.
+priv fn parse_int(mut ev: Evaluator, args: [u32]) -> u32 {
+    let first = arg(args, 0)
+    if is_unknown(ev, first) {
+        return first
+    }
+    let s = text_arg(mut ev, first)
+    let radix = arg_int(mut ev, args, 1, 0)
+    let t = fknip.text.trim_start(s)
+    let b: [u8] = t
+    let i: u64 = 0
+    let negative = false
+    if i < b.len() && (b[i] == '+' || b[i] == '-') {
+        negative = b[i] == '-'
+        i += 1
+    }
+    if (radix == 0 || radix == 16) && i + 1 < b.len() && b[i] == '0' && (b[i + 1] == 'x' || b[i + 1] == 'X') {
+        radix = 16
+        i += 2
+    }
+    if radix == 0 {
+        radix = 10
+    }
+    if radix < 2 || radix > 36 {
+        return ev.doc.add_num(std.f64.NAN)
+    }
+    let value: f64 = 0.0
+    let digits: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let d: i64 = if c >= '0' && c <= '9' {
+            (c - '0').to_i64()
+        } else if c >= 'a' && c <= 'z' {
+            (c - 'a').to_i64() + 10
+        } else if c >= 'A' && c <= 'Z' {
+            (c - 'A').to_i64() + 10
+        } else {
+            99
+        }
+        if d >= radix {
+            break
+        }
+        value = value * radix.to_f64() + d.to_f64()
+        digits += 1
+        i += 1
+    }
+    if digits == 0 {
+        return ev.doc.add_num(std.f64.NAN)
+    }
+    num(mut ev, if negative { 0.0 - value } else { value })
+}
+
+/// `parseFloat(text)`: the longest decimal number the text starts with.
+priv fn parse_float(mut ev: Evaluator, v: u32) -> u32 {
+    if ev.doc.kind(v) == .Num {
+        return v
+    }
+    let s = text_arg(mut ev, v)
+    let t = fknip.text.trim_start(s)
+    let b: [u8] = t
+    let n = b.len()
+    let i: u64 = 0
+    if i < n && (b[i] == '+' || b[i] == '-') {
+        i += 1
+    }
+    if t[i..].starts_with("Infinity") {
+        return ev.doc.add_num(if b[0] == '-' { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+    }
+    let digits: u64 = 0
+    while i < n && b[i] >= '0' && b[i] <= '9' {
+        i += 1
+        digits += 1
+    }
+    if i < n && b[i] == '.' {
+        let j = i + 1
+        let more: u64 = 0
+        while j < n && b[j] >= '0' && b[j] <= '9' {
+            j += 1
+            more += 1
+        }
+        if digits + more > 0 {
+            i = j
+            digits += more
+        }
+    }
+    if digits == 0 {
+        return ev.doc.add_num(std.f64.NAN)
+    }
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        let j = i + 1
+        if j < n && (b[j] == '+' || b[j] == '-') {
+            j += 1
+        }
+        let exp_digits: u64 = 0
+        while j < n && b[j] >= '0' && b[j] <= '9' {
+            j += 1
+            exp_digits += 1
+        }
+        if exp_digits > 0 {
+            i = j
+        }
+    }
+    let from: u64 = if b[0] == '+' { 1 } else { 0 }
+    num(mut ev, std.num.parse_f64_bytes(b[from..i]) ?? std.f64.NAN)
+}
+
+/// `x.toFixed(digits)`, `x.toPrecision(digits)`; `x.toString(radix)` is `number_text`.
+priv fn number_method(mut ev: Evaluator, v: u32, key: u32, args: [u32]) -> u32 {
+    let x = ev.doc.as_num(v)
+    if key == S_TO_FIXED {
+        let digits = arg_int(mut ev, args, 0, 0)
+        if digits < 0 || digits > 20 || !x.is_finite() || std.f64.abs(x) >= 1e15 {
+            if !x.is_finite() || std.f64.abs(x) >= 1e21 {
+                return to_str(mut ev, v)
+            }
+            return opaque_why(mut ev, "toFixed of a large number")
+        }
+        let .Some(text) = fixed_text(x, digits.to_u64()) else {
+            return opaque_why(mut ev, "toFixed of a large number")
+        }
+        return ev.doc.add_str(text)
+    }
+    if key == S_TO_PRECISION {
+        if args.len() == 0 {
+            return to_str(mut ev, v)
+        }
+        let digits = arg_int(mut ev, args, 0, 0)
+        if !x.is_finite() {
+            return to_str(mut ev, v)
+        }
+        if digits >= 1 && digits <= 17 {
+            if precise_text(x, digits) is .Some(text) {
+                return ev.doc.add_str(text)
+            }
+        }
+        return opaque_why(mut ev, "toPrecision")
+    }
+    NO_METHOD
+}
+
+/// `x.toPrecision(digits)` for the numbers it writes without an exponent.
+priv fn precise_text(x: f64, digits: i64) -> Option<str> {
+    if x == 0.0 {
+        return fixed_text(0.0, (digits - 1).to_u64())
+    }
+    let size = std.f64.abs(x)
+    // How many digits stand before the point; negative for zeros after it.
+    let whole: i64 = 0
+    let limit: f64 = 1.0
+    while size >= limit && whole <= 21 {
+        limit = limit * 10.0
+        whole += 1
+    }
+    while whole <= 0 && whole > 0 - 6 && size * 10.0 < limit {
+        limit = limit / 10.0
+        whole -= 1
+    }
+    for _ in 0..2 {
+        if whole > digits || whole < 0 - 5 {
+            return .None
+        }
+        let .Some(text) = fixed_text(x, (digits - whole).to_u64()) else {
+            return .None
+        }
+        let written: i64 = 0
+        let started = false
+        let b: [u8] = text
+        for c in b {
+            started = started || (c >= '1' && c <= '9')
+            if started && c != '.' {
+                written += 1
+            }
+        }
+        if written == digits {
+            return .Some(text)
+        }
+        // Rounding gave one digit more (9.96 to 10.0), or the size was one off.
+        whole += if written > digits { 1 } else { 0 - 1 }
+    }
+    .None
+}
+
+/// `x.toFixed(digits)`: the exact value of `x` rounded half up. `.None` when that takes
+/// more than 64 bits.
+priv fn fixed_text(x: f64, digits: u64) -> Option<str> {
+    let scale: u64 = 1
+    if digits > 19 {
+        return .None
+    }
+    for _ in 0..digits {
+        scale = scale * 10
+    }
+    if std.f64.abs(x) * scale.to_f64() >= 1.8e19 {
+        return .None
+    }
+    // |x| is `mantissa` divided by two to the power `shift`.
+    let bits = std.f64.abs(x).to_bits()
+    let exponent = (bits >> 52) & 0x7FF
+    let mantissa = bits & 0xF_FFFF_FFFF_FFFF
+    if exponent > 0 {
+        mantissa = mantissa | 0x10_0000_0000_0000
+    } else {
+        exponent = 1
+    }
+    if exponent > 1075 {
+        return .None
+    }
+    let shift = 1075 - exponent
+    let high = mantissa.mul_hi(scale)
+    let low = mantissa.wrapping_mul(scale)
+    let whole: u64 = 0
+    let half: u64 = 0
+    if shift == 0 {
+        whole = low
+    } else if shift < 64 {
+        whole = (low >> shift) | (high << (64 - shift))
+        half = (low >> (shift - 1)) & 1
+    } else if shift == 64 {
+        whole = high
+        half = low >> 63
+    } else if shift < 128 {
+        whole = high >> (shift - 64)
+        half = (high >> (shift - 65)) & 1
+    }
+    whole += half
+    let text: str = "$whole"
+    while text.len() <= digits {
+        let padded: str = "0"
+        padded.push(text)
+        text = padded
+    }
+    let out: str = ""
+    if x < 0.0 {
+        out.push("-")
+    }
+    out.push(text[0..text.len() - digits])
+    if digits > 0 {
+        out.push(".")
+        out.push(text[text.len() - digits..])
+    }
+    .Some(out)
+}
+
+/// `x.toLocaleString(locale, options)` in American English, the language Node uses unless
+/// told otherwise: digits in groups of three and at most three decimals.
+priv fn number_words(mut ev: Evaluator, v: u32, args: [u32]) -> u32 {
+    let x = ev.doc.as_num(v)
+    let least: u64 = 0
+    let most: u64 = 3
+    let known = speaks_english(ev, arg(args, 0)) && x.is_finite()
+    let options = arg(args, 1)
+    if ev.doc.kind(options) == .Object {
+        for i in 0..ev.doc.len(options) {
+            let name = ev.doc.key(options, i)
+            let value = ev.doc.value(options, i)
+            let digits = index_of_num(if ev.doc.kind(value) == .Num { ev.doc.as_num(value) } else { 0.0 - 1.0 }) ?? 99
+            if name == "minimumFractionDigits" && digits <= 15 {
+                least = digits
+                most = if most < digits { digits } else { most }
+            } else if name == "maximumFractionDigits" && digits <= 15 {
+                most = digits
+            } else {
+                known = false
+            }
+        }
+    } else if options != 0 {
+        known = false
+    }
+    let fixed = fixed_text(x, most)
+    if !known || fixed is .None || least > most {
+        return opaque_why(mut ev, "a number in the words of a language")
+    }
+    let text = fixed ?? ""
+    let digits: view str = if text.starts_with("-") { text[1..] } else { text[0..] }
+    let whole_len = if most > 0 { digits.len() - most - 1 } else { digits.len() }
+    let end = digits.len()
+    let b: [u8] = digits
+    while end > whole_len && end - whole_len - 1 > least && b[end - 1] == '0' {
+        end -= 1
+    }
+    if end == whole_len + 1 {
+        end = whole_len
+    }
+    let out: str = if text.starts_with("-") { "-" } else { "" }
+    for i in 0..whole_len {
+        if i > 0 && (whole_len - i) % 3 == 0 {
+            out.push(",")
+        }
+        out.push_byte(b[i])
+    }
+    out.push(digits[whole_len..end])
+    ev.doc.add_str(out)
+}
+
+/// True when texts made for people come out in American English: `locale` is what the
+/// program asks for, or `undefined` for the language of the environment.
+priv fn speaks_english(ev: Evaluator, locale: u32) -> bool {
+    if ev.doc.kind(locale) == .Str {
+        return ev.doc.as_str(locale) == "en-US" || ev.doc.as_str(locale) == "en"
+    }
+    if !ev.doc.is_undefined(locale) {
+        return false
+    }
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
+        if ev.env.get_view(name) is .Some(value) && value.len() > 0 {
+            return value.starts_with("en_US") || value == "C" || value.starts_with("C.") || value == "POSIX" || value == "en"
+        }
+    }
+    true
+}
+
+/// `x.toString(radix)` for an integer `x`; the unknown value otherwise.
+priv fn number_text(mut ev: Evaluator, v: u32, radix: i64) -> u32 {
+    let x = ev.doc.as_num(v)
+    if radix == 10 {
+        return to_str(mut ev, v)
+    }
+    if radix < 2 || radix > 36 || !x.is_finite() || std.f64.trunc(x) != x || std.f64.abs(x) > 9007199254740991.0 {
+        return opaque_why(mut ev, "number in another base")
+    }
+    let n = std.f64.abs(x).to_u64()
+    let digits: Vec<u8> = []
+    if n == 0 {
+        digits.push('0')
+    }
+    while n > 0 {
+        let d = (n % radix.to_u64()).to_u8()
+        digits.push(if d < 10 { '0' + d } else { 'a' + (d - 10) })
+        n = n / radix.to_u64()
+    }
+    let out: str = ""
+    if x < 0.0 {
+        out.push("-")
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+    ev.doc.add_str(out)
+}
+
+/// The functions of `Math`.
+priv fn math_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 {
+    let unknown = unknown_arg(ev, args)
+    if unknown != 0 {
+        return unknown
+    }
+    if key == S_RANDOM && ev.is_script {
+        // Any number will do.
+        ev.random = ev.random ^ (ev.random << 13)
+        ev.random = ev.random ^ (ev.random >> 7)
+        ev.random = ev.random ^ (ev.random << 17)
+        return num(mut ev, (ev.random >> 11).to_f64() / 9007199254740992.0)
+    }
+    if key == S_RANDOM {
+        return opaque_why(mut ev, "number: Math.random")
+    }
+    if key == S_MAX || key == S_MIN {
+        let best = if key == S_MAX { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+        for a in args {
+            let x = to_number(mut ev, a)
+            if x.is_nan() {
+                return ev.doc.add_num(std.f64.NAN)
+            }
+            if (key == S_MAX && x > best) || (key == S_MIN && x < best) {
+                best = x
+            }
+        }
+        return num(mut ev, best)
+    }
+    if key == S_HYPOT {
+        let sum: f64 = 0.0
+        for a in args {
+            let x = to_number(mut ev, a)
+            sum += x * x
+        }
+        return num(mut ev, std.f64.sqrt(sum))
+    }
+    let x = to_number(mut ev, arg(args, 0))
+    let y = to_number(mut ev, arg(args, 1))
+    let r = match key {
+        S_ABS => std.f64.abs(x),
+        S_FLOOR => std.f64.floor(x),
+        S_CEIL => std.f64.ceil(x),
+        S_ROUND => if x.is_finite() { std.f64.floor(x + 0.5) } else { x },
+        S_TRUNC => std.f64.trunc(x),
+        S_SIGN => if x > 0.0 { 1.0 } else if x < 0.0 { 0.0 - 1.0 } else { x },
+        S_SQRT => std.f64.sqrt(x),
+        S_CBRT => std.f64.cbrt(x),
+        S_POW => js_pow(x, y),
+        S_LOG => std.f64.ln(x),
+        S_LOG2 => std.f64.log2(x),
+        S_LOG10 => std.f64.log10(x),
+        S_EXP => std.f64.exp(x),
+        S_SIN => std.f64.sin(x),
+        S_COS => std.f64.cos(x),
+        S_TAN => std.f64.tan(x),
+        S_ATAN => std.f64.atan(x),
+        S_ATAN2 => std.f64.atan2(x, y),
+        S_IMUL => to_int32((to_uint32(x).to_u64() * to_uint32(y).to_u64() & 0xffff_ffff).to_f64()).to_f64(),
+        S_CLZ32 => std.u32.leading_zeros(to_uint32(x)).to_f64(),
+        S_FROUND => x.to_f32().to_f64(),
+        _ => return NO_METHOD,
+    }
+    num(mut ev, r)
+}

@@ -1,0 +1,95 @@
+namespace fknip_plugins
+
+// A stand-in for the part of knip's input handler (`util/create-input-handler.ts`) that
+// `run_plugins` needs: where the configuration file a `config` input names is. The real
+// one belongs to the module graph layer, which also records the dependency; this one
+// only answers the path, and takes "the package is listed in a manifest of the project"
+// for "the dependency is known".
+
+pub struct ConfigInputs {
+    options: fknip.resolve.Options
+    fallback: fknip.resolve.Options
+}
+
+pub fn ConfigInputs.new() -> ConfigInputs {
+    let extensions = fknip.resolve.module_extensions([])
+    let again = fknip.resolve.module_extensions([])
+    ConfigInputs { options: fknip.resolve.module_options(move extensions, ""), fallback: fknip.resolve.module_fallback_options(move again) }
+}
+
+priv fn resolve_module(c: ConfigInputs, mut resolver: fknip.resolve.Resolver, specifier: str, base_path: str) -> Option<str> needs { std.sys.Fs } {
+    if (try resolver.resolve_from_file(c.options, base_path, specifier)) is .Ok(id) {
+        return .Some(resolver.full_path(id))
+    }
+    if (try resolver.resolve_from_file(c.fallback, base_path, specifier)) is .Ok(id) {
+        return .Some(resolver.full_path(id))
+    }
+    .None
+}
+
+priv fn is_joinable(specifier: str) -> bool {
+    let b: [u8] = specifier
+    if b.len() == 0 {
+        return true
+    }
+    b[0] != '#' && b[0] != '~' && b[0] != '@' && !fknip.vfs.is_absolute(specifier)
+}
+
+/// knip's `handleFile` for a `config` input: the file the specifier resolves to when it
+/// is a file of the project.
+priv fn handle_file(c: ConfigInputs, mut resolver: fknip.resolve.Resolver, input: fknip.model.Input) -> Option<str> needs { std.sys.Fs } {
+    let containing = input.containing_file_path.clone()
+    let base_path = if input.dir.len() > 0 { fknip.vfs.join(input.dir, "file.ts") } else { containing.clone() }
+    let base_dir = if input.dir.len() > 0 { input.dir.clone() } else { fknip.vfs.dirname(containing).to_owned() }
+    let file_path = if is_joinable(input.specifier) { fknip.vfs.join(base_dir, input.specifier) } else { input.specifier.clone() }
+    let resolved = resolve_module(c, mut resolver, file_path, base_path)
+    if resolved is .None && file_path != input.specifier {
+        resolved = resolve_module(c, mut resolver, input.specifier, base_path)
+    }
+    if resolved is .Some(path) {
+        if fknip.vfs.is_internal(path) && !fknip.vfs.is_in_node_modules(path) {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+/// knip's `handleInput` for a `config` input (`handlePackageOrFile`).
+pub fn ConfigInputs.handle(c: ConfigInputs, chief: fknip.config.Chief, mut resolver: fknip.resolve.Resolver, input: fknip.model.Input) -> Option<str> needs { std.sys.Fs } {
+    if input.containing_file_path.len() == 0 {
+        return .None
+    }
+    let containing = input.containing_file_path.clone()
+    let package_name = fknip.resolve.package_name_of(input.specifier)
+    let base_dir = if input.dir.len() > 0 { input.dir.clone() } else { fknip.vfs.dirname(containing).to_owned() }
+    if package_name.len() == 0 || fknip.vfs.is_file(fknip.vfs.join(base_dir, input.specifier)) {
+        return handle_file(c, mut resolver, input)
+    }
+    let is_workspace = chief.find_workspace_by_package_name(package_name, containing) is .Some(_)
+    let listed = false
+    for p in chief.packages {
+        if p.manifest.has_dependency(package_name) {
+            listed = true
+        }
+    }
+    if listed {
+        if is_workspace {
+            let o = fknip.resolve.directory_options()
+            if (try resolver.resolve_from_dir(o, fknip.vfs.dirname(containing), input.specifier)) is .Ok(id) {
+                let path = resolver.full_path(id)
+                if fknip.vfs.is_internal(path) && !fknip.vfs.is_in_node_modules(path) {
+                    return .Some(path)
+                }
+            }
+        }
+        return .None
+    }
+    if is_workspace {
+        return .None
+    }
+    let o = fknip.resolve.package_file_options()
+    if (try resolver.resolve_from_dir(o, base_dir, "$package_name/package.json")) is .Ok(_) {
+        return .None
+    }
+    handle_file(c, mut resolver, input)
+}

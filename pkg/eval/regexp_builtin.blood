@@ -1,0 +1,365 @@
+namespace fknip.eval
+
+// Regular expressions: `RegExp`, the methods of its values, the string methods that take
+// one. The matching is done by `fknip.text.JsRegex`.
+
+/// What `regex_of` answers for an expression the engine cannot compile.
+priv const NO_REGEX: u32 = 0xffff_ffff
+
+/// The index in `ev.regexes` of the compiled form of regular expression value `v`.
+priv fn regex_of(mut ev: Evaluator, v: u32) -> u32 {
+    let fields = ev.doc.tag_a(v)
+    let key: str = ""
+    key.push(ev.doc.as_str(ev.doc.get(fields, "flags")))
+    key.push("/")
+    key.push(ev.doc.as_str(ev.doc.get(fields, "source")))
+    if ev.regex_ids.lookup(key) is .Some(known) {
+        return known
+    }
+    let source = owned(ev, ev.doc.get(fields, "source"))
+    let flags = owned(ev, ev.doc.get(fields, "flags"))
+    if std.text.contains(flags, "v") && !has_set_notation(source) {
+        // Without the notation that only `v` has, it means what `u` means.
+        flags = std.text.replace(flags, "v", "u")
+    }
+    let compiled = try fknip.text.JsRegex.compile(source, flags)
+    let id = NO_REGEX
+    if compiled is .Ok(re) {
+        id = ev.regexes.len().to_u32()
+        ev.regexes.push(re)
+    }
+    ev.regex_ids.insert(key, id)
+    id
+}
+
+/// `new RegExp(pattern, flags)`.
+priv fn regexp_from(mut ev: Evaluator, args: [u32]) -> u32 {
+    let pattern = arg(args, 0)
+    let flags = if ev.doc.is_undefined(arg(args, 1)) { "" } else { text_arg(mut ev, args[1]) }
+    if ev.doc.kind(pattern) == .Opaque && ev.doc.tag(pattern) == TAG_REGEXP {
+        let fields = ev.doc.tag_a(pattern)
+        let source = owned(ev, ev.doc.get(fields, "source"))
+        if args.len() < 2 || ev.doc.is_undefined(args[1]) {
+            flags = owned(ev, ev.doc.get(fields, "flags"))
+        }
+        return make_regexp(mut ev, source, flags)
+    }
+    if is_unknown(ev, pattern) {
+        return pattern
+    }
+    let source = if ev.doc.is_undefined(pattern) { "(?:)" } else { text_arg(mut ev, pattern) }
+    if source.len() == 0 {
+        source = "(?:)"
+    }
+    // `new RegExp("a/b").source` is `a\/b`.
+    if source.contains("/") {
+        let b: [u8] = source
+        let escaped: str = ""
+        let from: u64 = 0
+        let in_class = false
+        let i: u64 = 0
+        while i < b.len() {
+            if b[i] == '\\' {
+                i += 2
+                continue
+            }
+            if b[i] == '[' {
+                in_class = true
+            } else if b[i] == ']' {
+                in_class = false
+            } else if b[i] == '/' && !in_class {
+                escaped.push(source[from..i])
+                escaped.push("\\")
+                from = i
+            }
+            i += 1
+        }
+        escaped.push(source[from..])
+        source = escaped
+    }
+    make_regexp(mut ev, source, sorted_flags(flags))
+}
+
+/// Flag letters in the order `RegExp.prototype.flags` prints them.
+priv fn sorted_flags(flags: str) -> str {
+    let out: str = ""
+    for f in ["d", "g", "i", "m", "s", "u", "v", "y"] {
+        if flags.contains(f) {
+            out.push(f)
+        }
+    }
+    out
+}
+
+/// The array `re.exec(s)` gives for the groups of one match, with its `index`, `input`
+/// and `groups`.
+priv fn match_array(mut ev: Evaluator, re: u32, s: u32, groups: Vec<Option<fknip.text.Match>>) -> u32 {
+    let items: Vec<u32> = []
+    let start: u64 = 0
+    if groups[0] is .Some(whole) {
+        start = whole.start
+        items.push(piece(mut ev, s, whole.start, whole.end))
+    }
+    push_groups(mut ev, s, groups, mut items)
+    let named = group_names(ev.regexes[re].source)
+    let groups_obj: u32 = 0
+    if named.len() > 0 {
+        groups_obj = new_object(mut ev)
+        for name in named {
+            if ev.regexes[re].group_index(name) is .Some(g) {
+                let v = if g.to_u64() < items.len() { items[g.to_u64()] } else { 0 }
+                ev.doc.set(groups_obj, name, v)
+            }
+        }
+    }
+    let index = num_u(mut ev, unit_of_byte(mut ev, s, start))
+    ev.doc.begin_object()
+    ev.doc.entry("index", index)
+    ev.doc.entry("input", s)
+    ev.doc.entry("groups", groups_obj)
+    let info = ev.doc.end_object()
+    let arr = new_array(mut ev, items)
+    ev.match_info.insert(arr, info)
+    arr
+}
+
+/// The names of the named groups of pattern `source`, in order.
+priv fn group_names(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = source
+    let i: u64 = 0
+    while i + 3 < b.len() {
+        if b[i] == '\\' {
+            i += 2
+            continue
+        }
+        if b[i] == '(' && b[i + 1] == '?' && b[i + 2] == '<' && b[i + 3] != '=' && b[i + 3] != '!' {
+            let end = std.bytes.find_byte(b, i + 3, b.len(), '>')
+            if end < b.len() {
+                let name: str = ""
+                name.push(source[i + 3..end])
+                out.push(name)
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// `s.match(re)`.
+priv fn regexp_match(mut ev: Evaluator, pattern: u32, s: u32) -> u32 fails { Signal } {
+    let re = regex_of(mut ev, pattern)
+    if re == NO_REGEX {
+        return refused_regexp(mut ev, pattern)
+    }
+    if !ev.regexes[re].global {
+        let found = regex_captures(mut ev, re, s, 0)?
+        let .Some(groups) = found else { return fknip.data.NULL }
+        return match_array(mut ev, re, s, groups)
+    }
+    let items: Vec<u32> = []
+    let n = ev.doc.as_str(s).len()
+    let at: u64 = 0
+    while at <= n {
+        let found = regex_find(mut ev, re, s, at)?
+        let .Some(m) = found else { break }
+        items.push(piece(mut ev, s, m.start, m.end))
+        at = next_search(ev, s, m, n)
+    }
+    if items.len() == 0 {
+        return fknip.data.NULL
+    }
+    new_array(mut ev, items)
+}
+
+/// Where the search after match `m` in string `s` of `n` bytes starts: an empty match
+/// moves on by one character.
+priv fn next_search(ev: Evaluator, s: u32, m: fknip.text.Match, n: u64) -> u64 {
+    if m.end > m.start {
+        return m.end
+    }
+    if m.start >= n {
+        return n + 1
+    }
+    let b: [u8] = ev.doc.as_str(s)
+    m.start + char_len(b[m.start])
+}
+
+/// `[...s.matchAll(re)]`: the iterator is an array here.
+priv fn regexp_match_all(mut ev: Evaluator, pattern: u32, s: u32) -> u32 fails { Signal } {
+    let re = regex_of(mut ev, pattern)
+    if re == NO_REGEX {
+        return refused_regexp(mut ev, pattern)
+    }
+    let items: Vec<u32> = []
+    let n = ev.doc.as_str(s).len()
+    let at: u64 = 0
+    while at <= n {
+        let found = regex_captures(mut ev, re, s, at)?
+        let .Some(groups) = found else { break }
+        let .Some(whole) = groups[0] else { break }
+        items.push(match_array(mut ev, re, s, groups))
+        at = next_search(ev, s, whole, n)
+    }
+    new_array(mut ev, items)
+}
+
+/// `re.test(s)`, `re.exec(s)`, `re.toString()`.
+priv fn regexp_method(mut ev: Evaluator, obj: u32, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let fields = ev.doc.tag_a(obj)
+    if key == S_TO_STRING {
+        let out: str = "/"
+        out.push(ev.doc.as_str(ev.doc.get(fields, "source")))
+        out.push("/")
+        out.push(ev.doc.as_str(ev.doc.get(fields, "flags")))
+        return ev.doc.add_str(out)
+    }
+    if key != S_TEST && key != S_EXEC {
+        return NO_METHOD
+    }
+    let subject = arg(args, 0)
+    if is_unknown(ev, subject) {
+        return subject
+    }
+    let s = to_str(mut ev, subject)
+    let re = regex_of(mut ev, obj)
+    if re == NO_REGEX {
+        return refused_regexp(mut ev, obj)
+    }
+    // `lastIndex` counts for expressions with the `g` or `y` flag.
+    let stateful = ev.regexes[re].global || ev.regexes[re].sticky
+    let from: u64 = 0
+    if stateful {
+        let last = ev.doc.get(fields, "lastIndex")
+        if ev.doc.kind(last) == .Num {
+            let units = index_of_num(ev.doc.as_num(last)) ?? 0
+            if units > length_in_units(mut ev, s) {
+                ev.doc.set(fields, "lastIndex", num(mut ev, 0.0))
+                return if key == S_TEST { fknip.data.FALSE } else { fknip.data.NULL }
+            }
+            from = byte_of_unit(mut ev, s, units)
+        }
+    }
+    let found = regex_captures(mut ev, re, s, from)?
+    let .Some(groups) = found else {
+        if stateful {
+            ev.doc.set(fields, "lastIndex", num(mut ev, 0.0))
+        }
+        return if key == S_TEST { fknip.data.FALSE } else { fknip.data.NULL }
+    }
+    if stateful {
+        if groups[0] is .Some(whole) {
+            let end = num_u(mut ev, unit_of_byte(mut ev, s, whole.end))
+            ev.doc.set(fields, "lastIndex", end)
+        }
+    }
+    if key == S_TEST {
+        return fknip.data.TRUE
+    }
+    match_array(mut ev, re, s, groups)
+}
+
+/// The first match of regular expression `re` in string value `s` at byte offset `from`
+/// or later. The search counts against the step budget, and a search the engine gives up
+/// on ends the run: its answer would not be JavaScript's.
+priv fn regex_find(mut ev: Evaluator, re: u32, s: u32, from: u64) -> Option<fknip.text.Match> fails { Signal } {
+    let r = try ev.regexes[re].find_or_give_up(ev.doc.as_str(s), from)
+    match r {
+        .Ok(found) => {
+            let scanned = if found is .Some(m) { m.end } else { ev.doc.as_str(s).len() }
+            charge_search(mut ev, scanned, from)?
+            found
+        },
+        .Err(_) => {
+            abort(mut ev, "regular expression took too long")?
+            .None
+        },
+    }
+}
+
+/// Like `regex_find`, with the groups.
+priv fn regex_captures(mut ev: Evaluator, re: u32, s: u32, from: u64) -> Option<Vec<Option<fknip.text.Match>>> fails { Signal } {
+    let r = try ev.regexes[re].captures_or_give_up(ev.doc.as_str(s), from)
+    match r {
+        .Ok(found) => {
+            let scanned = ev.doc.as_str(s).len()
+            if found is .Some(groups) {
+                if groups[0] is .Some(m) {
+                    scanned = m.end
+                }
+            }
+            charge_search(mut ev, scanned, from)?
+            found
+        },
+        .Err(_) => {
+            abort(mut ev, "regular expression took too long")?
+            .None
+        },
+    }
+}
+
+/// Counts a search that read the text from byte `from` to byte `to` as steps.
+priv fn charge_search(mut ev: Evaluator, to: u64, from: u64) fails { Signal } {
+    ev.steps += 4 + (if to > from { (to - from) / 16 } else { 0 })
+    if ev.steps > ev.step_limit {
+        give_up(mut ev)?
+    }
+}
+
+/// The flag that a property of a regular expression tells: `g` for `global`. Empty for the
+/// other properties.
+priv fn regexp_flag(key: u32) -> str {
+    match key {
+        S_GLOBAL => "g",
+        S_IGNORE_CASE => "i",
+        S_MULTILINE => "m",
+        S_DOT_ALL => "s",
+        S_UNICODE => "u",
+        S_UNICODE_SETS => "v",
+        S_STICKY => "y",
+        S_HAS_INDICES => "d",
+        _ => "",
+    }
+}
+
+/// The unknown value that stands for the answer of a regular expression the engine does not
+/// run.
+priv fn refused_regexp(mut ev: Evaluator, pattern: u32) -> u32 {
+    if ev.is_script && ev.doc.kind(pattern) == .Opaque && ev.doc.tag(pattern) == TAG_REGEXP {
+        let source = ev.doc.as_str(ev.doc.get(ev.doc.tag_a(pattern), "source"))
+        doubt_why(mut ev, "the regular expression /$source/")
+    }
+    opaque_why(mut ev, "regular expression not supported")
+}
+
+/// True when regular expression `source` uses what only the `v` flag gives: a class inside
+/// a class, `--`, `&&`, `\\q{...}`.
+priv fn has_set_notation(source: str) -> bool {
+    let b: [u8] = source
+    let in_class = false
+    let i: u64 = 0
+    while i < b.len() {
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        if b[i] == '\\' {
+            if next == 'q' && in_class {
+                return true
+            }
+            i += 2
+            continue
+        }
+        if b[i] == '[' {
+            if in_class {
+                return true
+            }
+            in_class = true
+        } else if b[i] == ']' {
+            in_class = false
+        } else if in_class && b[i] == next && (b[i] == '-' || b[i] == '&') {
+            return true
+        }
+        i += 1
+    }
+    false
+}

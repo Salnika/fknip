@@ -1,0 +1,17 @@
+namespace fknip.plugins.tsrs
+
+/// knip: `resolveConfig`, the one of the typescript plugin.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    fknip.plugins.typescript.resolve_config(mut ctx, config, mut out)
+}
+
+/// knip: the function of `args.config`, the one of the typescript plugin.
+pub fn config_path(option: str, value: str) -> str {
+    fknip.plugins.typescript.to_config_path(value)
+}
+
+/// knip: `args.resolveInputs`, the one of the typescript plugin: the files found are
+/// loaded by the typescript plugin.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    fknip.plugins.typescript.build_inputs("typescript", parsed, cwd)
+}

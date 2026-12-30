@@ -1,0 +1,45 @@
+namespace fknip.plugins.borp
+
+/// knip's `toReporterInput`: the module of a reporter (`name` or `name:destination`);
+/// empty for one that comes with Borp.
+priv fn reporter_module(reporter: str) -> str {
+    let name = match try reporter.find(":") {
+        .Ok(at) => "${reporter[0..at]}",
+        .Err(_) => reporter.clone(),
+    }
+    if fknip.plugins.is_one_of(name, ["spec", "tap", "dot", "junit", "lcov", "gh"]) { "" } else { name }
+}
+
+/// knip: `resolveConfig`: the reporters and the test files.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for reporter in ctx.strs(ctx.get(config, "reporters")) {
+        let name = reporter_module(reporter)
+        if name.len() > 0 {
+            out.module(name)
+        }
+    }
+    let files = ctx.get(config, "files")
+    if ctx.is_nullish(files) {
+        out.entries(meta().entry)
+    } else {
+        out.entries(ctx.strs(files))
+    }
+}
+
+/// knip: `args.resolveInputs`: the reporters and the test files of a command.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for v in parsed.get("reporter") {
+        let name = reporter_module(v.text)
+        if name.len() > 0 {
+            out.push(fknip.model.to_module(name))
+        }
+    }
+    for v in parsed.positionals {
+        out.push(fknip.model.to_entry(v.text))
+    }
+    for v in parsed.get("pattern") {
+        out.push(fknip.model.to_entry(v.text))
+    }
+    out
+}

@@ -1,0 +1,202 @@
+namespace fknip.shell
+
+// The arguments one command hands to the script it runs (knip: `ScriptArg`, a word of
+// the script or a plain string), and the cuts knip makes in them (`binaries/util.ts`).
+
+/// One argument: `value` is what the command receives (quotes removed), `text` how it
+/// is written in a script. For an argument that is not a word of a script both are the
+/// same text.
+pub struct ScriptArg {
+    pub value: str
+    pub text: str
+}
+
+/// An argument that is plain text: shell text to analyse, or a value no word stands for.
+pub fn ScriptArg.of_text(text: str) -> ScriptArg {
+    ScriptArg { value: "$text", text: "$text" }
+}
+
+/// The words of a command as arguments.
+pub fn Script.script_args(s: Script, words: [u32]) -> Vec<ScriptArg> {
+    let out: Vec<ScriptArg> = []
+    for w in words {
+        out.push(ScriptArg { value: s.value(w).to_owned(), text: s.text(w).to_owned() })
+    }
+    out
+}
+
+/// The values of arguments: the argument vector to parse.
+priv fn arg_values(args: [ScriptArg]) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        out.push(arg.value.clone())
+    }
+    out
+}
+
+/// A copy of some arguments.
+priv fn copy_args(args: [ScriptArg]) -> Vec<ScriptArg> {
+    let out: Vec<ScriptArg> = []
+    for arg in args {
+        out.push(ScriptArg { value: arg.value.clone(), text: arg.text.clone() })
+    }
+    out
+}
+
+/// The script that runs `args` (knip: `toForwardedScript`): their texts joined by
+/// spaces, without the `--` separators that lead them.
+pub fn to_forwarded_script(args: [ScriptArg]) -> str {
+    let out = ""
+    let started = false
+    for arg in args {
+        if !started && arg.value == "--" {
+            continue
+        }
+        if started {
+            out.push(" ")
+        }
+        started = true
+        out.push(arg.text)
+    }
+    out
+}
+
+/// Index of the first argument whose value is `token`.
+priv fn index_of_arg(args: [ScriptArg], token: str) -> Option<u64> {
+    for i in 0..args.len() {
+        if args[i].value == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The arguments from the first one whose value is `from` (knip: `argsFrom`); none
+/// when there is no such argument.
+priv fn args_from(args: [ScriptArg], from: str) -> [ScriptArg] from { args } {
+    match index_of_arg(args, from) {
+        .Some(i) => args[i..],
+        .None => args[0..0],
+    }
+}
+
+/// The arguments after the first one whose value is `token`, without the `--`
+/// separators (knip: `argsAfter`).
+priv fn args_after(args: [ScriptArg], token: str) -> Vec<ScriptArg> {
+    let out: Vec<ScriptArg> = []
+    let .Some(i) = index_of_arg(args, token) else {
+        return out
+    }
+    for k in i + 1..args.len() {
+        if args[k].value != "--" {
+            out.push(ScriptArg { value: args[k].value.clone(), text: args[k].text.clone() })
+        }
+    }
+    out
+}
+
+/// Matches values with the words they came from, in order (knip: `toWordArgs`): a
+/// value that no later word has becomes a plain text argument.
+priv fn to_word_args(values: [str], words: [ScriptArg]) -> Vec<ScriptArg> {
+    let out: Vec<ScriptArg> = []
+    let cursor: u64 = 0
+    for value in values {
+        let found = false
+        for i in cursor..words.len() {
+            if words[i].value == value {
+                out.push(ScriptArg { value: words[i].value.clone(), text: words[i].text.clone() })
+                cursor = i + 1
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push(ScriptArg.of_text(value))
+        }
+    }
+    out
+}
+
+/// Writes an environment assignment `NAME=value` for a shell: the value in single
+/// quotes (knip: `toShellAssignment`).
+priv fn to_shell_assignment(assignment: str) -> str {
+    let b: [u8] = assignment
+    let eq: u64 = 0
+    while eq < b.len() && b[eq] != '=' {
+        eq += 1
+    }
+    let out = ""
+    out.push(assignment[0..eq])
+    out.push("='")
+    let run = if eq < b.len() { eq + 1 } else { b.len() }
+    for i in run..b.len() {
+        if b[i] == '\'' {
+            out.push(assignment[run..i])
+            out.push("'\\''")
+            run = i + 1
+        }
+    }
+    out.push(assignment[run..])
+    out.push("'")
+    out
+}
+
+/// Whether a value starts like an environment assignment (knip: `/^\w+=/`).
+priv fn is_env_assignment(value: str) -> bool {
+    let b: [u8] = value
+    let i: u64 = 0
+    while i < b.len() && is_word_byte(b[i]) {
+        i += 1
+    }
+    i > 0 && i < b.len() && b[i] == '='
+}
+
+/// A character of `\w`.
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// How many leading values are environment assignments (knip: `getEnvAssignmentCount`).
+priv fn env_assignment_count(values: [str]) -> u64 {
+    let count: u64 = 0
+    while count < values.len() && is_env_assignment(values[count]) {
+        count += 1
+    }
+    count
+}
+
+/// The command `cross-env` runs: its arguments, the leading assignments rewritten for
+/// a shell (knip: `toCrossEnvCommand`).
+priv fn to_cross_env_command(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let count = env_assignment_count(args)
+    for i in 0..args.len() {
+        if i < count {
+            out.push(to_shell_assignment(args[i]))
+        } else {
+            out.push(args[i].clone())
+        }
+    }
+    out
+}
+
+/// Whether a value looks like a glob pattern (knip: `isGlobLike`, `/(^!|[*+\\(|{^$])/`).
+priv fn is_glob_like(value: str) -> bool {
+    let b: [u8] = value
+    if b.len() > 0 && b[0] == '!' {
+        return true
+    }
+    for c in b {
+        if c == '*' || c == '+' || c == '\\' || c == '(' || c == '|' || c == '{' || c == '^' || c == '$' {
+            return true
+        }
+    }
+    false
+}
+
+/// An owned copy of a text or of a slice of one.
+priv fn owned_text(text: str) -> str {
+    let out = ""
+    out.push(text)
+    out
+}

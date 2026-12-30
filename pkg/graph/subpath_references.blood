@@ -1,0 +1,200 @@
+namespace fknip.graph
+
+/// A specifier an input names, and the file to resolve it from.
+priv struct InputReference {
+    specifier: str
+    file_path: str
+}
+
+/// A declaration file a subpath leads to and the source files imported through it.
+pub struct DeclarationSources {
+    pub file: u32
+    pub sources: Vec<u32>
+}
+
+/// Which subpaths of the workspace packages (`exports` keys, `#imports` keys) are
+/// referenced, and by what (knip: `SubpathReferences`). The files a referenced subpath
+/// leads to become entry files while it is referenced.
+pub struct SubpathReferences {
+    priv active: bool = false
+    /// The extensions a source file can have: knip's defaults and the compilers'.
+    priv extensions: Vec<str> = []
+    /// The references made by inputs, per owner (a manifest or a source file).
+    priv owner_index: Map<str, u32> = Map.new()
+    priv owner_refs: Vec<Vec<InputReference>> = []
+    priv seen: Set<str> = Set.new()
+    /// Workspace name to the keys of its `exports`/`imports` that are referenced.
+    priv referenced_index: Map<str, u32> = Map.new()
+    priv referenced: Vec<Set<str>> = []
+    pub declaration_sources: Vec<DeclarationSources> = []
+}
+
+/// True when `workspace` has the key `subpath` of its `exports` or `imports` referenced.
+pub fn SubpathReferences.is_referenced(s: SubpathReferences, workspace: str, subpath: str) -> bool {
+    match s.referenced_index.get_view_str(workspace) {
+        .Some(i) => s.referenced[i.to_u64()].contains_str(subpath),
+        .None => false,
+    }
+}
+
+/// The source files imported through the declaration file `file`.
+pub fn SubpathReferences.sources_of(s: SubpathReferences, file: u32) -> Option<[u32]> from { s } {
+    for d in s.declaration_sources {
+        if d.file == file {
+            return .Some(d.sources)
+        }
+    }
+    .None
+}
+
+/// knip: `isSubpathSpecifier`.
+priv fn is_subpath_specifier(chief: fknip.config.Chief, specifier: str) -> bool {
+    if specifier.starts_with("#") {
+        return true
+    }
+    let package_name: view str = fknip.resolve.package_name_from_specifier(specifier)
+    package_name.len() > 0 && chief.is_workspace_package_name("$package_name")
+}
+
+/// knip: `SubpathReferences.addInput`. `owner` is the manifest or source file the input
+/// was found for.
+priv fn subpath_add_input(mut a: Analysis, chief: fknip.config.Chief, input: fknip.model.Input, owner: str) needs { std.sys.Fs } {
+    if input.containing_file_path.len() == 0 || !is_subpath_specifier(chief, input.specifier) {
+        return
+    }
+    let file_path: str = if input.dir.len() > 0 { fknip.vfs.join(input.dir, "package.json") } else { input.containing_file_path.clone() }
+    let at: u64 = match a.subpaths.owner_index.get_view_str(owner) {
+        .Some(i) => i.to_u64(),
+        .None => {
+            let i = a.subpaths.owner_refs.len()
+            a.subpaths.owner_refs.push([])
+            a.subpaths.owner_index.insert(owner.clone(), i.to_u32())
+            i
+        },
+    }
+    a.subpaths.owner_refs[at].push(InputReference { specifier: input.specifier.clone(), file_path: file_path.clone() })
+    if a.subpaths.active {
+        subpath_add(mut a, chief, input.specifier, file_path, "")
+    }
+}
+
+/// knip: `SubpathReferences.add`: the import of `specifier` in `containing_file`
+/// references a subpath when the specifier names one of a workspace package;
+/// `imported_file` is what the import resolved to, empty when unknown.
+priv fn subpath_add(mut a: Analysis, chief: fknip.config.Chief, specifier: str, containing_file: str, imported_file: str) needs { std.sys.Fs } {
+    let id: str = ""
+    if chief.find_workspace_by_file_path(containing_file) is .Some(w) {
+        id.push(chief.workspaces[w].name)
+    }
+    id.push_byte(0)
+    id.push(specifier)
+    id.push_byte(0)
+    id.push(imported_file)
+    if !a.subpaths.seen.insert(id) {
+        return
+    }
+    let sanitized: str = "${fknip.resolve.sanitize_specifier(specifier)}"
+    let .Some(target) = fknip.resolve.workspace_package_map_target(a.setup.workspaces, sanitized, containing_file) else {
+        return
+    }
+    let paths: Vec<str> = []
+    let target_name: str = ""
+    let target_dir: str = ""
+    {
+        let entry: view fknip.resolve.WorkspaceEntry = a.setup.workspaces.entries[target.workspace.to_u64()]
+        target_name = entry.name.clone()
+        target_dir = entry.dir.clone()
+        fknip.resolve.package_target_paths(entry.manifest, target.map.target, entry.dir, target.map.has_pattern, target.map.pattern, true, mut paths)
+    }
+    let slot: u64 = match a.subpaths.referenced_index.get_view_str(target_name) {
+        .Some(i) => i.to_u64(),
+        .None => {
+            let i = a.subpaths.referenced.len()
+            a.subpaths.referenced.push(Set.new())
+            a.subpaths.referenced_index.insert(target_name.clone(), i.to_u32())
+            i
+        },
+    }
+    let _ = a.subpaths.referenced[slot].insert(target.map.subpath.clone())
+    let skip: str = if target.map.has_pattern && specifier.starts_with("#") { imported_file.clone() } else { "" }
+    for target_path in paths {
+        let file_path = fknip.resolve.to_source_path(mut a.modules.resolver, a.setup.workspaces, target_path, a.subpaths.extensions)
+        if file_path.len() == 0 {
+            if !fknip.vfs.is_file(target_path) {
+                continue
+            }
+            file_path = target_path.clone()
+        }
+        if (skip.len() > 0 && file_path == skip) || a.glob.is_git_ignored(file_path) {
+            continue
+        }
+        a.principal.claim_entry(mut a.files, file_path)
+        if imported_file.len() > 0 && imported_file != file_path && is_declaration_path(file_path) {
+            let includes = match a.workspace_index(target_name) {
+                .Some(w) => chief.workspaces[w].config.is_include_entry_exports,
+                .None => false,
+            }
+            if includes {
+                let file = a.files.intern(file_path)
+                let source = a.files.intern(imported_file)
+                subpath_add_declaration_source(mut a.subpaths, file, source)
+            }
+        }
+    }
+}
+
+priv fn subpath_add_declaration_source(mut s: SubpathReferences, file: u32, source: u32) {
+    for i in 0..s.declaration_sources.len() {
+        if s.declaration_sources[i].file == file {
+            for known in s.declaration_sources[i].sources {
+                if known == source {
+                    return
+                }
+            }
+            s.declaration_sources[i].sources.push(source)
+            return
+        }
+    }
+    s.declaration_sources.push(DeclarationSources { file, sources: [source] })
+}
+
+/// knip's `IS_DTS`: the path ends in `.d.ts`, `.d.mts` or `.d.cts`.
+pub fn is_declaration_path(path: str) -> bool {
+    path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
+}
+
+/// knip: `SubpathReferences.release`: the references the inputs of `owner` made are
+/// not made again by the next `reset`.
+priv fn subpath_release(mut s: SubpathReferences, owner: str) {
+    if s.owner_index.get_view_str(owner) is .Some(i) {
+        s.owner_refs[i.to_u64()] = []
+    }
+}
+
+/// knip: `SubpathReferences.reset`: forgets what is referenced, gives back the entry
+/// files claimed so far, and makes the references of the inputs again.
+priv fn subpath_reset(mut a: Analysis, chief: fknip.config.Chief) needs { std.sys.Fs } {
+    a.subpaths.active = true
+    let extensions: Vec<str> = []
+    for e in fknip.model.DEFAULT_EXTENSIONS {
+        extensions.push(e.clone())
+    }
+    for e in a.principal.compiler_extensions {
+        extensions.push(e.clone())
+    }
+    a.subpaths.extensions = extensions
+    a.subpaths.seen = Set.new()
+    a.subpaths.referenced_index = Map.new()
+    a.subpaths.referenced = []
+    a.subpaths.declaration_sources = []
+    a.principal.release_entry_claims()
+    let owners = a.subpaths.owner_refs.len()
+    for o in 0..owners {
+        let n = a.subpaths.owner_refs[o].len()
+        for i in 0..n {
+            let specifier = a.subpaths.owner_refs[o][i].specifier.clone()
+            let file_path = a.subpaths.owner_refs[o][i].file_path.clone()
+            subpath_add(mut a, chief, specifier, file_path, "")
+        }
+    }
+}

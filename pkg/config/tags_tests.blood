@@ -1,0 +1,8 @@
+namespace fknip.config
+
+test "tags: commas, exclusion with a dash, names cut at the first non-letter" {
+    let tags = split_tags(["-internal,+public", "beta", "-@lint-ignore", "123"])
+    assert tags.include == ["@public", "@beta"]
+    assert tags.exclude == ["@internal", "@lint"]
+    assert split_tags([]).include.len() == 0
+}

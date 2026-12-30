@@ -1,0 +1,7 @@
+.blood/
+/build/
+*.tmp
+
+# Knip's own tests of the script layer, translated by tools/layers/shell/inputs-tests.mjs:
+# they hold the path of the knip checkout they were made from.
+/apps/fknip-sh/knip_*_tests.blood

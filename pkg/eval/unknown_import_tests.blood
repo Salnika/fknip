@@ -1,0 +1,82 @@
+namespace fknip.eval
+
+// The one rule for functions of packages that are not installed (`unknown_call`), with
+// `missing_package_fails = false`.
+
+/// What `/p/config.ts` with source `source` loads as when missing packages are tolerated.
+priv fn check_unknown(source: str) -> str needs { std.sys.Fs } {
+    write_file("/p/config.ts", source)
+    check_tolerant("/p/config.ts", "")
+}
+
+test "unknown import: define functions answer their first argument" {
+    provide { std.sys.MemFs } {
+        assert check_unknown("import { defineConfig } from 'some-tool'; export default defineConfig({ a: 1 })") == "{\"a\":1}"
+        assert check_unknown("import { defineWorkspace } from 'vitest/config'; export default defineWorkspace(['packages/*', { test: { name: 'x' } }])") == "[\"packages/*\",{\"test\":{\"name\":\"x\"}}]"
+        assert check_unknown("import { defineProject as dp } from 'vitest/config'; export default dp({ a: 1 })") == "{\"a\":1}"
+        assert check_unknown("import * as tool from 'some-tool'; export default tool.defineConfig({ a: 1 })") == "{\"a\":1}"
+        assert check_unknown("const { defineConfig } = require('some-tool'); module.exports = defineConfig({ a: 1 })") == "{\"a\":1}"
+        assert check_unknown("import { defineConfig } from 'some-tool'; export default defineConfig(() => ({ a: 1 }))") == "{\"$$function\":\"\"}"
+    }
+}
+
+test "unknown import: functions named like a config wrapper answer their first argument" {
+    provide { std.sys.MemFs } {
+        assert check_unknown("import { withSomeConfig } from 'some-tool'; export default withSomeConfig({ a: 1 }, { silent: true })") == "{\"a\":1}"
+        assert check_unknown("import { getDefaultConfig } from 'expo/metro-config'; export default getDefaultConfig({ a: 1 })") == "{\"a\":1}"
+        // The first argument has to be an object, an array or a function.
+        assert check_unknown("import { getDefaultConfig } from 'expo/metro-config'; export default { c: getDefaultConfig('dir') }") == "{\"c\":{\"$$opaque\":\"getDefaultConfig of import:expo/metro-config\"}}"
+    }
+}
+
+test "unknown import: the default export of a config module answers its first argument" {
+    provide { std.sys.MemFs } {
+        assert check_unknown("import config from 'some-tool/config'; export default config({ a: 1 })") == "{\"a\":1}"
+        assert check_unknown("import nextConfig from 'next/config'; export default nextConfig([1])") == "[1]"
+        // The default export of any other module is not known to do that.
+        assert check_unknown("import tool from 'some-tool'; export default { v: tool({ a: 1 }) }") == "{\"v\":{\"$$opaque\":\"default of import:some-tool\"}}"
+    }
+}
+
+test "unknown import: other functions answer unknown values that flow" {
+    provide { std.sys.MemFs } {
+        assert check_unknown("import { build } from 'some-tool'; export default { a: build({ x: 1 }), b: 'kept' }") == "{\"a\":{\"$$opaque\":\"build of import:some-tool\"},\"b\":\"kept\"}"
+        assert check_unknown("import tool from 'some-tool'; const made = tool.create().with(1); export default { list: [made.items, ...made.more, 'x'], n: made.count + 1, s: `a-$${made.name}`, t: typeof 1 }") == "{\"list\":[{\"$$opaque\":\"items of import:some-tool\"},\"x\"],\"n\":{\"$$opaque\":\"count of import:some-tool\"},\"s\":{\"$$opaque\":\"name of import:some-tool\"},\"t\":\"number\"}"
+        // A test on an unknown value takes the first branch; both are not run.
+        assert check_unknown("import { flag } from 'some-tool'; export default { v: flag ? 'yes' : 'no', w: flag || 'or', x: flag ?? 'nullish' }") == "{\"v\":\"yes\",\"w\":{\"$$opaque\":\"flag of import:some-tool\"},\"x\":{\"$$opaque\":\"flag of import:some-tool\"}}"
+        assert check_unknown("import Plugin from 'some-plugin'; export default { plugins: [new Plugin({ a: 1 }), Plugin.helper] }") == "{\"plugins\":[{\"$$opaque\":\"default of import:some-plugin\"},{\"$$opaque\":\"helper of import:some-plugin\"}]}"
+    }
+}
+
+test "unknown import: mergeConfig merges the way Vite does" {
+    provide { std.sys.MemFs } {
+        assert check_unknown("import { mergeConfig } from 'vite'; export default mergeConfig({ plugins: ['a'], test: { include: ['x'], env: 'node', keep: 1 }, base: '/' }, { plugins: ['b'], test: { include: 'y', env: 'jsdom', off: null }, extra: undefined, added: true })") == "{\"plugins\":[\"a\",\"b\"],\"test\":{\"include\":[\"x\",\"y\"],\"env\":\"jsdom\",\"keep\":1},\"base\":\"/\",\"added\":true}"
+        assert check_unknown("import { mergeConfig, defineConfig } from 'vitest/config'; import base from './base'; export default mergeConfig(base, defineConfig({ test: { setupFiles: ['b.ts'] } }))") == "ERROR Cannot find module './base'\nRequire stack:\n- /p/config.ts"
+        write_file("/p/base.ts", "export default { test: { setupFiles: ['a.ts'], globals: true } }")
+        assert check_unknown("import { mergeConfig, defineConfig } from 'vitest/config'; import base from './base'; export default mergeConfig(base, defineConfig({ test: { setupFiles: ['b.ts'] } }))") == "{\"test\":{\"setupFiles\":[\"a.ts\",\"b.ts\"],\"globals\":true}}"
+    }
+}
+
+test "unknown import: merge of webpack-merge joins arrays and merges objects" {
+    provide { std.sys.MemFs } {
+        assert check_unknown("import { merge } from 'webpack-merge'; export default merge({ entry: './a.js', module: { rules: [{ loader: 'a' }] }, devtool: 'source-map' }, { module: { rules: [{ loader: 'b' }] }, devtool: false }, { mode: 'production', entry: ['./b.js'] })") == "{\"entry\":[\"./b.js\"],\"module\":{\"rules\":[{\"loader\":\"a\"},{\"loader\":\"b\"}]},\"devtool\":false,\"mode\":\"production\"}"
+        assert check_unknown("const { merge } = require('webpack-merge'); module.exports = merge([{ a: [1] }, { a: [2], b: null }])") == "{\"a\":[1,2],\"b\":null}"
+        // `merge` of another package is not known.
+        assert check_unknown("import { merge } from 'lodash'; export default { v: merge({ a: 1 }, { b: 2 }) }") == "{\"v\":{\"$$opaque\":\"merge of import:lodash\"}}"
+    }
+}
+
+test "unknown import: a missing package fails the load unless it is tolerated" {
+    provide { std.sys.MemFs } {
+        write_file("/p/config.ts", "import { defineConfig } from 'some-tool'; export default defineConfig({ a: 1 })")
+        assert check_case("/p/config.ts", "") == "ERROR Cannot find module 'some-tool'\nRequire stack:\n- /p/config.ts"
+        assert check_tolerant("/p/config.ts", "") == "{\"a\":1}"
+        // A relative import that is missing fails either way.
+        write_file("/p/config.ts", "import x from './missing'; export default x")
+        assert check_tolerant("/p/config.ts", "") == "ERROR Cannot find module './missing'\nRequire stack:\n- /p/config.ts"
+        // `require.resolve` of a missing package: its place is unknown.
+        write_file("/p/config.ts", "export default { preset: require.resolve('some-preset') }")
+        assert check_tolerant("/p/config.ts", "") == "{\"preset\":{\"$$opaque\":\"path of import:some-preset\"}}"
+        assert check_case("/p/config.ts", "") == "ERROR Cannot find module 'some-preset'\nRequire stack:\n- /p/config.ts"
+    }
+}

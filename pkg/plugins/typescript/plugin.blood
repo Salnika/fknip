@@ -1,0 +1,100 @@
+namespace fknip.plugins.typescript
+
+/// knip's `resolveContentMappers`: the content mapper packages of a tsconfig and what
+/// their options refer to.
+priv fn content_mappers(ctx: fknip.plugins.Ctx, config: u32, dir: str, mut out: fknip.plugins.Inputs) {
+    for mapper in ctx.items(ctx.get(config, "contentMappers")) {
+        let name = ctx.str(ctx.get(mapper, "package"))
+        out.dependency(name)
+        let options = ctx.get(mapper, "options")
+        if fknip.plugins.is_one_of(name, fknip.plugins.mdx.CONTENT_MAPPERS) && ctx.truthy(options) {
+            fknip.plugins.mdx.content_mapper_inputs(ctx, options, dir, mut out)
+        }
+    }
+}
+
+/// An input the tsconfig's own workspace is credited for as well, relative to it.
+priv fn owned(ctx: fknip.plugins.Ctx, move input: fknip.model.Input) -> fknip.model.Input {
+    fknip.model.Input { dir: ctx.cwd.clone(), also_reference_owner: true, ..input }
+}
+
+/// knip: `resolveConfig` for a tsconfig: the configurations it extends and references,
+/// and the packages its compiler options name.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let dir = ctx.config_file_dir.clone()
+    content_mappers(ctx, config, dir, mut out)
+
+    let ts_node = ctx.get(config, "ts-node")
+    if ctx.truthy(ts_node) && ctx.is_enabled("ts-node") {
+        fknip.plugins.ts_node.ts_node_config_inputs(ctx, ts_node, mut out)
+    }
+
+    let extends = ctx.get(config, "extends")
+    if ctx.truthy(extends) {
+        for specifier in ctx.one_or_many(extends) {
+            out.config(ctx.plugin_name, ctx.str(specifier))
+        }
+    }
+
+    for reference in ctx.items(ctx.get(config, "references")) {
+        let path = ctx.str(ctx.get(reference, "path"))
+        if path.ends_with(".json") {
+            out.config(ctx.plugin_name, path)
+        } else {
+            out.config(ctx.plugin_name, fknip.vfs.to_absolute(fknip.vfs.join(path, "tsconfig.json"), dir))
+        }
+    }
+
+    let compiler_options = ctx.get(config, "compilerOptions")
+    if !ctx.truthy(compiler_options) {
+        return
+    }
+    for id in ctx.items(ctx.get(compiler_options, "types")) {
+        if ctx.str(id) != "*" {
+            out.push(owned(ctx, fknip.model.Input { is_type_only: true, ..fknip.model.to_module(ctx.str(id)) }))
+        }
+    }
+    let plugins = ctx.get(compiler_options, "plugins")
+    for plugin in ctx.items(plugins) {
+        // A plugin without a name gives a dependency with an empty name, as in knip.
+        let name = if ctx.is_object_like(plugin) && ctx.has(plugin, "name") { ctx.str(ctx.get(plugin, "name")) } else { "" }
+        out.push(owned(ctx, fknip.model.to_dependency(name)))
+    }
+    if ctx.truthy(ctx.get(compiler_options, "importHelpers")) {
+        out.push(owned(ctx, fknip.model.Input { production: true, ..fknip.model.to_dependency("tslib") }))
+    }
+    let jsx = ctx.get(compiler_options, "jsxImportSource")
+    if ctx.truthy(jsx) {
+        out.push(owned(ctx, fknip.model.Input { production: true, ..fknip.model.to_dependency(ctx.str(jsx)) }))
+    }
+}
+
+/// knip's `toConfigPath`: a directory stands for the `tsconfig.json` in it.
+pub fn to_config_path(value: str) -> str {
+    if value.ends_with(".json") {
+        return value.clone()
+    }
+    fknip.vfs.join(value, "tsconfig.json")
+}
+
+/// knip: the function of `args.config` for `--project`.
+pub fn config_path(option: str, value: str) -> str {
+    to_config_path(value)
+}
+
+/// The tsconfig files `tsc --build a b` builds, as configuration files of plugin
+/// `plugin_name`.
+pub fn build_inputs(plugin_name: str, parsed: fknip.shell.ParsedArgs, cwd: str) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    if parsed.truthy("build") {
+        for v in parsed.positionals {
+            out.push(fknip.plugins.in_dir(fknip.model.to_config(plugin_name, to_config_path(v.text)), cwd))
+        }
+    }
+    out
+}
+
+/// knip: `args.resolveInputs`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    build_inputs("typescript", parsed, cwd)
+}

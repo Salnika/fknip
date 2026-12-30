@@ -1,0 +1,80 @@
+namespace fknip.shell
+
+// Expected values are what knip's `util/parse-args.ts` returns (its own tests, and
+// `tools/layers/shell/args.mjs`), printed as JSON.
+
+priv fn args_json(argv: Vec<str>, options: ArgOptions) -> str {
+    let parsed = parse_args(argv, options)
+    let out: Vec<u8> = []
+    parsed.dump(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "parse_args: positionals" {
+    assert args_json(["a", "b"], ArgOptions {}) == "{\"_\":[\"a\",\"b\"]}"
+    assert args_json([], ArgOptions {}) == "{\"_\":[]}"
+    assert args_json(["a", "--flag", "b"], ArgOptions {}) == "{\"_\":[\"a\"],\"flag\":\"b\"}"
+}
+
+test "parse_args: positional indices and the rest after --" {
+    let options = ArgOptions { booleans: ["q", "r"], store_positions: true, rest: true }
+    let json = args_json(["--package", "exec", "-qr", "exec", "custom-build-cli", "--", "node"], options)
+    assert json == "{\"_\":[\"exec\",\"custom-build-cli\"],\"package\":\"exec\",\"q\":true,\"r\":true,\"--\":[\"node\"],\"positionalIndices\":[3,4]}"
+}
+
+test "parse_args: an undeclared option takes the next word" {
+    assert args_json(["--package", "@scope/pkg", "cmd"], ArgOptions {}) == "{\"_\":[\"cmd\"],\"package\":\"@scope/pkg\"}"
+    let options = ArgOptions { aliases: [ArgAlias { name: "package", others: ["p"] }] }
+    assert args_json(["-p", "pkg"], options) == "{\"_\":[],\"package\":\"pkg\",\"p\":\"pkg\"}"
+}
+
+test "parse_args: short option groups and inline values" {
+    assert args_json(["-abc"], ArgOptions {}) == "{\"_\":[],\"a\":true,\"b\":true,\"c\":true}"
+    assert args_json(["-pfoo"], ArgOptions {}) == "{\"_\":[],\"p\":true,\"f\":true,\"o\":true}"
+    let options = ArgOptions { aliases: [ArgAlias { name: "plugin", others: ["p"] }] }
+    assert args_json(["-p=plugin"], options) == "{\"_\":[],\"plugin\":\"plugin\",\"p\":\"plugin\"}"
+}
+
+test "parse_args: strings and booleans" {
+    assert args_json(["--cwd"], ArgOptions { strings: ["cwd"] }) == "{\"_\":[],\"cwd\":\"\"}"
+    assert args_json(["--quiet"], ArgOptions { booleans: ["quiet"] }) == "{\"_\":[],\"quiet\":true}"
+    assert args_json([], ArgOptions { booleans: ["quiet"] }) == "{\"_\":[],\"quiet\":false}"
+    assert args_json(["--quiet", "x"], ArgOptions { booleans: ["quiet"] }) == "{\"_\":[\"x\"],\"quiet\":true}"
+    assert args_json(["--quiet=false"], ArgOptions { booleans: ["quiet"] }) == "{\"_\":[],\"quiet\":false}"
+    assert args_json(["--no-color", "x"], ArgOptions {}) == "{\"_\":[\"x\"],\"color\":false}"
+}
+
+test "parse_args: repeated options and aliases share one list" {
+    assert args_json(["--foo", "a", "--foo", "b"], ArgOptions { strings: ["foo"] }) == "{\"_\":[],\"foo\":[\"a\",\"b\"]}"
+    let options = ArgOptions { strings: ["r"], aliases: [ArgAlias { name: "require", others: ["r", "loader", "import"] }] }
+    let parsed = parse_args(["--require=a", "--require", "b", "script"], options)
+    assert parsed.positionals.len() == 1
+    assert parsed.positionals[0].text == "script"
+    for key in ["require", "r", "loader", "import"] {
+        assert parsed.texts(key) == ["a", "b"]
+    }
+    assert parsed.truthy("require")
+    assert !parsed.has("other")
+}
+
+test "parse_args: every option is a flag, options stop at the first positional" {
+    let options = ArgOptions { all_boolean: true, strings: ["r"], aliases: [ArgAlias { name: "require", others: ["r"] }], stop_early: true, store_positions: true }
+    let json = args_json(["--inspect", "-r", "tsx", "script.js", "--flag", "1"], options)
+    assert json == "{\"_\":[\"script.js\",\"--flag\",\"1\"],\"inspect\":true,\"require\":\"tsx\",\"r\":\"tsx\",\"positionalIndices\":[3,4,5]}"
+}
+
+test "parse_args: words that read as numbers become numbers" {
+    let json = args_json(["007", "0x10", "1e3", ".5", "5.", "-0", "1e21", "1e-7", "1_0", "--port", "8080", "--name=1.50"], ArgOptions {})
+    assert json == "{\"0\":1e+21,\"_\":[7,16,1000,0.5,5,1e-7,\"1_0\"],\"port\":8080,\"name\":1.5}"
+    let parsed = parse_args(["007"], ArgOptions {})
+    assert parsed.positionals[0].kind == .Number
+    assert parsed.positionals[0].text == "7"
+}
+
+test "parse_args: dotted names nest" {
+    assert args_json(["--a.b=1", "--a.c", "x", "--d"], ArgOptions {}) == "{\"_\":[],\"a\":{\"b\":1,\"c\":\"x\"},\"d\":true}"
+}
+
+test "parse_args: a dash inside a group ends the options" {
+    assert args_json(["-a-b", "c"], ArgOptions { rest: true }) == "{\"_\":[],\"a\":true,\"--\":[\"-b\",\"c\"]}"
+}

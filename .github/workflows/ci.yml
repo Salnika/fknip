@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.26
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: base layers
+            packages: pkg/text pkg/data pkg/vfs pkg/glob pkg/syntax pkg/model pkg/resolve
+          - name: analysis
+            packages: pkg/eval pkg/extract pkg/shell pkg/config pkg/report pkg/graph apps/fknip
+          - name: plugins
+            packages: pkg/plugins
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - name: Test
+        run: |
+          for package in ${{ matrix.packages }}; do
+            echo "::group::$package"
+            tools/iso.sh test "$package"
+            echo "::endgroup::"
+          done
+
+  build:
+    name: Check and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+      - run: blood check
+      - run: blood build apps/fknip -o build/fknip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fknip-linux-x86-64
+          path: build/fknip
+
+  parity:
+    name: Parity with knip
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: fknip-linux-x86-64
+          path: build
+      - name: Set knip up
+        run: tools/setup.sh
+      - name: What knip prints
+        id: expected
+        uses: actions/cache@v6
+        with:
+          path: build/parity/expected
+          key: expected-${{ hashFiles('tools/setup.sh', 'tools/parity/cases.cjs', 'tools/parity/expect.cjs') }}
+      - name: Record what knip prints
+        if: steps.expected.outputs.cache-hit != 'true'
+        run: node tools/parity/expect.cjs
+      - name: Compare
+        run: |
+          chmod +x build/fknip
+          node tools/parity/compare.cjs --show 5

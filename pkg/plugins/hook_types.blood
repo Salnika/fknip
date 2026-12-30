@@ -1,0 +1,138 @@
+namespace fknip.plugins
+
+// What the hooks that do not get a `Ctx` are given.
+
+/// What `is_enabled` and `resolve_out_dirs` are asked with (knip:
+/// `IsPluginEnabledOptions`, `ResolveOutDirsOptions`): a workspace before its plugins run.
+pub struct EnableOptions {
+    /// The id of the plugin being asked.
+    pub plugin: u64
+    /// The directory of the workspace.
+    pub cwd: view str
+    /// The directory knip runs in.
+    pub root_cwd: view str
+    pub manifest: view fknip.model.Manifest
+    /// The packages the workspace depends on.
+    pub dependencies: view Set<str>
+    /// The knip configuration of the workspace.
+    pub config: view fknip.config.WorkspaceConfig
+    pub registry: view Registry
+}
+
+/// knip's `hasDependency(dependencies, enablers)` with the plugin's own enablers.
+pub fn EnableOptions.has_enabler(o: EnableOptions) -> bool {
+    o.registry.has_enabler(o.plugin, o.dependencies)
+}
+
+/// Whether the workspace depends on the package `name`.
+pub fn EnableOptions.has_dependency(o: EnableOptions, name: str) -> bool {
+    o.dependencies.contains(name)
+}
+
+/// knip's `isFile(cwd, name)`.
+pub fn EnableOptions.is_file(o: EnableOptions, name: str) -> bool needs { std.sys.Fs } {
+    fknip.vfs.is_file(fknip.vfs.join(o.cwd, name))
+}
+
+/// knip's `isDirectory(cwd, name)`.
+pub fn EnableOptions.is_dir(o: EnableOptions, name: str) -> bool needs { std.sys.Fs } {
+    fknip.vfs.is_dir(fknip.vfs.join(o.cwd, name))
+}
+
+/// The commands of a script (knip: `getScriptCommands(script, cwd)`).
+pub fn EnableOptions.script_commands(o: EnableOptions, script: str) -> Vec<fknip.shell.ScriptCommand> needs { std.sys.Fs } {
+    fknip.shell.script_commands(o.registry, script, o.cwd)
+}
+
+/// A configuration file as `resolve_from_ast` gets it: parsed, not evaluated.
+pub struct ConfigSource {
+    pub ast: view fknip.syntax.Ast
+    /// The text `ast` was parsed from.
+    pub src: view str
+    /// Absolute path of the file.
+    pub path: view str
+}
+
+/// What `resolve_from_ast` answered besides its inputs.
+@derive(Copy, Eq)
+pub enum AstOutcome {
+    /// knip's function returned an array: the inputs always count.
+    Inputs
+    /// knip's function returned `{ inputs, isLoadConfig }`: the inputs count for a
+    /// JavaScript or TypeScript file without syntax errors, and `resolve_config` only
+    /// runs when `is_load_config`.
+    Object { is_load_config: bool }
+}
+
+/// A compiler a plugin registered: `compile(local, data, source, path)` of plugin
+/// `plugin` turns files with extension `ext` into JavaScript.
+pub struct Compiler {
+    /// The extension with its dot: `.vue`.
+    pub ext: str
+    pub plugin: u32
+    /// The plugin's own number for the compiler, for a plugin that has several.
+    pub local: u32 = 0
+    /// What the plugin found out when it registered the compiler and the compiler needs
+    /// (knip: what the compiler function closes over), as text of the plugin's choice.
+    pub data: str = ""
+}
+
+/// What `register_compilers` works with (knip: `RegisterCompilersOptions`), for one
+/// plugin in one workspace.
+pub struct CompilerSetup {
+    /// The directory of the workspace.
+    pub cwd: str
+    /// `dependencies` and `devDependencies` of the workspace (knip: what `hasDependency`
+    /// asks).
+    pub dependencies: Set<str>
+    /// The packages of all four dependency sections (knip: `options.dependencies`).
+    pub all_dependencies: Set<str> = Set.new()
+    /// The plugin being asked; set by the framework.
+    pub plugin: u32 = 0
+    /// Whether that plugin is on in the workspace: `register_entry` only counts then.
+    pub plugin_enabled: bool = false
+    /// Extensions that have a compiler already (built-in or the user's): a plugin
+    /// compiler for one of them is not registered.
+    pub taken: Set<str> = Set.new()
+    /// The compilers registered so far, in order.
+    pub compilers: Vec<Compiler> = []
+    /// The compilers for entry files only, the last registration of an extension last.
+    pub entry_compilers: Vec<Compiler> = []
+}
+
+/// knip's `hasDependency(name)`.
+pub fn CompilerSetup.has_dependency(s: CompilerSetup, name: str) -> bool {
+    s.dependencies.contains(name)
+}
+
+/// knip's `registerCompiler({ extension, compiler })`: the first compiler of an
+/// extension stays. `local` tells the plugin's `compile` which of its compilers is meant.
+pub fn CompilerSetup.register(mut s: CompilerSetup, extension: str, local: u32) {
+    s.register_with(extension, local, "")
+}
+
+/// `register` for a compiler that needs `data` later.
+pub fn CompilerSetup.register_with(mut s: CompilerSetup, extension: str, local: u32, data: str) {
+    let ext = fknip.extract.normalize_compiler_extension(extension)
+    if s.taken.contains(ext) {
+        return
+    }
+    let _ = s.taken.insert(ext.clone())
+    s.compilers.push(Compiler { ext, plugin: s.plugin, local, data: data.clone() })
+}
+
+/// knip's `registerEntryCompiler({ extension, compiler })`: a compiler that reads entry
+/// files only and adds no project extension; the last one of an extension wins.
+pub fn CompilerSetup.register_entry(mut s: CompilerSetup, extension: str, local: u32) {
+    if !s.plugin_enabled {
+        return
+    }
+    let ext = fknip.extract.normalize_compiler_extension(extension)
+    for i in 0..s.entry_compilers.len() {
+        if s.entry_compilers[i].ext == ext {
+            s.entry_compilers[i] = Compiler { ext, plugin: s.plugin, local }
+            return
+        }
+    }
+    s.entry_compilers.push(Compiler { ext, plugin: s.plugin, local })
+}

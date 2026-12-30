@@ -1,0 +1,55 @@
+namespace fknip.plugins.sveltejs_package
+
+/// knip's `parseScripts`: the `--input` and `--output` folders of every
+/// `svelte-package` command in the scripts of the manifest, as `[input, output]`.
+priv fn command_folders(manifest: fknip.model.Manifest) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let doc = manifest.doc
+    let scripts = manifest.get("scripts")
+    if !doc.is_object(scripts) {
+        return out
+    }
+    for i in 0..doc.len(scripts) {
+        let value = doc.value(scripts, i)
+        if !doc.is_str(value) || !doc.as_str(value).contains("svelte-package") {
+            continue
+        }
+        let script = fknip.shell.parse_script(doc.as_str(value).to_owned())
+        if script.failed {
+            continue
+        }
+        for command in script.collect_commands(script.root) {
+            let name = script.name(command)
+            if name == 0 || script.value(name) != "svelte-package" {
+                continue
+            }
+            let words = script.word_values(script.command_words(command))
+            let parsed = fknip.shell.parse_args(words, fknip.shell.ArgOptions {
+                strings: ["i", "o", "input", "output"],
+                aliases: [fknip.shell.ArgAlias { name: "input", others: ["i"] }, fknip.shell.ArgAlias { name: "output", others: ["o"] }],
+            })
+            let input = fknip.plugins.arg_texts(parsed, "input")
+            let output = fknip.plugins.arg_texts(parsed, "output")
+            out.push((if input.len() > 0 { input[0].clone() } else { "src/lib" }, if output.len() > 0 { output[0].clone() } else { "dist" }))
+        }
+    }
+    out
+}
+
+/// knip: `resolveOutDirs`: `svelte-package` builds `src/lib` into `dist` unless a
+/// script says otherwise.
+pub fn resolve_out_dirs(o: fknip.plugins.EnableOptions, mut out: Vec<fknip.resolve.OutDirMap>) {
+    let folders = command_folders(o.manifest)
+    if folders.len() == 0 {
+        folders.push(("src/lib", "dist"))
+    }
+    let seen: Vec<str> = []
+    for (input, output) in folders {
+        let key = "$input\n$output"
+        if seen.contains(key) {
+            continue
+        }
+        seen.push(key)
+        out.push(fknip.resolve.OutDirMap { src_dir: fknip.vfs.join(o.cwd, input), out_dir: fknip.vfs.join(o.cwd, output) })
+    }
+}

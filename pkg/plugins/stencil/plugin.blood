@@ -1,0 +1,57 @@
+namespace fknip.plugins.stencil
+
+/// Test files, which Stencil runs whatever the configuration says.
+priv const TEST_PATTERNS: [str; 2] = ["**/*.spec.{ts,tsx}", "**/*.e2e.{ts,tsx}"]
+
+/// knip: `resolveFromAST`: the components, tests, global scripts and styles, and test
+/// setup files `stencil.config.ts` names.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let source_dir = fknip.plugins.collect_first_property_value(file, "srcDir") ?? "src"
+    out.push(fknip.plugins.in_dir(fknip.model.to_production_entry("$source_dir/**/*.tsx"), ctx.config_file_dir))
+    out.entries(TEST_PATTERNS)
+    for name in ["globalScript", "globalStyle"] {
+        for path in fknip.plugins.collect_property_values(file, name) {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(path)))
+        }
+    }
+    // Stencil 5: `outputTargets: [{ type: 'global-style', input: 'src/global.scss' }]`.
+    for node in fknip.plugins.nodes_of_kind(file, .ObjectExpression) {
+        if !fknip.plugins.property_values(file, node, "type").contains("global-style") {
+            continue
+        }
+        for path in fknip.plugins.property_values(file, node, "input") {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(path)))
+        }
+    }
+    for path in fknip.plugins.collect_property_values(file, "tsconfig") {
+        out.config("typescript", path)
+    }
+    for name in ["setupFilesAfterEnv", "setupFiles"] {
+        out.entries(fknip.plugins.collect_property_values(file, name))
+    }
+}
+
+/// knip: `registerCompilers`: Sass files are read when `@stencil/sass` is a dependency.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    if setup.has_dependency("@stencil/sass") {
+        setup.register(".scss", 0)
+        setup.register(".sass", 0)
+    }
+}
+
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_scss(source)
+}
+
+priv const LIBRARY: fknip.plugins.custom_elements.ElementLibrary = fknip.plugins.custom_elements.ElementLibrary { key: "stencil", decorator: "Component" }
+
+/// knip: `registerVisitors`: classes registered with `@Component`, and the style sheets
+/// their options name.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    fknip.plugins.custom_elements.registration_kinds(LIBRARY)
+}
+
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    fknip.plugins.custom_elements.visit_element_registration(ast, src, n, LIBRARY, { module => module == "@stencil/core" }, mut vc)
+    fknip.plugins.component_style_urls.visit_style_urls(ast, src, path, n, "@stencil/core", mut vc)
+}

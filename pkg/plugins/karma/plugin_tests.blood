@@ -1,0 +1,99 @@
+namespace fknip.plugins.karma
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: frameworks, plugins, files and excluded files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"karma":"1","karma-foo":"1","jasmine-core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/karma.conf.js", "module.exports = function (config) { config.set({ basePath: 'src', frameworks: ['jasmine', 'mocha'], plugins: ['karma-x', './local.js', require.resolve, { a: 1 }], files: ['*.js', { pattern: 'b/*.js', watched: false }, '/abs/x.js'], exclude: ['c.js'] }); };")?
+        assert found("karma", [])? == [
+            "karma dependency:jasmine-core",
+            "karma dependency:mocha",
+            "karma dependency:karma-x",
+            "karma deferResolveEntry:./local.js",
+            "karma entry:/p/src/*.js",
+            "karma entry:/p/src/b/*.js",
+            "karma entry:/abs/x.js",
+            "karma entry:!/p/src/c.js",
+            "karma entry:/p/karma.conf.js",
+        ]
+    }
+}
+
+test "resolve_config: without `plugins`, the karma packages of the manifest" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"karma":"1","karma-foo":"1","jasmine-core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/karma.conf.js", "module.exports = config => { config.set({ files: ['a.js'] }); config.set({ files: ['b.js'], logLevel: config.LOG_INFO }); };")?
+        assert found("karma", [])? == [
+            "karma dependency:karma-foo",
+            "karma entry:/p/b.js",
+            "karma entry:/p/karma.conf.js",
+        ]
+    }
+}
+
+test "resolve_config: a base path outside the project" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"karma":"1","karma-foo":"1","jasmine-core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/karma.conf.js", "module.exports = config => config.set({ plugins: [], basePath: '../up' , files: ['x.js']});")?
+        assert found("karma", [])? == [
+            "karma entry:/up/x.js",
+            "karma entry:/p/karma.conf.js",
+        ]
+    }
+}
+
+test "resolve_config: a function that sets nothing" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"karma":"1","karma-foo":"1","jasmine-core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/karma.conf.js", "module.exports = config => {};")?
+        assert found("karma", [])? == [
+            "karma dependency:karma-foo",
+            "karma entry:/p/karma.conf.js",
+        ]
+    }
+}
+
+test "resolve_config: only a function is a configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"karma":"1","karma-foo":"1","jasmine-core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/karma.conf.js", "module.exports = { frameworks: ['jasmine'] };")?
+        assert found("karma", [])? == [
+            "karma entry:/p/karma.conf.js",
+        ]
+    }
+}
+
+test "resolve_config: a function that throws is a load error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"karma":"1","karma-foo":"1","jasmine-core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/karma.conf.js", "module.exports = config => { throw new Error('no browser'); };")?
+        assert found("karma", [])? == [
+            "karma entry:/p/karma.conf.js",
+            "error Error loading karma.conf.js (no browser)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_inputs: only `karma start` names a configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0","karma":"1.0.0"},"gitHooks":{"h0":"karma start conf/k.js --single-run","h1":"karma run x.js","h2":"karma start"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:karma",
+            "yorkie binary:karma",
+            "yorkie binary:karma",
+        ]
+    }
+}

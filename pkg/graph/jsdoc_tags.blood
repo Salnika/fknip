@@ -1,0 +1,42 @@
+namespace fknip.graph
+
+/// True when one of `wanted` is among `tags` (knip: `hasTag`).
+priv fn has_any_tag(tags: [str], wanted: [str]) -> bool {
+    for w in wanted {
+        for t in tags {
+            if t == w {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_tag(tags: [str], wanted: str) -> bool {
+    for t in tags {
+        if t == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// `@public`, `@beta` and `@alias` exports are never reported (knip: `isAlwaysIgnored`).
+priv fn is_always_ignored(tags: [str]) -> bool {
+    has_tag(tags, fknip.model.PUBLIC_TAG) || has_tag(tags, fknip.model.BETA_TAG) || has_tag(tags, fknip.model.ALIAS_TAG)
+}
+
+/// knip's `getShouldIgnoreHandler`: the always ignored tags, and `@internal` in
+/// production mode.
+priv fn is_ignored_in_mode(options: fknip.model.Options, tags: [str]) -> bool {
+    is_always_ignored(tags) || (options.is_production && has_tag(tags, fknip.model.INTERNAL_TAG))
+}
+
+/// knip's `shouldIgnore(jsDocTags, options.tags)`: with `--tags`, an export is left out
+/// when it lacks every required tag or has an excluded one.
+priv fn is_ignored_by_tags(options: fknip.model.Options, tags: [str]) -> bool {
+    if options.tags_include.len() > 0 && !has_any_tag(tags, options.tags_include) {
+        return true
+    }
+    options.tags_exclude.len() > 0 && has_any_tag(tags, options.tags_exclude)
+}

@@ -1,0 +1,40 @@
+namespace fknip.cli
+
+test "memory mark: read from /proc/self/status" {
+    let m = MemoryMark { label: "start" }
+    read_status(mut m, "Name:\tfknip\nVmPeak:\t  999999 kB\nVmHWM:\t    2048 kB\nVmRSS:\t    1024 kB\nRssAnon:\t     512 kB\nRssFile:\t  7 kB\nVmData:\t    4096 kB\nThreads:\t1\n")
+    assert m.peak_rss == 2_097_152
+    assert m.rss == 1_048_576
+    assert m.heap_used == 524_288
+    assert m.heap_total == 4_194_304
+}
+
+test "megabytes: two decimals" {
+    assert megabytes(0) == "0.00"
+    assert megabytes(1_048_576) == "1.00"
+    assert megabytes(1_600_000) == "1.53"
+}
+
+test "memory lines: columns of ten under their heads" {
+    let m = MemoryMark { label: "build", heap_used: 1_048_576, heap_total: 2_097_152, rss: 3_145_728 }
+    assert memory_line_head() == "     phase    heapUsed   heapTotal         rss"
+    assert m.line() == "     build        1.00        2.00        3.00"
+}
+
+test "memory table: the change from one mark to the next, and the peak" {
+    let marks = [
+        MemoryMark { label: "start", heap_used: 1_048_576, rss: 2_097_152, peak_rss: 2_097_152 },
+        MemoryMark { label: "build", heap_used: 3_145_728, rss: 4_194_304, peak_rss: 5_242_880 },
+        MemoryMark { label: "end", heap_used: 2_097_152, rss: 3_145_728, peak_rss: 5_242_880 },
+    ]
+    let text = memory_table(marks, 0)
+    assert text.contains("+2.00")
+    assert text.contains("-1.00")
+    let last: str = ""
+    for line in text.split("\n") {
+        last = line.clone()
+    }
+    assert last.trim().starts_with("peak")
+    assert last.contains("3.00")
+    assert last.contains("5.00")
+}

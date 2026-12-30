@@ -1,0 +1,248 @@
+namespace fknip.shell
+
+// `pnpm` and `pnpx` / `pnpm dlx` (knip: `binaries/resolvers/pnpm.ts`, `pnpx.ts`).
+
+/// The commands of pnpm itself: anything else is a package script or a binary to run.
+priv const PNPM_COMMANDS: [str; 88] = [
+    "add", "approve-builds", "audit", "bin", "cache", "cat-file", "cat-index", "change", "ci", "clean-install",
+    "clean", "config", "create", "dedupe", "deploy", "deprecate", "dist-tag", "dist-tags", "dlx", "docs",
+    "doctor", "env", "fetch", "find-hash", "home", "i", "ic", "ignored-builds", "import", "info",
+    "init", "install-clean", "install-test", "install", "it", "la", "licenses", "link", "list", "ll",
+    "ln", "login", "logout", "ls", "outdated", "pack-app", "pack", "patch-commit", "patch-remove", "patch",
+    "peers", "ping", "pkg", "pm", "prepare", "prune", "publish", "purge", "rb", "rebuild",
+    "remove", "rm", "root", "rt", "run", "runtime", "sbom", "self-update", "server", "setup",
+    "stage", "start", "store", "t", "test", "token", "tst", "un", "undeprecate", "uninstall",
+    "unlink", "up", "update", "upgrade", "version", "view", "why", "with",
+]
+
+priv fn is_pnpm_command(name: str) -> bool {
+    for command in PNPM_COMMANDS {
+        if command == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pnpm_arg_options() -> ArgOptions {
+    ArgOptions {
+        strings: ["dir"],
+        booleans: ["aggregate-output", "if-present", "parallel", "recursive", "reverse", "shell-mode", "silent", "stream", "workspace-root"],
+        aliases: [
+            ArgAlias { name: "recursive", others: ["r"] },
+            ArgAlias { name: "silent", others: ["s"] },
+            ArgAlias { name: "shell-mode", others: ["c"] },
+            ArgAlias { name: "filter", others: ["F"] },
+            ArgAlias { name: "dir", others: ["C"] },
+            ArgAlias { name: "workspace-root", others: ["w"] },
+        ],
+        rest: true,
+        store_positions: true,
+    }
+}
+
+/// The directory pnpm's options send a command to (`-w`, `-C dir`) and its manifest.
+priv struct PnpmTarget {
+    dir: str
+    manifest: u32
+}
+
+/// `pnpm exec x`, `pnpm x` for a binary: the rest of the command line is a script of
+/// its own, run in the target directory.
+priv fn pnpm_forward<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, target: PnpmTarget, words: [ScriptArg], index: u64) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let rest = if index < words.len() { words[index..] } else { words[0..0] }
+    let script = if rest.len() == 1 { rest[0].value.clone() } else { joined_text(rest) }
+    if target.dir.len() == 0 {
+        return from_args(p, env, mut st, ctx, [ScriptArg.of_text(script)], Forward {})
+    }
+    let inputs = from_args(p, env, mut st, ctx, [ScriptArg.of_text(script)], Forward { cwd: target.dir.clone() })
+    default_dir(mut inputs, target.dir)?
+    inputs
+}
+
+/// `pnpm run x args`, `pnpm x args` for a package script.
+priv fn pnpm_expand<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, target: PnpmTarget, words: [ScriptArg], script: str, after: str) -> Option<Vec<fknip.model.Input>> needs { std.sys.Fs } fails { Thrown } {
+    let forwarded = args_after(words, after)
+    if target.dir.len() == 0 {
+        return expand_script(p, env, mut st, ctx, script, forwarded, target.manifest, ScriptTarget {})
+    }
+    let to = ScriptTarget { cwd: target.dir.clone(), set_manifest: true, manifest: target.manifest }
+    match expand_script(p, env, mut st, ctx, script, forwarded, target.manifest, to) {
+        .Some(found) => {
+            let inputs = found
+            default_dir(mut inputs, target.dir)?
+            .Some(inputs)
+        },
+        .None => .None,
+    }
+}
+
+priv fn pnpm_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let values = arg_values(words)
+    let parsed = parse_args(values, pnpm_arg_options())
+    let has_command = parsed.positional_indices.len() > 0
+    let command_index = if has_command { parsed.positional_indices[0] } else { 0 }
+
+    if positional_is(parsed, 0, "dlx") {
+        let rest: Vec<ScriptArg> = copy_args(words[0..command_index])
+        Vec.append_move(mut rest, copy_args(words[command_index + 1..]))
+        return pnpm_dlx_inputs(p, env, mut st, ctx, rest)?
+    }
+    let command = positional_name(parsed, 0)
+    if command == "recursive" || command == "multi" || command == "m" {
+        return pnpm_inputs(p, env, mut st, ctx, args_after(words, command))?
+    }
+
+    let is_run = command == "run" || command == "run-script"
+    let name = if command == "t" || command == "tst" { "test" } else { command.clone() }
+    // The options of pnpm itself end where the script or binary starts.
+    let options_end = if is_run {
+        if parsed.positional_indices.len() > 1 { parsed.positional_indices[1] } else { words.len() }
+    } else if name == "test" || !is_pnpm_command(command) {
+        if has_command { command_index } else { words.len() }
+    } else {
+        words.len()
+    }
+    let before: Vec<str> = []
+    for i in 0..options_end {
+        before.push(values[i].clone())
+    }
+    let own = parse_args(before, pnpm_arg_options())
+    if own.truthy("filter") && !own.truthy("recursive") {
+        return []
+    }
+
+    let target = PnpmTarget { dir: "", manifest: ctx.manifest }
+    if own.truthy("workspace-root") {
+        target.dir = env.o.root_cwd.clone()
+    } else if option_path(own, "dir")? is .Some(dir) {
+        target.dir = fknip.vfs.to_absolute(dir, ctx.cwd)
+    }
+    if target.dir.len() > 0 {
+        if manifest_at(env, target.dir) is .Some(found) {
+            target.manifest = found
+        }
+    }
+
+    if command == "exec" {
+        let index = command_index + 1
+        let skip = index < words.len() && words[index].value == "--"
+        return pnpm_forward(p, env, mut st, ctx, target, words, if skip { index + 1 } else { index })?
+    }
+
+    let children = child_inputs(p, env, mut st, ctx, parsed, words)
+    let manifest = manifest_of(env, target.manifest)
+    if is_run {
+        let script = positional_name(parsed, 1)
+        if script.len() > 0 && has_script_name(manifest, script) {
+            let expanded = pnpm_expand(p, env, mut st, ctx, target, words, script, script)?
+            return expanded ?? children
+        }
+        return children
+    }
+    if has_command && parsed.positionals[0].kind == .Text && has_script_name(manifest, name) {
+        let expanded = pnpm_expand(p, env, mut st, ctx, target, words, name, command)?
+        return expanded ?? children
+    }
+    if is_pnpm_command(command) {
+        return children
+    }
+    if positional_truthy(parsed, 0) {
+        return pnpm_forward(p, env, mut st, ctx, target, words, command_index)?
+    }
+    []
+}
+
+priv fn pnpm_dlx_arg_options() -> ArgOptions {
+    ArgOptions {
+        booleans: ["silent", "workspace-root"],
+        aliases: [
+            ArgAlias { name: "package", others: ["p"] },
+            ArgAlias { name: "shell-mode", others: ["c"] },
+            ArgAlias { name: "dir", others: ["C"] },
+            ArgAlias { name: "workspace-root", others: ["w"] },
+        ],
+        store_positions: true,
+    }
+}
+
+/// A `name@catalog:` reference on a command line: the package and the catalog (knip:
+/// `getCatalogReference`).
+priv fn catalog_reference(specifier: str) -> Option<(str, str)> {
+    let marker = "@catalog:"
+    let b: [u8] = specifier
+    if b.len() < marker.len() {
+        return .None
+    }
+    let at = b.len() - marker.len()
+    let found = false
+    loop {
+        if std.bytes.starts_with(b[at..], marker) {
+            found = true
+            break
+        }
+        if at == 0 {
+            break
+        }
+        at -= 1
+    }
+    if !found || at == 0 {
+        return .None
+    }
+    let package_name = owned_text(specifier[0..at])
+    if fknip.resolve.package_name_from_specifier(package_name) != package_name {
+        return .None
+    }
+    let catalog = owned_text(specifier[at + marker.len()..])
+    if catalog.len() == 0 {
+        return .Some((package_name, "default"))
+    }
+    .Some((package_name, catalog))
+}
+
+/// The inputs for a package `pnpm dlx` fetches: the dependency, and the catalog entry
+/// when it names one.
+priv fn push_dlx_package(mut out: Vec<fknip.model.Input>, specifier: str) {
+    out.push(optional_dependency(fknip.resolve.strip_version_from_specifier(specifier)))
+    if catalog_reference(specifier) is .Some(reference) {
+        out.push(fknip.model.to_catalog(reference.0, reference.1))
+    }
+}
+
+/// `pnpm dlx pkg args` and `pnpx` (knip: `resolveDlx`).
+priv fn pnpm_dlx_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let values = arg_values(words)
+    let parsed = parse_args(values, pnpm_dlx_arg_options())
+    let command_index = if parsed.positional_indices.len() > 0 { parsed.positional_indices[0] } else { words.len() }
+    let before: Vec<str> = []
+    for i in 0..command_index {
+        before.push(values[i].clone())
+    }
+    let flags = parse_args(before, pnpm_dlx_arg_options())
+    let packages: Vec<str> = if flags.truthy("yes") { [] } else { option_texts(flags, "package")? }
+    let command: Vec<fknip.model.Input> = []
+    if option_script(flags, "shell-mode") is .Some(script) {
+        command = from_args(p, env, mut st, ctx, [script], Forward {})
+    }
+    let out: Vec<fknip.model.Input> = []
+    let executable = ""
+    if positional_truthy(parsed, 0) {
+        push_dlx_package(mut out, positional_text(parsed, 0)?)
+        executable = fknip.resolve.extract_binary(parsed.positionals[0].text)
+    }
+    let forwarded: Vec<fknip.model.Input> = []
+    if executable.len() > 0 && !flags.truthy("dir") {
+        let args: Vec<ScriptArg> = [ScriptArg.of_text(executable)]
+        if command_index + 1 < words.len() {
+            Vec.append_move(mut args, copy_args(words[command_index + 1..]))
+        }
+        forwarded = from_args(p, env, mut st, ctx, args, Forward {})
+    }
+    remove_outer_command(mut forwarded, executable)
+    for specifier in packages {
+        push_dlx_package(mut out, specifier)
+    }
+    Vec.append_move(mut out, move command)
+    Vec.append_move(mut out, move forwarded)
+    out
+}

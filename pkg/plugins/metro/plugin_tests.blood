@@ -1,0 +1,66 @@
+namespace fknip.plugins.metro
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("metro ") {
+            out.push(line[6..].clone())
+        }
+    }
+    out
+}
+
+test "metro: the defaults" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"metro":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/metro.config.js", "module.exports = {}")?
+        assert inputs_found([])? == [
+            "entry:src/**/*.{ios,android,windows,web,native,default}.{js,jsx,json,ts,tsx} production",
+            "entry:/p/metro.config.js",
+        ]
+    }
+}
+
+test "metro: platforms, extensions, a root and transformers" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"metro":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/metro.config.js", "module.exports = { projectRoot: './app/', transformerPath: 'metro-transform-worker', resolver: { platforms: ['ios', 'tv', '', 'tv'], sourceExts: ['ts', 'mdx'] }, transformer: { assetPlugins: ['asset-x', './local'], minifierPath: 'metro-minify-terser', babelTransformerPath: require.resolve('./t.js') } }")?
+        fknip.plugins.fixture_put("/p/t.js", "")?
+        assert inputs_found([])? == [
+            "entry:app/index.{js,jsx,ts,tsx} production",
+            "entry:app/src/**/*.{ios,android,windows,web,native,default,tv}.{ts,mdx} production",
+            "deferResolve:metro-transform-worker optional",
+            "deferResolve:asset-x",
+            "deferResolve:./local",
+            "deferResolve:metro-minify-terser optional",
+            "deferResolve:/p/t.js",
+            "entry:/p/metro.config.js",
+        ]
+    }
+}
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","metro":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "metro: command lines" {
+    provide { std.sys.MemFs } {
+        assert script_uses("metro build --config conf/metro.js")? == [
+            "binary:metro",
+            "config:conf/metro.js plugin=metro",
+        ]
+        assert script_uses("react-native start --config m.js")? == [
+            "binary:react-native",
+            "config:m.js plugin=metro",
+        ]
+    }
+}

@@ -1,0 +1,21 @@
+namespace fknip.plugins.nano_spawn
+
+/// knip: `registerVisitors` (`createNanoSpawnVisitor`): the commands of `spawn("bin",
+/// ["arg"])` calls.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    [.CallExpression]
+}
+
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    if !ast.is_ident(src, ast.child(n, .Callee), "spawn") {
+        return
+    }
+    let args = ast.list(n, .Arguments)
+    if args.len() == 0 {
+        return
+    }
+    let script = fknip.extract.safe_script_from_args(ast, src, args[0], if args.len() > 1 { args[1] } else { 0 })
+    if script.len() > 0 {
+        vc.add_script(script)
+    }
+}

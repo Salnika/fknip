@@ -1,0 +1,125 @@
+namespace fknip.eval
+
+// Calls of functions the evaluator does not have: the exports of packages that are not
+// installed or were not evaluated.
+
+/// What calling unknown value `f` with `args` gives. This is the one place that guesses
+/// what a function of a package does:
+///
+/// - `mergeConfig(a, b)` merges two configuration objects the way Vite does, and `merge`
+///   of `webpack-merge` does the same with any number of objects (or one array of them);
+/// - an imported function whose name starts with `define` or ends with `Config`
+///   (`defineConfig`, `defineWorkspace`, `defineProject`, `withConfig`...), and the default
+///   export of a module whose specifier ends with `/config`, answers its first argument
+///   when that is an object, an array or a function;
+/// - anything else answers an unknown value.
+priv fn unknown_call(mut ev: Evaluator, f: u32, args: [u32]) -> u32 {
+    for a in args {
+        handle_promise(mut ev, a)
+    }
+    let name_sym = ev.doc.tag_a(f)
+    let why_sym = ev.doc.tag_b(f)
+    if !ev.sym_names[why_sym].starts_with("import:") {
+        if ev.sym_names[why_sym] == "global" {
+            doubt_value(mut ev, f)
+        }
+        return opaque(mut ev, name_sym, why_sym)
+    }
+    let first = arg(args, 0)
+    let k = ev.doc.kind(first)
+    let name = ev.sym_names[name_sym].clone()
+    if name == "mergeConfig" {
+        let second = arg(args, 1)
+        if k == .Object && ev.doc.kind(second) == .Object {
+            return merge_config(mut ev, first, second, 0, true)
+        }
+        if k == .Object {
+            return first
+        }
+        return opaque(mut ev, name_sym, why_sym)
+    }
+    if name == "merge" && ev.sym_names[why_sym] == "import:webpack-merge" {
+        let parts: Vec<u32> = []
+        if args.len() == 1 && k == .Array {
+            add_items(mut ev, first, mut parts)
+        } else {
+            for a in args {
+                parts.push(a)
+            }
+        }
+        let merged = new_object(mut ev)
+        for part in parts {
+            if ev.doc.kind(part) != .Object {
+                return opaque(mut ev, name_sym, why_sym)
+            }
+            merged = merge_config(mut ev, merged, part, 0, false)
+        }
+        return merged
+    }
+    let passes_through = if name.len() == 0 || name == "default" {
+        ev.sym_names[why_sym].ends_with("/config")
+    } else {
+        name.starts_with("define") || name.ends_with("Config")
+    }
+    if passes_through && (k == .Object || k == .Array || k == .Func) {
+        return first
+    }
+    // What the function does is lost, not only what it answers.
+    doubt_value(mut ev, f)
+    opaque(mut ev, name_sym, why_sym)
+}
+
+/// Vite's `mergeConfig(defaults, overrides)`: a new object where arrays are joined,
+/// objects are merged key by key and other values of `overrides` win; `null` and
+/// `undefined` values of `overrides` change nothing. With `vite` false it is
+/// `webpack-merge`: only two arrays are joined (Vite also joins an array and a single
+/// value), and a `null` of `overrides` wins.
+priv fn merge_config(mut ev: Evaluator, defaults: u32, overrides: u32, level: u32, vite: bool) -> u32 {
+    // Counted as work: objects reached by many paths are merged once per path.
+    ev.steps += 1 + (ev.doc.len(defaults) + ev.doc.len(overrides)) / 4
+    if ev.steps > ev.step_limit {
+        return defaults
+    }
+    let out = new_object(mut ev)
+    for i in 0..ev.doc.len(defaults) {
+        let name = owned_key(ev, defaults, i)
+        ev.doc.set(out, name, ev.doc.value(defaults, i))
+    }
+    for i in 0..ev.doc.len(overrides) {
+        let name = owned_key(ev, overrides, i)
+        let value = ev.doc.value(overrides, i)
+        if ev.doc.is_undefined(value) || (vite && ev.doc.is_nullish(value)) {
+            continue
+        }
+        let existing = ev.doc.get(out, name)
+        if ev.doc.is_nullish(existing) {
+            ev.doc.set(out, name, value)
+            continue
+        }
+        let ek = ev.doc.kind(existing)
+        let vk = ev.doc.kind(value)
+        if (ek == .Array && vk == .Array) || (vite && (ek == .Array || vk == .Array)) {
+            let items: Vec<u32> = []
+            if ek == .Array {
+                add_items(mut ev, existing, mut items)
+            } else {
+                items.push(existing)
+            }
+            if vk == .Array {
+                add_items(mut ev, value, mut items)
+            } else {
+                items.push(value)
+            }
+            let joined = new_array(mut ev, items)
+            ev.doc.set(out, name, joined)
+            continue
+        }
+        if ek == .Object && vk == .Object && level < 100 {
+            let merged = merge_config(mut ev, existing, value, level + 1, vite)
+            ev.doc.set(out, name, merged)
+            continue
+        }
+        ev.doc.set(out, name, value)
+    }
+    out
+}

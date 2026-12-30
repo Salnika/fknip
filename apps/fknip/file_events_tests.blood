@@ -1,0 +1,72 @@
+namespace fknip.cli
+
+/// The bytes of one event as Linux lays them out, its name padded to `room` bytes.
+priv fn event_bytes(mut out: Vec<u8>, dir: u8, mask: u32, name: str, room: u64) {
+    for value in [dir.to_u32(), mask, 0, room.to_u32()] {
+        for shift in [0u32, 8, 16, 24] {
+            out.push(((value >> shift) & 255).to_u8())
+        }
+    }
+    let text: [u8] = name
+    for i in 0..room {
+        out.push(if i < text.len() { text[i] } else { 0 })
+    }
+}
+
+test "split_events: names of different lengths, one after the other" {
+    let bytes: Vec<u8> = []
+    event_bytes(mut bytes, 1, IN_CREATE, "a.ts", 16)
+    event_bytes(mut bytes, 2, IN_IGNORED, "", 0)
+    event_bytes(mut bytes, 3, IN_CREATE | IN_ISDIR, "exactly-16-bytes", 16)
+    let events = split_events(bytes)
+    assert events.len() == 3
+    assert events[0].dir == 1
+    assert events[0].name == "a.ts"
+    assert events[1].mask == IN_IGNORED
+    assert events[1].name == ""
+    assert events[2].mask & IN_ISDIR != 0
+    assert events[2].name == "exactly-16-bytes"
+}
+
+test "split_events: a cut event is left out" {
+    let bytes: Vec<u8> = []
+    event_bytes(mut bytes, 1, IN_MODIFY, "a.ts", 16)
+    bytes.push(1)
+    assert split_events(bytes).len() == 1
+}
+
+priv fn summary(b: EventBatch) -> str {
+    let out: Vec<str> = []
+    for c in b.changes() {
+        out.push("${c.kind.sign()}${c.path}")
+    }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "event batch: what became of a file, not each step" {
+    let b = EventBatch {}
+    // Made, then written.
+    note_change(mut b, "/new", .Added, true)
+    note_change(mut b, "/new", .Modified, false)
+    // There for a moment only.
+    note_change(mut b, "/gone", .Added, true)
+    note_change(mut b, "/gone", .Modified, false)
+    note_change(mut b, "/gone", .Deleted, false)
+    // Written twice.
+    note_change(mut b, "/old", .Modified, false)
+    note_change(mut b, "/old", .Modified, false)
+    // Written, then removed.
+    note_change(mut b, "/removed", .Modified, false)
+    note_change(mut b, "/removed", .Deleted, false)
+    assert summary(b) == "+/new -/removed ±/old"
+}
+
+test "event batch: a file replaced by a rename is there in the end" {
+    let b = EventBatch {}
+    note_change(mut b, "/f", .Deleted, false)
+    note_change(mut b, "/f", .Added, false)
+    note_change(mut b, "/temporary", .Added, true)
+    note_change(mut b, "/temporary", .Deleted, false)
+    assert summary(b) == "+/f"
+}

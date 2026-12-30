@@ -1,0 +1,11 @@
+namespace fknip.plugins.rstest
+
+/// knip: `registerVisitors`: `rs.mock(import("./a"), () => ({...}))`.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    fknip.plugins.module_mocks.visitor_kinds()
+}
+
+/// The visitor of the test runners' mocks, for Rstest's `rs` and `rstest`.
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    fknip.plugins.module_mocks.visit(ast, src, path, n, "rstest.object", "@rstest/core", ["rs", "rstest"], ["mock", "doMock"], mut vc)
+}

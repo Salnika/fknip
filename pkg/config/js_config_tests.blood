@@ -1,0 +1,84 @@
+namespace fknip.config
+
+/// The value of the configuration file `knip.EXT` holding `source`, as JSON text.
+priv fn loaded(ext: str, source: str, flags: [str]) -> str fails { Error } {
+    provide { std.sys.MemFs } {
+        let path = "/p/knip.$ext"
+        std.sys.Fs.make_dir_all("/p") ?? ()
+        std.sys.write_text(path, source) ?? ()
+        let args = parse_args(flags) ?? Args {}
+        let host = Host { cwd: "/p" }
+        host.env.insert("STAGE", "beta")
+        let file = load_config_file(path, args, host)?
+        let out = fknip.data.to_json(file.doc, file.doc.root)
+        for line in file.printed {
+            out.push(" printed ${line.text}")
+        }
+        out
+    }
+}
+
+test "js config: a TypeScript object, its regular expressions and functions" {
+    assert loaded("ts", "import type { KnipConfig } from 'knip';\nconst config: KnipConfig = { ignore: [/a+/i, 'b'], compilers: { css: (t: string) => t } };\nexport default config;", [])? == "{\"ignore\":[{\"$$regexp\":\"a+\",\"flags\":\"i\"},\"b\"],\"compilers\":{\"css\":{\"$$function\":\"css\"}}}"
+}
+
+test "js config: a function gets the command line, the environment is readable" {
+    assert loaded("js", "module.exports = async options => ({ entry: [options.production ? 'p.js' : 'd.js', process.env.STAGE] })", ["--production"])? == "{\"entry\":[\"p.js\",\"beta\"]}"
+}
+
+test "js config: what the file prints is kept" {
+    assert loaded("mjs", "console.log('hello', 1); export default {}", [])? == "{} printed hello 1"
+}
+
+test "js config: failures carry knip's messages" {
+    let .Err(e) = try loaded("js", "module.exports = () => { throw new Error('no') }", []) else {
+        assert false
+        return
+    }
+    assert e.message() == "Error running the function from /p/knip.js"
+    assert e.kind == .Configuration
+    let .Err(missing) = try loaded("js", "module.exports = require('./nope.js')", []) else {
+        assert false
+        return
+    }
+    assert missing.message() == "Error loading /p/knip.js"
+    assert missing.kind == .Loader
+    let .Err(wrong) = try loaded("js", "module.exports = 'text'", []) else {
+        assert false
+        return
+    }
+    assert wrong.message() == "Expected an object as configuration from /p/knip.js"
+    let .Err(nested) = try loaded("js", "module.exports = () => () => ({ ignore: ['a.js'] })", []) else {
+        assert false
+        return
+    }
+    assert nested.message() == "Expected an object as configuration from /p/knip.js"
+}
+
+/// What the compiler functions of the configuration `source` make of `text` as the file
+/// `/p/a.EXT`: the text, or why there is none.
+priv fn compiled(source: str, ext: str, text: str) -> str {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p") ?? ()
+        std.sys.write_text("/p/knip.ts", source) ?? ()
+        let .Ok(file) = try load_config_file("/p/knip.ts", Args {}, Host { cwd: "/p" }) else {
+            return "not loaded"
+        }
+        match try file.modules[0].compile(ext, "/p/a$ext", text) {
+            .Ok(.Some(out)) => out,
+            .Ok(.None) => "no compiler",
+            .Err(e) => "${e.message()}|${e.reason ?? ""}",
+        }
+    }
+}
+
+test "js config: compiler functions run on the text of a file" {
+    let source = "const once = new Set();\nexport default { compilers: {\n css: (text: string) => [...text.matchAll(/(?<=@)import[^;]+/g)].join('\\n'),\n '.async': async (text, path) => `// $${path}\\n$${text}`,\n thenable: text => ({ then: resolve => resolve(text.toUpperCase()) }),\n bad: () => 1, nil: () => null, boom: () => { throw new Error('no way') } } }"
+    assert compiled(source, ".css", "@import 'a.css';\n@import 'b.css';") == "import 'a.css'\nimport 'b.css'"
+    assert compiled(source, ".async", "x") == "// /p/a.async\nx"
+    assert compiled(source, ".thenable", "x") == "X"
+    assert compiled(source, ".vue", "x") == "no compiler"
+    assert compiled(source, ".bad", "x") == "Compiler for .bad returned number for /p/a.bad; expected a string or PromiseLike<string>|"
+    assert compiled(source, ".nil", "x") == "Compiler for .nil returned null for /p/a.nil; expected a string or PromiseLike<string>|"
+    assert compiled(source, ".boom", "x") == "Compiler for .boom failed (/p/a.boom)|no way"
+}

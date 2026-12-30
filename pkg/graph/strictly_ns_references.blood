@@ -1,0 +1,145 @@
+namespace fknip.graph
+
+/// What `has_strictly_ns_references` answers (knip: a `[boolean, string?]` pair).
+pub struct NamespaceUse {
+    /// The export is only reachable through namespaces that are used whole.
+    pub strictly: bool = false
+    /// The ns_name in question; empty when there is none.
+    pub ns_name: str = ""
+}
+
+priv struct NamespaceWalk {
+    seen: FileSet = FileSet {}
+}
+
+/// The answer of a step, and whether it settles the search.
+priv struct NamespaceStep {
+    settled: bool = false
+    answer: NamespaceUse = NamespaceUse {}
+}
+
+priv const MAX_NAMESPACE_DEPTH: u32 = 4000
+
+/// knip's `follow` of `hasStrictlyNsReferences`: a source that answers "no, because of
+/// this ns_name" settles the search; the first ns_name seen is remembered.
+priv fn namespace_follow(g: ModuleGraph, mut w: NamespaceWalk, sources: [u32], id: str, mut ns_name: str, depth: u32) -> NamespaceStep {
+    for source in sources {
+        let .Some(at) = g.at(source) else {
+            continue
+        }
+        if !g.nodes[at].has_imported_by {
+            continue
+        }
+        let result = namespace_walk(g, mut w, source, id, depth + 1)
+        if !result.strictly && result.ns_name.len() > 0 {
+            return NamespaceStep { settled: true, answer: result }
+        }
+        if result.ns_name.len() > 0 && ns_name.len() == 0 {
+            ns_name = result.ns_name
+        }
+    }
+    NamespaceStep {}
+}
+
+priv fn namespace_walk(g: ModuleGraph, mut w: NamespaceWalk, file: u32, id: str, depth: u32) -> NamespaceUse {
+    let .Some(at) = g.at(file) else {
+        return NamespaceUse {}
+    }
+    if !g.nodes[at].has_imported_by || depth > MAX_NAMESPACE_DEPTH {
+        return NamespaceUse {}
+    }
+    if !w.seen.add(file) {
+        return NamespaceUse {}
+    }
+    let by: view ImportedBy = g.nodes[at].imported_by
+    let ns_name = ""
+
+    for ns in by.import_ns.ids {
+        if !by.refs.contains(ns) {
+            return NamespaceUse { strictly: false, ns_name: ns.clone() }
+        }
+        if by.has_member_ref(ns) {
+            return NamespaceUse { strictly: false, ns_name: ns.clone() }
+        }
+        ns_name = ns.clone()
+        if by.re_export_as.at(ns) is .Some(i) {
+            let aliases: view IdFiles = by.re_export_as.inner[i]
+            for k in 0..aliases.ids.len() {
+                let step = namespace_follow(g, mut w, aliases.files[k], aliases.ids[k], mut ns_name, depth)
+                if step.settled {
+                    return step.answer
+                }
+            }
+        }
+    }
+
+    if by.re_export.at(id) is .Some(i) {
+        let step = namespace_follow(g, mut w, by.re_export.files[i], id, mut ns_name, depth)
+        if step.settled {
+            return step.answer
+        }
+    }
+    if by.re_export.at(fknip.model.IMPORT_STAR) is .Some(i) {
+        let step = namespace_follow(g, mut w, by.re_export.files[i], id, mut ns_name, depth)
+        if step.settled {
+            return step.answer
+        }
+    }
+
+    let ib: [u8] = id
+    let dot: u64 = ib.len()
+    for i in 0..ib.len() {
+        if ib[i] == '.' {
+            dot = i
+            break
+        }
+    }
+    let head: str = "${id[..dot]}"
+    let rest: str = if dot < ib.len() { "${id[dot + 1..]}" } else { "" }
+    if by.re_export_as.at(head) is .Some(i) {
+        let aliases: view IdFiles = by.re_export_as.inner[i]
+        for k in 0..aliases.ids.len() {
+            let step = namespace_follow(g, mut w, aliases.files[k], dotted(aliases.ids[k], rest), mut ns_name, depth)
+            if step.settled {
+                return step.answer
+            }
+        }
+    }
+
+    for k in 0..by.re_export_ns.ids.len() {
+        let step = namespace_follow(g, mut w, by.re_export_ns.files[k], "${by.re_export_ns.ids[k]}.$id", mut ns_name, depth)
+        if step.settled {
+            return step.answer
+        }
+    }
+
+    if by.import.at(id) is .Some(i) {
+        let step = namespace_follow(g, mut w, by.import.files[i], id, mut ns_name, depth)
+        if step.settled {
+            return step.answer
+        }
+    }
+
+    if by.import_as.at(id) is .Some(i) {
+        let aliases: view IdFiles = by.import_as.inner[i]
+        for k in 0..aliases.ids.len() {
+            let step = namespace_follow(g, mut w, aliases.files[k], aliases.ids[k], mut ns_name, depth)
+            if step.settled {
+                return step.answer
+            }
+        }
+    }
+
+    if ns_name.len() > 0 {
+        return NamespaceUse { strictly: true, ns_name }
+    }
+    NamespaceUse {}
+}
+
+/// Is the export `id` of `file` only reachable through ns_name imports that are passed
+/// around whole (`import * as ns` with `ns` used, never `ns.member`)? Such an export is
+/// reported as `nsExports` or `nsTypes` (knip: `hasStrictlyNsReferences`).
+pub fn has_strictly_ns_references(g: ModuleGraph, file: u32, id: str) -> NamespaceUse {
+    let w = NamespaceWalk {}
+    namespace_walk(g, mut w, file, id, 0)
+}

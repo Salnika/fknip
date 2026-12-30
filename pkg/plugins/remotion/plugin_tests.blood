@@ -1,0 +1,94 @@
+namespace fknip.plugins.remotion
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("remotion ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a package script uses, with `manifest` as its package.json. The expected values
+/// below are the real knip's for the same script.
+priv fn script_uses(script: str, manifest: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(manifest)?, "")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "resolve_from_ast: the entry points of the configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"remotion":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/remotion.config.ts", "import {Config} from '@remotion/cli/config';Config.setEntryPoint('./src/a.ts');Config.Bundling.setEntryPoint('b.ts');Config.setEntryPoint(`./src/a.ts`);Config['setEntryPoint']('no');setEntryPoint('no2');Config.setEntryPoint(x);Config.setEntryPoint()")?
+        assert found([])? == [
+            "remotion deferResolveEntry:./src/a.ts production dir=/p",
+            "remotion deferResolveEntry:b.ts production dir=/p",
+            "remotion entry:/p/remotion.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: the places Remotion looks in" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@remotion/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/remotion.config.js", "Config.setX(1)")?
+        assert found([])? == [
+            "remotion entry:remotion/index.{ts,tsx,js,mjs} production",
+            "remotion entry:src/remotion/index.{ts,tsx,js,mjs} production",
+            "remotion entry:/p/remotion.config.js",
+        ]
+    }
+}
+
+test "command line: the entry point of the commands that take one" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("remotion studio src/index.ts", manifest)? == [
+            "binary:remotion",
+            "deferResolveEntry:src/index.ts optional production dir=/p",
+        ]
+        assert script_uses("remotion render src/index.ts Comp out.mp4", manifest)? == [
+            "binary:remotion",
+            "deferResolveEntry:src/index.ts optional production dir=/p",
+        ]
+        assert script_uses("remotion preview", manifest)? == ["binary:remotion"]
+        assert script_uses("remotion upgrade src/index.ts", manifest)? == ["binary:remotion"]
+        assert script_uses("remotion", manifest)? == ["binary:remotion"]
+        assert script_uses("remotion still 5 a", manifest)? == ["binary:remotion"]
+    }
+}
+
+test "command line: cloud commands need their package" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("remotion lambda sites create src/index.ts", manifest)? == [
+            "binary:remotion",
+            "dependency:@remotion/lambda",
+            "deferResolveEntry:src/index.ts optional production dir=/p",
+        ]
+        assert script_uses("remotion lambda sites create", manifest)? == [
+            "binary:remotion",
+            "dependency:@remotion/lambda",
+        ]
+        assert script_uses("remotion lambda functions deploy x", manifest)? == [
+            "binary:remotion",
+            "dependency:@remotion/lambda",
+        ]
+        assert script_uses("remotion cloudrun render x", manifest)? == [
+            "binary:remotion",
+            "dependency:@remotion/cloudrun",
+        ]
+        assert script_uses("remotion studio a.ts --config=remotion.config.ts", manifest)? == [
+            "binary:remotion",
+            "config:remotion.config.ts plugin=remotion",
+            "deferResolveEntry:a.ts optional production dir=/p",
+        ]
+    }
+}

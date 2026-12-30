@@ -1,0 +1,74 @@
+namespace fknip.text
+
+// The table of expectations computed by Node is in `collate_oracle_tests.blood`.
+
+/// The sign of `compare(a, b)`, the form of the tables in `collate_oracle_tests.blood`.
+priv fn order(a: str, b: str) -> i32 {
+    match compare(a, b) {
+        .Less => -1,
+        .Equal => 0,
+        .Greater => 1,
+    }
+}
+
+test "collate: punctuation, digits, letters" {
+    assert order("", "") == 0
+    assert order("", "a") == -1
+    assert order("_", "-") == -1
+    assert order("-", "0") == -1
+    assert order("$", "0") == -1
+    assert order("9", "a") == -1
+    assert order("Z", "a") == 1
+    assert order("a", "B") == -1
+    assert order("@scope/pkg", "pkg") == -1
+    assert order("src/index.ts", "src/index.tsx") == -1
+}
+
+test "collate: case only decides last" {
+    assert order("a", "A") == -1
+    assert order("ab", "aB") == -1
+    assert order("aB", "ac") == -1
+    assert order("Ab", "aa") == 1
+    assert order("Ab", "ab") == 1
+    assert order("aB", "Ab") == -1
+}
+
+test "collate: ignored characters" {
+    assert order("a\u{0}b", "ab") == 0
+    assert order("\u{7f}", "") == 0
+    assert order("a\u{ad}b", "ab") == 0
+    assert order("a\u{200d}b", "ab") == 0
+    assert order("a\tb", "a b") == -1
+}
+
+test "collate: accents are a second-level difference" {
+    assert order("resume", "résumé") == -1
+    assert order("résumé", "resumf") == -1
+    assert order("a", "A") == -1 && order("A", "ä") == -1
+    assert order("é", "e\u{301}") == 0
+    assert order("e\u{301}\u{327}", "e\u{327}\u{301}") == 0
+    assert order("ß", "ss") == 1 && order("ß", "st") == -1
+    assert order("æ", "ae") == 1 && order("æ", "af") == -1
+    assert order("l\u{b7}", "ŀ") == 0
+    assert order("ºð", "őð") == -1
+}
+
+test "collate: characters without a table" {
+    assert order("z", "я") == -1
+    assert order("а", "А") == -1 && order("А", "б") == -1
+    assert order("→", "0") == -1
+    assert order("µ", "μ") == 1 && order("µ", "Μ") == -1
+    assert order("日本", "日本語") == -1
+}
+
+test "collate: compare allocates nothing" {
+    let before = std.perf.heap_allocs()
+    let sum: i32 = 0
+    sum += order("packages/app/src/index.ts", "packages/app/src/Index.tsx")
+    sum += order("résumé with a long tail of text", "resume with a long tail of text")
+    sum += order("e\u{301}\u{327} zalgo", "é\u{327} zalgo")
+    sum += order("日本語", "ǎbc")
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert sum != 99
+}

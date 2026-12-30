@@ -1,0 +1,330 @@
+namespace fknip_report
+
+/// The first line of `text` that is the probe event of kind `kind` (`{"t":"kind",...`).
+priv fn event_line(text: str, kind: str) -> Option<str> {
+    let prefix = "{\"t\":\"${kind}\""
+    for line in text.split("\n") {
+        if line.starts_with(prefix) {
+            return .Some(line.clone())
+        }
+    }
+    .None
+}
+
+priv fn text_of(doc: fknip.data.Doc, v: u32) -> str {
+    let s = ""
+    s.push(doc.as_str(v))
+    s
+}
+
+priv fn pos_of(doc: fknip.data.Doc, v: u32) -> fknip.model.Pos {
+    let line = doc.get(v, "line")
+    if !doc.is_num(line) {
+        return fknip.model.Pos {}
+    }
+    let pos = doc.get(v, "pos")
+    fknip.model.Pos {
+        pos: if doc.is_num(pos) { doc.as_i64(pos).to_u32() } else { fknip.model.NO_POS },
+        line: doc.as_i64(line).to_u32(),
+        col: doc.as_i64(doc.get(v, "col")).to_u32(),
+    }
+}
+
+priv fn severity_of(name: str) -> fknip.model.Severity {
+    if name == "warn" {
+        return fknip.model.Severity.Warn
+    }
+    if name == "off" {
+        return fknip.model.Severity.Off
+    }
+    fknip.model.Severity.Error
+}
+
+priv fn symbol_type_of(name: str) -> Option<fknip.model.SymbolType> {
+    for i in 0..fknip.model.SYMBOL_TYPE_NAMES.len() {
+        if fknip.model.SYMBOL_TYPE_NAMES[i] == name {
+            return .Some(std.arena.Ordinal.of<fknip.model.SymbolType>(i))
+        }
+    }
+    .None
+}
+
+/// One issue as knip's JSON has it.
+priv fn issue_of(doc: fknip.data.Doc, v: u32, kind: fknip.model.IssueType) -> fknip.model.Issue {
+    let issue = fknip.model.Issue {
+        kind,
+        file_path: text_of(doc, doc.get(v, "filePath")),
+        workspace: text_of(doc, doc.get(v, "workspace")),
+        symbol: text_of(doc, doc.get(v, "symbol")),
+        parent_symbol: text_of(doc, doc.get(v, "parentSymbol")),
+        specifier: text_of(doc, doc.get(v, "specifier")),
+        severity: severity_of(doc.as_str(doc.get(v, "severity"))),
+        at: pos_of(doc, v),
+        is_fixed: doc.as_bool(doc.get(v, "isFixed")),
+    }
+    let fixable = doc.get(v, "isFixable")
+    if doc.is_bool(fixable) && !doc.as_bool(fixable) {
+        issue.is_fixable = false
+    }
+    let symbol_type = doc.get(v, "symbolType")
+    if doc.is_str(symbol_type) {
+        issue.symbol_type = symbol_type_of(doc.as_str(symbol_type))
+    }
+    for s in doc.items(doc.get(v, "symbols")) {
+        issue.symbols.push(fknip.model.IssueSymbol {
+            symbol: text_of(doc, doc.get(s, "symbol")),
+            kind: text_of(doc, doc.get(s, "kind")),
+            specifier: text_of(doc, doc.get(s, "specifier")),
+            at: pos_of(doc, s),
+        })
+    }
+    for f in doc.items(doc.get(v, "fixes")) {
+        issue.fixes.push(fknip.model.Fix {
+            start: doc.as_i64(doc.item(f, 0)).to_u32(),
+            end: doc.as_i64(doc.item(f, 1)).to_u32(),
+            flags: doc.as_i64(doc.item(f, 2)).to_u32(),
+        })
+    }
+    issue
+}
+
+/// knip's `Issues` object (`issues[type][file][symbol]`) as an `Issues` store.
+priv fn issues_of(doc: fknip.data.Doc, v: u32) -> fknip.report.Issues {
+    let issues = fknip.report.Issues.new()
+    for t in 0..doc.len(v) {
+        let .Some(kind) = fknip.model.IssueType.of_key(doc.key(v, t)) else {
+            continue
+        }
+        let files = doc.value(v, t)
+        for f in 0..doc.len(files) {
+            let file = ""
+            file.push(doc.key(files, f))
+            issues.touch_file(kind, file)
+            let record = doc.value(files, f)
+            for i in 0..doc.len(record) {
+                let name = ""
+                name.push(doc.key(record, i))
+                issues.put(kind, file, name, issue_of(doc, doc.value(record, i), kind))
+            }
+        }
+    }
+    issues
+}
+
+priv fn reason_of(name: str) -> fknip.model.IgnoreReason {
+    if name == "no-issues" {
+        return fknip.model.IgnoreReason.NoIssues
+    }
+    if name == "gitignored" {
+        return fknip.model.IgnoreReason.Gitignored
+    }
+    if name == "no-matches" {
+        return fknip.model.IgnoreReason.NoMatches
+    }
+    fknip.model.IgnoreReason.None
+}
+
+priv fn hint_of(doc: fknip.data.Doc, v: u32) -> Option<fknip.model.ConfigurationHint> {
+    let .Some(kind) = fknip.report.hint_type_of_name(doc.as_str(doc.get(v, "type"))) else {
+        return .None
+    }
+    let hint = fknip.model.ConfigurationHint {
+        kind,
+        identifier: "",
+        file_path: text_of(doc, doc.get(v, "filePath")),
+        workspace_name: text_of(doc, doc.get(v, "workspaceName")),
+        config_key: text_of(doc, doc.get(v, "configKey")),
+        reason: reason_of(doc.as_str(doc.get(v, "reason"))),
+        size: doc.as_i64(doc.get(v, "size")).to_u64(),
+    }
+    let identifier = doc.get(v, "identifier")
+    if doc.is_object(identifier) {
+        hint.identifier = text_of(doc, doc.get(identifier, "$$regexp"))
+        hint.regex_flags = text_of(doc, doc.get(identifier, "flags"))
+        hint.is_regex = true
+    } else {
+        hint.identifier = text_of(doc, identifier)
+    }
+    .Some(hint)
+}
+
+/// Fills in what the `options` event of a recording says about the run (knip's
+/// `MainOptions`): the rules, what `--fix` may change, the suppressions settings.
+priv fn read_main_options(text: str, mut options: fknip.model.Options) -> Vec<fknip.report.CatalogSource> {
+    let catalogs: Vec<fknip.report.CatalogSource> = []
+    let .Some(line) = event_line(text, "options") else {
+        return catalogs
+    }
+    let .Ok(doc) = try fknip.data.parse_json(line) else {
+        return catalogs
+    }
+    let o = doc.get(doc.root, "options")
+    let rules = doc.get(o, "rules")
+    for i in 0..fknip.model.ISSUE_TYPE_COUNT {
+        options.rules[i] = severity_of(doc.as_str(doc.get(rules, fknip.model.ISSUE_TYPE_KEYS[i])))
+    }
+    options.is_fix = doc.as_bool(doc.get(o, "isFix"))
+    options.is_fix_catalog = doc.as_bool(doc.get(o, "isFixCatalog"))
+    options.is_fix_dependencies = doc.as_bool(doc.get(o, "isFixDependencies"))
+    options.is_fix_files = doc.truthy(doc.get(o, "isFixFiles"))
+    options.is_fix_unused_exports = doc.as_bool(doc.get(o, "isFixUnusedExports"))
+    options.is_fix_unused_types = doc.as_bool(doc.get(o, "isFixUnusedTypes"))
+    options.is_format = doc.as_bool(doc.get(o, "isFormat"))
+    options.max_issues = doc.as_i64(doc.get(o, "maxIssues")).to_u64()
+    options.suppressions_location = text_of(doc, doc.get(o, "suppressionsLocation"))
+    for c in doc.items(doc.get(o, "catalog")) {
+        let source = fknip.report.CatalogSource { file_path: text_of(doc, doc.get(c, "filePath")) }
+        let grouped = doc.get(doc.get(c, "catalog"), "entries")
+        if doc.is_object(grouped) {
+            source.default_entries = .Some(doc.len(grouped))
+        }
+        let named = doc.get(c, "catalogs")
+        if doc.is_object(named) {
+            for i in 0..doc.len(named) {
+                let name = ""
+                name.push(doc.key(named, i))
+                source.named.push(fknip.report.NamedCatalog { name, entries: doc.len(doc.value(named, i)) })
+            }
+        }
+        catalogs.push(source)
+    }
+    catalogs
+}
+
+/// The strings of a probe value that is an array or a `{"$$set": [...]}`.
+priv fn strings_of(doc: fknip.data.Doc, v: u32) -> Vec<str> {
+    let list = if doc.is_object(v) { doc.get(v, "$$set") } else { v }
+    let out: Vec<str> = []
+    for item in doc.items(list) {
+        if doc.is_str(item) {
+            out.push(text_of(doc, item))
+        }
+    }
+    out
+}
+
+/// What a recording says the run covered: the files it took into account (analysed,
+/// unused, or a manifest) and its `--workspace` filter.
+pub struct Coverage {
+    pub considered: Set<str>
+    pub workspaces: fknip.report.WorkspaceFilter
+}
+
+priv fn read_coverage(text: str, cwd: str) -> Coverage {
+    let considered: Set<str> = Set.new()
+    let workspaces = fknip.report.WorkspaceFilter.all()
+    if event_line(text, "build") is .Some(line) {
+        let doc = fknip.data.parse_json(line) ?? fknip.data.Doc.new()
+        for file in strings_of(doc, doc.get(doc.root, "analyzedFiles")) {
+            let _ = considered.insert(file.clone())
+        }
+        for file in strings_of(doc, doc.get(doc.root, "unreferencedFiles")) {
+            let _ = considered.insert(file.clone())
+        }
+    }
+    if event_line(text, "workspaces") is .Some(line) {
+        let doc = fknip.data.parse_json(line) ?? fknip.data.Doc.new()
+        for w in doc.items(doc.get(doc.root, "workspaces")) {
+            let manifest = doc.get(w, "manifestPath")
+            if doc.is_str(manifest) {
+                let _ = considered.insert(text_of(doc, manifest))
+            }
+        }
+        let selected = doc.get(doc.root, "selected")
+        if !doc.is_nullish(selected) {
+            workspaces = fknip.report.WorkspaceFilter.create(cwd, strings_of(doc, selected), strings_of(doc, doc.get(doc.root, "available")))
+        }
+    }
+    Coverage { considered, workspaces }
+}
+
+/// What a `report` event holds: the results and the settings knip gave its reporters.
+pub struct ReportEvent {
+    pub results: fknip.report.Results
+    pub options: fknip.model.Options
+}
+
+/// A whole recorded run: the report event, the settings of the `options` event, and what
+/// the run covered.
+pub struct Run {
+    pub results: fknip.report.Results
+    pub options: fknip.model.Options
+    pub catalogs: Vec<fknip.report.CatalogSource>
+    pub coverage: Coverage
+}
+
+/// Reads the events of a recording that the `cli` mode needs. `.None` without a `report`
+/// event.
+pub fn read_run(text: str) -> Option<Run> {
+    let .Some(event) = read_report_event(text) else {
+        return .None
+    }
+    let catalogs = read_main_options(text, mut event.options)
+    let coverage = read_coverage(text, event.options.cwd)
+    .Some(Run { results: event.results, options: event.options, catalogs, coverage })
+}
+
+/// Reads the `report` event of a probe recording (the text of a `.jsonl` file). `.None`
+/// when the recording has none (the run failed before reporting) or it cannot be read.
+pub fn read_report_event(text: str) -> Option<ReportEvent> {
+    let .Some(line) = event_line(text, "report") else {
+        return .None
+    }
+    let .Ok(doc) = try fknip.data.parse_json(line) else {
+        return .None
+    }
+    let o = doc.get(doc.root, "options")
+    let results = fknip.report.Results.new()
+    results.issues = issues_of(doc, doc.get(o, "issues"))
+    results.suppressed_issues = issues_of(doc, doc.get(o, "suppressedIssues"))
+    results.suppressed_count = doc.as_i64(doc.get(o, "suppressedCount")).to_u64()
+    results.has_config_load_errors = doc.as_bool(doc.get(o, "hasConfigLoadErrors"))
+    let counters = doc.get(o, "counters")
+    for i in 0..fknip.model.ISSUE_TYPE_COUNT {
+        results.counters.kinds[i] = doc.as_i64(doc.get(counters, fknip.model.ISSUE_TYPE_KEYS[i])).to_u64()
+    }
+    results.counters.processed = doc.as_i64(doc.get(counters, "processed")).to_u64()
+    results.counters.total = doc.as_i64(doc.get(counters, "total")).to_u64()
+    for h in doc.items(doc.get(doc.get(o, "tagHints"), "$$set")) {
+        results.tag_hints.push(fknip.model.TagHint {
+            file_path: text_of(doc, doc.get(h, "filePath")),
+            identifier: text_of(doc, doc.get(h, "identifier")),
+            tag_name: text_of(doc, doc.get(h, "tagName")),
+        })
+    }
+    for h in doc.items(doc.get(o, "configurationHints")) {
+        if hint_of(doc, h) is .Some(hint) {
+            results.configuration_hints.push(hint)
+        }
+    }
+    for d in doc.items(doc.get(o, "includedWorkspaceDirs")) {
+        results.included_workspace_dirs.push(text_of(doc, d))
+    }
+    let options = fknip.model.Options {
+        cwd: text_of(doc, doc.get(o, "cwd")),
+        config_file_path: text_of(doc, doc.get(o, "configFilePath")),
+        is_disable_config_hints: doc.as_bool(doc.get(o, "isDisableConfigHints")),
+        is_disable_tag_hints: doc.as_bool(doc.get(o, "isDisableTagHints")),
+        is_production: doc.as_bool(doc.get(o, "isProduction")),
+        is_show_progress: doc.as_bool(doc.get(o, "isShowProgress")),
+        is_treat_config_hints_as_errors: doc.as_bool(doc.get(o, "isTreatConfigHintsAsErrors")),
+        is_treat_tag_hints_as_errors: doc.as_bool(doc.get(o, "isTreatTagHintsAsErrors")),
+        reporter_options: text_of(doc, doc.get(o, "options")),
+    }
+    let max_show = doc.get(o, "maxShowIssues")
+    if doc.is_num(max_show) {
+        options.max_show_issues = .Some(doc.as_i64(max_show).to_u64())
+    }
+    let report = doc.get(o, "report")
+    for i in 0..fknip.model.ISSUE_TYPE_COUNT {
+        options.included.push(doc.as_bool(doc.get(report, fknip.model.ISSUE_TYPE_KEYS[i])))
+        options.rules.push(fknip.model.Severity.Error)
+    }
+    for r in doc.items(doc.get(doc.root, "reporter")) {
+        options.reporter.push(text_of(doc, r))
+    }
+    for f in doc.items(doc.get(doc.root, "outputFiles")) {
+        options.output_file.push(text_of(doc, f))
+    }
+    .Some(ReportEvent { results, options })
+}

@@ -1,0 +1,394 @@
+namespace fknip.eval
+
+// What Node gives a program besides the language: `process`, `require`, and the modules
+// `node:fs` (reading only), `node:os`, `node:module`.
+
+/// A property of `process`.
+priv fn process_member(mut ev: Evaluator, key: u32) -> u32 {
+    match key {
+        S_ENV => {
+            if ev.env_obj == 0 {
+                ev.doc.begin_object()
+                for (name, value) in ev.env.entries() {
+                    ev.doc.entry_str(name, value)
+                }
+                ev.env_obj = ev.doc.end_object()
+            }
+            ev.env_obj
+        },
+        S_PLATFORM => ev.doc.add_str(ev.platform),
+        S_ARCH => ev.doc.add_str("x64"),
+        S_ARGV => {
+            // The packages that look at it want options fknip does not have (`--color`).
+            if ev.cur.to_u64() < ev.modules.len() && !ev.modules[ev.cur].in_node_modules {
+                doubt_why(mut ev, "process.argv")
+            }
+            ev.doc.begin_array()
+            ev.doc.push_str("node")
+            ev.doc.push_str("knip")
+            ev.doc.end_array()
+        },
+        S_EXEC_ARGV => new_array(mut ev, []),
+        S_EXEC_PATH => ev.doc.add_str("node"),
+        S_VERSION => ev.doc.add_str(NODE_VERSION),
+        S_VERSIONS => {
+            ev.doc.begin_object()
+            ev.doc.entry_str("node", NODE_VERSION[1..])
+            ev.doc.end_object()
+        },
+        S_RELEASE => {
+            ev.doc.begin_object()
+            ev.doc.entry_str("name", "node")
+            ev.doc.end_object()
+        },
+        S_TITLE => ev.doc.add_str("node"),
+        S_BROWSER => 0,
+        S_EXIT_CODE => 0,
+        S_PID => opaque_why(mut ev, "process.pid"),
+        S_STDOUT => if ev.is_script { ns_value(mut ev, NS_STDOUT) } else { opaque_why(mut ev, "process.stdout") },
+        S_STDERR => if ev.is_script { ns_value(mut ev, NS_STDERR) } else { opaque_why(mut ev, "process.stderr") },
+        S_STDIN => opaque_why(mut ev, "process.stdin"),
+        _ => {
+            let name = ev.sym_names[key].clone()
+            if ev.is_script && name == "binding" {
+                return 0
+            }
+            if ev.is_script && !is_process_method(key, name) {
+                doubt_why(mut ev, "process.$name")
+                return opaque_why(mut ev, "process.$name")
+            }
+            ns_function(mut ev, NS_PROCESS, key)
+        },
+    }
+}
+
+/// True for the methods of `process` that `process_call` runs.
+priv fn is_process_method(key: u32, name: str) -> bool {
+    let of_events = key == S_ON || key == S_ONCE || key == S_OFF || key == S_EMIT || name == "addListener" || name == "removeListener" || name == "removeAllListeners" || name == "setMaxListeners" || name == "prependListener"
+    of_events || key == S_CWD || key == S_EXIT || key == S_UPTIME || key == S_HRTIME || key == S_MEMORY_USAGE || key == S_EMIT_WARNING || key == S_NEXT_TICK
+}
+
+/// What `process.version` says. Programs compare it with the versions they support.
+priv const NODE_VERSION: str = "v24.16.0"
+
+/// A method of `process`.
+priv fn process_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    match key {
+        S_CWD => ev.doc.add_str(ev.cwd),
+        S_EXIT => {
+            if ev.is_script {
+                let given = arg(args, 0)
+                doubt_if_unknown(mut ev, given)
+                if ev.uncertain > 0 {
+                    doubt_why(mut ev, "whether it calls process.exit")
+                }
+                let code = to_number(mut ev, given)
+                call_exit_listeners(mut ev)?
+                ev.exit_code = if code.is_finite() { (std.f64.trunc(code).to_i64() & 255).to_u8() } else { 0 }
+                ev.has_exited = true
+            }
+            abort(mut ev, "process.exit was called")?
+            0
+        },
+        S_UPTIME => opaque_why(mut ev, "process.uptime"),
+        S_HRTIME => opaque_why(mut ev, "process.hrtime"),
+        S_MEMORY_USAGE => opaque_why(mut ev, "process.memoryUsage"),
+        S_EMIT_WARNING => 0,
+        S_NEXT_TICK => {
+            timer(mut ev, args, 1, 0.0)
+            0
+        },
+        // Listeners do nothing here; registering one answers `process`.
+        _ => {
+            let event = arg(args, 0)
+            let is_exit = ev.doc.kind(event) == .Str && (ev.doc.as_str(event) == "exit" || ev.doc.as_str(event) == "beforeExit")
+            if is_exit && ev.is_script {
+                if key == S_ON || key == S_ONCE || ev.sym_names[key] == "addListener" {
+                    ev.exit_listeners.push(arg(args, 1))
+                } else {
+                    doubt_why(mut ev, "a change of the listeners of process")
+                }
+            }
+            ns_value(mut ev, NS_PROCESS)
+        },
+    }
+}
+
+/// Runs the functions given to `process.on("exit", ...)`, once.
+priv fn call_exit_listeners(mut ev: Evaluator) needs { std.sys.Fs } fails { Signal } {
+    let listeners = std.mem.take(mut ev.exit_listeners)
+    for listener in listeners {
+        let code = opaque_why(mut ev, "the exit status of the run")
+        call_value(mut ev, listener, 0, [code])?
+    }
+}
+
+/// The functions of `node:os`.
+priv fn os_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 {
+    match key {
+        S_HOMEDIR => {
+            let home = ev.env.lookup("HOME") ?? "/root"
+            text(mut ev, home)
+        },
+        S_TMPDIR => {
+            let tmp = ev.env.lookup("TMPDIR") ?? "/tmp"
+            text(mut ev, tmp)
+        },
+        S_PLATFORM => ev.doc.add_str(ev.platform),
+        S_TYPE => ev.doc.add_str(if ev.platform == "darwin" { "Darwin" } else if ev.platform == "win32" { "Windows_NT" } else { "Linux" }),
+        S_ARCH => ev.doc.add_str("x64"),
+        S_ENDIANNESS => ev.doc.add_str("LE"),
+        _ => opaque_why(mut ev, "what the machine is like"),
+    }
+}
+
+/// The functions of `node:module`.
+priv fn module_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 {
+    if key == S_CREATE_REQUIRE {
+        // The function remembers the file it resolves from.
+        let from = file_argument(mut ev, arg(args, 0))
+        if from.len() == 0 {
+            return opaque_why(mut ev, "createRequire of an unknown path")
+        }
+        let base = ev.doc.add_str(from)
+        return new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: NS_GLOBAL, node: S_REQUIRE, scope: 0, this_val: base, name: S_REQUIRE, props: 0, extra: 0, home: 0 })
+    }
+    opaque_why(mut ev, "function of node:module")
+}
+
+/// `require(spec)`; `base` is the file a function made by `createRequire` resolves from,
+/// or 0 for the module that is running.
+priv fn require_module(mut ev: Evaluator, base: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = arg(args, 0)
+    if ev.doc.kind(first) != .Str {
+        if is_unknown(ev, first) {
+            return opaque_why(mut ev, "require of an unknown module")
+        }
+        throw_error(mut ev, S_TYPE_ERROR, "The \"id\" argument must be of type string.")?
+    }
+    let spec = owned(ev, first)
+    if ev.doc.kind(base) == .Str {
+        ev.resolve_base = owned(ev, base)
+    }
+    let r = try import_target(mut ev, spec, false)
+    ev.resolve_base = ""
+    match r {
+        .Ok(target) => {
+            if target.module == NO_MODULE {
+                return target.value
+            }
+            if ev.modules[ev.cur].world == W_NODE_CJS && ev.modules[target.module].esm {
+                return required_namespace(mut ev, target.module)
+            }
+            exports_of(ev, target.module)
+        },
+        .Err(signal) => fail signal,
+    }
+}
+
+/// `require.resolve(spec)`, and `import.meta.resolve(spec)` for key `S_IMPORT`. `base` is
+/// the file to resolve from when the function was made for one.
+priv fn require_call(mut ev: Evaluator, key: u32, base: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if key != S_RESOLVE && key != S_IMPORT {
+        return NO_METHOD
+    }
+    let first = arg(args, 0)
+    if ev.doc.kind(first) != .Str {
+        return opaque_why(mut ev, "require.resolve of an unknown module")
+    }
+    let spec = owned(ev, first)
+    if builtin_namespace(spec) != NS_NONE {
+        return first
+    }
+    if ev.doc.kind(base) == .Str {
+        ev.resolve_base = owned(ev, base)
+    }
+    // `require.resolve(spec, { paths })` looks from those directories instead.
+    let options = arg(args, 1)
+    let dirs = if ev.doc.kind(options) == .Object { ev.doc.get(options, "paths") } else { 0 }
+    let path: str = ""
+    if ev.doc.kind(dirs) == .Array {
+        for i in 0..ev.doc.len(dirs) {
+            let dir = ev.doc.item(dirs, i)
+            if ev.doc.kind(dir) != .Str {
+                return opaque_why(mut ev, "require.resolve from an unknown directory")
+            }
+            ev.resolve_base = fknip.vfs.join(owned(ev, dir), "file.js")
+            path = resolve_specifier(mut ev, spec, false)
+            if path.len() > 0 {
+                break
+            }
+        }
+    } else {
+        path = resolve_specifier(mut ev, spec, key == S_IMPORT)
+    }
+    ev.resolve_base = ""
+    if path.len() == 0 {
+        let relative = spec.starts_with(".") || spec.starts_with("/")
+        if relative || ev.missing_package_fails {
+            throw_not_found(mut ev, spec)?
+        }
+        // The place of a package that is not installed is not known.
+        let why: str = "path of import:"
+        why.push(spec)
+        return opaque_why(mut ev, why)
+    }
+    if key == S_IMPORT {
+        // `import.meta.resolve` answers a URL.
+        let href = path_to_file_url(path)
+        return text(mut ev, href)
+    }
+    text(mut ev, path)
+}
+
+/// The path a file system function is given: a string, a `file:` URL or a URL object;
+/// relative paths are in the working directory. Empty for anything else.
+priv fn file_argument(mut ev: Evaluator, v: u32) -> str {
+    let given: str = ""
+    if ev.doc.kind(v) == .Str {
+        given.push(ev.doc.as_str(v))
+    } else if ev.doc.kind(v) == .Opaque && ev.doc.tag(v) == TAG_URL {
+        given.push(ev.doc.as_str(ev.doc.tag_a(v)))
+    } else {
+        return ""
+    }
+    if given.starts_with("file:") {
+        return file_url_path(given)
+    }
+    if given.len() == 0 {
+        return ""
+    }
+    path_resolve(ev.cwd, [given])
+}
+
+/// Throws the error Node's file system functions throw for a missing file.
+priv fn throw_missing(mut ev: Evaluator, call: str, given: u32) fails { Signal } {
+    let message: str = "ENOENT: no such file or directory, "
+    message.push(call)
+    message.push(" '")
+    if ev.doc.kind(given) == .Str {
+        message.push(ev.doc.as_str(given))
+    } else if ev.doc.kind(given) == .Opaque && ev.doc.tag(given) == TAG_URL {
+        let href = owned(ev, ev.doc.tag_a(given))
+        message.push(file_url_path(href))
+    }
+    message.push("'")
+    ev.thrown = make_error(mut ev, S_ERROR_CLASS, message)
+    ev.doc.set(ev.doc.tag_a(ev.thrown), "code", ev.doc.add_str("ENOENT"))
+    if ev.is_script {
+        describe_io(mut ev, call, given)
+    }
+    ev.thrown_certain = ev.uncertain == 0
+    fail Signal.Throw
+}
+
+/// The functions of `node:fs` that answer at once. The ones that change files do nothing
+/// for a configuration file.
+priv fn fs_sync_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = arg(args, 0)
+    let path = file_argument(mut ev, first)
+    let reads = key == S_EXISTS_SYNC || key == S_READ_FILE_SYNC || key == S_READDIR_SYNC || key == S_STAT_SYNC || key == S_LSTAT_SYNC || key == S_REALPATH_SYNC || key == S_ACCESS_SYNC
+    if !reads {
+        if changes_files(key) && (ev.is_script || key != S_CREATE_WRITE_STREAM) {
+            return fs_change(mut ev, key, args)?
+        }
+        doubt_why(mut ev, "fs.${ev.sym_names[key]}")
+        return opaque_why(mut ev, "file system function")
+    }
+    // Reading the disk costs more than a step of the program.
+    charge(mut ev, 64)?
+    if path.len() == 0 {
+        if key == S_EXISTS_SYNC && !is_unknown(ev, first) {
+            return fknip.data.FALSE
+        }
+        return opaque_why(mut ev, "file at an unknown path")
+    }
+    match key {
+        S_EXISTS_SYNC => boolean(fknip.vfs.stat_kind(path) is .Some(_)),
+        S_READDIR_SYNC => read_directory(mut ev, path, args)?,
+        S_STAT_SYNC => file_stats(mut ev, path, first, true)?,
+        S_LSTAT_SYNC => file_stats(mut ev, path, first, false)?,
+        S_REALPATH_SYNC => {
+            if fknip.vfs.stat_kind(path) is .None {
+                throw_missing(mut ev, "realpath", first)?
+            }
+            let real = fknip.vfs.real_path(path)
+            text(mut ev, real)
+        },
+        S_ACCESS_SYNC => {
+            if fknip.vfs.lstat_kind(path) is .None {
+                throw_missing(mut ev, "access", first)?
+            }
+            0
+        },
+        _ => {
+            // readFileSync
+            if fknip.vfs.is_dir(path) {
+                throw_error(mut ev, S_ERROR_CLASS, "EISDIR: illegal operation on a directory, read")?
+            }
+            let .Some(body) = fknip.vfs.read_text(path) else {
+                throw_missing(mut ev, "open", first)?
+                return 0
+            }
+            if body.len() > MAX_PROJECT_BYTES {
+                return opaque_why(mut ev, "large file")
+            }
+            let content = text(mut ev, body)
+            check_memory(mut ev)?
+            let options = arg(args, 1)
+            let encoded = ev.doc.kind(options) == .Str || (ev.doc.kind(options) == .Object && ev.doc.kind(ev.doc.get(options, "encoding")) == .Str)
+            if encoded {
+                return content
+            }
+            ev.doc.add_tagged(TAG_BYTES, content, 0)
+        },
+    }
+}
+
+/// `readdirSync(path)`: the names, sorted (Node gives them in the order of the disk).
+priv fn read_directory(mut ev: Evaluator, path: str, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if !fknip.vfs.is_dir(path) {
+        if fknip.vfs.stat_kind(path) is .None {
+            throw_missing(mut ev, "scandir", arg(args, 0))?
+        }
+        throw_error(mut ev, S_ERROR_CLASS, "ENOTDIR: not a directory, scandir")?
+    }
+    let options = arg(args, 1)
+    if ev.doc.kind(options) == .Object && (is_truthy(ev, ev.doc.get(options, "withFileTypes")) || is_truthy(ev, ev.doc.get(options, "recursive"))) {
+        return opaque_why(mut ev, "readdir with options")
+    }
+    let entries = fknip.vfs.read_dir(path)
+    ev.doc.begin_array()
+    for e in entries {
+        ev.doc.push_str(e.name)
+    }
+    ev.doc.end_array()
+}
+
+/// `statSync(path)`: an object whose `isFile()`, `isDirectory()` and `isSymbolicLink()`
+/// answer; sizes and times are unknown.
+priv fn file_stats(mut ev: Evaluator, path: str, given: u32, follow: bool) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let kind = if follow { fknip.vfs.stat_kind(path) } else { fknip.vfs.lstat_kind(path) }
+    let .Some(k) = kind else {
+        throw_missing(mut ev, if follow { "stat" } else { "lstat" }, given)?
+        return 0
+    }
+    let is_file = constant_function(mut ev, boolean(k == fknip.vfs.EntryKind.File))
+    let is_dir = constant_function(mut ev, boolean(k == fknip.vfs.EntryKind.Dir))
+    let is_link = constant_function(mut ev, boolean(k == fknip.vfs.EntryKind.Symlink))
+    let size = opaque_why(mut ev, "size of a file")
+    let mtime = opaque_why(mut ev, "time of a file")
+    ev.doc.begin_object()
+    ev.doc.entry("isFile", is_file)
+    ev.doc.entry("isDirectory", is_dir)
+    ev.doc.entry("isSymbolicLink", is_link)
+    ev.doc.entry("size", size)
+    ev.doc.entry("mtimeMs", mtime)
+    ev.doc.entry("mtime", mtime)
+    ev.doc.end_object()
+}
+
+/// A function that answers `value` whatever it is called with.
+priv fn constant_function(mut ev: Evaluator, value: u32) -> u32 {
+    new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: NS_CONSTANT, node: 0, scope: 0, this_val: value, name: 0, props: 0, extra: 0, home: 0 })
+}

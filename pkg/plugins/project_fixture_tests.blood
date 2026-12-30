@@ -1,0 +1,120 @@
+namespace fknip.plugins
+
+// A project in the in-memory file system for the tests of the framework and of the
+// plugins: `fixture_put` writes its files, `fixture_run` runs the plugins of every
+// workspace the way the command line tool does, without the module graph.
+
+/// Writes `text` to `path` in the in-memory file system, making its directory.
+pub fn fixture_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${fknip.vfs.dirname(path)}"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(path, text)?
+}
+
+/// Runs knip's plugins with `flags` on the project in `/p` and answers what each plugin
+/// run found, one line per input: `<plugin> <describe_input>`, in knip's order, then
+/// what knip would print on standard error as `error <line>`. A `config` input finds
+/// its file when the specifier is a path relative to the file that names it.
+pub fn fixture_run(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let args = fknip.config.parse_args(flags) catch {
+        e => fail fknip.config.Error.configuration(e.message)
+    }
+    let tree = fknip.vfs.Tree.new()
+    let walker = fknip.glob.Walker.new()
+    let project = fknip.config.create_options(args, fknip.config.Host { cwd: "/p" }, mut tree)?
+    let chief = fknip.config.Chief.build(project, mut tree, mut walker)?
+    let manifests = workspace_manifests(chief)
+    let runner = Runner.new(chief.cwd, chief.is_production, move manifests)
+    runner.keep_trace = true
+    let lines: Vec<str> = []
+    for w in 0..chief.workspaces.len() {
+        if chief.workspaces[w].package is .None {
+            continue
+        }
+        let setup = runner.begin_workspace(chief, w, [])
+        let config = chief.config_for_workspace(chief.workspaces[w].name, setup.compiler_extensions)
+        runner.trace = []
+        let _ = runner.run_workspace(chief, w, config, { input => fixture_config_file(input) })
+        for run in runner.trace {
+            for input in run.inputs {
+                lines.push("${plugin_name(run.plugin)} ${describe_input(input)}")
+            }
+        }
+    }
+    for line in runner.error_lines {
+        lines.push("error ${line}")
+    }
+    lines
+}
+
+/// The stand-in of `fixture_run` for the module graph's input handler: the file a
+/// `config` input names, when it is a relative path to a file that exists.
+priv fn fixture_config_file(input: fknip.model.Input) -> Option<str> needs { std.sys.Fs } {
+    if input.kind != .Config || !input.specifier.starts_with(".") {
+        return .None
+    }
+    let base = if input.dir.len() > 0 { input.dir.clone() } else { fknip.vfs.dirname(input.containing_file_path).to_owned() }
+    let path = fknip.vfs.join(base, input.specifier)
+    if fknip.vfs.is_file(path) { .Some(path) } else { .None }
+}
+
+test "fixture_run: a plugin that is on reads its configuration file" {
+    provide { std.sys.MemFs } {
+        fixture_put("/p/package.json", "{\"name\":\"p\",\"devDependencies\":{\"@babel/core\":\"7\"}}")?
+        fixture_put("/p/.babelrc", "{\"presets\":[\"env\"],\"plugins\":[\"@babel/transform-runtime\"]}")?
+        let lines = fixture_run([])?
+        assert lines.contains("babel deferResolve:babel-preset-env")
+        assert lines.contains("babel deferResolve:@babel/plugin-transform-runtime")
+        assert lines.contains("babel dependency:@babel/runtime optional production")
+    }
+}
+
+test "fixture_run: a plugin whose enabler is not a dependency stays off" {
+    provide { std.sys.MemFs } {
+        fixture_put("/p/package.json", "{\"name\":\"p\"}")?
+        fixture_put("/p/.babelrc", "{\"presets\":[\"env\"]}")?
+        for line in fixture_run([])? {
+            assert !line.starts_with("babel ")
+        }
+    }
+}
+
+test "fixture_run: a section in the knip configuration turns a plugin on and sets its files" {
+    provide { std.sys.MemFs } {
+        fixture_put("/p/package.json", "{\"name\":\"p\"}")?
+        fixture_put("/p/knip.json", "{\"babel\":{\"config\":[\"conf/babel.json\"]}}")?
+        fixture_put("/p/conf/babel.json", "{\"presets\":[\"@babel/preset-env\"]}")?
+        let lines = fixture_run([])?
+        assert lines.contains("babel deferResolve:@babel/preset-env")
+        assert lines.contains("babel entry:/p/conf/babel.json")
+    }
+}
+
+test "fixture_run: a configuration file that cannot be read is reported the way knip prints it" {
+    provide { std.sys.MemFs } {
+        fixture_put("/p/package.json", "{\"name\":\"p\",\"devDependencies\":{\"@babel/core\":\"7\"}}")?
+        fixture_put("/p/babel.config.json", "{\"presets\": [")?
+        let lines = fixture_run([])?
+        let found = false
+        for line in lines {
+            if line.starts_with("error Error loading babel.config.json (") {
+                found = true
+            }
+        }
+        assert found
+        assert lines.contains("error Please fix or visit https://knip.dev/reference/known-issues")
+    }
+}
+
+test "fixture_run: a configuration file named by another one is handed to its plugin" {
+    provide { std.sys.MemFs } {
+        fixture_put("/p/package.json", "{\"name\":\"p\",\"devDependencies\":{\"@babel/core\":\"7\"}}")?
+        fixture_put("/p/.babelrc", "{\"extends\":\"./base.babelrc.json\"}")?
+        fixture_put("/p/base.babelrc.json", "{\"plugins\":[\"macros\"]}")?
+        let lines = fixture_run([])?
+        // The `config` input itself is used up: its file is read in a second run of the plugin.
+        assert !lines.contains("babel config:./base.babelrc.json plugin=babel")
+        assert lines.contains("babel deferResolve:babel-plugin-macros")
+        assert lines.contains("babel entry:/p/base.babelrc.json")
+    }
+}

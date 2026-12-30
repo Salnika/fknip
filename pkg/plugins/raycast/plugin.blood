@@ -1,0 +1,26 @@
+namespace fknip.plugins.raycast
+
+/// knip: `packageJsonPath`: a Raycast extension is described by its `package.json`.
+pub fn package_json_path(mut ctx: fknip.plugins.Ctx) -> u32 {
+    ctx.manifest
+}
+
+/// knip's `mapEntries`: the file `<directory><name>` of each command or tool, each once.
+priv fn add_entries(ctx: fknip.plugins.Ctx, items: u32, directory: str, mut out: fknip.plugins.Inputs) {
+    let names: Vec<str> = []
+    for item in ctx.items(items) {
+        let name = ctx.str(ctx.get(item, "name"))
+        if name.len() > 0 && !names.contains(name) {
+            names.push(name)
+        }
+    }
+    for name in names {
+        out.production_entry("$directory$name.{js,jsx,ts,tsx}")
+    }
+}
+
+/// knip: `resolveConfig`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    add_entries(ctx, ctx.get(config, "commands"), "src/", mut out)
+    add_entries(ctx, ctx.get(config, "tools"), "src/tools/", mut out)
+}

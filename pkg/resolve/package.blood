@@ -1,0 +1,15 @@
+/// Module resolution: the low-level resolver (what oxc-resolver answers for knip's options),
+/// tsconfig reading, package `exports`/`imports`, and knip's module name resolver on top.
+Package {
+    name: "fknip.resolve"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "fknip.text" },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.glob", caps: [.Fs] },
+        Dep { name: "fknip.model" },
+    ]
+}

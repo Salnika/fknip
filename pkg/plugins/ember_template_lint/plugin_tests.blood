@@ -1,0 +1,26 @@
+namespace fknip.plugins.ember_template_lint
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("ember-template-lint ") {
+            out.push(line[20..].clone())
+        }
+    }
+    out
+}
+
+test "ember-template-lint: the plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"ember-template-lint":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.template-lintrc.js", "module.exports = { extends: 'recommended', plugins: ['p1', './lib/p2', { name: 'x' }] }")?
+        assert inputs_found([])? == [
+            "deferResolve:p1",
+            "deferResolve:./lib/p2",
+            "entry:/p/.template-lintrc.js",
+        ]
+    }
+}

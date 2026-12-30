@@ -1,0 +1,44 @@
+namespace fknip.plugins.buf
+
+// The expected values are the real knip's for the same files and commands.
+// Their commands run Node.js and tsx: fknip.plugins.node.meta and fknip.plugins.tsx.meta must be there.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("buf ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: every way to name a plugin" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@bufbuild/buf":"1","tsx":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/buf.gen.yaml", "version: v2\nplugins:\n  - local: protoc-gen-es\n    out: gen\n  - local: ['node', \"./it's.js\", --x]\n  - local: [tsx, ./gen/plugin.ts]\n  - plugin: es\n    out: gen\n  - plugin: buf.build/bufbuild/es\n  - name: connect-es\n  - name: go\n    path: [npx, protoc-gen-go]\n  - remote: buf.build/x/y\n  - local: ''\n  - path: ./bin/run.sh\n  - {}\n")?
+        assert found()? == [
+            "buf binary:protoc-gen-es optional dir=/p",
+            "buf binary:node optional dir=/p",
+            "buf deferResolveEntry:./it's.js optional dir=/p",
+            "buf binary:tsx optional dir=/p",
+            "buf deferResolveEntry:./gen/plugin.ts optional dir=/p",
+            "buf binary:protoc-gen-es optional dir=/p",
+            "buf binary:protoc-gen-connect-es optional dir=/p",
+            "buf binary:protoc-gen-go optional dir=/p",
+            "buf entry:./bin/run.sh dir=/p",
+            "buf entry:/p/buf.gen.yaml",
+        ]
+    }
+}
+
+test "resolve_config: no plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@bufbuild/buf":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/buf.gen.yaml", "version: v2\n")?
+        assert found()? == [
+            "buf entry:/p/buf.gen.yaml",
+        ]
+    }
+}

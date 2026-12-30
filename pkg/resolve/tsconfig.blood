@@ -1,0 +1,466 @@
+namespace fknip.resolve
+
+/// The settings of a tsconfig that can be set, set to `null`, or inherited: one bit each
+/// in `Tsconfig.has`, `Tsconfig.nulls` and `Tsconfig.cleared`.
+priv const T_BASE_URL: u16 = 1
+priv const T_PATHS: u16 = 2
+priv const T_ALLOW_JS: u16 = 4
+priv const T_ROOT_DIRS: u16 = 8
+priv const T_OUT_DIR: u16 = 16
+priv const T_DECLARATION_DIR: u16 = 32
+priv const T_CUSTOM_CONDITIONS: u16 = 64
+priv const T_MODULE_SUFFIXES: u16 = 128
+priv const T_FILES: u16 = 256
+priv const T_INCLUDE: u16 = 512
+priv const T_EXCLUDE: u16 = 1024
+
+priv const TEMPLATE: str = "$${configDir}"
+
+/// One tsconfig file as the resolver needs it: what decides which files it governs
+/// (`files`, `include`, `exclude`, `references`) and where specifiers lead (`paths`,
+/// `baseUrl`, `rootDirs`), with what `extends` brings in already merged.
+///
+/// It exists in two states. As read (the state `extends` takes from), paths may still
+/// start with `${configDir}`. Built (the state the resolver uses, for a tsconfig that is
+/// found or referenced), every path is absolute and the patterns are compiled.
+priv struct Tsconfig {
+    /// The file, and its directory, as they were reached.
+    priv path: u32 = 0
+    priv dir: u32 = 0
+    /// Bits of the settings this file has (its own or inherited), has as `null`, and that
+    /// `null` somewhere along `extends` keeps from being inherited.
+    priv has: u16 = 0
+    priv nulls: u16 = 0
+    priv cleared: u16 = 0
+    priv files: Vec<str> = []
+    priv include: Vec<str> = []
+    priv exclude: Vec<str> = []
+    priv extends: Vec<str> = []
+    /// `references[].path` as written, then the built tsconfigs they lead to.
+    priv reference_paths: Vec<str> = []
+    priv references: Vec<u32> = []
+    /// The directory `paths` targets and `baseUrl` lookups start from.
+    priv paths_base: str = ""
+    /// The directory of the file that declares `paths`, links resolved.
+    priv paths_dir: str = ""
+    priv path_keys: Vec<str> = []
+    priv path_targets: Vec<Vec<str>> = []
+    /// The keys with a `*`, best first: longest prefix, then prefix order.
+    priv wildcards: Vec<u32> = []
+    priv allow_js: bool = false
+    priv root_dirs: Vec<str> = []
+    /// `outDir` and `declarationDir` as exclude patterns.
+    priv out_dir_exclude: str = ""
+    priv declaration_dir_exclude: str = ""
+    priv custom_conditions: Vec<str> = []
+    priv module_suffixes: Vec<str> = []
+    priv match_include: Vec<FilePattern> = []
+    priv match_exclude: Vec<FilePattern> = []
+}
+
+priv fn has_text(text: str, needle: str) -> bool {
+    let tb: [u8] = text
+    let nb: [u8] = needle
+    if nb.len() > tb.len() {
+        return false
+    }
+    std.bytes.find(tb, 0, tb.len(), nb) < tb.len() || nb.len() == 0
+}
+
+/// True for `**/../x` and `a/**/b/..`: TypeScript refuses `..` after `**`.
+priv fn dot_dot_after_recursive(spec: str) -> bool {
+    let b: [u8] = spec
+    let n = b.len()
+    let wildcard = n
+    if spec.starts_with("**/") {
+        wildcard = 0
+    } else {
+        let at = std.bytes.find(b, 0, n, "/**/")
+        if at < n {
+            wildcard = at
+        }
+    }
+    if wildcard == n {
+        return false
+    }
+    if spec.ends_with("/..") {
+        return true
+    }
+    match std.bytes.rfind(b, "/../") {
+        .Some(at) => at > wildcard,
+        .None => false,
+    }
+}
+
+/// The strings of the array `v`. Fails when `v` is not an array of strings.
+priv fn string_list(doc: fknip.data.Doc, v: u32) -> Vec<str> fails { Failure } {
+    if !doc.is_array(v) {
+        fail .BadTsconfig
+    }
+    let out: Vec<str> = []
+    for i in 0..doc.len(v) {
+        let item = doc.item(v, i)
+        if !doc.is_str(item) {
+            fail .BadTsconfig
+        }
+        out.push(doc.as_str(item).to_owned())
+    }
+    out
+}
+
+priv const BOOL_OPTIONS: [str; 10] = ["experimentalDecorators", "emitDecoratorMetadata", "strict", "strictNullChecks", "useDefineForClassFields", "rewriteRelativeImportExtensions", "verbatimModuleSyntax", "preserveValueImports", "resolveJsonModule", "checkJs"]
+priv const STRING_OPTIONS: [str; 7] = ["jsx", "jsxFactory", "jsxFragmentFactory", "jsxImportSource", "importsNotUsedAsValues", "target", "module"]
+
+/// `sub` read from the directory `base`, as text; a `${configDir}` path is kept as written.
+priv fn anchored(mut r: Resolver, base: u32, sub: str) -> str {
+    if sub.starts_with(TEMPLATE) {
+        return sub.clone()
+    }
+    let id = r.paths.join(base, sub)
+    r.paths.text(id).to_owned()
+}
+
+/// Reads the text of a tsconfig file found at `file`. Fails when it is not JSON (comments
+/// and trailing commas allowed) or a known setting has the wrong type, as oxc-resolver does.
+priv fn parse_tsconfig(mut r: Resolver, file: u32, text: str) -> Tsconfig needs { std.sys.Fs } fails { Failure } {
+    let cfg = Tsconfig {}
+    cfg.path = file
+    cfg.dir = r.paths.parent(file)
+    let real_file = r.paths.canonical(file) ?? file
+    let real_dir = r.paths.parent(real_file)
+    cfg.paths_dir = r.paths.text(real_dir).to_owned()
+    cfg.paths_base = cfg.paths_dir.clone()
+    let is_jsconfig = r.paths.name(file) == "jsconfig.json"
+    let stripped = fknip.data.strip_json_comments(fknip.vfs.strip_bom(text).to_owned(), true)
+    if std.bytes.trim_ascii(stripped).len() == 0 {
+        if is_jsconfig {
+            cfg.allow_js = true
+            cfg.has = cfg.has | T_ALLOW_JS
+        }
+        return cfg
+    }
+    let .Ok(doc) = try fknip.data.parse_json(stripped) else {
+        fail .BadTsconfig
+    }
+    let root = doc.root
+    if !doc.is_object(root) {
+        fail .BadTsconfig
+    }
+    let dir = cfg.dir
+    for which in 0..3 {
+        let name: str = if which == 0 { "files" } else if which == 1 { "include" } else { "exclude" }
+        let bit: u16 = if which == 0 { T_FILES } else if which == 1 { T_INCLUDE } else { T_EXCLUDE }
+        let v = doc.get(root, name)
+        if doc.is_undefined(v) {
+            continue
+        }
+        if doc.is_null(v) {
+            cfg.nulls = cfg.nulls | bit
+            continue
+        }
+        let written = string_list(doc, v)?
+        let list: Vec<str> = []
+        for i in 0..written.len() {
+            if dot_dot_after_recursive(written[i]) {
+                continue
+            }
+            list.push(anchored(mut r, dir, written[i]))
+        }
+        cfg.has = cfg.has | bit
+        if which == 0 {
+            cfg.files = list
+        } else if which == 1 {
+            cfg.include = list
+        } else {
+            cfg.exclude = list
+        }
+    }
+    let extends = doc.get(root, "extends")
+    if doc.is_str(extends) {
+        cfg.extends.push(doc.as_str(extends).to_owned())
+    } else if doc.is_array(extends) {
+        cfg.extends = string_list(doc, extends)?
+    } else if !doc.is_nullish(extends) {
+        fail .BadTsconfig
+    }
+    let references = doc.get(root, "references")
+    if doc.is_array(references) {
+        for i in 0..doc.len(references) {
+            let path = doc.get(doc.item(references, i), "path")
+            if !doc.is_str(path) {
+                fail .BadTsconfig
+            }
+            cfg.reference_paths.push(doc.as_str(path).to_owned())
+        }
+    } else if !doc.is_nullish(references) {
+        fail .BadTsconfig
+    }
+    let options = doc.get(root, "compilerOptions")
+    if doc.is_object(options) {
+        parse_compiler_options(mut r, mut cfg, doc, options, real_dir)?
+    } else if !doc.is_nullish(options) {
+        fail .BadTsconfig
+    }
+    if is_jsconfig && cfg.has & T_ALLOW_JS == 0 && !(cfg.nulls & T_ALLOW_JS != 0 && cfg.extends.len() > 0) {
+        cfg.allow_js = true
+        cfg.has = cfg.has | T_ALLOW_JS
+    }
+    cfg.cleared = cfg.nulls & 255
+    cfg
+}
+
+/// A string setting: true when it is set, with the null bit recorded.
+priv fn string_option(mut cfg: Tsconfig, doc: fknip.data.Doc, options: u32, name: str, bit: u16) -> bool fails { Failure } {
+    let v = doc.get(options, name)
+    if doc.is_undefined(v) {
+        return false
+    }
+    if doc.is_null(v) {
+        cfg.nulls = cfg.nulls | bit
+        return false
+    }
+    if !doc.is_str(v) {
+        fail .BadTsconfig
+    }
+    cfg.has = cfg.has | bit
+    true
+}
+
+/// A list-of-strings setting: true when it is set, with the null bit recorded.
+priv fn list_option(mut cfg: Tsconfig, doc: fknip.data.Doc, options: u32, name: str, bit: u16) -> bool {
+    let v = doc.get(options, name)
+    if doc.is_undefined(v) {
+        return false
+    }
+    if doc.is_null(v) {
+        cfg.nulls = cfg.nulls | bit
+        return false
+    }
+    cfg.has = cfg.has | bit
+    true
+}
+
+priv fn parse_compiler_options(mut r: Resolver, mut cfg: Tsconfig, doc: fknip.data.Doc, options: u32, real_dir: u32) -> () fails { Failure } {
+    for i in 0..BOOL_OPTIONS.len() {
+        let v = doc.get(options, BOOL_OPTIONS[i])
+        if !doc.is_nullish(v) && !doc.is_bool(v) {
+            fail .BadTsconfig
+        }
+    }
+    for i in 0..STRING_OPTIONS.len() {
+        let v = doc.get(options, STRING_OPTIONS[i])
+        if !doc.is_nullish(v) && !doc.is_str(v) {
+            fail .BadTsconfig
+        }
+    }
+    let allow_js = doc.get(options, "allowJs")
+    if doc.is_bool(allow_js) {
+        cfg.allow_js = doc.as_bool(allow_js)
+        cfg.has = cfg.has | T_ALLOW_JS
+    } else if doc.is_null(allow_js) {
+        cfg.nulls = cfg.nulls | T_ALLOW_JS
+    } else if !doc.is_undefined(allow_js) {
+        fail .BadTsconfig
+    }
+    if string_option(mut cfg, doc, options, "baseUrl", T_BASE_URL)? {
+        let written: str = doc.as_str(doc.get(options, "baseUrl")).to_owned()
+        cfg.paths_base = anchored(mut r, real_dir, written)
+    }
+    let dir = cfg.dir
+    if string_option(mut cfg, doc, options, "outDir", T_OUT_DIR)? {
+        let written: str = doc.as_str(doc.get(options, "outDir")).to_owned()
+        cfg.out_dir_exclude = anchored(mut r, dir, written)
+    }
+    if string_option(mut cfg, doc, options, "declarationDir", T_DECLARATION_DIR)? {
+        let written: str = doc.as_str(doc.get(options, "declarationDir")).to_owned()
+        cfg.declaration_dir_exclude = anchored(mut r, dir, written)
+    }
+    if list_option(mut cfg, doc, options, "rootDirs", T_ROOT_DIRS) {
+        let written = string_list(doc, doc.get(options, "rootDirs"))?
+        for i in 0..written.len() {
+            cfg.root_dirs.push(anchored(mut r, real_dir, written[i]))
+        }
+    }
+    if list_option(mut cfg, doc, options, "customConditions", T_CUSTOM_CONDITIONS) {
+        cfg.custom_conditions = string_list(doc, doc.get(options, "customConditions"))?
+    }
+    if list_option(mut cfg, doc, options, "moduleSuffixes", T_MODULE_SUFFIXES) {
+        cfg.module_suffixes = string_list(doc, doc.get(options, "moduleSuffixes"))?
+    }
+    let paths = doc.get(options, "paths")
+    if doc.is_object(paths) {
+        cfg.has = cfg.has | T_PATHS
+        for i in 0..doc.len(paths) {
+            cfg.path_keys.push(doc.key(paths, i).to_owned())
+            cfg.path_targets.push(string_list(doc, doc.value(paths, i))?)
+        }
+    } else if doc.is_null(paths) {
+        cfg.nulls = cfg.nulls | T_PATHS
+    } else if !doc.is_undefined(paths) {
+        fail .BadTsconfig
+    }
+}
+
+/// Takes from `base` (a tsconfig named in `extends`) the settings `cfg` has not settled:
+/// neither set nor `null` in the file itself or in a base applied before.
+priv fn inherit_tsconfig(mut cfg: Tsconfig, base: Tsconfig) {
+    if cfg.has & T_FILES == 0 && cfg.nulls & T_FILES == 0 && base.has & T_FILES != 0 {
+        cfg.files = base.files.clone()
+        cfg.has = cfg.has | T_FILES
+    }
+    if cfg.has & T_INCLUDE == 0 && cfg.nulls & T_INCLUDE == 0 && base.has & T_INCLUDE != 0 {
+        cfg.include = base.include.clone()
+        cfg.has = cfg.has | T_INCLUDE
+    }
+    if cfg.has & T_EXCLUDE == 0 && cfg.nulls & T_EXCLUDE == 0 && base.has & T_EXCLUDE != 0 {
+        cfg.exclude = base.exclude.clone()
+        cfg.has = cfg.has | T_EXCLUDE
+    }
+    if take_setting(mut cfg, base, T_BASE_URL) {
+        cfg.paths_base = base.paths_base.clone()
+    }
+    if cfg.has & T_PATHS == 0 && cfg.cleared & T_PATHS == 0 && base.nulls & T_PATHS == 0 && cfg.has & T_BASE_URL == 0 {
+        if base.has & T_BASE_URL == 0 {
+            cfg.paths_base = base.paths_base.clone()
+        } else if base.has & T_PATHS != 0 {
+            cfg.paths_base = base.paths_dir.clone()
+        }
+    }
+    if take_setting(mut cfg, base, T_PATHS) {
+        cfg.path_keys = base.path_keys.clone()
+        cfg.path_targets = base.path_targets.clone()
+        cfg.paths_dir = base.paths_dir.clone()
+    }
+    if take_setting(mut cfg, base, T_ALLOW_JS) {
+        cfg.allow_js = base.allow_js
+    }
+    if take_setting(mut cfg, base, T_ROOT_DIRS) {
+        cfg.root_dirs = base.root_dirs.clone()
+    }
+    if take_setting(mut cfg, base, T_OUT_DIR) {
+        cfg.out_dir_exclude = base.out_dir_exclude.clone()
+    }
+    if take_setting(mut cfg, base, T_DECLARATION_DIR) {
+        cfg.declaration_dir_exclude = base.declaration_dir_exclude.clone()
+    }
+    if take_setting(mut cfg, base, T_CUSTOM_CONDITIONS) {
+        cfg.custom_conditions = base.custom_conditions.clone()
+    }
+    if take_setting(mut cfg, base, T_MODULE_SUFFIXES) {
+        cfg.module_suffixes = base.module_suffixes.clone()
+    }
+}
+
+/// True when the setting `bit` is to be copied from `base`; records it as set, and
+/// records a `null` of the base so that bases applied later do not bring it back.
+priv fn take_setting(mut cfg: Tsconfig, base: Tsconfig, bit: u16) -> bool {
+    let settled = cfg.has & bit != 0 || cfg.cleared & bit != 0
+    cfg.cleared = cfg.cleared | (base.nulls & bit)
+    if settled || base.has & bit == 0 {
+        return false
+    }
+    cfg.has = cfg.has | bit
+    true
+}
+
+/// `${configDir}/x` with the directory of the tsconfig that is being built filled in.
+priv fn fill_template(path: str, config_dir: str) -> str {
+    if !path.starts_with(TEMPLATE) {
+        return path.clone()
+    }
+    let b: [u8] = path
+    let from = TEMPLATE.len()
+    while from < b.len() && b[from] == '/' {
+        from += 1
+    }
+    let out: str = config_dir.clone()
+    out.push("/")
+    let rest: view str = path[from..]
+    out.push(rest)
+    out
+}
+
+/// Makes a tsconfig ready for use: `${configDir}` filled in, `paths` targets absolute,
+/// wildcard keys ordered, `include`/`exclude` compiled.
+priv fn build_tsconfig(mut r: Resolver, mut cfg: Tsconfig) {
+    let config_dir: str = r.paths.text(cfg.dir).to_owned()
+    for i in 0..cfg.files.len() {
+        cfg.files[i] = normalize_absolute(fill_template(cfg.files[i], config_dir))
+    }
+    for i in 0..cfg.include.len() {
+        cfg.include[i] = fill_template(cfg.include[i], config_dir)
+    }
+    for i in 0..cfg.exclude.len() {
+        cfg.exclude[i] = fill_template(cfg.exclude[i], config_dir)
+    }
+    cfg.paths_base = normalize_absolute(fill_template(cfg.paths_base, config_dir))
+    for i in 0..cfg.root_dirs.len() {
+        cfg.root_dirs[i] = normalize_absolute(fill_template(cfg.root_dirs[i], config_dir))
+    }
+    let base = r.paths.intern(cfg.paths_base)
+    for k in 0..cfg.path_targets.len() {
+        for j in 0..cfg.path_targets[k].len() {
+            let built: str = if cfg.path_targets[k][j].starts_with(TEMPLATE) {
+                fill_template(cfg.path_targets[k][j], config_dir)
+            } else {
+                let id = r.paths.join(base, cfg.path_targets[k][j])
+                r.paths.text(id).to_owned()
+            }
+            cfg.path_targets[k][j] = built
+        }
+    }
+    // Wildcard keys: longest prefix first, then by prefix, then as written.
+    cfg.wildcards = []
+    for k in 0..cfg.path_keys.len() {
+        let kb: [u8] = cfg.path_keys[k]
+        let star = index_of_byte(kb, '*')
+        if star == kb.len() {
+            continue
+        }
+        let at = cfg.wildcards.len()
+        while at > 0 {
+            let other: view str = cfg.path_keys[cfg.wildcards[at - 1].to_u64()]
+            let ob: [u8] = other
+            let other_star = index_of_byte(ob, '*')
+            let other_first = other_star > star || (other_star == star && !(cfg.path_keys[k][..star] < other[..other_star]))
+            if other_first {
+                break
+            }
+            at -= 1
+        }
+        cfg.wildcards.insert(at, k.to_u32()) ?? ()
+    }
+    cfg.match_include = []
+    cfg.match_exclude = []
+    if cfg.has & T_INCLUDE != 0 {
+        for i in 0..cfg.include.len() {
+            if compile_file_pattern(cfg.include[i], false) is .Some(p) {
+                cfg.match_include.push(p)
+            }
+        }
+    } else if cfg.has & T_FILES == 0 {
+        let all: str = config_dir.clone()
+        all.push("/**/*")
+        if compile_file_pattern(all, false) is .Some(p) {
+            cfg.match_include.push(p)
+        }
+    }
+    if cfg.has & T_EXCLUDE != 0 {
+        for i in 0..cfg.exclude.len() {
+            if compile_file_pattern(cfg.exclude[i], true) is .Some(p) {
+                cfg.match_exclude.push(p)
+            }
+        }
+    } else {
+        if cfg.has & T_OUT_DIR != 0 {
+            if compile_file_pattern(fill_template(cfg.out_dir_exclude, config_dir), true) is .Some(p) {
+                cfg.match_exclude.push(p)
+            }
+        }
+        if cfg.has & T_DECLARATION_DIR != 0 {
+            if compile_file_pattern(fill_template(cfg.declaration_dir_exclude, config_dir), true) is .Some(p) {
+                cfg.match_exclude.push(p)
+            }
+        }
+    }
+}

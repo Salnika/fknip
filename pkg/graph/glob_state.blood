@@ -1,0 +1,92 @@
+namespace fknip.graph
+
+/// The glob machinery of one run (knip: the state behind `_glob`, `_syncGlob` and
+/// `isGitIgnored` in `util/glob.ts`): the walker, the cached directory listings and the
+/// gitignore rules.
+pub struct GlobState {
+    /// The directory of the run.
+    priv cwd: str
+    priv ignores: fknip.glob.RunIgnores
+    pub walker: fknip.glob.Walker
+    pub tree: fknip.vfs.Tree
+    /// How long the searches took, for `--performance` (and what other steps measure).
+    pub timings: fknip.model.Timings = fknip.model.Timings {}
+    /// The searches, for `--debug` (and what other steps have to tell).
+    pub debug: fknip.model.DebugLog = fknip.model.DebugLog {}
+}
+
+/// The state for a run in `cwd`. `walker` and `tree` are the ones the configuration was
+/// read with, so that no directory is listed twice.
+pub fn GlobState.new(cwd: str, use_gitignore: bool, move walker: fknip.glob.Walker, move tree: fknip.vfs.Tree) -> GlobState {
+    GlobState { cwd: cwd.clone(), ignores: fknip.glob.RunIgnores.new(cwd, use_gitignore), walker, tree }
+}
+
+/// knip's `isGitIgnored(path)`: true when a `.gitignore` rule covers the path. Whether
+/// the path is a directory is found out when a rule depends on it.
+pub fn GlobState.is_git_ignored(mut s: GlobState, path: str) -> bool needs { std.sys.Fs } {
+    s.ignores.covers(path)
+}
+
+/// Reads ahead, on several threads, the directories that searches with `patterns` below
+/// `dirs` will need: `patterns[i]` are the ones for `dirs[i]`.
+pub fn GlobState.list_ahead(mut s: GlobState, dirs: [str], patterns: [Vec<str>]) needs { std.sys.Fs, std.tasks.Tasks } {
+    s.ignores.list_ahead(mut s.tree, dirs, patterns)
+}
+
+/// knip's `_glob`: the files below `dir` that match `patterns` (a `!` at the end of a
+/// pattern, the production mark, is dropped), dot files included, as absolute paths in
+/// knip's order. With `gitignore`, ignored files are left out; `node_modules` and
+/// `.git` always are (`.git` is searched when a pattern names it and nothing is ignored).
+/// `label` says what is searched for, for `--debug`.
+pub fn GlobState.glob(mut s: GlobState, dir: str, patterns: [str], gitignore: bool, label: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let start = s.timings.start()
+    let input: Vec<str> = Vec.with_capacity(patterns.len())
+    let names_git = false
+    for p in patterns {
+        let clean: str = if p.ends_with("!") { "${p[..p.len() - 1]}" } else { p.clone() }
+        for part in clean.split("/") {
+            if part == ".git" {
+                names_git = true
+            }
+        }
+        input.push(clean)
+    }
+    let paths: Vec<str> = []
+    if gitignore && s.ignores.is_on {
+        s.list_ahead([dir.clone()], [input.clone()])
+        let e = s.ignores.engine(s.cwd)
+        let options = fknip.glob.WalkOptions { cwd: dir.clone(), dot: true, absolute: true }
+        paths = s.walker.glob_ignoring(mut s.tree, mut s.ignores.engines[e], input, options)
+    } else {
+        let exclude = if names_git { fknip.glob.Exclude.NodeModules } else { fknip.glob.Exclude.NodeModulesAndGit }
+        let options = fknip.glob.WalkOptions { cwd: dir.clone(), dot: true, absolute: true, exclude }
+        paths = s.walker.glob(mut s.tree, input, options)
+    }
+    s.timings.stop("globbing", start)
+    if s.debug.on {
+        s.debug.events.push(fknip.model.DebugEvent {
+            shape: .Search,
+            context: fknip.vfs.relative(s.cwd, dir),
+            heading: "Finding $label",
+            patterns: input,
+            paths: paths.clone(),
+        })
+    }
+    paths
+}
+
+/// knip's `_syncGlob`: the files below `cwd` that match `patterns`, as absolute paths.
+/// Dot files only match patterns that name them; nothing is excluded by name.
+pub fn GlobState.sync_glob(mut s: GlobState, cwd: str, patterns: [str], gitignore: bool) -> Vec<str> needs { std.sys.Fs } {
+    let start = s.timings.start()
+    let options = fknip.glob.WalkOptions { cwd: cwd.clone(), absolute: true }
+    let paths: Vec<str> = []
+    if gitignore && s.ignores.is_on {
+        let e = s.ignores.engine(cwd)
+        paths = s.walker.glob_ignoring(mut s.tree, mut s.ignores.engines[e], patterns, options)
+    } else {
+        paths = s.walker.glob(mut s.tree, patterns, options)
+    }
+    s.timings.stop("globbing", start)
+    paths
+}

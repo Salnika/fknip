@@ -1,0 +1,86 @@
+// Dev tool: writes the generated test files of pkg/eval (language_tests.blood,
+// builtin_tests.blood, module_tests.blood, typescript_tests.blood, node_tests.blood,
+// uninstalled_tests.blood).
+//   node tools/generate/eval-tests.cjs            regenerate every file
+//   node tools/generate/eval-tests.cjs --check    only print the cases where build/fknip-eval differs
+// Each case in tools/generate/eval-tests-cases.cjs is a small module (or a few files). The tool writes
+// it to a scratch directory, loads it the way knip does (tools/layers/eval/call-oracle.cjs: jiti with
+// knip's options, so the expectation is what Node computes), and emits a Blood test that
+// builds the same files in a MemFs under /p and compares the probe notation of the value.
+// Function names are left out of the comparison: jiti renames some functions.
+// A case with `expect` documents a deliberate difference: that text replaces Node's answer.
+// A case with `tolerant` is loaded with `missing_package_fails = false` (fknip-eval --tolerant);
+// Node cannot load such a file, so it always has an `expect`.
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const groups = require('./eval-tests-cases.cjs');
+
+const root = path.resolve(__dirname, '../..');
+const check = process.argv.includes('--check');
+const scratch = fs.mkdtempSync(path.join(process.env.FKNIP_SCRATCH || os.tmpdir(), 'eval-tests-'));
+
+const blood = s => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '$$$$').replace(/\n/g, '\\n').replace(/\t/g, '\\t').replace(/\r/g, '\\r') + '"';
+const stripNames = json => json.replace(/\{"\$function":"(?:[^"\\]|\\.)*"\}/g, '{"$function":""}');
+
+let total = 0;
+let different = 0;
+try {
+  const jobs = [];
+  for (const [group, cases] of Object.entries(groups)) {
+    cases.forEach((c, i) => {
+      const dir = path.join(scratch, group, String(i));
+      const files = { 'package.json': '{"name":"case"}', ...(typeof c.files === 'object' ? c.files : {}) };
+      const entry = c.entry ?? 'config.ts';
+      if (c.src !== undefined) files[entry] = c.src;
+      for (const [name, body] of Object.entries(files)) {
+        fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+        fs.writeFileSync(path.join(dir, name), body);
+      }
+      jobs.push({ group, c, dir, files, entry });
+    });
+  }
+  const listFile = path.join(scratch, 'list.txt');
+  fs.writeFileSync(listFile, jobs.map(j => `${path.join(j.dir, j.entry)}\t${j.dir}${j.c.calls ? '\t' + JSON.stringify(j.c.calls) : ''}`).join('\n') + '\n');
+  const expected = execFileSync(process.execPath, [path.join(__dirname, '../layers/eval/call-oracle.cjs'), listFile], { encoding: 'utf8', maxBuffer: 1 << 28 }).split('\n').filter(Boolean);
+  const run = flags => execFileSync(path.join(root, 'build/fknip-eval'), [...flags, listFile], { encoding: 'utf8', maxBuffer: 1 << 28 }).split('\n').filter(Boolean);
+  const strict = check ? run([]) : [];
+  const tolerant = check ? run(['--tolerant']) : [];
+  const out = {};
+  jobs.forEach((job, i) => {
+    total++;
+    const want = JSON.parse(expected[i].split(job.dir).join('/p'));
+    let text = 'error' in want ? 'ERROR ' + want.error : stripNames(JSON.stringify(want.value));
+    if (job.c.expect !== undefined) text = job.c.expect;
+    else if (want.calls) text += ' CALLS ' + want.calls.map(r => ('error' in r ? 'ERROR ' + r.error : stripNames(JSON.stringify(r.value)))).join(' | ');
+    if (check) {
+      const got = JSON.parse(((job.c.tolerant ? tolerant : strict)[i] ?? '{"error":"no answer"}').split(job.dir).join('/p'));
+      let mine = 'error' in got ? 'ERROR ' + got.error : stripNames(JSON.stringify(got.value));
+      if (got.calls) mine += ' CALLS ' + got.calls.map(r => ('error' in r ? 'ERROR ' + r.error : stripNames(JSON.stringify(r.value)))).join(' | ');
+      if (mine !== text) {
+        different++;
+        console.log(`\n[${job.group}] ${job.c.name}\n  node:  ${text.slice(0, 1500)}\n  fknip: ${mine.slice(0, 1500)}`);
+      }
+      return;
+    }
+    // A test named like a type (`test "Map"`) would hide that type in the whole namespace.
+    let body = `test ${blood(job.group + ': ' + job.c.name)} {\n    provide { std.sys.MemFs } {\n`;
+    for (const [name, src] of Object.entries(job.files)) body += `        write_file(${blood('/p/' + name)}, ${blood(src)})\n`;
+    const callsArg = job.c.calls ? blood(JSON.stringify(job.c.calls)) : '""';
+    body += `        assert ${job.c.tolerant ? 'check_tolerant' : 'check_case'}(${blood('/p/' + job.entry)}, ${callsArg}) == ${blood(text)}\n    }\n}\n`;
+    (out[job.group] ??= []).push(body);
+  });
+  if (check) {
+    console.log(`\n${total - different} of ${total} cases equal`);
+    process.exitCode = different ? 1 : 0;
+  } else {
+    for (const [group, tests] of Object.entries(out)) {
+      const header = `// GENERATED by tools/generate/eval-tests.cjs from tools/generate/eval-tests-cases.cjs. Do not edit by hand.\n// The expectations are what Node computes when knip's loader (jiti) loads the same files.\nnamespace fknip.eval\n\n`;
+      fs.writeFileSync(path.join(root, 'pkg/eval', `${group}_tests.blood`), header + tests.join('\n'));
+      console.log(`${group}_tests.blood: ${tests.length} tests`);
+    }
+  }
+} finally {
+  fs.rmSync(scratch, { recursive: true, force: true });
+}

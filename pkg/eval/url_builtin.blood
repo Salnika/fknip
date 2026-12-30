@@ -1,0 +1,349 @@
+namespace fknip.eval
+
+// `URL` and `node:url`. A URL value holds its `href`; the parts are cut from it on demand.
+
+/// True for a byte a `file:` URL shows as it is in a path.
+priv fn url_path_byte(c: u8) -> bool {
+    if c <= 0x20 || c >= 0x7F {
+        return false
+    }
+    c != '"' && c != '#' && c != '%' && c != '<' && c != '>' && c != '?' && c != '`' && c != '{' && c != '}' && c != '\\'
+}
+
+priv fn push_percent(mut out: str, c: u8) {
+    let hex: [u8] = "0123456789ABCDEF"
+    out.push_byte('%')
+    out.push_byte(hex[(c >> 4).to_u64()])
+    out.push_byte(hex[(c & 15).to_u64()])
+}
+
+/// `pathToFileURL(path).href`.
+priv fn path_to_file_url(path: str) -> str {
+    let out: str = "file://"
+    let b: [u8] = path
+    for i in 0..b.len() {
+        if url_path_byte(b[i]) {
+            out.push_byte(b[i])
+        } else {
+            push_percent(mut out, b[i])
+        }
+    }
+    out
+}
+
+/// The value of hex digit `c`; 255 for another byte.
+priv fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' {
+        c - '0'
+    } else if c >= 'a' && c <= 'f' {
+        c - 'a' + 10
+    } else if c >= 'A' && c <= 'F' {
+        c - 'A' + 10
+    } else {
+        255
+    }
+}
+
+/// `text` with its `%XX` sequences decoded; `.None` when the result is not valid UTF-8 or
+/// a `%` is not followed by two hex digits and `strict` is set.
+priv fn percent_decode(text: str, strict: bool) -> Option<str> {
+    let b: [u8] = text
+    if std.bytes.find_byte_opt(b, '%') is .None {
+        return .Some(text.clone())
+    }
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' {
+            let ok = i + 2 < b.len() + 0 && hex_value(b[i + 1]) != 255 && hex_value(b[i + 2]) != 255
+            if ok {
+                out.push(hex_value(b[i + 1]) * 16 + hex_value(b[i + 2]))
+                i += 3
+                continue
+            }
+            if strict {
+                return .None
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    match try out.into_str() {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+/// `fileURLToPath(url)` for the text of a `file:` URL.
+priv fn file_url_path(url: str) -> str {
+    let rest: view str = if url.starts_with("file://") { url[7..] } else if url.starts_with("file:") { url[5..] } else { url[0..] }
+    let b: [u8] = rest
+    let end = b.len()
+    for i in 0..b.len() {
+        if b[i] == '?' || b[i] == '#' {
+            end = i
+            break
+        }
+    }
+    // A host (`file://localhost/x`) is dropped.
+    let start: u64 = 0
+    if end > 0 && b[0] != '/' {
+        start = std.bytes.find_byte(b, 0, end, '/')
+    }
+    let path: str = ""
+    path.push(rest[start..end])
+    percent_decode(path, false) ?? path
+}
+
+/// The parts of a URL, as byte offsets into its `href`.
+priv struct UrlParts {
+    /// End of the scheme, after the colon.
+    scheme: u64
+    /// The host with its port, after `//`; equal offsets when there is none.
+    host: u64
+    host_end: u64
+    path_end: u64
+    /// End of the query, which starts at `path_end` with `?` when it is there.
+    query_end: u64
+    /// Where `user:password` ends (the `@`), or 0 when there is none; it starts at
+    /// `scheme + 2`.
+    user_end: u64
+}
+
+/// Splits `href`; `.None` when it does not start with a scheme.
+priv fn url_parts(href: str) -> Option<UrlParts> {
+    let b: [u8] = href
+    let i: u64 = 0
+    while i < b.len() && (std.text.is_ascii_alnum(b[i]) || b[i] == '+' || b[i] == '-' || b[i] == '.') {
+        i += 1
+    }
+    if i == 0 || i >= b.len() || b[i] != ':' || !std.text.is_ascii_alpha(b[0]) {
+        return .None
+    }
+    let scheme = i + 1
+    let host = scheme
+    let host_end = scheme
+    let user_end: u64 = 0
+    if scheme + 1 < b.len() && b[scheme] == '/' && b[scheme + 1] == '/' {
+        host = scheme + 2
+        host_end = host
+        while host_end < b.len() && b[host_end] != '/' && b[host_end] != '?' && b[host_end] != '#' {
+            host_end += 1
+        }
+        // `user:password@` comes before the host.
+        let at = std.bytes.find_byte(b, host, host_end, '@')
+        if at < host_end {
+            user_end = at
+            host = at + 1
+        }
+    }
+    let path_end = host_end
+    while path_end < b.len() && b[path_end] != '?' && b[path_end] != '#' {
+        path_end += 1
+    }
+    let query_end = path_end
+    while query_end < b.len() && b[query_end] != '#' {
+        query_end += 1
+    }
+    .Some(UrlParts { scheme, host, host_end, path_end, query_end, user_end })
+}
+
+/// `new URL(input, base)`.
+priv fn make_url(mut ev: Evaluator, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let unknown = unknown_arg(ev, args)
+    if unknown != 0 {
+        return unknown
+    }
+    let input = url_text(mut ev, arg(args, 0))
+    let href: str = ""
+    if ev.is_script && needs_encoding(input) {
+        doubt_why(mut ev, "new URL of a text with characters to encode")
+    }
+    if url_parts(input) is .Some(_) {
+        href = input.clone()
+    } else if args.len() > 1 && !ev.doc.is_undefined(args[1]) {
+        let base = url_text(mut ev, args[1])
+        let .Some(p) = url_parts(base) else {
+            throw_error(mut ev, S_TYPE_ERROR, "Invalid URL")?
+            return 0
+        }
+        href.push(base[0..p.host_end])
+        let b: [u8] = input
+        if b.len() == 0 {
+            href.push(base[p.host_end..p.query_end])
+        } else if b[0] == '?' {
+            href.push(base[p.host_end..p.path_end])
+            href.push(input)
+        } else if b[0] == '#' {
+            href.push(base[p.host_end..p.query_end])
+            href.push(input)
+        } else {
+            let cut = b.len()
+            for i in 0..b.len() {
+                if b[i] == '?' || b[i] == '#' {
+                    cut = i
+                    break
+                }
+            }
+            let target: str = ""
+            if b[0] != '/' {
+                target.push(path_dirname_keep(base[p.host_end..p.path_end]))
+            }
+            target.push(input[0..cut])
+            let keep_slash = target.ends_with("/") || target.ends_with("/.") || target.ends_with("/..") || target == "." || target == ".."
+            let body = path_segments(target, false)
+            href.push("/")
+            href.push(body)
+            if keep_slash && body.len() > 0 {
+                href.push("/")
+            }
+            href.push(input[cut..])
+        }
+    } else {
+        throw_error(mut ev, S_TYPE_ERROR, "Invalid URL")?
+    }
+    if is_host_only(href) {
+        href.push("/")
+    }
+    let stored = text(mut ev, href)
+    ev.doc.add_tagged(TAG_URL, stored, 0)
+}
+
+/// True for `scheme://host` with no path: its `href` ends with a slash.
+priv fn is_host_only(href: str) -> bool {
+    if url_parts(href) is .Some(p) {
+        return p.host != p.scheme && p.host_end == href.len()
+    }
+    false
+}
+
+/// The directory part of URL path `path`, with its slash: what a relative reference is
+/// resolved against.
+priv fn path_dirname_keep(path: str) -> view str from { path } {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != '/' {
+        i -= 1
+    }
+    if i == 0 {
+        return "/"
+    }
+    path[0..i]
+}
+
+/// The text of a URL argument: a string or a URL value.
+priv fn url_text(mut ev: Evaluator, v: u32) -> str {
+    if ev.doc.kind(v) == .Opaque && ev.doc.tag(v) == TAG_URL {
+        return owned(ev, ev.doc.tag_a(v))
+    }
+    text_arg(mut ev, v)
+}
+
+/// Property `key` of the URL whose `href` is string value `stored`; `NO_METHOD` for a name
+/// that is not a property of URLs.
+priv fn url_part(mut ev: Evaluator, stored: u32, key: u32) -> u32 {
+    if key == S_HREF {
+        return stored
+    }
+    let href = owned(ev, stored)
+    let .Some(p) = url_parts(href) else { return NO_METHOD }
+    let b: [u8] = href
+    let part: str = ""
+    match key {
+        S_PROTOCOL => part.push(href[0..p.scheme]),
+        S_PATHNAME => part.push(href[p.host_end..p.path_end]),
+        S_SEARCH => {
+            if p.query_end > p.path_end + 1 {
+                part.push(href[p.path_end..p.query_end])
+            }
+        },
+        S_HASH => {
+            if b.len() > p.query_end + 1 {
+                part.push(href[p.query_end..])
+            }
+        },
+        S_HOST => part.push(href[p.host..p.host_end]),
+        S_HOSTNAME => {
+            let end = std.bytes.find_byte(b, p.host, p.host_end, ':')
+            part.push(href[p.host..end])
+        },
+        S_PORT => {
+            let colon = std.bytes.find_byte(b, p.host, p.host_end, ':')
+            if colon < p.host_end {
+                part.push(href[colon + 1..p.host_end])
+            }
+        },
+        S_ORIGIN => {
+            if href.starts_with("file:") {
+                part.push("null")
+            } else {
+                part.push(href[0..p.scheme])
+                part.push("//")
+                part.push(href[p.host..p.host_end])
+            }
+        },
+        S_USERNAME => {
+            if p.user_end != 0 {
+                let colon = std.bytes.find_byte(b, p.scheme + 2, p.user_end, ':')
+                part.push(href[p.scheme + 2..colon])
+            }
+        },
+        S_PASSWORD => {
+            if p.user_end != 0 {
+                let colon = std.bytes.find_byte(b, p.scheme + 2, p.user_end, ':')
+                if colon < p.user_end {
+                    part.push(href[colon + 1..p.user_end])
+                }
+            }
+        },
+        S_SEARCH_PARAMS => return opaque_why(mut ev, "URL.searchParams"),
+        _ => return NO_METHOD,
+    }
+    text(mut ev, part)
+}
+
+/// `URL.canParse` and the other static functions of `URL`.
+priv fn url_static(mut ev: Evaluator, key: u32, args: [u32]) -> u32 {
+    opaque_why(mut ev, "static function of URL")
+}
+
+/// The functions of `node:url`.
+priv fn url_module_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = arg(args, 0)
+    if is_unknown(ev, first) {
+        return first
+    }
+    if key == S_FILE_URL_TO_PATH {
+        let href = url_text(mut ev, first)
+        if !href.starts_with("file:") {
+            throw_error(mut ev, S_TYPE_ERROR, "The URL must be of scheme file")?
+        }
+        let path = file_url_path(href)
+        return text(mut ev, path)
+    }
+    if key == S_PATH_TO_FILE_URL {
+        if ev.doc.kind(first) != .Str {
+            return opaque_why(mut ev, "pathToFileURL of a value that is not a string")
+        }
+        let given = owned(ev, first)
+        let path = path_resolve(ev.cwd, [given.clone()])
+        if given.ends_with("/") && !path.ends_with("/") {
+            path.push("/")
+        }
+        let href = path_to_file_url(path)
+        let stored = text(mut ev, href)
+        return ev.doc.add_tagged(TAG_URL, stored, 0)
+    }
+    opaque_why(mut ev, "function of node:url")
+}
+
+/// True when `new URL` writes some of the characters of `s` in another way.
+priv fn needs_encoding(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c <= ' ' || c >= 127 || c == '"' || c == '<' || c == '>' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' || c == '\\' {
+            return true
+        }
+    }
+    false
+}

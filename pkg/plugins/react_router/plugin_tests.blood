@@ -1,0 +1,108 @@
+namespace fknip.plugins.react_router
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: nested routes, and the directory `routes.ts` may ask for" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@react-router/dev":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/react-router.config.ts", r#"export default { appDirectory: "web" };"#)?
+        fknip.plugins.fixture_put("/p/web/routes.ts", r#"const d = globalThis.__reactRouterAppDirectory; export default [{ file: "r/a.tsx", children: [{ file: "/abs/b.tsx", children: [{ file: "c.tsx" }] }] }, { file: d + "/d.tsx" }];"#)?
+        fknip.plugins.fixture_put("/p/web/entry.server.tsx", "")?
+        assert found("react-router", [])? == [
+            "entry:/p/web/routes.{js,jsx,ts,tsx,mjs,mts}",
+            "entry:/p/web/root.{js,jsx,ts,tsx,mjs,mts} production",
+            "entry:/p/web/entry.{client,server}.{js,jsx,ts,tsx,mjs,mts} production",
+            "deferResolveEntry:/p/web/r/a.tsx production",
+            "deferResolveEntry:/abs/b.tsx production",
+            "deferResolveEntry:/p/web/c.tsx production",
+            "deferResolveEntry:/p/web/d.tsx production",
+            "entry:/p/react-router.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: an `entry.server` file that git ignores" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@react-router/dev":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/react-router.config.ts", "export default {};")?
+        fknip.plugins.fixture_put("/p/app/entry.server.tsx", "")?
+        fknip.plugins.fixture_put("/p/.gitignore", "entry.server.tsx\n")?
+        assert found("react-router", [])? == [
+            "entry:/p/app/routes.{js,jsx,ts,tsx,mjs,mts}",
+            "entry:/p/app/root.{js,jsx,ts,tsx,mjs,mts} production",
+            "entry:/p/app/entry.{client,server}.{js,jsx,ts,tsx,mjs,mts} production",
+            "dependency:@react-router/node production",
+            "dependency:isbot production",
+            "entry:/p/react-router.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: routes that cannot be loaded" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@react-router/dev":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/react-router.config.ts", "export default {};")?
+        fknip.plugins.fixture_put("/p/app/routes.mjs", r#"throw new Error("bad routes");"#)?
+        assert found("react-router", [])? == [
+            "entry:/p/react-router.config.ts",
+            "error Error loading react-router.config.ts (bad routes)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: a promise of routes" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@react-router/dev":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/react-router.config.ts", "export default { ssr: true };")?
+        fknip.plugins.fixture_put("/p/app/routes.js", r#"export default (async () => [{ file: "x.tsx" }])();"#)?
+        assert found("react-router", [])? == [
+            "entry:/p/app/routes.{js,jsx,ts,tsx,mjs,mts}",
+            "entry:/p/app/root.{js,jsx,ts,tsx,mjs,mts} production",
+            "entry:/p/app/entry.{client,server}.{js,jsx,ts,tsx,mjs,mts} production",
+            "deferResolveEntry:/p/app/x.tsx production",
+            "dependency:@react-router/node production",
+            "dependency:isbot production",
+            "entry:/p/react-router.config.ts",
+        ]
+    }
+}
+
+// The package is a stand-in whose answer fknip cannot work out, as with the real one: the
+// expected files are the ones the real knip finds, in the order fknip lists them.
+test "resolve_config: the files `flatRoutes()` finds" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@react-router/dev":"8"}}"#)?
+        fknip.plugins.fixture_put("/p/react-router.config.ts", "export default {};")?
+        fknip.plugins.fixture_put("/p/node_modules/@react-router/fs-routes/package.json", r#"{"name":"@react-router/fs-routes","type":"module","exports":"./index.js"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@react-router/fs-routes/index.js", r#"import fs from "node:fs"; export const flatRoutes = () => fs.readdirSync("/p/app/routes", { withFileTypes: true });"#)?
+        fknip.plugins.fixture_put("/p/app/routes.ts", r#"import { flatRoutes } from "@react-router/fs-routes"; export default flatRoutes({ ignoredRouteFiles: ["**/*.test.tsx"] });"#)?
+        fknip.plugins.fixture_put("/p/app/entry.server.tsx", "")?
+        for name in ["_index.tsx", "concerts.$$city.tsx", "a.test.tsx", ".hidden.tsx", "auth.tsx", "auth/route.tsx", "_auth.login/route.tsx", "_auth.login/helper.ts", "dashboard/index.tsx", "parts/button.tsx"] {
+            fknip.plugins.fixture_put("/p/app/routes/$name", "")?
+        }
+        assert found("react-router", [])? == [
+            "entry:/p/app/routes.{js,jsx,ts,tsx,mjs,mts}",
+            "entry:/p/app/root.{js,jsx,ts,tsx,mjs,mts} production",
+            "entry:/p/app/entry.{client,server}.{js,jsx,ts,tsx,mjs,mts} production",
+            "deferResolveEntry:/p/app/routes/_auth.login/route.tsx production",
+            "deferResolveEntry:/p/app/routes/_index.tsx production",
+            "deferResolveEntry:/p/app/routes/auth/route.tsx production",
+            "deferResolveEntry:/p/app/routes/concerts.$$city.tsx production",
+            "deferResolveEntry:/p/app/routes/dashboard/index.tsx production",
+            "entry:/p/react-router.config.ts",
+        ]
+    }
+}

@@ -1,0 +1,144 @@
+namespace fknip.config
+
+/// The issue types in the order of knip's `ISSUE_TYPES` (constants.ts): the order of the
+/// keys of `includedIssueTypes` and `rules`. `fknip.model.IssueType` lists the same types
+/// in the order reports use.
+pub const ISSUE_TYPES: [str; 18] = [
+    "files",
+    "subpaths",
+    "dependencies",
+    "devDependencies",
+    "optionalPeerDependencies",
+    "unlisted",
+    "binaries",
+    "unresolved",
+    "exports",
+    "nsExports",
+    "types",
+    "nsTypes",
+    "enumMembers",
+    "namespaceMembers",
+    "duplicates",
+    "catalog",
+    "catalogReferences",
+    "cycles",
+]
+
+/// What `--dependencies`, `--exports`, `--files` and `--cycles` stand for.
+pub const SHORTHAND_DEPENDENCIES: [str; 6] = ["dependencies", "unlisted", "binaries", "unresolved", "catalog", "catalogReferences"]
+pub const SHORTHAND_EXPORTS: [str; 5] = ["exports", "types", "enumMembers", "namespaceMembers", "duplicates"]
+pub const SHORTHAND_FILES: [str; 1] = ["files"]
+pub const SHORTHAND_CYCLES: [str; 1] = ["cycles"]
+
+/// True for the key of an issue type (`"files"`, `"devDependencies"`...).
+pub fn is_issue_type(name: str) -> bool {
+    fknip.model.IssueType.of_key(name) is .Some(_)
+}
+
+/// The issue types a run does not report unless asked to.
+priv fn is_default_excluded(name: str) -> bool {
+    name == "nsExports" || name == "nsTypes" || name == "cycles"
+}
+
+/// The issue types that add to the default set instead of replacing it when included.
+priv fn is_add_on(name: str) -> bool {
+    name == "nsExports" || name == "nsTypes"
+}
+
+/// Splits every value at commas: `--include files,exports` is two types.
+priv fn split_commas(values: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values {
+        for part in v.split(",") {
+            out.push("$part")
+        }
+    }
+    out
+}
+
+priv fn holds(list: Vec<str>, name: str) -> bool {
+    for item in list {
+        if item == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Which issue types a run reports (knip's `getIncludedIssueTypes`), indexed by
+/// `std.arena.Ordinal.index(issue_type)`.
+///
+/// `include` and `exclude` come from the configuration (the types whose rule is `off`
+/// are part of `exclude`), `include_overrides` and `exclude_overrides` from the command
+/// line; those may hold several types separated by commas and win over the configuration.
+/// Production mode leaves out the types that are about development. Fails with
+/// `Invalid issue type: NAME` for a name that is no issue type.
+pub fn included_issue_types(is_production: bool, include: [str], exclude: [str], include_overrides: [str], exclude_overrides: [str]) -> Vec<bool> fails { Error } {
+    let incl = split_commas(include_overrides)
+    let excl = split_commas(exclude_overrides)
+    for name in incl {
+        check_issue_type(name)?
+    }
+    for name in excl {
+        check_issue_type(name)?
+    }
+    for name in include {
+        check_issue_type(name)?
+    }
+    for name in exclude {
+        check_issue_type(name)?
+    }
+    let included = incl.clone()
+    for name in include {
+        if !holds(excl, name) {
+            included.push("$name")
+        }
+    }
+    let excluded = excl.clone()
+    for name in exclude {
+        if !holds(incl, name) {
+            excluded.push("$name")
+        }
+    }
+    if is_production {
+        excluded.push("devDependencies")
+        excluded.push("catalog")
+        excluded.push("catalogReferences")
+        excluded.push("subpaths")
+    } else {
+        if holds(included, "dependencies") {
+            included.push("devDependencies")
+            included.push("optionalPeerDependencies")
+        }
+        if holds(excluded, "dependencies") {
+            excluded.push("devDependencies")
+            excluded.push("optionalPeerDependencies")
+        }
+    }
+    // Including only add-on types keeps the default set; including anything else replaces it.
+    let replaces = false
+    for name in included {
+        if !is_add_on(name) {
+            replaces = true
+        }
+    }
+    let out: Vec<bool> = Vec.filled(fknip.model.ISSUE_TYPE_COUNT, false)
+    for i in 0..fknip.model.ISSUE_TYPE_COUNT {
+        let name = fknip.model.ISSUE_TYPE_KEYS[i]
+        let on = if included.len() == 0 {
+            !is_default_excluded(name)
+        } else if replaces {
+            holds(included, name)
+        } else {
+            holds(included, name) || !is_default_excluded(name)
+        }
+        out[i] = on && !holds(excluded, name)
+    }
+    out
+}
+
+priv fn check_issue_type(name: str) fails { Error } {
+    if !is_issue_type(name) {
+        fail Error.configuration("Invalid issue type: $name")
+    }
+}

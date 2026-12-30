@@ -1,0 +1,87 @@
+namespace fknip.plugins.netlify
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("netlify ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: the base directory, contexts and local plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"netlify-cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/netlify.toml", "[build]\nbase = \"/./site//\"\nfunctions = \"/fn\"\ncommand = \"pnpm exec builder\"\n[dev]\ncommand = \"dev-tool\"\n[context.prod]\ncommand = \"prod-tool x\"\n[[context.prod.plugins]]\npackage = \"./rel/p\"\n[[plugins]]\npackage = \"/abs/p\"\n[[plugins]]\npackage = \"np\"\n")?
+        assert found([])? == [
+            "netlify entry:fn/*.{js,mjs,cjs,ts,tsx,mts,cts} production dir=/p/site",
+            "netlify entry:fn/*/index.{js,mjs,cjs,ts,tsx,mts,cts} production dir=/p/site",
+            "netlify entry:fn/(*)/\\1.{js,mjs,cjs,ts,tsx,mts,cts} production dir=/p/site",
+            "netlify entry:netlify/edge-functions/*.{js,jsx,mjs,mts,ts,tsx} production dir=/p/site",
+            "netlify entry:netlify/edge-functions/*/index.{js,jsx,mjs,mts,ts,tsx} production dir=/p/site",
+            "netlify entry:netlify/edge-functions/(*)/\\1.{js,jsx,mjs,mts,ts,tsx} production dir=/p/site",
+            "netlify entry:netlify/server/index.{js,mjs,ts,mts} production dir=/p/site",
+            "netlify deferResolve:./abs/p dir=/p/site",
+            "netlify dependency:np dir=/p/site",
+            "netlify deferResolve:./rel/p dir=/p/site",
+            "netlify binary:builder dir=/p/site",
+            "netlify binary:dev-tool optional dir=/p/site",
+            "netlify binary:prod-tool optional dir=/p/site",
+            "netlify entry:/p/netlify.toml",
+        ]
+    }
+}
+
+test "resolve_config: the default directories" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/netlify.toml", "[build]\nbase = \"/\"\n")?
+        assert found([])? == [
+            "netlify entry:netlify/functions/*.{js,mjs,cjs,ts,tsx,mts,cts} production dir=/p",
+            "netlify entry:netlify/functions/*/index.{js,mjs,cjs,ts,tsx,mts,cts} production dir=/p",
+            "netlify entry:netlify/functions/(*)/\\1.{js,mjs,cjs,ts,tsx,mts,cts} production dir=/p",
+            "netlify entry:netlify/edge-functions/*.{js,jsx,mjs,mts,ts,tsx} production dir=/p",
+            "netlify entry:netlify/edge-functions/*/index.{js,jsx,mjs,mts,ts,tsx} production dir=/p",
+            "netlify entry:netlify/edge-functions/(*)/\\1.{js,jsx,mjs,mts,ts,tsx} production dir=/p",
+            "netlify entry:netlify/server/index.{js,mjs,ts,mts} production dir=/p",
+            "netlify entry:/p/netlify.toml",
+        ]
+    }
+}
+
+test "resolve_config: lists of the functions section and of single functions" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/netlify.toml", "[functions]\ndirectory = \"f/\"\nincluded_files = [\"/a/*.md\", \"!no\"]\nexternal_node_modules = [\"m1\"]\n[functions.one]\nincluded_files = [\"b\"]\nexternal_node_modules = [\"m2\"]\n[server]\nincludedFiles = [\"s\", \"!t\"]\n")?
+        assert found([])? == [
+            "netlify entry:a/*.md production dir=/p",
+            "netlify entry:b production dir=/p",
+            "netlify entry:f/*.{js,mjs,cjs,ts,tsx,mts,cts} production dir=/p",
+            "netlify entry:f/*/index.{js,mjs,cjs,ts,tsx,mts,cts} production dir=/p",
+            "netlify entry:f/(*)/\\1.{js,mjs,cjs,ts,tsx,mts,cts} production dir=/p",
+            "netlify entry:netlify/edge-functions/*.{js,jsx,mjs,mts,ts,tsx} production dir=/p",
+            "netlify entry:netlify/edge-functions/*/index.{js,jsx,mjs,mts,ts,tsx} production dir=/p",
+            "netlify entry:netlify/edge-functions/(*)/\\1.{js,jsx,mjs,mts,ts,tsx} production dir=/p",
+            "netlify entry:netlify/server/index.{js,mjs,ts,mts} production dir=/p",
+            "netlify entry:s production dir=/p",
+            "netlify dependency:m1 production dir=/p",
+            "netlify dependency:m2 production dir=/p",
+            "netlify entry:/p/netlify.toml",
+        ]
+    }
+}
+
+test "resolve_config: a plugin without a package throws in knip" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/netlify.toml", "[[plugins]]\nname = \"x\"\n")?
+        assert found([])? == [
+            "netlify entry:/p/netlify.toml",
+            "error Error loading netlify.toml (Cannot read properties of undefined (reading 'startsWith'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}

@@ -1,0 +1,479 @@
+namespace fknip.config
+
+/// What kind of value an option of the command line takes.
+@derive(Copy, Eq)
+priv enum ArgKind {
+    /// `--production`: present or not.
+    Flag,
+    /// `--config FILE`: one value, the last one given wins.
+    Value,
+    /// `--include a --include b`: every value given, in order.
+    Values,
+}
+
+/// One option of knip's command line: its long name, its short letter (0 for none) and
+/// what it takes.
+priv struct ArgSpec {
+    name: str
+    short: u8
+    kind: ArgKind
+}
+
+/// knip's option table (`parseCLIArgs` in util/cli-arguments.ts), in its order.
+priv fn arg_specs() -> Vec<ArgSpec> {
+    [
+        ArgSpec { name: "cache", short: 0, kind: .Flag },
+        ArgSpec { name: "cache-location", short: 0, kind: .Value },
+        ArgSpec { name: "check-suppressions", short: 0, kind: .Flag },
+        ArgSpec { name: "config", short: 'c', kind: .Value },
+        ArgSpec { name: "cycles", short: 0, kind: .Flag },
+        ArgSpec { name: "debug", short: 'd', kind: .Flag },
+        ArgSpec { name: "dependencies", short: 0, kind: .Flag },
+        ArgSpec { name: "directory", short: 'D', kind: .Value },
+        ArgSpec { name: "exclude", short: 0, kind: .Values },
+        ArgSpec { name: "exports", short: 0, kind: .Flag },
+        ArgSpec { name: "tags", short: 0, kind: .Values },
+        ArgSpec { name: "files", short: 0, kind: .Flag },
+        ArgSpec { name: "fix", short: 'f', kind: .Flag },
+        ArgSpec { name: "fix-type", short: 0, kind: .Values },
+        ArgSpec { name: "format", short: 'F', kind: .Flag },
+        ArgSpec { name: "allow-remove-files", short: 0, kind: .Flag },
+        ArgSpec { name: "help", short: 'h', kind: .Flag },
+        ArgSpec { name: "include", short: 0, kind: .Values },
+        ArgSpec { name: "include-entry-exports", short: 0, kind: .Flag },
+        ArgSpec { name: "include-subpath-exports", short: 0, kind: .Flag },
+        ArgSpec { name: "max-issues", short: 0, kind: .Value },
+        ArgSpec { name: "max-show-issues", short: 0, kind: .Value },
+        ArgSpec { name: "memory", short: 0, kind: .Flag },
+        ArgSpec { name: "memory-realtime", short: 0, kind: .Flag },
+        ArgSpec { name: "no-config-hints", short: 0, kind: .Flag },
+        ArgSpec { name: "no-exit-code", short: 0, kind: .Flag },
+        ArgSpec { name: "no-gitignore", short: 0, kind: .Flag },
+        ArgSpec { name: "no-progress", short: 'n', kind: .Flag },
+        ArgSpec { name: "no-tag-hints", short: 0, kind: .Flag },
+        ArgSpec { name: "no-suppressions", short: 0, kind: .Flag },
+        ArgSpec { name: "output-file", short: 0, kind: .Values },
+        ArgSpec { name: "performance", short: 0, kind: .Flag },
+        ArgSpec { name: "performance-fn", short: 0, kind: .Value },
+        ArgSpec { name: "production", short: 'p', kind: .Flag },
+        ArgSpec { name: "preprocessor", short: 0, kind: .Values },
+        ArgSpec { name: "preprocessor-options", short: 0, kind: .Value },
+        ArgSpec { name: "reporter", short: 0, kind: .Values },
+        ArgSpec { name: "reporter-options", short: 0, kind: .Value },
+        ArgSpec { name: "duration", short: 'u', kind: .Flag },
+        ArgSpec { name: "strict", short: 's', kind: .Flag },
+        ArgSpec { name: "prune-suppressions", short: 0, kind: .Flag },
+        ArgSpec { name: "suppress-all", short: 0, kind: .Flag },
+        ArgSpec { name: "suppressions-location", short: 0, kind: .Value },
+        ArgSpec { name: "trace", short: 0, kind: .Flag },
+        ArgSpec { name: "trace-dependency", short: 0, kind: .Value },
+        ArgSpec { name: "trace-export", short: 0, kind: .Value },
+        ArgSpec { name: "trace-file", short: 0, kind: .Value },
+        ArgSpec { name: "treat-config-hints-as-errors", short: 0, kind: .Flag },
+        ArgSpec { name: "treat-tag-hints-as-errors", short: 0, kind: .Flag },
+        ArgSpec { name: "tsConfig", short: 't', kind: .Value },
+        ArgSpec { name: "use-tsconfig-files", short: 0, kind: .Flag },
+        ArgSpec { name: "version", short: 'V', kind: .Flag },
+        ArgSpec { name: "watch", short: 'w', kind: .Flag },
+        ArgSpec { name: "workspace", short: 'W', kind: .Values },
+    ]
+}
+
+/// The command line as knip's `parseCLIArgs` returns it: one field per option, named like
+/// the option. A flag is `true` when given; an option with one value is `.None` when
+/// absent; a repeatable option is empty when absent.
+pub struct Args {
+    pub cache: bool = false
+    pub cache_location: Option<str> = Option.None
+    pub check_suppressions: bool = false
+    pub config: Option<str> = Option.None
+    pub cycles: bool = false
+    pub debug: bool = false
+    pub dependencies: bool = false
+    pub directory: Option<str> = Option.None
+    pub exclude: Vec<str> = []
+    pub exports: bool = false
+    pub tags: Vec<str> = []
+    pub files: bool = false
+    pub fix: bool = false
+    pub fix_type: Vec<str> = []
+    pub format: bool = false
+    pub allow_remove_files: bool = false
+    pub help: bool = false
+    pub include: Vec<str> = []
+    pub include_entry_exports: bool = false
+    pub include_subpath_exports: bool = false
+    pub max_issues: Option<str> = Option.None
+    pub max_show_issues: Option<str> = Option.None
+    pub memory: bool = false
+    pub memory_realtime: bool = false
+    pub no_config_hints: bool = false
+    pub no_exit_code: bool = false
+    pub no_gitignore: bool = false
+    pub no_progress: bool = false
+    pub no_tag_hints: bool = false
+    pub no_suppressions: bool = false
+    pub output_file: Vec<str> = []
+    pub performance: bool = false
+    pub performance_fn: Option<str> = Option.None
+    pub production: bool = false
+    pub preprocessor: Vec<str> = []
+    pub preprocessor_options: Option<str> = Option.None
+    pub reporter: Vec<str> = []
+    pub reporter_options: Option<str> = Option.None
+    pub duration: bool = false
+    pub strict: bool = false
+    pub prune_suppressions: bool = false
+    pub suppress_all: bool = false
+    pub suppressions_location: Option<str> = Option.None
+    pub trace: bool = false
+    pub trace_dependency: Option<str> = Option.None
+    pub trace_export: Option<str> = Option.None
+    pub trace_file: Option<str> = Option.None
+    pub treat_config_hints_as_errors: bool = false
+    pub treat_tag_hints_as_errors: bool = false
+    pub ts_config: Option<str> = Option.None
+    pub use_tsconfig_files: bool = false
+    pub version: bool = false
+    pub watch: bool = false
+    pub workspace: Vec<str> = []
+    /// The long names of the options that were given, each once, in the order they first
+    /// appeared: the keys of the JavaScript object, in its order.
+    pub given: Vec<str> = []
+}
+
+/// The command line was refused. knip prints the message on stderr, then an empty line
+/// and the help text on stdout, and exits with status 1.
+pub struct ArgsError {
+    pub message: str
+}
+
+/// What was gathered for each option while the arguments are read, by position in
+/// `arg_specs()`.
+priv struct ArgStore {
+    specs: Vec<ArgSpec>
+    seen: Vec<bool>
+    values: Vec<Vec<str>>
+    order: Vec<u64>
+}
+
+/// The position of the option called `name` (without dashes).
+priv fn spec_by_name(specs: Vec<ArgSpec>, name: str) -> Option<u64> {
+    for i in 0..specs.len() {
+        if specs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The position of the option whose short letter is the text `short` (one character).
+priv fn spec_by_short(specs: Vec<ArgSpec>, short: str) -> Option<u64> {
+    let b: [u8] = short
+    if b.len() != 1 {
+        return .None
+    }
+    for i in 0..specs.len() {
+        if specs[i].short != 0 && specs[i].short == b[0] {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// True when the short option `short` stands for an option that takes a value.
+priv fn short_takes_value(specs: Vec<ArgSpec>, short: str) -> bool {
+    if spec_by_short(specs, short) is .Some(i) {
+        return specs[i].kind != .Flag
+    }
+    false
+}
+
+/// The byte length of the character that starts at `b[at]`.
+priv fn char_len(b: [u8], at: u64) -> u64 {
+    let c = b[at]
+    let n: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    std.num.min(n, b.len() - at)
+}
+
+/// Records one option the way Node's `parseArgs` does in strict mode, or fails with its
+/// message. `name` is the long name (for an unknown short option, its letter), `raw` the
+/// option as it was typed (`-c`, `--config`), `value` what came with it and `inline`
+/// whether that value was attached (`--config=x`, `-cx`).
+priv fn store_option(mut store: ArgStore, name: str, raw: str, value: Option<str>, inline: bool) fails { ArgsError } {
+    let .Some(i) = spec_by_name(store.specs, name) else {
+        fail ArgsError { message: "Unknown option '$raw'" }
+    }
+    let short = store.specs[i].short
+    let both = if short != 0 {
+        let letter = std.text.from_utf8_slice([short]) ?? ""
+        "-$letter, --$name"
+    } else {
+        "--$name"
+    }
+    if store.specs[i].kind == .Flag {
+        if value is .Some(_) {
+            fail ArgsError { message: "Option '$both' does not take an argument" }
+        }
+    } else {
+        let .Some(v) = value else {
+            fail ArgsError { message: "Option '$both <value>' argument missing" }
+        }
+        let vb: [u8] = v
+        if !inline && vb.len() > 1 && vb[0] == '-' {
+            let example = if raw.starts_with("--") { "'$raw=-XYZ'" } else { "'--$name=-XYZ' or '$raw-XYZ'" }
+            fail ArgsError { message: "Option '$raw' argument is ambiguous.\nDid you forget to specify the option argument for '$raw'?\nTo specify an option argument starting with a dash use $example." }
+        }
+        if store.specs[i].kind == .Value {
+            store.values[i].clear()
+        }
+        store.values[i].push("$v")
+    }
+    if !store.seen[i] {
+        store.seen[i] = true
+        store.order.push(i)
+    }
+}
+
+/// Reads the arguments of the command line (without the program name) the way knip does:
+/// Node's `util.parseArgs` in strict mode over knip's option table. Short options may be
+/// grouped (`-ps`), a value may be attached (`--config=x`, `-cx`) or be the next argument.
+/// Fails with Node's message for an unknown option, a missing or unexpected value, or an
+/// argument that is no option.
+pub fn parse_args(argv: [str]) -> Args fails { ArgsError } {
+    let specs = arg_specs()
+    let count = specs.len()
+    let store = ArgStore { specs: specs, seen: Vec.filled(count, false), values: [], order: [] }
+    for _ in 0..count {
+        store.values.push([])
+    }
+    // The arguments still to read, the next one last: a group of short options is put
+    // back as separate arguments.
+    let todo: Vec<str> = []
+    let k = argv.len()
+    while k > 0 {
+        k -= 1
+        todo.push("${argv[k]}")
+    }
+    while todo.len() > 0 {
+        let arg = todo.pop() ?? ""
+        let b: [u8] = arg
+        let n = b.len()
+        if arg == "--" {
+            // Everything after it is a positional argument, and knip takes none.
+            if todo.len() > 0 {
+                let positional = todo.pop() ?? ""
+                fail ArgsError { message: "Unexpected argument '$positional'. This command does not take positional arguments" }
+            }
+            break
+        }
+        let dash = n >= 2 && b[0] == '-'
+        if dash && b[1] != '-' {
+            let first_len = char_len(b, 1)
+            let first = "${arg[1..1 + first_len]}"
+            if 1 + first_len == n {
+                // A lone short option: `-c`.
+                let name = if spec_by_short(store.specs, first) is .Some(i) { "${store.specs[i].name}" } else { "$first" }
+                let value: Option<str> = if short_takes_value(store.specs, first) { (try todo.pop()).ok() } else { .None }
+                store_option(mut store, name, arg, value, false)?
+                continue
+            }
+            if !short_takes_value(store.specs, first) {
+                // A group of short options: `-ps`, `-pc FILE`, `-pcFILE`.
+                let expanded: Vec<str> = []
+                let at: u64 = 1
+                while at < n {
+                    let len = char_len(b, at)
+                    let letter = "${arg[at..at + len]}"
+                    if !short_takes_value(store.specs, letter) || at + len == n {
+                        expanded.push("-$letter")
+                        at += len
+                    } else {
+                        expanded.push("-${arg[at..]}")
+                        break
+                    }
+                }
+                let e = expanded.len()
+                while e > 0 {
+                    e -= 1
+                    todo.push("${expanded[e]}")
+                }
+                continue
+            }
+            // A short option with its value attached: `-cFILE`.
+            let name = if spec_by_short(store.specs, first) is .Some(i) { "${store.specs[i].name}" } else { "$first" }
+            let attached = "${arg[1 + first_len..]}"
+            store_option(mut store, name, "-$first", .Some(attached), true)?
+            continue
+        }
+        if n > 2 && dash && b[1] == '-' {
+            let eq: Option<u64> = (try arg.find_from("=", 3)).ok()
+            if eq is .Some(_) {
+                // `--name=value`. Like Node, the name ends at the first `=` of the argument.
+                let at = arg.find("=") ?? 0
+                let name = "${arg[2..at]}"
+                let value = "${arg[at + 1..]}"
+                store_option(mut store, name, "--$name", .Some(value), true)?
+                continue
+            }
+            let name = "${arg[2..]}"
+            let takes_value = if spec_by_name(store.specs, name) is .Some(i) { store.specs[i].kind != .Flag } else { false }
+            let value: Option<str> = if takes_value { (try todo.pop()).ok() } else { .None }
+            store_option(mut store, name, arg, value, false)?
+            continue
+        }
+        fail ArgsError { message: "Unexpected argument '$arg'. This command does not take positional arguments" }
+    }
+    args_of(store)
+}
+
+/// True when the option called `name` was given.
+priv fn was_given(store: ArgStore, name: str) -> bool {
+    if spec_by_name(store.specs, name) is .Some(i) {
+        return store.seen[i]
+    }
+    false
+}
+
+/// The value of the option called `name`; `.None` when it was not given.
+priv fn value_of(store: ArgStore, name: str) -> Option<str> {
+    if spec_by_name(store.specs, name) is .Some(i) {
+        if store.seen[i] && store.values[i].len() > 0 {
+            let last = store.values[i].len() - 1
+            return .Some("${store.values[i][last]}")
+        }
+    }
+    .None
+}
+
+/// The values of the repeatable option called `name`, in the order given.
+priv fn values_of(store: ArgStore, name: str) -> Vec<str> {
+    if spec_by_name(store.specs, name) is .Some(i) {
+        return store.values[i].clone()
+    }
+    []
+}
+
+/// The `Args` for what was gathered.
+priv fn args_of(store: ArgStore) -> Args {
+    let given: Vec<str> = []
+    for i in store.order {
+        given.push("${store.specs[i].name}")
+    }
+    Args {
+        cache: was_given(store, "cache"),
+        cache_location: value_of(store, "cache-location"),
+        check_suppressions: was_given(store, "check-suppressions"),
+        config: value_of(store, "config"),
+        cycles: was_given(store, "cycles"),
+        debug: was_given(store, "debug"),
+        dependencies: was_given(store, "dependencies"),
+        directory: value_of(store, "directory"),
+        exclude: values_of(store, "exclude"),
+        exports: was_given(store, "exports"),
+        tags: values_of(store, "tags"),
+        files: was_given(store, "files"),
+        fix: was_given(store, "fix"),
+        fix_type: values_of(store, "fix-type"),
+        format: was_given(store, "format"),
+        allow_remove_files: was_given(store, "allow-remove-files"),
+        help: was_given(store, "help"),
+        include: values_of(store, "include"),
+        include_entry_exports: was_given(store, "include-entry-exports"),
+        include_subpath_exports: was_given(store, "include-subpath-exports"),
+        max_issues: value_of(store, "max-issues"),
+        max_show_issues: value_of(store, "max-show-issues"),
+        memory: was_given(store, "memory"),
+        memory_realtime: was_given(store, "memory-realtime"),
+        no_config_hints: was_given(store, "no-config-hints"),
+        no_exit_code: was_given(store, "no-exit-code"),
+        no_gitignore: was_given(store, "no-gitignore"),
+        no_progress: was_given(store, "no-progress"),
+        no_tag_hints: was_given(store, "no-tag-hints"),
+        no_suppressions: was_given(store, "no-suppressions"),
+        output_file: values_of(store, "output-file"),
+        performance: was_given(store, "performance"),
+        performance_fn: value_of(store, "performance-fn"),
+        production: was_given(store, "production"),
+        preprocessor: values_of(store, "preprocessor"),
+        preprocessor_options: value_of(store, "preprocessor-options"),
+        reporter: values_of(store, "reporter"),
+        reporter_options: value_of(store, "reporter-options"),
+        duration: was_given(store, "duration"),
+        strict: was_given(store, "strict"),
+        prune_suppressions: was_given(store, "prune-suppressions"),
+        suppress_all: was_given(store, "suppress-all"),
+        suppressions_location: value_of(store, "suppressions-location"),
+        trace: was_given(store, "trace"),
+        trace_dependency: value_of(store, "trace-dependency"),
+        trace_export: value_of(store, "trace-export"),
+        trace_file: value_of(store, "trace-file"),
+        treat_config_hints_as_errors: was_given(store, "treat-config-hints-as-errors"),
+        treat_tag_hints_as_errors: was_given(store, "treat-tag-hints-as-errors"),
+        ts_config: value_of(store, "tsConfig"),
+        use_tsconfig_files: was_given(store, "use-tsconfig-files"),
+        version: was_given(store, "version"),
+        watch: was_given(store, "watch"),
+        workspace: values_of(store, "workspace"),
+        given: given,
+    }
+}
+
+/// The arguments as the JavaScript object knip hands to a configuration that is a
+/// function (`export default ({ production }) => ({ ... })`): a key per option given,
+/// `true` for a flag, a string or an array of strings otherwise. The object is added to
+/// `doc` and its id returned.
+pub fn Args.to_doc(a: Args, mut doc: fknip.data.Doc) -> u32 {
+    let specs = arg_specs()
+    doc.begin_object()
+    for name in a.given {
+        let .Some(i) = spec_by_name(specs, name) else { continue }
+        match specs[i].kind {
+            .Flag => doc.entry(name, fknip.data.TRUE),
+            .Value => {
+                if a.text(name) is .Some(v) {
+                    doc.entry_str(name, v)
+                }
+            },
+            .Values => {
+                let items = a.list(name)
+                let id = doc.add_str_array(items)
+                doc.entry(name, id)
+            },
+        }
+    }
+    doc.end_object()
+}
+
+/// The value of the single-value option with the long name `name`; `.None` when it was
+/// not given or takes no single value.
+pub fn Args.text(a: Args, name: str) -> Option<str> {
+    if name == "cache-location" { return a.cache_location.clone() }
+    if name == "config" { return a.config.clone() }
+    if name == "directory" { return a.directory.clone() }
+    if name == "max-issues" { return a.max_issues.clone() }
+    if name == "max-show-issues" { return a.max_show_issues.clone() }
+    if name == "performance-fn" { return a.performance_fn.clone() }
+    if name == "preprocessor-options" { return a.preprocessor_options.clone() }
+    if name == "reporter-options" { return a.reporter_options.clone() }
+    if name == "suppressions-location" { return a.suppressions_location.clone() }
+    if name == "trace-dependency" { return a.trace_dependency.clone() }
+    if name == "trace-export" { return a.trace_export.clone() }
+    if name == "trace-file" { return a.trace_file.clone() }
+    if name == "tsConfig" { return a.ts_config.clone() }
+    .None
+}
+
+/// The values of the repeatable option with the long name `name`; empty when it was not
+/// given or is not repeatable.
+pub fn Args.list(a: Args, name: str) -> Vec<str> {
+    if name == "exclude" { return a.exclude.clone() }
+    if name == "tags" { return a.tags.clone() }
+    if name == "fix-type" { return a.fix_type.clone() }
+    if name == "include" { return a.include.clone() }
+    if name == "output-file" { return a.output_file.clone() }
+    if name == "preprocessor" { return a.preprocessor.clone() }
+    if name == "reporter" { return a.reporter.clone() }
+    if name == "workspace" { return a.workspace.clone() }
+    []
+}

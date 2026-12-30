@@ -1,0 +1,37 @@
+namespace fknip.cli
+
+/// What a watched run took, for the line below its report.
+pub struct WatchSummary {
+    /// Files that were analysed.
+    pub files: u64
+    pub duration_ns: u64
+    /// Memory in use, in bytes; 0 when it is not known.
+    pub memory: u64
+}
+
+/// The lines of the report of a watched run (knip: `reporters/watch.ts`): a table for each
+/// kind of issue, then how many files were looked at in what time. With one kind of issue
+/// in the report its title is left out.
+pub fn watch_report(results: fknip.report.Results, options: fknip.model.Options, env: fknip.report.Env, summary: WatchSummary) -> Vec<str> {
+    let kinds = fknip.report.included_kinds(options)
+    let lines: Vec<str> = []
+    for kind in kinds {
+        let issues = results.issues.of(kind)
+        let refs = issues.flatten()
+        if refs.len() == 0 {
+            continue
+        }
+        if kinds.len() > 1 {
+            lines.push(fknip.report.colored_title(env.style, kind.title(), refs.len()))
+        }
+        for row in move fknip.report.table_for_type(issues, refs, options.cwd, env, true).to_rows() {
+            lines.push(row)
+        }
+    }
+    if lines.len() == 0 {
+        lines.push(fknip.report.NO_ISSUES_MESSAGE.clone())
+    }
+    lines.push("")
+    lines.push(env.style.gray("${summary.files} files (${pretty_duration(summary.duration_ns)} • ${megabytes(summary.memory)}MB)"))
+    lines
+}

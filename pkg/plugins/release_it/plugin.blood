@@ -1,0 +1,31 @@
+namespace fknip.plugins.release_it
+
+/// knip: `resolveConfig`: the plugins, and what the hooks and the scripts that write the
+/// release notes use. They run in the working directory, not in that of the file.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for name in ctx.keys(ctx.get(config, "plugins")) {
+        if fknip.vfs.is_internal(name) {
+            out.push(fknip.plugins.in_dir(fknip.model.to_module(name), ctx.cwd))
+        } else {
+            out.dependency(name)
+        }
+    }
+    let scripts: Vec<str> = []
+    for hook in ctx.values(ctx.get(config, "hooks")) {
+        for script in ctx.strs(hook) {
+            scripts.push(script.clone())
+        }
+    }
+    for value in [ctx.get_path(config, ["git", "changelog"]), ctx.get_path(config, ["github", "releaseNotes"]), ctx.get_path(config, ["gitlab", "releaseNotes"])] {
+        if ctx.is_str(value) {
+            scripts.push(ctx.str(value))
+        }
+    }
+    let found = ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun {})
+    for input in move found {
+        if input.dir.len() == 0 {
+            input.dir = ctx.cwd.clone()
+        }
+        out.push(move input)
+    }
+}

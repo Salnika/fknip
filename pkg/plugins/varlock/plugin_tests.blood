@@ -1,0 +1,97 @@
+namespace fknip.plugins.varlock
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("varlock ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let manifests = fknip.shell.ManifestTable.new()
+    let text = fknip.vfs.read_text("/p/package.json") ?? ""
+    manifests.add("/p", fknip.model.Manifest.of(fknip.data.parse_json_or_jsonc(text) ?? fknip.data.Doc.new(), "/p/package.json"))
+    let ctx = fknip.plugins.Ctx.new(move manifests)
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve: plugins and imports in the header of the .env files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"varlock":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/home.js", "")?
+        fknip.plugins.fixture_put("/p/.gitignore", ".env.local\n")?
+        fknip.plugins.fixture_put("/p/.env.local", "# @plugin(ignored)\n")?
+        fknip.plugins.fixture_put("/p/.envrc", "# @plugin(other-name)\n")?
+        fknip.plugins.fixture_put("/p/.env.schema", "# documentation\n# @currentEnv=$$APP_ENV @plugin(a-plugin@1.0.0/sub) # @plugin(comment)\n# @plugin(\"./plugins/a,@b#c.js\") @import(\n#   './.env.shared',\n#   enabled=eq(fallback($$APP_ENV, development), production),\n# )\n# @plugin(@s/p) @plugin(resolve(x)) @plugin($$X) @plugin(a b) @plugin(12) @plugin(01) @plugin(true) @plugin(\"a\" + \"b\") @plugin('q\\'s.js') @plugin() @plugin(https://x.y/z) @plugin(//x) @plugin(off, enabled=false) @plugin(on, enabled=$$X)\n# @import(./gone.env) @import(./maybe.env, allowMissing=true) @import(./dyn.env, allowMissing=f()) @import(./cond.env, enabled=f()) @import(./off.env, enabled=false) @import(pkg/file)\n# @import(./dir)\n\n# =====\n# @plugin(block-plugin) @disable=false\n# ---\n# @plugin(item-plugin)\nVALUE=1\n# @plugin(late)\n")?
+        fknip.plugins.fixture_put("/p/.env.shared", "\u{FEFF}  # @plugin(shared-plugin)\r\n\r\n# @import(./.env.schema)\r\n")?
+        fknip.plugins.fixture_put("/p/.env.off", "# @disable\n# @plugin(no)\n")?
+        fknip.plugins.fixture_put("/p/.env.off2", "# @disable=true @plugin(no)\n\nX=1\n")?
+        fknip.plugins.fixture_put("/p/dir/.env.a", "# @plugin(in-dir)\n# @import(./broken\n\n# @plugin(after-broken)\n")?
+        fknip.plugins.fixture_put("/p/dir/env", "# @plugin(no)")?
+        assert found()? == [
+            "varlock dependency:a-plugin production",
+            "varlock deferResolveEntry:./plugins/a,@b#c.js production",
+            "varlock dependency:@s/p production",
+            "varlock dependency:01 production",
+            "varlock dependency:q's.js production",
+            "varlock dependency:on production",
+            "varlock deferResolve:./gone.env",
+            "varlock dependency:block-plugin production",
+            "varlock dependency:shared-plugin production",
+            "varlock dependency:in-dir production",
+            "varlock dependency:after-broken production",
+        ]
+    }
+}
+
+test "resolve: the files of varlock.loadPath" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"varlock":"1"},"varlock":{"loadPath":["./conf","x/.env.one","./missing"]}}"#)?
+        fknip.plugins.fixture_put("/p/conf/.env", "# @plugin(c)\n")?
+        fknip.plugins.fixture_put("/p/x/.env.one", "# @plugin(./p.js)")?
+        fknip.plugins.fixture_put("/p/.env", "# @plugin(no)")?
+        assert found()? == [
+            "varlock dependency:c production",
+            "varlock deferResolveEntry:./p.js production",
+        ]
+    }
+}
+
+test "resolve: the files that varlock load names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","scripts":{"a":"varlock load --path ./other -p ./third.env","b":"varlock load --env production","c":"varlock load"},"dependencies":{"varlock":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.env", "# @plugin(usual)\n")?
+        fknip.plugins.fixture_put("/p/other/.env", "# @plugin(named)\n")?
+        fknip.plugins.fixture_put("/p/third.env", "# @plugin(./p.js)")?
+        assert found()? == [
+            "varlock dependency:usual production",
+            "varlock dependency:named production",
+            "varlock deferResolveEntry:./p.js production",
+            "varlock dependency:usual production",
+        ]
+    }
+}
+
+test "wrapped_command: the command varlock runs" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"varlock":"1"}}"#)?
+        assert used_by("varlock run -- node ./x.js") == [
+            "binary:varlock",
+            "binary:node",
+            "deferResolveEntry:./x.js optional",
+        ]
+        assert used_by("varlock load -- tsc") == [
+            "binary:varlock",
+        ]
+    }
+}

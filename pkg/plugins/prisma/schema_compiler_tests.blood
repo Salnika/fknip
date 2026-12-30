@@ -1,0 +1,41 @@
+namespace fknip.plugins.prisma
+
+/// A schema with every form of `generator` block.
+priv const SCHEMA: str = r#"// generator x { provider = "commented" }
+generator client {
+  provider = "prisma-client-js"
+}
+  generator dbml { provider = "inline" }
+generator dbml {
+  // provider = "c"
+  provider  =  "prisma-dbml-generator"
+  output = "x"
+}
+generator cmd {
+  provider = "node ./gen.js"
+}
+generator local {
+  provider = "./gen/index.js"
+}
+generator new { 
+  provider = "prisma-client"
+}
+generator env {
+  provider = env("X")
+}
+datasource db { provider = "postgresql" }
+generator dbml2 {
+  provider = "prisma-dbml-generator"
+}
+"#
+
+// The expected texts are the real knip's for the same schema.
+
+test "compile: generators become imports and commands" {
+    assert compile(0, "client", SCHEMA, "/p/a.prisma") == "import '@prisma/client';\nimport 'inline';\nimport 'prisma-dbml-generator';\n$$`node ./gen.js`;\nimport './gen/index.js';\nimport 'prisma-dbml-generator';"
+}
+
+test "compile: the client only counts when the project lists it" {
+    assert compile(0, "", "generator client {\n  provider = \"prisma-client-js\"\n}\n", "/p/a.prisma") == ""
+    assert compile(0, "client", "model User {}\n", "/p/a.prisma") == ""
+}

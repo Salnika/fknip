@@ -1,0 +1,292 @@
+namespace fknip.syntax
+
+// TypeScript declarations: type aliases, interfaces, enums, namespaces and `declare`.
+
+/// True when the token after the current one is an identifier on the same line.
+priv fn ident_follows(mut p: Parser) -> bool {
+    let s = lex_state(p)
+    next(mut p)
+    let ok = p.tok.is_ident() && !nl_before(p)
+    lex_restore(mut p, s)
+    ok
+}
+
+/// At `interface`: true when it starts an interface declaration and is not a name.
+priv fn interface_ahead(mut p: Parser) -> bool {
+    ident_follows(mut p)
+}
+
+/// At a contextual keyword where a statement starts, in a TypeScript file: parses the
+/// declaration it introduces (`type`, `interface`, `namespace`, `module`, `global`,
+/// `abstract class`, `declare ...`). Returns 0, with nothing consumed, when the word is
+/// a plain identifier. The node starts at `start`.
+priv fn parse_ts_statement(mut p: Parser, start: u32) -> u32 {
+    let t = p.tok
+    match t {
+        .Type => {
+            if ident_follows(mut p) {
+                return parse_ts_type_alias(mut p, start, 0)
+            }
+            0
+        },
+        .Interface => {
+            if ident_follows(mut p) {
+                return parse_ts_interface(mut p, start, 0)
+            }
+            0
+        },
+        .Namespace => {
+            if ident_follows(mut p) {
+                return parse_ts_module(mut p, start, 0)
+            }
+            0
+        },
+        .Module => {
+            if ident_follows(mut p) || peek_same_line_is(mut p, .String) {
+                return parse_ts_module(mut p, start, 0)
+            }
+            0
+        },
+        .Global => {
+            if peek_same_line_is(mut p, .LBrace) {
+                return parse_ts_module(mut p, start, 0)
+            }
+            0
+        },
+        .Abstract => {
+            if peek_same_line_is(mut p, .Class) {
+                next(mut p)
+                return parse_class(mut p, start, List { from: 0, len: 0 }, true, FLAG_ABSTRACT)
+            }
+            0
+        },
+        .Declare => parse_ts_declare(mut p, start),
+        _ => 0,
+    }
+}
+
+/// At `declare`: parses the ambient declaration that follows on the same line. Returns
+/// 0, with nothing consumed, when `declare` is a plain identifier.
+priv fn parse_ts_declare(mut p: Parser, start: u32) -> u32 {
+    let s = lex_state(p)
+    next(mut p)
+    let t = p.tok
+    if nl_before(p) {
+        lex_restore(mut p, s)
+        return 0
+    }
+    let saved = p.ctx
+    p.ctx = saved | CTX_AMBIENT
+    let none = List { from: 0, len: 0 }
+    let n: u32 = 0
+    match t {
+        .Var => {
+            n = parse_var_statement(mut p, start, VAR_VAR, FLAG_DECLARE)
+        },
+        .Let => {
+            n = parse_var_statement(mut p, start, VAR_LET, FLAG_DECLARE)
+        },
+        .Const => {
+            if peek(mut p) == .Enum {
+                next(mut p)
+                n = parse_ts_enum(mut p, start, FLAG_CONST | FLAG_DECLARE)
+            } else {
+                n = parse_var_statement(mut p, start, VAR_CONST, FLAG_DECLARE)
+            }
+        },
+        .Using => {
+            n = parse_var_statement(mut p, start, VAR_USING, FLAG_DECLARE)
+        },
+        .Function => {
+            n = parse_function(mut p, start, FN_DECLARATION, false, FLAG_DECLARE)
+        },
+        .Async => {
+            next(mut p)
+            if p.tok == .Function {
+                n = parse_function(mut p, start, FN_DECLARATION, true, FLAG_DECLARE)
+            } else {
+                unexpected(mut p)
+            }
+        },
+        .Class => {
+            n = parse_class(mut p, start, none, true, FLAG_DECLARE)
+        },
+        .Abstract => {
+            next(mut p)
+            if p.tok == .Class {
+                n = parse_class(mut p, start, none, true, FLAG_DECLARE | FLAG_ABSTRACT)
+            } else {
+                unexpected(mut p)
+            }
+        },
+        .Enum => {
+            n = parse_ts_enum(mut p, start, FLAG_DECLARE)
+        },
+        .Interface => {
+            n = parse_ts_interface(mut p, start, FLAG_DECLARE)
+        },
+        .Type => {
+            n = parse_ts_type_alias(mut p, start, FLAG_DECLARE)
+        },
+        .Namespace | .Module | .Global => {
+            n = parse_ts_module(mut p, start, FLAG_DECLARE)
+        },
+        _ => {
+            lex_restore(mut p, s)
+        },
+    }
+    p.ctx = saved
+    n
+}
+
+/// Parses `type Name<T> = Type`; the current token is `type`.
+priv fn parse_ts_type_alias(mut p: Parser, start: u32, flags: u16) -> u32 {
+    next(mut p)
+    let id = parse_binding_ident(mut p)
+    let type_params: u32 = 0
+    if p.tok == .Lt {
+        type_params = parse_type_parameters(mut p)
+    }
+    expect(mut p, .Eq)
+    let ty: u32 = 0
+    if p.tok == .Intrinsic && peek(mut p) != .Dot {
+        ty = node0(mut p, .TSIntrinsicKeyword, p.start, p.end)
+        next(mut p)
+    } else {
+        ty = parse_type(mut p)
+    }
+    semicolon(mut p)
+    let n = p.ast.begin(.TSTypeAliasDeclaration, start, p.prev_end, 0, flags)
+    p.ast.put(id)
+    p.ast.put(type_params)
+    p.ast.put(ty)
+    n
+}
+
+/// Parses `interface Name<T> extends A, B { members }`; the current token is
+/// `interface`.
+priv fn parse_ts_interface(mut p: Parser, start: u32, flags: u16) -> u32 {
+    next(mut p)
+    let id = parse_binding_ident(mut p)
+    let type_params: u32 = 0
+    if p.tok == .Lt {
+        type_params = parse_type_parameters(mut p)
+    }
+    let extends = List { from: 0, len: 0 }
+    if p.tok == .Extends {
+        next(mut p)
+        let mark = p.scratch.len()
+        while true {
+            let from = p.start
+            let expr = parse_heritage_name(mut p)
+            let targs: u32 = 0
+            if p.tok == .Lt || p.tok == .Shl {
+                targs = parse_type_arguments(mut p)
+            }
+            let n = node2(mut p, .TSInterfaceHeritage, from, p.prev_end, expr, targs)
+            p.scratch.push(n)
+            if p.tok != .Comma {
+                break
+            }
+            next(mut p)
+        }
+        extends = take_list(mut p, mark)
+    }
+    let body_start = p.start
+    let members = parse_type_members(mut p)
+    let body = node_list(mut p, .TSInterfaceBody, body_start, p.prev_end, members)
+    let n = p.ast.begin(.TSInterfaceDeclaration, start, p.prev_end, 0, flags)
+    p.ast.put(id)
+    p.ast.put(type_params)
+    p.ast.put_list(extends)
+    p.ast.put(body)
+    n
+}
+
+/// Parses `enum Name { A, B = 1 }`; the current token is `enum`. `flags` say whether
+/// `const` and `declare` come before.
+priv fn parse_ts_enum(mut p: Parser, start: u32, flags: u16) -> u32 {
+    next(mut p)
+    let id = parse_binding_ident(mut p)
+    let body_start = p.start
+    expect(mut p, .LBrace)
+    let mark = p.scratch.len()
+    while p.tok != .RBrace && p.tok != .Eof {
+        let from = p.start
+        let key: u32 = 0
+        if p.tok.is_word() {
+            key = parse_ident_name(mut p)
+        } else if p.tok == .String {
+            key = parse_string(mut p)
+        } else if p.tok == .TemplateFull {
+            key = parse_template(mut p, false)
+        } else {
+            unexpected(mut p)
+            break
+        }
+        let init: u32 = 0
+        if p.tok == .Eq {
+            next(mut p)
+            init = parse_assign(mut p)
+        }
+        let member = node2(mut p, .TSEnumMember, from, p.prev_end, key, init)
+        p.scratch.push(member)
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    expect(mut p, .RBrace)
+    let members = take_list(mut p, mark)
+    let body = node_list(mut p, .TSEnumBody, body_start, p.prev_end, members)
+    let n = p.ast.begin(.TSEnumDeclaration, start, p.prev_end, 0, flags)
+    p.ast.put(id)
+    p.ast.put(body)
+    n
+}
+
+/// Parses `namespace A.B { ... }`, `module "name" { ... }` or `global { ... }`; the
+/// current token is that first word.
+priv fn parse_ts_module(mut p: Parser, start: u32, flags: u16) -> u32 {
+    let t = p.tok
+    let op = MODULE_NAMESPACE
+    let id: u32 = 0
+    if t == .Global {
+        op = MODULE_GLOBAL
+        id = parse_ident_name(mut p)
+    } else {
+        if t == .Module {
+            op = MODULE_MODULE
+        }
+        next(mut p)
+        if p.tok == .String {
+            id = parse_string(mut p)
+        } else {
+            id = parse_entity_name(mut p)
+        }
+    }
+    let attributes = List { from: 0, len: 0 }
+    if p.tok == .With && op == MODULE_MODULE {
+        attributes = parse_import_attributes(mut p, true)
+    }
+    let body: u32 = 0
+    if p.tok == .LBrace {
+        let body_start = p.start
+        next(mut p)
+        let mark = p.scratch.len()
+        let saved = p.ctx
+        p.ctx = (saved & CTX_AMBIENT) | (if p.ast.nodes[id].kind == .Literal { 0u32 } else { CTX_NAMESPACE })
+        parse_statement_list(mut p, .RBrace, true)
+        p.ctx = saved
+        expect(mut p, .RBrace)
+        let statements = take_list(mut p, mark)
+        body = node_list(mut p, .TSModuleBlock, body_start, p.prev_end, statements)
+    } else {
+        semicolon(mut p)
+    }
+    let n = p.ast.begin(.TSModuleDeclaration, start, p.prev_end, op, flags)
+    p.ast.put(id)
+    p.ast.put_list(attributes)
+    p.ast.put(body)
+    n
+}

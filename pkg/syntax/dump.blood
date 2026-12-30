@@ -1,0 +1,397 @@
+namespace fknip.syntax
+
+// The text form of a tree that `tools/layers/syntax/oxc-ast.cjs` prints for oxc's tree: one node per
+// line, `<depth> <Type> <start> <end>[ <attribute>...]`, then the comments, the module
+// flag and the error count. `apps/fknip-ast` prints it and `tools/layers/syntax/diff.cjs`
+// compares the two; the unit tests use it to check whole trees.
+
+/// Appends the dump of the tree `a` of source `src` to `out`. Offsets are printed in
+/// UTF-16 code units, as oxc reports them.
+pub fn dump(a: Ast, src: str, mut out: str) {
+    let offsets = Utf16Offsets.of(src)
+    dump_tree(a, src, offsets, mut out)
+    out.push("comments")
+    for c in a.comments {
+        out.push(if c.block { " Block:" } else { " Line:" })
+        std.text.push_u64(mut out, offsets.at(c.start).to_u64())
+        out.push(":")
+        std.text.push_u64(mut out, offsets.at(c.end).to_u64())
+    }
+    out.push("\nmodule ")
+    out.push(if a.has_module_syntax { "true" } else { "false" })
+    out.push("\nerrors ")
+    std.text.push_u64(mut out, a.errors.len())
+    out.push("\n")
+}
+
+/// Appends only the node lines of the dump, with byte offsets: what the unit tests
+/// compare trees with.
+pub fn dump_nodes(a: Ast, src: str, mut out: str) {
+    let offsets = Utf16Offsets { ascii: true, table: [] }
+    dump_tree(a, src, offsets, mut out)
+}
+
+/// Byte offset to UTF-16 offset, for one source text.
+priv struct Utf16Offsets {
+    /// The source is ASCII: the two offsets are the same.
+    ascii: bool
+    /// `table[byte offset]` is the UTF-16 offset.
+    table: Vec<u32>
+}
+
+priv fn Utf16Offsets.of(src: str) -> Utf16Offsets {
+    let b: [u8] = src
+    let n = b.len()
+    if std.bytes.find_non_ascii(b, 0, n) == n {
+        return Utf16Offsets { ascii: true, table: [] }
+    }
+    let table: Vec<u32> = Vec.with_capacity(n + 1)
+    let units: u32 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        let len = utf8_len(c)
+        for _ in 0..len {
+            table.push(units)
+        }
+        units += if len == 4 { 2u32 } else { 1u32 }
+        i += len
+    }
+    table.push(units)
+    Utf16Offsets { ascii: false, table }
+}
+
+priv fn Utf16Offsets.at(o: Utf16Offsets, byte_offset: u32) -> u32 {
+    if o.ascii {
+        return byte_offset
+    }
+    o.table[byte_offset]
+}
+
+/// Marks a stack entry of `dump_tree` as a hole of an array.
+priv const HOLE: u64 = 0x8000_0000_0000_0000
+
+priv fn dump_tree(a: Ast, src: str, offsets: Utf16Offsets, mut out: str) {
+    // An explicit stack: `a + b + c + ...` nests as deep as it is long.
+    let stack: Vec<u64> = []
+    stack.push(a.root.to_u64())
+    while stack.len() > 0 {
+        let top = stack.pop() ?? 0
+        let depth = (top >> 32) & 0x7fff_ffff
+        std.text.push_u64(mut out, depth)
+        if (top & HOLE) != 0 {
+            out.push(" null\n")
+            continue
+        }
+        let n = (top & 0xffff_ffff).to_u32()
+        let node = a.nodes[n]
+        out.push(" ")
+        out.push(KIND_NAMES[std.arena.Ordinal.index(node.kind)])
+        out.push(" ")
+        std.text.push_u64(mut out, offsets.at(node.start).to_u64())
+        out.push(" ")
+        std.text.push_u64(mut out, offsets.at(node.end).to_u64())
+        dump_attributes(a, src, n, mut out)
+        out.push("\n")
+        if node.data == 0 || is_leaf_payload(node.kind) {
+            continue
+        }
+        // Children go on the stack in reverse, so the first one comes off first.
+        let base = stack.len()
+        let below = (depth + 1) << 32
+        let k = std.arena.Ordinal.index(node.kind)
+        let data = node.data.to_u64()
+        for i in SHAPE_OFF[k].to_u64()..SHAPE_OFF[k + 1].to_u64() {
+            let enc = SHAPE[i]
+            if enc < 128 {
+                let c = a.extra[data + enc.to_u64() - 1]
+                if c != 0 {
+                    stack.push(below | c.to_u64())
+                }
+            } else {
+                let at = data + (enc & 127).to_u64() - 1
+                let from = a.extra[at].to_u64()
+                let to = from + a.extra[at + 1].to_u64()
+                for j in from..to {
+                    let c = a.extra[j]
+                    stack.push(if c == 0 { below | HOLE } else { below | c.to_u64() })
+                }
+            }
+        }
+        let i = base
+        let j = stack.len()
+        while i + 1 < j {
+            j -= 1
+            stack.swap(i, j)
+            i += 1
+        }
+    }
+}
+
+/// Appends the attributes of node `n`, each after a space, in the order the oracle
+/// prints them.
+priv fn dump_attributes(a: Ast, src: str, n: u32, mut out: str) {
+    let node = a.nodes[n]
+    let k = node.kind
+    if k == .Identifier || k == .JSXIdentifier || k == .PrivateIdentifier {
+        out.push(" name=")
+        push_json(mut out, a.name(src, n))
+        if k == .Identifier && (node.op & IDENT_OPTIONAL) != 0 {
+            out.push(" optional")
+        }
+        return
+    }
+    if k == .Literal {
+        let op = node.op
+        if op == LIT_REGEXP {
+            out.push(" regex=")
+            push_json(mut out, a.text(src, n))
+        } else if op == LIT_BIGINT {
+            out.push(" bigint=")
+            push_json(mut out, a.text(src, n))
+        } else if op == LIT_NULL {
+            out.push(" null")
+        } else if op == LIT_STRING {
+            out.push(" str=")
+            if (node.flags & FLAG_LONE_SURROGATE) != 0 {
+                push_json_decoded(mut out, src, node.start.to_u64() + 1, node.end.to_u64() - 1)
+            } else {
+                push_json(mut out, a.string_value(src, n))
+            }
+        } else if op == LIT_NUMBER {
+            out.push(" num=")
+            push_json(mut out, a.text(src, n))
+        } else if op == LIT_TRUE {
+            out.push(" true")
+        } else {
+            out.push(" false")
+        }
+        return
+    }
+    if k == .TemplateElement {
+        out.push(" raw=")
+        push_json(mut out, a.template_raw(src, n))
+        if (node.flags & FLAG_TAIL) != 0 {
+            out.push(" tail")
+        }
+        return
+    }
+    if k == .JSXText {
+        out.push(" raw=")
+        push_json(mut out, a.jsx_text(src, n))
+        return
+    }
+    let f = node.flags
+    let op_text = a.op_text(n)
+    if op_text.len() != 0 {
+        out.push(" op=")
+        out.push(op_text)
+    }
+    let kind_text = a.kind_text(n)
+    if kind_text.len() != 0 {
+        out.push(" kind=")
+        out.push(kind_text)
+    }
+    if (f & FLAG_COMPUTED) != 0 && k != .TSTypeParameter {
+        out.push(" computed")
+    }
+    if k == .Property {
+        if (f & FLAG_SHORTHAND) != 0 {
+            out.push(" shorthand")
+        }
+        if (f & FLAG_METHOD) != 0 {
+            out.push(" method")
+        }
+    }
+    if k == .TSMappedType {
+        push_mapped_modifier(mut out, " optional", a.mapped_optional(n))
+    } else if (f & FLAG_OPTIONAL) != 0 {
+        out.push(" optional")
+    }
+    if (f & FLAG_STATIC) != 0 {
+        out.push(" static")
+    }
+    if (f & FLAG_ASYNC) != 0 {
+        out.push(" async")
+    }
+    if (f & FLAG_GENERATOR) != 0 {
+        out.push(" generator")
+    }
+    if (f & FLAG_DECLARE) != 0 {
+        out.push(" declare")
+    }
+    if (f & FLAG_ABSTRACT) != 0 {
+        out.push(" abstract")
+    }
+    if (f & FLAG_OVERRIDE) != 0 {
+        out.push(" override")
+    }
+    if k == .TSMappedType {
+        push_mapped_modifier(mut out, " readonly", a.mapped_readonly(n))
+    } else if (f & FLAG_READONLY) != 0 {
+        out.push(" readonly")
+    }
+    // Bit 4096 has one meaning per kind.
+    let bit = (f & 4096) != 0
+    if bit && (k == .VariableDeclarator || k == .PropertyDefinition || k == .AccessorProperty || k == .TSAbstractPropertyDefinition || k == .TSAbstractAccessorProperty) {
+        out.push(" definite")
+    }
+    if bit && k == .YieldExpression {
+        out.push(" delegate")
+    }
+    if bit && k == .ForOfStatement {
+        out.push(" await")
+    }
+    if k == .UnaryExpression || (bit && k == .UpdateExpression) {
+        out.push(" prefix")
+    }
+    if bit && k == .ArrowFunctionExpression {
+        out.push(" expression")
+    }
+    if bit && (k == .TSEnumDeclaration || k == .TSTypeParameter) {
+        out.push(" const")
+    }
+    if k == .TSTypeParameter {
+        if (f & FLAG_IN) != 0 {
+            out.push(" in")
+        }
+        if (f & FLAG_OUT) != 0 {
+            out.push(" out")
+        }
+    }
+    if bit && k == .TSTypePredicate {
+        out.push(" asserts")
+    }
+    if (f & FLAG_TYPE_ONLY) != 0 {
+        out.push(" type")
+    }
+    let access = f >> FLAG_ACCESS_SHIFT
+    if access == ACCESS_PUBLIC {
+        out.push(" access=public")
+    } else if access == ACCESS_PROTECTED {
+        out.push(" access=protected")
+    } else if access == ACCESS_PRIVATE {
+        out.push(" access=private")
+    }
+    if k == .ImportDeclaration || k == .ImportExpression {
+        if node.op == PHASE_SOURCE {
+            out.push(" phase=source")
+        } else if node.op == PHASE_DEFER {
+            out.push(" phase=defer")
+        }
+    }
+    if bit && k == .ExpressionStatement {
+        out.push(" directive=")
+        push_json(mut out, a.directive(src, n))
+    }
+}
+
+/// Appends the `optional` or `readonly` modifier of a mapped type: nothing, the bare
+/// word, `word=+` or `word=-`.
+priv fn push_mapped_modifier(mut out: str, word: str, modifier: u8) {
+    if modifier == MAPPED_NONE {
+        return
+    }
+    out.push(word)
+    if modifier == MAPPED_PLUS {
+        out.push("=+")
+    } else if modifier == MAPPED_MINUS {
+        out.push("=-")
+    }
+}
+
+/// Appends `s` as a JSON string, escaped the way `JSON.stringify` does.
+priv fn push_json(mut out: str, s: view str) {
+    let b: [u8] = s
+    let n = b.len()
+    out.push_byte('"')
+    let run: u64 = 0
+    for i in 0..n {
+        let c = b[i]
+        if c >= 0x20 && c != '"' && c != '\\' {
+            continue
+        }
+        if run < i {
+            out.push(s[run..i])
+        }
+        push_json_escape(mut out, c.to_u32())
+        run = i + 1
+    }
+    if run < n {
+        out.push(s[run..n])
+    }
+    out.push_byte('"')
+}
+
+/// Appends the JSON escape of a control character, `"` or `\`.
+priv fn push_json_escape(mut out: str, c: u32) {
+    if c == '"' {
+        out.push("\\\"")
+    } else if c == '\\' {
+        out.push("\\\\")
+    } else if c == 8 {
+        out.push("\\b")
+    } else if c == 9 {
+        out.push("\\t")
+    } else if c == 10 {
+        out.push("\\n")
+    } else if c == 12 {
+        out.push("\\f")
+    } else if c == 13 {
+        out.push("\\r")
+    } else {
+        out.push("\\u")
+        push_hex4(mut out, c)
+    }
+}
+
+/// Appends `c` as four lower-case hexadecimal digits.
+priv fn push_hex4(mut out: str, c: u32) {
+    let digits: [u8] = "0123456789abcdef"
+    out.push_byte(digits[(c >> 12) & 15])
+    out.push_byte(digits[(c >> 8) & 15])
+    out.push_byte(digits[(c >> 4) & 15])
+    out.push_byte(digits[c & 15])
+}
+
+/// Appends the value of the string literal text `src[from..to]` as a JSON string,
+/// decoding its escapes here so that an unpaired surrogate prints as `\udXXX`.
+priv fn push_json_decoded(mut out: str, src: str, from: u64, to: u64) {
+    let b: [u8] = src
+    out.push_byte('"')
+    let i = from
+    let run = from
+    while i < to {
+        let c = b[i]
+        if c == '\\' {
+            if run < i {
+                out.push(src[run..i])
+            }
+            let cp = string_escape(b, mut i, to, true)
+            if cp == ESC_NOTHING || cp == ESC_INVALID || cp == ESC_OCTAL {
+                // nothing to print
+            } else if cp >= 0xd800 && cp <= 0xdfff {
+                out.push("\\u")
+                push_hex4(mut out, cp)
+            } else if cp < 0x20 || cp == '"' || cp == '\\' {
+                push_json_escape(mut out, cp)
+            } else {
+                out.push_scalar(cp)
+            }
+            run = i
+        } else if c == '"' || c < 0x20 {
+            if run < i {
+                out.push(src[run..i])
+            }
+            push_json_escape(mut out, c.to_u32())
+            i += 1
+            run = i
+        } else {
+            i += 1
+        }
+    }
+    if run < to {
+        out.push(src[run..to])
+    }
+    out.push_byte('"')
+}

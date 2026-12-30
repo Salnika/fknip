@@ -1,0 +1,180 @@
+namespace fknip_graph
+
+// What the plugin layer of the real knip did in a run, read from the events
+// `tools/layers/graph/diff.cjs` puts together (see `tools/layers/graph/probe.cjs` and `tools/probe`).
+
+/// The recorded plugin layer results of one workspace.
+pub struct WorkspaceReplay {
+    pub name: str
+    /// The plugins that were on (`enabled` event).
+    pub enabled: Vec<str> = []
+    /// Extensions with a compiler before and after the plugins registered theirs, and
+    /// the ones with an entry compiler (`compilers` event).
+    pub included: Vec<str> = []
+    pub all: Vec<str> = []
+    pub entry: Vec<str> = []
+    pub out_dirs: Vec<fknip.resolve.OutDirMap> = []
+    /// The inputs plugins handed over while they ran (`handle` events).
+    pub handled: Vec<fknip.model.Input> = []
+    pub load_errors: u64 = 0
+    /// What the plugins returned (`inputs` event).
+    pub inputs: Vec<fknip.model.Input> = []
+    pub project_patterns: Vec<str> = []
+    pub config_patterns: Vec<str> = []
+}
+
+/// The recorded plugin layer results of a run.
+pub struct Replay {
+    pub workspaces: Vec<WorkspaceReplay> = []
+    index: Map<str, u32> = Map.new()
+    /// The files whose facts are taken from the recording: path and facts.
+    pub fact_paths: Vec<str> = []
+    pub facts: Vec<fknip.model.FileFacts> = []
+    /// The source files whose script inputs are taken from the recording.
+    pub script_paths: Vec<str> = []
+    pub script_inputs: Vec<Vec<fknip.model.Input>> = []
+    /// The files outside the project whose compiled text is taken from the recording.
+    pub compiled_paths: Vec<str> = []
+    pub compiled_texts: Vec<str> = []
+}
+
+pub fn Replay.at(r: Replay, name: str) -> Option<u64> {
+    match r.index.get_view_str(name) {
+        .Some(i) => .Some(i.to_u64()),
+        .None => .None,
+    }
+}
+
+priv fn replay_slot(mut r: Replay, name: str) -> u64 {
+    if r.index.get_view_str(name) is .Some(i) {
+        return i.to_u64()
+    }
+    r.workspaces.push(WorkspaceReplay { name: name.clone() })
+    r.index.insert(name.clone(), (r.workspaces.len() - 1).to_u32())
+    r.workspaces.len() - 1
+}
+
+priv const INPUT_KIND_NAMES: [str; 10] = ["binary", "catalog", "entry", "project", "config", "dependency", "deferResolve", "deferResolveEntry", "alias", "ignore"]
+
+priv fn input_kind_of(name: str) -> fknip.model.InputKind {
+    if name == "binary" {
+        return .Binary
+    }
+    if name == "catalog" {
+        return .Catalog
+    }
+    if name == "entry" {
+        return .Entry
+    }
+    if name == "project" {
+        return .Project
+    }
+    if name == "config" {
+        return .Config
+    }
+    if name == "dependency" {
+        return .Dependency
+    }
+    if name == "deferResolve" {
+        return .DeferResolve
+    }
+    if name == "deferResolveEntry" {
+        return .DeferResolveEntry
+    }
+    if name == "alias" {
+        return .Alias
+    }
+    .Ignore
+}
+
+/// One of knip's `Input` objects in probe notation.
+pub fn input_of(doc: fknip.data.Doc, v: u32) -> fknip.model.Input {
+    let input = fknip.model.Input {
+        kind: input_kind_of(doc.as_str(doc.get(v, "type")).to_owned()),
+        specifier: doc.as_str(doc.get(v, "specifier")).to_owned(),
+    }
+    input.production = doc.truthy(doc.get(v, "production"))
+    input.optional = doc.truthy(doc.get(v, "optional"))
+    input.is_type_only = doc.truthy(doc.get(v, "isTypeOnly"))
+    input.also_reference_owner = doc.truthy(doc.get(v, "alsoReferenceOwner"))
+    input.dir = doc.as_str(doc.get(v, "dir")).to_owned()
+    input.containing_file_path = doc.as_str(doc.get(v, "containingFilePath")).to_owned()
+    input.allow_include_exports = doc.truthy(doc.get(v, "allowIncludeExports"))
+    input.is_listed = doc.truthy(doc.get(v, "isListed"))
+    input.group = doc.as_str(doc.get(v, "group")).to_owned()
+    input.plugin_name = doc.as_str(doc.get(v, "pluginName")).to_owned()
+    input.catalog_name = doc.as_str(doc.get(v, "catalogName")).to_owned()
+    let prefixes = doc.get(v, "prefixes")
+    if doc.is_array(prefixes) {
+        input.prefixes = doc.str_items(prefixes)
+    } else if doc.is_str(prefixes) {
+        input.prefixes = [doc.as_str(prefixes).to_owned()]
+    }
+    let issue_type = doc.get(v, "issueType")
+    if doc.is_str(issue_type) {
+        input.issue_type = fknip.model.IssueType.of_key(doc.as_str(issue_type).to_owned())
+    }
+    input
+}
+
+/// Reads the events of a replay file, one JSON object per line.
+pub fn read_replay(text: str) -> Replay {
+    let replay = Replay {}
+    for line in text.split("\n") {
+        if line.len() == 0 {
+            continue
+        }
+        let .Ok(doc) = try fknip.data.parse_json(line) else {
+            continue
+        }
+        let root = doc.root
+        let kind = doc.as_str(doc.get(root, "t")).to_owned()
+        if kind == "file" {
+            replay.fact_paths.push(doc.as_str(doc.get(root, "file")).to_owned())
+            replay.facts.push(facts_of(doc, doc.get(root, "node")))
+            continue
+        }
+        if kind == "scriptInputs" {
+            let inputs: Vec<fknip.model.Input> = []
+            for input in doc.items(doc.get(root, "inputs")) {
+                inputs.push(input_of(doc, input))
+            }
+            replay.script_paths.push(doc.as_str(doc.get(root, "file")).to_owned())
+            replay.script_inputs.push(inputs)
+            continue
+        }
+        if kind == "compiled" {
+            replay.compiled_paths.push(doc.as_str(doc.get(root, "file")).to_owned())
+            replay.compiled_texts.push(doc.as_str(doc.get(root, "text")).to_owned())
+            continue
+        }
+        let name = doc.as_str(doc.get(root, "workspace")).to_owned()
+        let at = replay_slot(mut replay, name)
+        if kind == "enabled" {
+            replay.workspaces[at].enabled = doc.str_items(doc.get(root, "plugins"))
+        } else if kind == "compilers" {
+            replay.workspaces[at].included = doc.str_items(doc.get(root, "included"))
+            replay.workspaces[at].all = doc.str_items(doc.get(root, "all"))
+            replay.workspaces[at].entry = doc.str_items(doc.get(root, "entry"))
+        } else if kind == "sourceMaps" {
+            for pair in doc.items(doc.get(root, "pairs")) {
+                replay.workspaces[at].out_dirs.push(fknip.resolve.OutDirMap {
+                    src_dir: doc.as_str(doc.get(pair, "srcDir")).to_owned(),
+                    out_dir: doc.as_str(doc.get(pair, "outDir")).to_owned(),
+                })
+            }
+        } else if kind == "handle" {
+            replay.workspaces[at].handled.push(input_of(doc, doc.get(root, "input")))
+        } else if kind == "loadError" {
+            replay.workspaces[at].load_errors += 1
+        } else if kind == "inputs" {
+            for input in doc.items(doc.get(root, "inputs")) {
+                replay.workspaces[at].inputs.push(input_of(doc, input))
+            }
+        } else if kind == "patterns" {
+            replay.workspaces[at].project_patterns = doc.str_items(doc.get(root, "project"))
+            replay.workspaces[at].config_patterns = doc.str_items(doc.get(root, "config"))
+        }
+    }
+    replay
+}

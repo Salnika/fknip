@@ -1,0 +1,142 @@
+namespace fknip.config
+
+// A configuration written in JavaScript or TypeScript. knip runs such a file; fknip works
+// its value out with `fknip.eval`. The rest of the package reads that value from a `Doc`
+// in the notation of the probe events (`tools/probe/README.md`):
+// - a regular expression is the object `{"$regexp": source, "flags": flags}`;
+// - a function is a `Func` value of the `Doc`, or the object `{"$function": name}`.
+
+/// What a configuration file holds.
+pub struct ConfigFile {
+    /// The configuration is the root.
+    pub doc: fknip.data.Doc
+    /// What a JavaScript or TypeScript file printed while it was evaluated.
+    pub printed: Vec<fknip.eval.ConsoleLine> = []
+    /// The evaluated module: one item for a JavaScript or TypeScript file, whose functions
+    /// can still be called; none for a data file.
+    pub modules: Vec<JsConfig> = []
+}
+
+/// An evaluated configuration module.
+pub struct JsConfig {
+    pub ev: fknip.eval.Evaluator
+    /// The configuration object, a value of `ev.doc`.
+    pub value: u32
+}
+
+/// Evaluates the JavaScript or TypeScript configuration file at `path`. When the module
+/// exports a function, it is called with the parsed command line (`args`) and what it
+/// returns is taken, as knip does.
+///
+/// Fails with knip's error when the file cannot be loaded or its function throws, and with
+/// a reason of fknip's own when the file does something that cannot be worked out without
+/// running it.
+pub fn load_js_config(path: str, args: Args, host: Host) -> ConfigFile needs { std.sys.Fs } fails { Error } {
+    if host.evaluated_config is .Some(json) {
+        let doc = fknip.data.parse_json(json) catch {
+            fknip.data.Error { message, .. } => fail Error.loader("Error loading $path", message)
+        }
+        return ConfigFile { doc }
+    }
+    let ev = fknip.eval.Evaluator.new()
+    ev.cwd = host.cwd.clone()
+    ev.env = host.env.clone()
+    let value = match ev.load(path) {
+        .Ok(v) => v,
+        .Err(e) => fail Error.loader("Error loading $path", e.message),
+    }
+    if ev.doc.is_func(value) {
+        let given = args.to_doc(mut ev.doc)
+        value = match ev.try_call(value, fknip.data.UNDEFINED, [given]) {
+            .Ok(v) => v,
+            .Err(_) => fail Error.configuration("Error running the function from $path"),
+        }
+    }
+    let printed = ev.take_console()
+    if ev.last_abort().len() > 0 && !ev.doc.is_object(value) {
+        fail Error.loader("Error loading $path", "fknip cannot work out its value without running it (${ev.last_abort()})")
+    }
+    let doc = fknip.data.parse_json(ev.to_probe_json(value)) catch {
+        fknip.data.Error { message, .. } => fail Error.loader("Error loading $path", message)
+    }
+    ConfigFile { doc, printed, modules: [JsConfig { ev, value }] }
+}
+
+/// The function `compilers` or `asyncCompilers` give for files with extension `ext` (with
+/// its dot).
+priv fn compiler_function(c: JsConfig, ext: str) -> Option<u32> {
+    let found: Option<u32> = .None
+    for setting in ["compilers", "asyncCompilers"] {
+        let functions = c.ev.doc.get(c.value, setting)
+        for i in 0..c.ev.doc.len(functions) {
+            let f = c.ev.doc.value(functions, i)
+            if c.ev.doc.is_func(f) && compiler_extension(c.ev.doc.key(functions, i)) == ext {
+                found = .Some(f)
+            }
+        }
+    }
+    found
+}
+
+/// Runs the compiler function of the configuration for the file `path`, whose text is
+/// `source` and extension `ext`: the JavaScript to analyse in its place. `.None` when the
+/// configuration has no function for the extension. Fails as knip does when the function
+/// throws or returns something else than a text.
+pub fn JsConfig.compile(mut c: JsConfig, ext: str, path: str, source: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let .Some(f) = compiler_function(c, ext) else {
+        return .None
+    }
+    let text = c.ev.doc.add_str(source)
+    let file = c.ev.doc.add_str(path)
+    let result = match c.ev.try_call(f, fknip.data.UNDEFINED, [text, file]) {
+        .Ok(v) => v,
+        .Err(e) => fail Error { kind: .Compiler, messages: ["Compiler for $ext failed ($path)"], reason: .Some(e.message) },
+    }
+    if c.ev.doc.is_str(result) {
+        return .Some(c.ev.doc.as_str(result).to_owned())
+    }
+    if c.ev.last_abort().len() > 0 {
+        fail Error { kind: .Compiler, messages: ["Compiler for $ext failed ($path)"], reason: .Some("fknip cannot work out its result without running it (${c.ev.last_abort()})") }
+    }
+    fail Error.configuration("Compiler for $ext returned ${type_name(c.ev.doc, result)} for $path; expected a string or PromiseLike<string>")
+}
+
+/// JavaScript's `typeof` for value `v`, but `null` for `null`.
+priv fn type_name(doc: fknip.data.Doc, v: u32) -> str {
+    if doc.is_undefined(v) {
+        return "undefined"
+    }
+    if doc.is_nullish(v) {
+        return "null"
+    }
+    if doc.is_func(v) {
+        return "function"
+    }
+    if doc.is_bool(v) {
+        return "boolean"
+    }
+    if doc.is_num(v) { "number" } else { "object" }
+}
+
+/// True when the file name ends in an extension of a JavaScript or TypeScript module.
+pub fn is_js_config(path: str) -> bool {
+    let ext = fknip.vfs.extname(path)
+    ext == ".js" || ext == ".ts" || ext == ".mjs" || ext == ".cjs" || ext == ".mts" || ext == ".cts" || ext == ".jsx" || ext == ".tsx"
+}
+
+/// The source and the flags of value `v` when it stands for a regular expression.
+pub fn regex_of(doc: fknip.data.Doc, v: u32) -> Option<(str, str)> {
+    if !doc.is_object(v) {
+        return .None
+    }
+    let source = doc.get(v, "$$regexp")
+    if !doc.is_str(source) {
+        return .None
+    }
+    .Some(("${doc.as_str(source)}", "${doc.as_str(doc.get(v, "flags"))}"))
+}
+
+/// True when value `v` stands for a function.
+pub fn is_function(doc: fknip.data.Doc, v: u32) -> bool {
+    doc.is_func(v) || (doc.is_object(v) && doc.has(v, "$$function"))
+}

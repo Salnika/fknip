@@ -1,0 +1,17 @@
+namespace fknip.plugins.biome
+
+/// knip: the function of `args.config`: a directory stands for the `biome` file in it.
+pub fn config_path(option: str, value: str) -> str {
+    if fknip.plugins.ends_with_any(value, [".json", ".jsonc"]) {
+        return value.clone()
+    }
+    "./${fknip.vfs.join(value, "biome")}"
+}
+
+/// knip: `resolveConfig`: the configurations this one extends; `//` is the one of the
+/// root directory.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for specifier in ctx.strs(ctx.get(config, "extends")) {
+        out.config("biome", if specifier == "//" { fknip.vfs.join(ctx.root_cwd, "biome") } else { specifier.clone() })
+    }
+}

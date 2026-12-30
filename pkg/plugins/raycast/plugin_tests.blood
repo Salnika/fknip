@@ -1,0 +1,32 @@
+namespace fknip.plugins.raycast
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("raycast ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: the file of each command and tool" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"@raycast/api":"1"},"commands":[{"name":"a"},{"name":"b"},{"name":"a"},{},{"name":""}],"tools":[{"name":"t"}]}"#)?
+        assert found()? == [
+            "raycast entry:src/a.{js,jsx,ts,tsx} production",
+            "raycast entry:src/b.{js,jsx,ts,tsx} production",
+            "raycast entry:src/tools/t.{js,jsx,ts,tsx} production",
+        ]
+    }
+}
+
+test "resolve_config: a package.json without commands" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"@raycast/api":"1"}}"#)?
+        assert found()? == []
+    }
+}

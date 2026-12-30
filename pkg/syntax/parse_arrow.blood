@@ -1,0 +1,232 @@
+namespace fknip.syntax
+
+// Arrow functions. Whether a `(` starts a parameter list or a parenthesized expression
+// is only known at the `=>` that follows the matching `)`, so the parser first looks a
+// few tokens ahead, and when that does not settle it, tries the parameter list and
+// goes back if no `=>` comes.
+
+/// What the tokens after a `(` say: an expression, a parameter list, or either.
+priv const ARROW_NO: u8 = 0
+priv const ARROW_YES: u8 = 1
+priv const ARROW_MAYBE: u8 = 2
+
+/// The part of an arrow function before `=>`.
+@derive(Copy)
+priv struct ArrowHead {
+    type_params: u32
+    params: List
+    return_type: u32
+}
+
+/// At `(`, `<` or `async`, where an assignment expression starts: parses the arrow
+/// function that starts here. Returns 0, with nothing consumed, when something else
+/// starts here. `in_ternary` says this is the `b` of `a ? b : c`, where an arrow function
+/// with a return type must be followed by the `:` of the conditional.
+priv fn try_parse_arrow(mut p: Parser, in_ternary: bool) -> u32 {
+    let start = p.start
+    let t = p.tok
+    if p.not_arrow.len() != 0 && p.not_arrow.contains(start) {
+        return 0
+    }
+    let c = checkpoint(p)
+    let is_async = false
+    if t == .Async {
+        next(mut p)
+        if nl_before(p) {
+            rewind(mut p, c)
+            return 0
+        }
+        if p.tok.is_ident() {
+            // `async x => ...`
+            let param = parse_binding_ident(mut p)
+            if p.tok == .Arrow {
+                let params = p.ast.add_list([param])
+                return parse_arrow_rest(mut p, start, 0, params, 0, true)
+            }
+            rewind(mut p, c)
+            return 0
+        }
+        if p.tok != .LParen && !(p.tok == .Lt && p.ts) {
+            rewind(mut p, c)
+            return 0
+        }
+        is_async = true
+    }
+    let verdict = ARROW_MAYBE
+    if p.tok == .LParen {
+        verdict = classify_paren(mut p, is_async)
+    } else if !p.ts || (p.jsx && !type_parameters_ahead(mut p)) {
+        // `<`: a JSX element, or a syntax error.
+        verdict = ARROW_NO
+    }
+    if verdict == ARROW_NO {
+        if is_async {
+            rewind(mut p, c)
+        }
+        return 0
+    }
+    if verdict == ARROW_YES {
+        let head = parse_arrow_head(mut p)
+        return parse_arrow_rest(mut p, start, head.type_params, head.params, head.return_type, is_async)
+    }
+    p.speculating += 1
+    let head = parse_arrow_head(mut p)
+    let ok = !p.failed && p.tok == .Arrow
+    let arrow: u32 = 0
+    if ok && in_ternary && head.return_type != 0 {
+        // `a ? (b) : c => d`: the arrow function `(b): c => d` only if a `:` follows it.
+        arrow = parse_arrow_rest(mut p, start, head.type_params, head.params, head.return_type, is_async)
+        ok = !p.failed && p.tok == .Colon
+    }
+    p.speculating -= 1
+    if !ok {
+        rewind(mut p, c)
+        if p.speculating > 0 {
+            p.not_arrow.insert(start)
+        }
+        return 0
+    }
+    if arrow != 0 {
+        return arrow
+    }
+    parse_arrow_rest(mut p, start, head.type_params, head.params, head.return_type, is_async)
+}
+
+/// At `(`: looks at the next tokens to tell a parameter list from an expression.
+/// After `async` a parameter list may also be the arguments of a call to `async`.
+priv fn classify_paren(mut p: Parser, after_async: bool) -> u8 {
+    let s = lex_state(p)
+    next(mut p)
+    let t1 = p.tok
+    let verdict = ARROW_NO
+    if t1 == .RParen {
+        // `()` is no expression: `=>`, a return type or (wrongly) a body follows.
+        next(mut p)
+        let t2 = p.tok
+        if t2 == .Arrow {
+            verdict = ARROW_YES
+        } else if t2 == .Colon {
+            verdict = if after_async { ARROW_MAYBE } else { ARROW_YES }
+        } else if t2 == .LBrace && !after_async {
+            verdict = ARROW_YES
+        }
+    } else if t1 == .Ellipsis {
+        verdict = if after_async { ARROW_MAYBE } else { ARROW_YES }
+    } else if t1 == .LBracket || t1 == .LBrace {
+        verdict = ARROW_MAYBE
+    } else if t1.is_ident() || (t1 == .This && p.ts) {
+        next(mut p)
+        let t2 = p.tok
+        if t2 == .Comma || t2 == .Eq {
+            verdict = ARROW_MAYBE
+        } else if t2 == .RParen {
+            next(mut p)
+            let t3 = p.tok
+            if t3 == .Arrow {
+                verdict = ARROW_YES
+            } else if t3 == .Colon && p.ts {
+                verdict = ARROW_MAYBE
+            }
+        } else if t2 == .Colon {
+            if p.ts {
+                verdict = ARROW_YES
+            }
+        } else if t2 == .Question && p.ts {
+            // `(a?: T`, `(a?)`, `(a?, b`, `(a? = 1`: an optional parameter.
+            next(mut p)
+            let t3 = p.tok
+            if t3 == .Colon || t3 == .Comma || t3 == .Eq || t3 == .RParen {
+                verdict = ARROW_YES
+            }
+        }
+    } else if t1 == .At && p.ts {
+        verdict = ARROW_MAYBE
+    }
+    lex_restore(mut p, s)
+    verdict
+}
+
+/// At `<` in a file with JSX: true when a type parameter list follows and not an
+/// element: `<T,`, `<T extends U`, `<T = U`, `<const T`.
+priv fn type_parameters_ahead(mut p: Parser) -> bool {
+    let s = lex_state(p)
+    next(mut p)
+    let yes = false
+    if p.tok == .Const {
+        next(mut p)
+        yes = p.tok.is_ident()
+    } else if p.tok.is_ident() {
+        next(mut p)
+        let t = p.tok
+        if t == .Comma || t == .Eq {
+            yes = true
+        } else if t == .Extends {
+            next(mut p)
+            let u = p.tok
+            yes = u != .Eq && u != .Gt && u != .Slash
+        }
+    }
+    lex_restore(mut p, s)
+    yes
+}
+
+/// Parses `<T>(params): R`, up to but not including `=>`.
+priv fn parse_arrow_head(mut p: Parser) -> ArrowHead {
+    let type_params: u32 = 0
+    if p.tok == .Lt {
+        type_params = parse_type_parameters(mut p)
+    }
+    let params = List { from: 0, len: 0 }
+    let return_type: u32 = 0
+    if p.tok == .LParen {
+        params = parse_params(mut p)
+        if params.len != 0 && !p.failed && p.ts {
+            let first = p.ast.extra[params.from]
+            if p.ast.nodes[first].kind == .Identifier && p.ast.name(p.text, first) == "this" {
+                // oxc reports it and leaves the parameter out.
+                error_at(mut p, p.ast.nodes[first].start, "An arrow function cannot have a `this` parameter.")
+                params = List { from: params.from + 1, len: params.len - 1 }
+            }
+        }
+        if p.tok == .Colon && p.ts {
+            return_type = parse_return_type(mut p)
+        }
+    } else {
+        unexpected(mut p)
+    }
+    ArrowHead { type_params, params, return_type }
+}
+
+/// Finishes an arrow function whose head is parsed: `=>` and the body.
+priv fn parse_arrow_rest(mut p: Parser, start: u32, type_params: u32, params: List, return_type: u32, is_async: bool) -> u32 {
+    if p.tok != .Arrow {
+        unexpected(mut p)
+        return 0
+    }
+    if nl_before(p) {
+        error_at(mut p, p.start, "Line terminator not permitted before arrow")
+    }
+    next(mut p)
+    let saved = p.ctx
+    // The body is neither a generator nor (unless the arrow is async) an async context,
+    // and never the top level of the file.
+    let base = (saved & ~(CTX_AWAIT | CTX_YIELD | CTX_TOP_LEVEL | CTX_TERNARY_ARROW | CTX_DECORATOR | CTX_STATIC_BLOCK | CTX_AMBIENT)) | (if is_async { CTX_AWAIT } else { 0u32 })
+    let flags: u16 = if is_async { FLAG_ASYNC } else { 0 }
+    let body: u32 = 0
+    if p.tok == .LBrace {
+        p.ctx = (base & ~CTX_NO_IN) | CTX_RETURN
+        body = parse_function_body(mut p)
+    } else {
+        // An expression body is still "inside the `b` of `a ? b : c`".
+        p.ctx = base | (saved & CTX_TERNARY_ARROW)
+        body = parse_assign(mut p)
+        flags = flags | FLAG_EXPRESSION
+    }
+    p.ctx = saved
+    let n = p.ast.begin(.ArrowFunctionExpression, start, p.prev_end, 0, flags)
+    p.ast.put(type_params)
+    p.ast.put_list(params)
+    p.ast.put(return_type)
+    p.ast.put(body)
+    n
+}

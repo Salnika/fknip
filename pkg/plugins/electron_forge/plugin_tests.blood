@@ -1,0 +1,64 @@
+namespace fknip.plugins.electron_forge
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("electron-forge ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: vite plugin and plain items" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@electron-forge/cli":"1","vite":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@electron-forge/plugin-vite/package.json", r#"{"name":"@electron-forge/plugin-vite","version":"1.0.0","main":"index.js"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@electron-forge/plugin-vite/index.js", "exports.P = class P { name = 'vite'; constructor(c) { this.config = c } }")?
+        fknip.plugins.fixture_put("/p/a.vite.ts", "export default {}")?
+        fknip.plugins.fixture_put("/p/b.vite.ts", "export default {}")?
+        fknip.plugins.fixture_put("/p/c.vite.ts", "export default {}")?
+        fknip.plugins.fixture_put("/p/forge.config.js", "const { P } = require('@electron-forge/plugin-vite')\nmodule.exports = { makers: { name: 'maker-one' }, publishers: [null, 'x', { name: 5 }, { platforms: [] }], plugins: [new P({ build: { entry: { a: 'src/a.ts', b: './src/b.ts' }, config: 'a.vite.ts' }, renderer: [{ config: 'b.vite.ts' }, 5] }), { name: '@electron-forge/plugin-vite', config: { build: [{ entry: ['c.ts', 5, '/abs/d.ts'], config: './c.vite.ts' }, 'x'] } }] }")?
+        assert found()? == [
+            "electron-forge dependency:maker-one",
+            "electron-forge deferResolveEntry:/p/src/a.ts production",
+            "electron-forge deferResolveEntry:/p/src/b.ts production",
+            "electron-forge dependency:@electron-forge/plugin-vite",
+            "electron-forge deferResolveEntry:/p/c.ts production",
+            "electron-forge deferResolveEntry:/abs/d.ts production",
+            "electron-forge entry:/p/forge.config.js",
+        ]
+    }
+}
+
+test "resolve_config: webpack plugin" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@electron-forge/cli":"1","webpack":"1"},"config":{"forge":"./conf/forge.js"}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@electron-forge/plugin-webpack/package.json", r#"{"name":"@electron-forge/plugin-webpack","version":"1.0.0","main":"index.js"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@electron-forge/plugin-webpack/index.js", "exports.P = class P { name = 'webpack'; constructor(c) { this.config = c } }")?
+        fknip.plugins.fixture_put("/p/wp.main.js", "module.exports = { entry: './m.js' }")?
+        fknip.plugins.fixture_put("/p/conf/forge.js", "const { P } = require('@electron-forge/plugin-webpack')\nmodule.exports = { plugins: [new P({ mainConfig: './wp.main.js', renderer: { config: { entry: './r.js', module: { rules: [{ use: 'css-loader' }] } }, entryPoints: [{ js: './w.js', preload: { js: './p.js', config: { module: { rules: [{ loader: 'x-loader' }] } } } }, { js: './w2.js' }, 'no'] } })] }")?
+        assert found()? == [
+            "electron-forge deferResolve:css-loader",
+            "electron-forge deferResolveEntry:./r.js dir=/p",
+            "electron-forge deferResolveEntry:/p/w.js production",
+            "electron-forge deferResolveEntry:/p/p.js production",
+            "electron-forge deferResolve:x-loader",
+            "electron-forge deferResolveEntry:/p/w2.js production",
+            "electron-forge entry:/p/conf/forge.js",
+        ]
+    }
+}
+
+test "resolve_config: a list and an empty section" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@electron-forge/cli":"1"},"config":{"forge":{}}}"#)?
+        fknip.plugins.fixture_put("/p/forge.config.ts", "export default []")?
+        assert found()? == [
+            "electron-forge entry:/p/forge.config.ts",
+        ]
+    }
+}

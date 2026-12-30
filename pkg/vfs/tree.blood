@@ -1,0 +1,233 @@
+namespace fknip.vfs
+
+/// The answer of a name lookup that never touches the disk.
+@derive(Copy, Eq)
+pub enum Lookup {
+    /// The directory has not been listed yet: nothing is known.
+    Unlisted
+    /// The directory was listed and has no such name.
+    Missing
+    /// The directory holds the name; `kind` is what the listing saw.
+    Found { kind: EntryKind }
+}
+
+/// A cache of directory listings, shared by everything that looks at the disk.
+///
+/// Each directory is read at most once (`list`). Its entries are kept sorted by name, in
+/// byte order, so walks are deterministic and a name is found by binary search. The
+/// read-only queries (`peek`, `is_listed`, `lookup`, `lookup_path`) never touch the disk
+/// and can run on several worker threads over one borrowed tree; a worker that needs a
+/// directory nobody listed reads it itself (`read_dir`) and the owner of the tree stores
+/// it afterwards (`adopt`).
+///
+/// Directory keys are the paths as given: pass absolute, normalized paths. A trailing
+/// slash is ignored. Names are compared byte for byte, also on a file system that
+/// ignores case.
+pub struct Tree {
+    priv dirs: Map<str, Vec<Entry>>
+    /// What each symbolic link that was asked about leads to: `File`, `Dir` or `Other`,
+    /// and `Symlink` for a link that leads nowhere.
+    priv links: Map<str, EntryKind>
+}
+
+/// An empty tree: nothing listed yet.
+pub fn Tree.new() -> Tree {
+    Tree { dirs: Map.new(), links: Map.new() }
+}
+
+/// The entries of `dir`, sorted by name. The directory is read on the first call and
+/// remembered. A directory that is missing or cannot be read (or a path that is no
+/// directory) has an empty listing.
+pub fn Tree.list(mut t: Tree, dir: str) -> [Entry] from { t } needs { std.sys.Fs } {
+    let i = listing_index(mut t, dir, false)
+    t.dirs.values_view()[i].view_of()
+}
+
+/// The entries of `dir` when it has been listed before, without touching the disk.
+pub fn Tree.peek(t: Tree, dir: str) -> Option<[Entry]> from { t } {
+    let .Some(i) = t.dirs.index_of_str_opt(dir_key(dir)) else {
+        return .None
+    }
+    .Some(t.dirs.values_view()[i].view_of())
+}
+
+/// True when `dir` has been listed (even if it turned out missing or empty).
+pub fn Tree.is_listed(t: Tree, dir: str) -> bool {
+    t.dirs.contains_str(dir_key(dir))
+}
+
+/// Looks `name` up in the listing of `dir` without touching the disk: a binary search
+/// over the sorted entries, no allocation.
+pub fn Tree.lookup(t: Tree, dir: str, name: str) -> Lookup {
+    let .Some(i) = t.dirs.index_of_str_opt(dir_key(dir)) else {
+        return .Unlisted
+    }
+    let entries: [Entry] = t.dirs.values_view()[i].view_of()
+    let .Some(at) = find_entry(entries, name) else {
+        return .Missing
+    }
+    .Found(entries[at].kind)
+}
+
+/// What the listings say about `path`, without touching the disk: `lookup` with the path
+/// split into its directory and name. A symbolic link whose target was asked for before
+/// (by `is_file`, `is_dir` or `exists`) answers as that target, and as `Missing` when it
+/// leads nowhere; a link nobody asked about stays `Found(.Symlink)`. `Unlisted` also
+/// stands for a path no listing can name (the root, a last segment `.` or `..`).
+pub fn Tree.lookup_path(t: Tree, path: str) -> Lookup {
+    let b: [u8] = path
+    if b.len() == 0 {
+        return .Missing
+    }
+    let wants_dir = b.len() > 1 && b[b.len() - 1] == '/'
+    let key: view str = dir_key(path)
+    let name: view str = basename(key)
+    if name.len() == 0 || name == "." || name == ".." {
+        return .Unlisted
+    }
+    let .Some(i) = t.dirs.index_of_str_opt(dirname(key)) else {
+        return .Unlisted
+    }
+    let entries: [Entry] = t.dirs.values_view()[i].view_of()
+    let .Some(at) = find_entry(entries, name) else {
+        return .Missing
+    }
+    let kind = entries[at].kind
+    if kind is .Symlink {
+        let .Some(target) = t.links.lookup_str(key) else {
+            return .Found(.Symlink)
+        }
+        if target is .Symlink {
+            return .Missing
+        }
+        kind = target
+    }
+    if wants_dir && !(kind is .Dir) {
+        return .Missing
+    }
+    .Found(kind)
+}
+
+/// Stores a listing of `dir` that was read elsewhere, by `read_dir` on a worker thread.
+/// A directory that is already listed keeps the listing it has.
+pub fn Tree.adopt(mut t: Tree, dir: str, move entries: Vec<Entry>) {
+    let key: view str = dir_key(dir)
+    if t.dirs.contains_str(key) {
+        return
+    }
+    sort_entries(mut entries)
+    t.dirs.insert(key.to_owned(), move entries)
+}
+
+/// True when `path` is a regular file, or a symbolic link that leads to one (what Node's
+/// `statSync(path).isFile()` says). Answered from the listing of the parent directory,
+/// which is read if needed; a link is resolved once and remembered.
+///
+/// The first question about a directory reads all of it: for a single path in a large
+/// directory nobody else looks at, the uncached `is_file` is cheaper.
+pub fn Tree.is_file(mut t: Tree, path: str) -> bool needs { std.sys.Fs } {
+    target_kind(mut t, path) is .Some(.File)
+}
+
+/// True when `path` is a directory, or a symbolic link that leads to one.
+pub fn Tree.is_dir(mut t: Tree, path: str) -> bool needs { std.sys.Fs } {
+    target_kind(mut t, path) is .Some(.Dir)
+}
+
+/// True when something stands at `path`. Like Node's `existsSync`, a symbolic link that
+/// leads nowhere does not count.
+pub fn Tree.exists(mut t: Tree, path: str) -> bool needs { std.sys.Fs } {
+    target_kind(mut t, path).is_some()
+}
+
+/// Drops what is remembered about `dir`: its listing and the symbolic links in it. The
+/// next `list` reads the directory again. Other directories, also those below `dir`,
+/// are kept.
+pub fn Tree.forget(mut t: Tree, dir: str) {
+    let key: view str = dir_key(dir)
+    let _ = t.dirs.remove(key)
+    if t.links.len() > 0 {
+        t.links.retain { path, _kind => dirname(path) != key }
+    }
+}
+
+/// Drops everything: every directory is read again when asked for.
+pub fn Tree.clear(mut t: Tree) {
+    t.dirs.clear()
+    t.links.clear()
+}
+
+/// How many directories have been listed.
+pub fn Tree.listed_count(t: Tree) -> u64 {
+    t.dirs.len()
+}
+
+/// The form of a directory path used as a key: without trailing slashes (the root keeps
+/// its one slash).
+priv fn dir_key(dir: str) -> view str from { dir } {
+    let b: [u8] = dir
+    let end = b.len()
+    while end > 1 && b[end - 1] == '/' {
+        end -= 1
+    }
+    dir[0..end]
+}
+
+/// The index in `t.dirs` of the listing of `path` (or of its parent directory when
+/// `of_parent` is set), reading the directory when it is new.
+///
+/// Takes the caller's path and derives the key here: a `view` argument beside the `mut`
+/// tree would count as kept by the tree.
+priv fn listing_index(mut t: Tree, path: str, of_parent: bool) -> u64 needs { std.sys.Fs } {
+    let dir: view str = dir_key(path)
+    let key: view str = if of_parent { dirname(dir) } else { dir }
+    if t.dirs.index_of_str_opt(key) is .Some(i) {
+        return i
+    }
+    let entries = read_dir(key)
+    t.dirs.put(key.to_owned(), move entries)
+}
+
+/// What stands at `path` once symbolic links are followed; `.None` when nothing does.
+/// A path with a trailing slash only counts when it is a directory, as for `stat(2)`.
+priv fn target_kind(mut t: Tree, path: str) -> Option<EntryKind> needs { std.sys.Fs } {
+    let b: [u8] = path
+    if b.len() == 0 {
+        return .None
+    }
+    let wants_dir = b.len() > 1 && b[b.len() - 1] == '/'
+    let key: view str = dir_key(path)
+    let name: view str = basename(key)
+    if name.len() == 0 || name == "." || name == ".." {
+        // The root, or a path that is not normalized: no parent listing names it.
+        return stat_kind(path)
+    }
+    let i = listing_index(mut t, path, true)
+    let entries: [Entry] = t.dirs.values_view()[i].view_of()
+    let .Some(at) = find_entry(entries, name) else {
+        return .None
+    }
+    let kind = entries[at].kind
+    if kind is .Symlink {
+        kind = link_target_kind(mut t, path)
+        if kind is .Symlink {
+            return .None
+        }
+    }
+    if wants_dir && !(kind is .Dir) {
+        return .None
+    }
+    .Some(kind)
+}
+
+/// What the symbolic link at `path` leads to, asked from the disk once and remembered.
+/// `Symlink` stands for a link that leads nowhere.
+priv fn link_target_kind(mut t: Tree, path: str) -> EntryKind needs { std.sys.Fs } {
+    let key: view str = dir_key(path)
+    if t.links.lookup_str(key) is .Some(known) {
+        return known
+    }
+    let kind: EntryKind = stat_kind(key) ?? .Symlink
+    t.links.insert(key.to_owned(), kind)
+    kind
+}

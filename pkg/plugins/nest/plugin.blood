@@ -1,0 +1,59 @@
+namespace fknip.plugins.nest
+
+/// knip's `getEntryFile`: the file of the last `--entryFile`; empty when there is none.
+priv fn entry_file_arg(parsed: fknip.shell.ParsedArgs) -> str {
+    let files = fknip.plugins.arg_texts(parsed, "entryFile")
+    if files.len() > 0 { files[files.len() - 1].clone() } else { "" }
+}
+
+/// `v ?? fallback` for a text of the configuration.
+priv fn text_or(ctx: fknip.plugins.Ctx, v: u32, fallback: str) -> str {
+    if ctx.is_nullish(v) { fallback.clone() } else { ctx.string_of(v) }
+}
+
+/// knip: `resolveConfig`: the schematics collection, the main file of the application
+/// and of each application of a monorepo, and the one `nest start --entryFile` names.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let collection = ctx.str(ctx.get(config, "collection"))
+    if collection.len() > 0 {
+        out.dependency(collection)
+    }
+    let entry_file = text_or(ctx, ctx.get(config, "entryFile"), "main")
+    let source_root = text_or(ctx, ctx.get(config, "sourceRoot"), "src")
+    out.production_entry(fknip.vfs.join3(ctx.cwd, source_root, "$entry_file.{js,ts}"))
+    out.production_entry(fknip.vfs.join(ctx.cwd, "$entry_file.{js,ts}"))
+    for project in ctx.values(ctx.get(config, "projects")) {
+        let project_root = ctx.str(ctx.get(project, "sourceRoot"))
+        if ctx.str(ctx.get(project, "type")) == "library" || project_root.len() == 0 {
+            continue
+        }
+        let pattern = "${text_or(ctx, ctx.get(project, "entryFile"), entry_file)}.{js,ts}"
+        out.production_entry(fknip.vfs.join3(ctx.config_file_dir, project_root, pattern))
+        out.production_entry(fknip.vfs.join(ctx.cwd, pattern))
+    }
+    for command in ctx.config_args {
+        let file = entry_file_arg(command.args)
+        if file.len() > 0 {
+            out.entry_path(fknip.vfs.join3(ctx.cwd, source_root, file))
+        }
+    }
+}
+
+/// knip: `args.resolveInputs`: the configuration and the main file of `nest start` and
+/// `nest build`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out = fknip.plugins.Inputs.new()
+    if !fknip.plugins.is_one_of(fknip.plugins.positional_text(parsed, 0), ["start", "build"]) {
+        return out.items
+    }
+    let config_files = fknip.plugins.arg_texts(parsed, "config")
+    if config_files.len() > 0 && config_files[config_files.len() - 1].len() > 0 {
+        out.config("nest", config_files[config_files.len() - 1])
+    }
+    let file = entry_file_arg(parsed)
+    if file.len() > 0 {
+        out.entry_path(fknip.vfs.join3(cwd, "src", file))
+        out.entry_path(fknip.vfs.join(cwd, file))
+    }
+    out.items
+}

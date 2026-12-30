@@ -1,0 +1,63 @@
+namespace fknip.extract
+
+/// knip's `dynamicImportsWithinTemplate` (`compilers/svelte.ts`): the `import("x")`
+/// calls in the `{...}` expressions of a Svelte template, joined with `;\n`. Scripts,
+/// styles and HTML comments are left out, and so is an `import(` inside a string or a
+/// comment of an expression.
+pub fn dynamic_imports_within_template(text: str) -> str {
+    let out = ""
+    let .Some(scripts) = compiled(SCRIPT_BLOCK) else {
+        return out
+    }
+    let .Some(styles) = compiled(STYLE_BLOCK) else {
+        return out
+    }
+    let .Some(comments) = compiled(HTML_COMMENT) else {
+        return out
+    }
+    let .Some(expressions) = compiled(SVELTE_EXPRESSION) else {
+        return out
+    }
+    let .Some(non_code) = compiled(JS_NON_CODE) else {
+        return out
+    }
+    let .Some(imports) = compiled(DYNAMIC_IMPORT) else {
+        return out
+    }
+    let template = comments.replace(styles.replace(scripts.replace(text, ""), ""), "")
+    if !std.text.contains(template, "import") {
+        return out
+    }
+    let first = true
+    let at: u64 = 0
+    while expressions.find(template, at) is .Some(m) {
+        at = after_match(m)
+        let expression = own(template[m.start..m.end])
+        // The strings and comments of the expression.
+        let skipped: Vec<fknip.text.Match> = []
+        let from: u64 = 0
+        while non_code.find(expression, from) is .Some(span) {
+            skipped.push(span)
+            from = after_match(span)
+        }
+        from = 0
+        while imports.find(expression, from) is .Some(found) {
+            from = after_match(found)
+            let in_code = true
+            for span in skipped {
+                if found.start >= span.start && found.start < span.end {
+                    in_code = false
+                    break
+                }
+            }
+            if in_code {
+                if !first {
+                    out.push(";\n")
+                }
+                first = false
+                out.push(expression[found.start..found.end])
+            }
+        }
+    }
+    out
+}

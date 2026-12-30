@@ -1,0 +1,549 @@
+namespace fknip.data
+
+/// What a value is. `Func` and `Opaque` only come from the static evaluation of JavaScript
+/// config modules: a function nobody could call, and a value known to exist but not computed.
+@repr(u8)
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Undefined,
+    Null,
+    Bool,
+    Num,
+    Str,
+    Array,
+    Object,
+    Func,
+    Opaque,
+}
+
+/// Ids that mean the same value in every `Doc`.
+pub const UNDEFINED: u32 = 0
+pub const NULL: u32 = 1
+pub const FALSE: u32 = 2
+pub const TRUE: u32 = 3
+
+/// `Node.flags` of a `Bool`: set for `true`.
+priv const FLAG_TRUE: u8 = 1
+/// `Node.flags` of a `Num`: the source spelled it as an integer (no fraction, no exponent).
+priv const FLAG_INT: u8 = 2
+
+/// One value: 12 bytes, stored by value in `Doc.nodes`.
+///
+/// What `a` and `b` hold depends on the kind. `Num`: the low and the high half of the `f64`
+/// bits. `Str`: byte offset and byte length in `Doc.text`. `Array`: first slot in `Doc.kids`
+/// and item count. `Object`: first slot in `Doc.kids` and entry count, three slots per entry
+/// (key offset, key length, value id). `Func`: `a` is the payload its maker chose.
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind
+    pub flags: u8
+    pub a: u32
+    pub b: u32
+}
+
+/// A lone UTF-16 surrogate that a `\u` escape asked for. `text` holds U+FFFD at `at`, because
+/// a `str` cannot hold half a pair; the JSON writer prints `unit` back as JavaScript would.
+@derive(Copy)
+priv struct LoneSurrogate {
+    priv at: u32
+    priv unit: u32
+}
+
+/// A tree of JavaScript-like values (what `JSON.parse` returns, plus `undefined`).
+///
+/// A value is a `u32` id that only means something with the `Doc` it came from. Id 0 is
+/// `undefined`, and every question about a missing key, an item past the end or a field of
+/// something that is not an object answers 0, so chains of lookups need no checks in between.
+/// Arrays and objects may share children. Objects keep their keys in JavaScript order:
+/// insertion order, with the array-index-like keys (`"0"`, `"12"`) first, in numeric order.
+pub struct Doc {
+    /// The value a reader produced. 0 in a `Doc` that was built by hand.
+    pub root: u32
+    priv nodes: Vec<Node>
+    /// Children of arrays and objects, see `Node`.
+    priv kids: Vec<u32>
+    /// Every string and key, back to back.
+    priv text: str
+    /// Children of the containers being built, see `begin_array` and `begin_object`.
+    priv stack: Vec<u32>
+    /// For each container being built: where its children start in `stack`, and its kind.
+    priv frames: Vec<u32>
+    priv lone: Vec<LoneSurrogate>
+    /// Scratch table used to find duplicate keys in large objects.
+    priv slots: Vec<u32>
+}
+
+pub fn Doc.new() -> Doc {
+    let d = Doc { root: 0, nodes: [], kids: [], text: "", stack: [], frames: [], lone: [], slots: [] }
+    seed(mut d)
+    d
+}
+
+/// Empties the document and keeps its capacity, so one `Doc` can serve many files.
+pub fn Doc.reset(mut d: Doc) {
+    d.root = 0
+    d.nodes.clear()
+    d.kids.clear()
+    d.text.clear()
+    d.stack.clear()
+    d.frames.clear()
+    d.lone.clear()
+    seed(mut d)
+}
+
+/// Adds the values every document has at fixed ids: `undefined`, `null`, `false`, `true`.
+priv fn seed(mut d: Doc) {
+    d.nodes.push(Node { kind: .Undefined, flags: 0, a: 0, b: 0 })
+    d.nodes.push(Node { kind: .Null, flags: 0, a: 0, b: 0 })
+    d.nodes.push(Node { kind: .Bool, flags: 0, a: 0, b: 0 })
+    d.nodes.push(Node { kind: .Bool, flags: FLAG_TRUE, a: 0, b: 0 })
+}
+
+/// Number of values stored, the four fixed ones included.
+@inline
+pub fn Doc.node_count(d: Doc) -> u64 {
+    d.nodes.len()
+}
+
+// --- Asking what a value is.
+
+@inline
+pub fn Doc.kind(d: Doc, v: u32) -> Kind {
+    d.nodes[v.to_u64()].kind
+}
+
+@inline
+pub fn Doc.is_undefined(d: Doc, v: u32) -> bool {
+    d.nodes[v.to_u64()].kind == .Undefined
+}
+
+@inline
+pub fn Doc.is_null(d: Doc, v: u32) -> bool {
+    d.nodes[v.to_u64()].kind == .Null
+}
+
+/// True for `undefined` and `null`: what `x == null` and `x ?? y` test in JavaScript.
+@inline
+pub fn Doc.is_nullish(d: Doc, v: u32) -> bool {
+    let k = d.nodes[v.to_u64()].kind
+    k == .Undefined || k == .Null
+}
+
+@inline
+pub fn Doc.is_bool(d: Doc, v: u32) -> bool {
+    d.nodes[v.to_u64()].kind == .Bool
+}
+
+@inline
+pub fn Doc.is_num(d: Doc, v: u32) -> bool {
+    d.nodes[v.to_u64()].kind == .Num
+}
+
+/// True for a number that its source spelled as an integer: `3`, not `3.0` or `3e0`.
+@inline
+pub fn Doc.is_int(d: Doc, v: u32) -> bool {
+    let n = d.nodes[v.to_u64()]
+    n.kind == .Num && (n.flags & FLAG_INT) != 0
+}
+
+@inline
+pub fn Doc.is_str(d: Doc, v: u32) -> bool {
+    d.nodes[v.to_u64()].kind == .Str
+}
+
+/// `Array.isArray(v)`.
+@inline
+pub fn Doc.is_array(d: Doc, v: u32) -> bool {
+    d.nodes[v.to_u64()].kind == .Array
+}
+
+/// True for a plain object: not an array, not `null`.
+@inline
+pub fn Doc.is_object(d: Doc, v: u32) -> bool {
+    d.nodes[v.to_u64()].kind == .Object
+}
+
+@inline
+pub fn Doc.is_func(d: Doc, v: u32) -> bool {
+    d.nodes[v.to_u64()].kind == .Func
+}
+
+@inline
+pub fn Doc.is_opaque(d: Doc, v: u32) -> bool {
+    d.nodes[v.to_u64()].kind == .Opaque
+}
+
+// --- Reading scalars.
+
+/// The text of a string; empty for anything else.
+@inline
+pub fn Doc.as_str(d: Doc, v: u32) -> view str from { d } {
+    let n = d.nodes[v.to_u64()]
+    if n.kind != .Str {
+        return ""
+    }
+    let from = n.a.to_u64()
+    d.text[from..from + n.b.to_u64()]
+}
+
+/// True only for the boolean `true`. `truthy` is the JavaScript `if (v)` test.
+@inline
+pub fn Doc.as_bool(d: Doc, v: u32) -> bool {
+    let n = d.nodes[v.to_u64()]
+    n.kind == .Bool && n.flags == FLAG_TRUE
+}
+
+/// The value of a number; 0 for anything else.
+@inline
+pub fn Doc.as_num(d: Doc, v: u32) -> f64 {
+    let n = d.nodes[v.to_u64()]
+    if n.kind != .Num {
+        return 0.0
+    }
+    std.f64.from_bits(n.a.to_u64() | (n.b.to_u64() << 32))
+}
+
+/// A number cut to an integer (toward zero, held at the `i64` limits); 0 for anything else
+/// and for NaN.
+pub fn Doc.as_i64(d: Doc, v: u32) -> i64 {
+    d.as_num(v).to_i64()
+}
+
+/// The payload of a `Func`; 0 for anything else.
+@inline
+pub fn Doc.func_payload(d: Doc, v: u32) -> u32 {
+    let n = d.nodes[v.to_u64()]
+    if n.kind == .Func { n.a } else { 0 }
+}
+
+/// What `if (v)` decides in JavaScript: false for `undefined`, `null`, `false`, `0`, `NaN`
+/// and the empty string.
+pub fn Doc.truthy(d: Doc, v: u32) -> bool {
+    let n = d.nodes[v.to_u64()]
+    match n.kind {
+        .Undefined => false,
+        .Null => false,
+        .Bool => n.flags == FLAG_TRUE,
+        .Num => {
+            let x = std.f64.from_bits(n.a.to_u64() | (n.b.to_u64() << 32))
+            x != 0.0 && !x.is_nan()
+        },
+        .Str => n.b != 0,
+        .Array => true,
+        .Object => true,
+        .Func => true,
+        .Opaque => true,
+    }
+}
+
+// --- Arrays and objects.
+
+/// Number of items of an array or of entries of an object; 0 for anything else.
+@inline
+pub fn Doc.len(d: Doc, v: u32) -> u64 {
+    let n = d.nodes[v.to_u64()]
+    if n.kind == .Array || n.kind == .Object { n.b.to_u64() } else { 0 }
+}
+
+/// Item `i` of an array; 0 past the end or when `v` is not an array.
+@inline
+pub fn Doc.item(d: Doc, v: u32, i: u64) -> u32 {
+    let n = d.nodes[v.to_u64()]
+    if n.kind != .Array || i >= n.b.to_u64() {
+        return 0
+    }
+    d.kids[n.a.to_u64() + i]
+}
+
+/// The items of an array, to loop over: `for item in d.items(v)`. Empty when `v` is not an
+/// array.
+@inline
+pub fn Doc.items(d: Doc, v: u32) -> [u32] from { d } {
+    let n = d.nodes[v.to_u64()]
+    if n.kind != .Array {
+        return d.kids[0..0]
+    }
+    let from = n.a.to_u64()
+    d.kids[from..from + n.b.to_u64()]
+}
+
+/// Key of entry `i` of an object, in JavaScript's `Object.keys` order; empty past the end or
+/// when `v` is not an object.
+@inline
+pub fn Doc.key(d: Doc, v: u32, i: u64) -> view str from { d } {
+    let n = d.nodes[v.to_u64()]
+    if n.kind != .Object || i >= n.b.to_u64() {
+        return ""
+    }
+    let at = n.a.to_u64() + i * 3
+    let from = d.kids[at].to_u64()
+    d.text[from..from + d.kids[at + 1].to_u64()]
+}
+
+/// Value of entry `i` of an object; 0 past the end or when `v` is not an object.
+@inline
+pub fn Doc.value(d: Doc, v: u32, i: u64) -> u32 {
+    let n = d.nodes[v.to_u64()]
+    if n.kind != .Object || i >= n.b.to_u64() {
+        return 0
+    }
+    d.kids[n.a.to_u64() + i * 3 + 2]
+}
+
+/// Slot in `kids` of the entry of object node `n` whose key is `key`.
+priv fn find_entry(d: Doc, n: Node, key: [u8]) -> Option<u64> {
+    let text: [u8] = d.text
+    let want = key.len()
+    let at = n.a.to_u64()
+    let end = at + n.b.to_u64() * 3
+    while at < end {
+        if d.kids[at + 1].to_u64() == want {
+            let from = d.kids[at].to_u64()
+            // A key holding a lone surrogate is no key a `str` can spell.
+            if std.bytes.eq(text[from..from + want], key) && (d.lone.len() == 0 || !has_lone(d.lone, from, want)) {
+                return .Some(at)
+            }
+        }
+        at += 3
+    }
+    .None
+}
+
+/// Slot in `kids` of the entry of object node `n` whose key equals bytes `from..from + len`
+/// of the text of `other`, lone surrogates included.
+priv fn find_entry_of(d: Doc, n: Node, other: Doc, from: u64, len: u64) -> Option<u64> {
+    let text: [u8] = d.text
+    let theirs: [u8] = other.text
+    let key = theirs[from..from + len]
+    let at = n.a.to_u64()
+    let end = at + n.b.to_u64() * 3
+    while at < end {
+        if d.kids[at + 1].to_u64() == len {
+            let mine = d.kids[at].to_u64()
+            if std.bytes.eq(text[mine..mine + len], key) && same_lone(d.lone, mine, other.lone, from, len) {
+                return .Some(at)
+            }
+        }
+        at += 3
+    }
+    .None
+}
+
+/// Index in `lone` of the first lone surrogate at or after byte `at` of the text.
+priv fn first_lone(lone: Vec<LoneSurrogate>, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = lone.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if lone[mid].at.to_u64() < at {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    low
+}
+
+/// True when bytes `from..from + len` of the text hold a lone surrogate.
+priv fn has_lone(lone: Vec<LoneSurrogate>, from: u64, len: u64) -> bool {
+    let i = first_lone(lone, from)
+    i < lone.len() && lone[i].at.to_u64() < from + len
+}
+
+/// True when two spans of text with the same bytes, `a..a + len` of one document and
+/// `b..b + len` of another (or the same), also have the same lone surrogates at the same
+/// places. `x` and `y` are the `lone` tables of the two documents.
+priv fn same_lone(x: Vec<LoneSurrogate>, a: u64, y: Vec<LoneSurrogate>, b: u64, len: u64) -> bool {
+    if x.len() == 0 && y.len() == 0 {
+        return true
+    }
+    let i = first_lone(x, a)
+    let j = first_lone(y, b)
+    loop {
+        let more_x = i < x.len() && x[i].at.to_u64() < a + len
+        let more_y = j < y.len() && y[j].at.to_u64() < b + len
+        if !more_x || !more_y {
+            return more_x == more_y
+        }
+        if x[i].at.to_u64() - a != y[j].at.to_u64() - b || x[i].unit != y[j].unit {
+            return false
+        }
+        i += 1
+        j += 1
+    }
+}
+
+/// `key` as an array index when it is spelled the way JavaScript spells one: digits with no
+/// leading zero, below 2^32 - 1.
+priv fn array_index(key: [u8]) -> Option<u64> {
+    let n = key.len()
+    if n == 0 || n > 10 || (key[0] == '0' && n > 1) {
+        return .None
+    }
+    let x: u64 = 0
+    for c in key {
+        if c < '0' || c > '9' {
+            return .None
+        }
+        x = x * 10 + (c - '0').to_u64()
+    }
+    if x >= 4294967295 { .None } else { .Some(x) }
+}
+
+/// `v[key]`: the value under `key` of an object, or item `key` of an array when `key` is an
+/// index such as `"0"`. 0 when there is no such entry or `v` is neither.
+pub fn Doc.get(d: Doc, v: u32, key: str) -> u32 {
+    let n = d.nodes[v.to_u64()]
+    if n.kind == .Object {
+        if find_entry(d, n, key) is .Some(at) {
+            return d.kids[at + 2]
+        }
+        return 0
+    }
+    if n.kind == .Array {
+        if array_index(key) is .Some(i) {
+            if i < n.b.to_u64() {
+                return d.kids[n.a.to_u64() + i]
+            }
+        }
+    }
+    0
+}
+
+/// `v?.[path[0]]?.[path[1]]...`: follows the keys one after the other.
+pub fn Doc.get_path(d: Doc, v: u32, path: [str]) -> u32 {
+    let at = v
+    for key in path {
+        at = d.get(at, key)
+        if at == 0 {
+            return 0
+        }
+    }
+    at
+}
+
+/// True when object `v` has an entry named `key`, even one whose value is `undefined`
+/// (`key in v` in JavaScript).
+pub fn Doc.has(d: Doc, v: u32, key: str) -> bool {
+    let n = d.nodes[v.to_u64()]
+    n.kind == .Object && find_entry(d, n, key) is .Some(_)
+}
+
+/// Calls `visit(key, value)` for every entry of an object, in `Object.keys` order. Does
+/// nothing when `v` is not an object.
+pub fn Doc.each_entry(d: Doc, v: u32, visit: (view str, u32) -> ()) {
+    let n = d.nodes[v.to_u64()]
+    if n.kind != .Object {
+        return
+    }
+    let at = n.a.to_u64()
+    let end = at + n.b.to_u64() * 3
+    while at < end {
+        let from = d.kids[at].to_u64()
+        let key: view str = d.text[from..from + d.kids[at + 1].to_u64()]
+        visit(key, d.kids[at + 2])
+        at += 3
+    }
+}
+
+/// Calls `visit` with each string of `v` when it is an array (other items are skipped), or
+/// with `v` itself when it is a string: knip takes `string | string[]` in many places.
+pub fn Doc.each_str(d: Doc, v: u32, visit: (view str) -> ()) {
+    let n = d.nodes[v.to_u64()]
+    if n.kind == .Str {
+        visit(d.as_str(v))
+        return
+    }
+    if n.kind != .Array {
+        return
+    }
+    let from = n.a.to_u64()
+    for i in from..from + n.b.to_u64() {
+        let item = d.kids[i]
+        if d.nodes[item.to_u64()].kind == .Str {
+            visit(d.as_str(item))
+        }
+    }
+}
+
+/// The strings of an array, or a string on its own as a one-item list; empty for anything
+/// else. This is knip's `arrayify`.
+pub fn Doc.str_items(d: Doc, v: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    d.each_str(v, { s => out.push(s.to_owned()) })
+    out
+}
+
+// --- Comparing.
+
+/// True when `a` (in `a_doc`) and `b` (in `b_doc`) hold the same data: same kinds, same
+/// scalars, arrays item by item, objects entry by entry whatever the order of their keys.
+/// `NaN` equals `NaN`. Two `Func` are equal when their payloads are; an `Opaque` value equals
+/// nothing, because nobody knows what it is.
+pub fn equals(a_doc: Doc, a: u32, b_doc: Doc, b: u32) -> bool {
+    let todo: Vec<u32> = []
+    todo.push(a)
+    todo.push(b)
+    while todo.len() > 0 {
+        let y = todo.pop() ?? 0
+        let x = todo.pop() ?? 0
+        let m = a_doc.nodes[x.to_u64()]
+        let n = b_doc.nodes[y.to_u64()]
+        if m.kind != n.kind {
+            return false
+        }
+        match m.kind {
+            .Undefined => {},
+            .Null => {},
+            .Bool => {
+                if m.flags != n.flags {
+                    return false
+                }
+            },
+            .Num => {
+                let p = a_doc.as_num(x)
+                let q = b_doc.as_num(y)
+                if p != q && !(p.is_nan() && q.is_nan()) {
+                    return false
+                }
+            },
+            .Str => {
+                if a_doc.as_str(x) != b_doc.as_str(y) || !same_lone(a_doc.lone, m.a.to_u64(), b_doc.lone, n.a.to_u64(), m.b.to_u64()) {
+                    return false
+                }
+            },
+            .Array => {
+                if m.b != n.b {
+                    return false
+                }
+                let p = m.a.to_u64()
+                let q = n.a.to_u64()
+                for i in 0..m.b.to_u64() {
+                    todo.push(a_doc.kids[p + i])
+                    todo.push(b_doc.kids[q + i])
+                }
+            },
+            .Object => {
+                if m.b != n.b {
+                    return false
+                }
+                let p = m.a.to_u64()
+                for i in 0..m.b.to_u64() {
+                    let e = p + i * 3
+                    let .Some(at) = find_entry_of(b_doc, n, a_doc, a_doc.kids[e].to_u64(), a_doc.kids[e + 1].to_u64()) else { return false }
+                    todo.push(a_doc.kids[e + 2])
+                    todo.push(b_doc.kids[at + 2])
+                }
+            },
+            .Func => {
+                if m.a != n.a {
+                    return false
+                }
+            },
+            .Opaque => {
+                return false
+            },
+        }
+    }
+    true
+}

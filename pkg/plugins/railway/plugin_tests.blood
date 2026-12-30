@@ -1,0 +1,67 @@
+namespace fknip.plugins.railway
+
+// The expected values are the real knip's for the same files and commands.
+// Their commands run Node.js: fknip.plugins.node.meta must be there.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("railway ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: commands" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"railway":"1"},"workspaces":["services/*"],"scripts":{"serve":"node root.js"}}"#)?
+        fknip.plugins.fixture_put("/p/services/a/package.json", r#"{"name":"a","scripts":{"serve":"node a.js"}}"#)?
+        fknip.plugins.fixture_put("/p/root.js", "")?
+        fknip.plugins.fixture_put("/p/services/a/a.js", "")?
+        fknip.plugins.fixture_put("/p/.railway/railway.ts", "import { service, github, github as gh, image, template, defineRailway } from 'railway/iac'\nconst src = github('acme/app', { rootDirectory: 'services/a' })\nconst alias = src\nservice('one', { source: alias, build: 'npm run serve', start: ['node x.js', 'tool'], preDeploy: 'npm run serve', deploy: { preDeployCommand: ['node d.js'] } })\nservice('two', { build: { buildCommand: 'npm run serve' }, root: 'none' })\nservice('three', { rootDirectory: 'services/a', start: 'npm run serve' })\n")?
+        fknip.plugins.fixture_put("/p/.git/config", "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/Acme/App.git\n\tfetch = x\n")?
+        assert found()? == [
+            "railway binary:node optional dir=/p/services/a",
+            "railway deferResolveEntry:x.js optional dir=/p/services/a",
+            "railway binary:tool optional dir=/p/services/a",
+            "railway binary:node optional dir=/p/services/a",
+            "railway deferResolveEntry:d.js optional dir=/p/services/a",
+            "railway entry:/p/.railway/railway.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: sources that are elsewhere" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"railway":"1"},"repository":"github:me/other"}"#)?
+        fknip.plugins.fixture_put("/p/.railway/railway.ts", "import { service, github, github as gh, image, template, defineRailway } from 'railway/iac'\nservice('a', { source: image('x'), start: 'node a.js' })\nservice('b', { source: template('x'), start: 'node b.js' })\nservice('c', { source: gh('who/ever'), start: 'node c.js' })\nservice('d', { source: gh('https://github.com/Acme/App/'), start: 'node d.js' })\nservice('e', { source: { repo: 'me/other' }, start: 'node e.js' })\nservice('f', { source: { repo: 'x/y' }, start: 'node f.js' })\nservice('g', { source: { image: 'x' }, start: 'node g.js' })\nservice('h', { source: { type: 'template', repo: 'me/other' }, start: 'node h.js' })\nservice('i', { source: { type: 'local', image: 'q' }, start: 'node i.js' })\nservice('j', { source: gh(name), start: 'node j.js' })\nservice('k', { source: { template: 't' }, start: 'node k.js' })\nservice('l')\nother('m', { start: 'node m.js' })\n")?
+        fknip.plugins.fixture_put("/p/.git/config", "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:acme/app.git\n\tfetch = x\n[remote \"up\"]\n\turl = ssh://x.y/z\n\tfetch = x\n")?
+        assert found()? == [
+            "railway binary:node optional dir=/p",
+            "railway deferResolveEntry:d.js optional dir=/p",
+            "railway binary:node optional dir=/p",
+            "railway deferResolveEntry:e.js optional dir=/p",
+            "railway binary:node optional dir=/p",
+            "railway deferResolveEntry:i.js optional dir=/p",
+            "railway binary:node optional dir=/p",
+            "railway deferResolveEntry:j.js optional dir=/p",
+            "railway entry:/p/.railway/railway.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: no known repository" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"railway":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.railway/railway.ts", "import { service, github, github as gh, image, template, defineRailway } from 'railway/iac'\nconst a = b\nconst b = a\nservice('c', { source: gh('who/ever'), start: 'node c.js' })\nservice('d', { source: a, start: 'node d.js', build: '' })\n")?
+        assert found()? == [
+            "railway binary:node optional dir=/p",
+            "railway deferResolveEntry:c.js optional dir=/p",
+            "railway binary:node optional dir=/p",
+            "railway deferResolveEntry:d.js optional dir=/p",
+            "railway entry:/p/.railway/railway.ts",
+        ]
+    }
+}

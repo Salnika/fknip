@@ -1,0 +1,63 @@
+namespace fknip.plugins.nitro
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("nitro ") {
+            out.push(line[6..].clone())
+        }
+    }
+    out
+}
+
+test "nitro: the files the configuration names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"nitropack":"2"}}"#)?
+        fknip.plugins.fixture_put("/p/nitro.config.ts", "export default defineNitroConfig({ srcDir: 'server', errorHandler: '~/error', handlers: [{ route: '/', handler: '~~/h.ts' }], plugins: ['@/plugins/a', './b'], modules: ['nitro-x', './m', ['nitro-y', {}], () => {}], apiDir: 'a', routesDir: 'r', serverEntry: './entry.ts' })")?
+        assert inputs_found([])? == [
+            "dependency:nitro-x",
+            "deferResolve:./m",
+            "dependency:nitro-y",
+            "entry:.nitro/types/*.d.ts production",
+            "entry:/p/entry.ts production",
+            "entry:server/entry.ts production",
+            "entry:server/a/**/*.ts production",
+            "entry:server/r/**/*.ts production",
+            "entry:server/middleware/**/*.ts production",
+            "entry:server/plugins/**/*.ts production",
+            "entry:server/tasks/**/*.ts production",
+            "deferResolveEntry:/p/server/error production dir=/p",
+            "deferResolveEntry:/p/h.ts production dir=/p",
+            "deferResolveEntry:/p/server/plugins/a production dir=/p/server",
+            "deferResolveEntry:/p/server/plugins/a production dir=/p",
+            "deferResolveEntry:./b production dir=/p/server",
+            "deferResolveEntry:./b production dir=/p",
+            "entry:/p/nitro.config.ts",
+            "ignore:^#nitro-internal-",
+        ]
+    }
+}
+
+test "nitro: Nitro 3 names the directory serverDir" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"nitro":"3"}}"#)?
+        fknip.plugins.fixture_put("/p/nitro.config.ts", "export default { serverDir: true, errorHandler: ['./a.ts', './b.ts'] }")?
+        assert inputs_found([])? == [
+            "entry:.nitro/types/*.d.ts production",
+            "entry:/p/server.{js,mjs,ts} production",
+            "entry:server/server.{js,mjs,ts} production",
+            "entry:server/api/**/*.ts production",
+            "entry:server/routes/**/*.ts production",
+            "entry:server/middleware/**/*.ts production",
+            "entry:server/plugins/**/*.ts production",
+            "entry:server/tasks/**/*.ts production",
+            "deferResolveEntry:./a.ts production dir=/p",
+            "deferResolveEntry:./b.ts production dir=/p",
+            "entry:/p/nitro.config.ts",
+            "ignore:^#nitro-internal-",
+        ]
+    }
+}

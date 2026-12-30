@@ -1,0 +1,177 @@
+namespace fknip.shell
+
+// `npm` and `npx` (knip: `binaries/resolvers/npm.ts`, `npx.ts`).
+
+priv fn npm_arg_options() -> ArgOptions {
+    let booleans = npm_boolean_flags()
+    booleans.push("parseable")
+    let aliases = npm_boolean_aliases()
+    aliases.push(ArgAlias { name: "parseable", others: ["p"] })
+    aliases.push(ArgAlias { name: "call", others: ["c"] })
+    ArgOptions { strings: ["package", "call"], booleans, aliases, rest: true, store_positions: true }
+}
+
+/// The package script a lifecycle command of npm runs.
+priv fn npm_lifecycle_script(command: str) -> str {
+    match command {
+        "start" => "start",
+        "stop" => "stop",
+        "restart" => "restart",
+        "test" | "t" | "tst" => "test",
+        _ => "",
+    }
+}
+
+/// `npm run x -- args` runs the package script with the arguments; `npm exec` runs a
+/// binary, maybe from a package named with `--package`.
+priv fn npm_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let parsed = parse_args(arg_values(words), npm_arg_options())
+    if positional_is(parsed, 0, "exec") || positional_is(parsed, 0, "x") {
+        return npm_exec_inputs(p, env, mut st, ctx, parsed, words)?
+    }
+    let children = child_inputs(p, env, mut st, ctx, parsed, words)
+    let command = positional_name(parsed, 0)
+    let is_run = command == "run" || command == "run-script" || command == "rum" || command == "urn"
+    let name = if is_run { positional_name(parsed, 1) } else { npm_lifecycle_script(command) }
+    if name.len() > 0 && has_script_name(manifest_of(env, ctx.manifest), name) {
+        let args = words_at(words, parsed.positional_indices, if is_run { 2 } else { 1 })
+        Vec.append_move(mut args, args_after(words, "--"))
+        return expand_script(p, env, mut st, ctx, name, args, ctx.manifest, ScriptTarget {}) ?? children
+    }
+    []
+}
+
+priv fn npm_exec_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, parsed: ParsedArgs, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let packages = if parsed.truthy("package") { parsed.texts("package") } else { [] }
+    let package_inputs: Vec<fknip.model.Input> = []
+    for specifier in packages {
+        if fknip.vfs.is_internal(specifier) {
+            package_inputs.push(package_input(specifier, ctx.cwd, true))
+        } else {
+            package_inputs.push(optional_dependency(fknip.resolve.strip_version_from_specifier(specifier)))
+        }
+    }
+    let separator = index_of_arg(words, "--")
+    let args = words_at(words, parsed.positional_indices, 1)
+    if separator is .Some(at) {
+        Vec.append_move(mut args, copy_args(words[at + 1..]))
+    }
+
+    // `--call`: the last one counts.
+    let calls = parsed.get("call")
+    if calls.len() > 0 && value_truthy(calls[calls.len() - 1]) {
+        if packages.len() > 0 {
+            return package_inputs
+        }
+        return from_args(p, env, mut st, ctx, [ScriptArg.of_text(calls[calls.len() - 1].text)], Forward {})
+    }
+    if args.len() == 0 || args[0].value.len() == 0 {
+        return package_inputs
+    }
+    let specifier = args[0].value.clone()
+
+    let npm_words = match separator {
+        .Some(at) => words[0..at],
+        .None => words,
+    }
+    let no_install = parsed.truthy("no")
+    for word in npm_words {
+        if word.value == "--yes=false" || word.value == "--no-yes" {
+            no_install = true
+        }
+    }
+    let optional = !(no_install && packages.len() == 0)
+    let is_package = packages.len() == 0 && specifier.contains("@") && !fknip.vfs.is_internal(specifier)
+    if is_package && specifier.starts_with("@") {
+        let input = fknip.model.to_dependency(fknip.resolve.strip_version_from_specifier(specifier))
+        input.optional = optional
+        return [input]
+    }
+
+    let inputs = from_args(p, env, mut st, ctx, [ScriptArg.of_text(joined_text(args))], Forward {})
+    let executable = fknip.resolve.extract_binary(specifier)
+    if inputs.len() > 0 && inputs[0].kind == .Binary && inputs[0].specifier == executable {
+        if is_package {
+            let input = fknip.model.to_dependency(fknip.resolve.strip_version_from_specifier(specifier))
+            input.optional = optional
+            inputs[0] = input
+        } else if optional {
+            inputs[0].optional = true
+        }
+    } else if is_package || (!fknip.vfs.is_internal(specifier) && !specifier.contains("/") && fknip.resolve.is_valid_binary(specifier)) {
+        let first = if is_package {
+            fknip.model.to_dependency(fknip.resolve.strip_version_from_specifier(specifier))
+        } else {
+            fknip.model.to_binary(executable)
+        }
+        first.optional = optional
+        let _ = try inputs.insert(0, first)
+    }
+    Vec.append_move(mut package_inputs, move inputs)
+    package_inputs
+}
+
+priv fn npx_arg_options() -> ArgOptions {
+    let aliases = npm_boolean_aliases()
+    aliases.push(ArgAlias { name: "package", others: ["p"] })
+    aliases.push(ArgAlias { name: "call", others: ["c"] })
+    ArgOptions { booleans: npm_boolean_flags(), aliases, store_positions: true }
+}
+
+priv fn is_npx_no_install_flag(value: str) -> bool {
+    value == "--no" || value == "--no-install" || value == "--yes=false" || value == "--no-yes"
+}
+
+/// `npx pkg args`: the binary (or package, when a version or a scope says so), the
+/// packages of `--package`, the script of `--call`, and what the binary itself uses.
+priv fn npx_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let values = arg_values(words)
+    let parsed = parse_args(values, npx_arg_options())
+    let command_index = if parsed.positional_indices.len() > 0 { parsed.positional_indices[0] } else { words.len() }
+    let before: Vec<str> = []
+    for i in 0..command_index {
+        before.push(values[i].clone())
+    }
+    let flags = parse_args(before, npx_arg_options())
+
+    let has_specifier = positional_truthy(parsed, 0)
+    let package_specifier = if has_specifier { positional_text(parsed, 0)? } else { "" }
+    let specifier = fknip.resolve.strip_version_from_specifier(package_specifier)
+
+    let packages: Vec<str> = []
+    for id in option_texts(flags, "package")? {
+        packages.push(fknip.resolve.strip_version_from_specifier(id))
+    }
+    let command: Vec<fknip.model.Input> = []
+    if option_script(flags, "call") is .Some(call) {
+        command = from_args(p, env, mut st, ctx, [call], Forward {})
+    }
+
+    let is_binary = specifier.len() > 0 && !package_specifier.contains("@") && !fknip.vfs.is_internal(specifier)
+    let no_install = false
+    for i in 0..command_index {
+        if is_npx_no_install_flag(words[i].value) {
+            no_install = true
+        }
+    }
+    let out: Vec<fknip.model.Input> = []
+    if is_binary {
+        let input = fknip.model.to_binary(specifier)
+        input.optional = !no_install
+        out.push(input)
+    } else {
+        out.push(package_input(specifier, ctx.cwd, !no_install))
+    }
+
+    let forwarded: Vec<fknip.model.Input> = []
+    if has_specifier {
+        forwarded = from_args(p, env, mut st, ctx, args_from(words, package_specifier), Forward {})
+        remove_outer_command(mut forwarded, fknip.resolve.extract_binary(package_specifier))
+    }
+    for id in packages {
+        out.push(package_input(id, ctx.cwd, true))
+    }
+    Vec.append_move(mut out, move command)
+    Vec.append_move(mut out, move forwarded)
+    out
+}

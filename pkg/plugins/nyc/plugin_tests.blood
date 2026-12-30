@@ -1,0 +1,46 @@
+namespace fknip.plugins.nyc
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: `extends` and `require`, one or several" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"nyc":"1.0.0"},"nyc":{"extends":null,"require":["m"]},"scripts":{"a":"nyc --reporter=text -a node a.js","b":"nyc report --reporter=x","c":"nyc check-coverage --lines 9","d":"nyc -s -c false node --test","e":"nyc -r ts-node/register node b.js"}}"#)?
+        fknip.plugins.fixture_put("/p/.nycrc", r#"{"extends":"@istanbuljs/nyc-config-typescript","require":["ts-node/register","./r.js"]}"#)?
+        fknip.plugins.fixture_put("/p/nyc.config.js", "module.exports = { extends: ['a', './b.json'], require: 'c' }")?
+        assert found("nyc", [])? == [
+            "nyc deferResolve:@istanbuljs/nyc-config-typescript",
+            "nyc deferResolve:ts-node/register",
+            "nyc deferResolve:./r.js",
+            "nyc deferResolve:a",
+            "nyc deferResolve:./b.json",
+            "nyc deferResolve:c",
+            "nyc entry:/p/nyc.config.js",
+            "nyc deferResolve:m",
+        ]
+    }
+}
+
+test "from_args: the program nyc runs, except for its own commands" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0","nyc":"1.0.0"},"gitHooks":{"h0":"nyc --reporter=text -a node a.js","h1":"nyc report --reporter=x","h2":"nyc -s -c false node b.js"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:nyc",
+            "yorkie binary:node",
+            "yorkie deferResolveEntry:a.js optional",
+            "yorkie binary:nyc",
+            "yorkie binary:nyc",
+            "yorkie binary:false",
+        ]
+    }
+}

@@ -1,0 +1,165 @@
+namespace fknip.plugins.babel
+
+/// knip's `resolveName`: the package a preset or plugin name stands for, by Babel's
+/// name normalization (`env` is `babel-preset-env`, `@babel/env` is `@babel/preset-env`).
+/// `namespace_name` is `preset` or `plugin`.
+pub fn resolve_name(identifier: str, namespace_name: str) -> str {
+    if fknip.vfs.is_absolute(identifier) || fknip.vfs.is_internal(identifier) {
+        return identifier.clone()
+    }
+    if identifier.starts_with("module:") {
+        return "${identifier[7..]}"
+    }
+    let parts = identifier.split("/")
+    if identifier.starts_with("@") {
+        if parts.len() > 2 {
+            return identifier.clone()
+        }
+        let scope = parts[0].clone()
+        let name: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+        if name.len() == 0 {
+            return "$scope/babel-$namespace_name"
+        }
+        if scope == "@babel" {
+            if name.starts_with(namespace_name) {
+                return identifier.clone()
+            }
+            return "@babel/$namespace_name-$name"
+        }
+        if name.contains("babel-$namespace_name") {
+            return identifier.clone()
+        }
+        return "$scope/babel-$namespace_name-$name"
+    }
+    if parts.len() > 1 {
+        return identifier.clone()
+    }
+    if identifier.starts_with("babel-$namespace_name") {
+        return identifier.clone()
+    }
+    "babel-$namespace_name-$identifier"
+}
+
+/// knip's `toPluginModule`: a module that may be missing when it is named by its path
+/// inside `node_modules`.
+priv fn plugin_module(id: str) -> fknip.model.Input {
+    fknip.model.Input { optional: fknip.vfs.is_in_node_modules(id), ..fknip.model.to_module(id) }
+}
+
+/// The inputs of a list of preset names and a list of plugin names (knip's
+/// `getDependenciesFromConfig` for a configuration that names them as strings).
+/// `has_runtime_import`: one of the plugins is `decorator-transforms` with a
+/// `runtime.import` option.
+pub fn named_inputs(presets: [str], plugins: [str], is_production: bool, has_runtime_import: bool, mut out: fknip.plugins.Inputs) {
+    for name in presets {
+        out.push(plugin_module(resolve_name(name, "preset")))
+    }
+    let has_transform_runtime = false
+    for name in plugins {
+        let resolved = resolve_name(name, "plugin")
+        if resolved == "@babel/plugin-transform-runtime" {
+            has_transform_runtime = true
+        }
+        out.push(plugin_module(resolved))
+    }
+    if has_transform_runtime {
+        out.push(fknip.model.Input { optional: true, production: is_production, ..fknip.model.to_dependency("@babel/runtime") })
+    }
+    if has_runtime_import {
+        out.push(fknip.model.Input { production: is_production, ..fknip.model.to_dependency("decorator-transforms") })
+    }
+}
+
+/// knip's `isRuntimeImportPlugin`.
+priv fn is_runtime_import_plugin(ctx: fknip.plugins.Ctx, value: u32) -> bool needs { std.sys.Fs } {
+    if !ctx.is_array(value) || !ctx.is_str(ctx.item(value, 0)) {
+        return false
+    }
+    if fknip.resolve.package_name_of(resolve_name(ctx.str(ctx.item(value, 0)), "plugin")) != "decorator-transforms" {
+        return false
+    }
+    ctx.is_str(ctx.get_path(ctx.item(value, 1), ["runtime", "import"]))
+}
+
+/// knip's `getDependenciesFromConfig`: the presets and plugins of a Babel configuration
+/// object, of its `env` sections and of its `overrides`. Other plugins with a Babel
+/// configuration inside theirs (jest, webpack, eslint, vite) call it too.
+pub fn config_inputs(ctx: fknip.plugins.Ctx, config: u32, is_production: bool, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let plugins = ctx.get(config, "plugins")
+    let has_runtime_import = false
+    for plugin in ctx.items(plugins) {
+        if is_runtime_import_plugin(ctx, plugin) {
+            has_runtime_import = true
+        }
+    }
+    named_inputs(ctx.specifiers(ctx.get(config, "presets")), ctx.specifiers(plugins), is_production, has_runtime_import, mut out)
+    let env = ctx.get(config, "env")
+    if ctx.truthy(env) {
+        for nested in ctx.values(env) {
+            config_inputs(ctx, nested, is_production, mut out)
+        }
+    }
+    let overrides = ctx.get(config, "overrides")
+    if ctx.truthy(overrides) {
+        for nested in ctx.one_or_many(overrides) {
+            config_inputs(ctx, nested, is_production, mut out)
+        }
+    }
+}
+
+/// knip's `getExtendedConfigs`: the configuration files a Babel configuration extends.
+priv fn extended_configs(ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let extends = ctx.get(config, "extends")
+    if ctx.truthy(extends) {
+        out.config("babel", ctx.str(extends))
+    }
+    for nested in ctx.values(ctx.get(config, "env")) {
+        extended_configs(ctx, nested, mut out)
+    }
+    for nested in ctx.items(ctx.get(config, "overrides")) {
+        extended_configs(ctx, nested, mut out)
+    }
+}
+
+/// The `api` object Babel passes to a configuration function, as knip fakes it.
+priv const API: str = "const cache = () => undefined\ncache.forever = () => cache\ncache.never = () => cache\ncache.using = () => cache\ncache.invalidate = () => cache\nmodule.exports = { assertVersion: () => true, cache, caller: () => true, env: name => (typeof name === 'string' ? true : 'development'), version: '0.0.0' }\n"
+
+/// knip: `resolveConfig`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let value = config
+    if ctx.is_func(value) {
+        let api = ctx.js_module("api", API)
+        value = ctx.call(value, [api])
+    }
+    if !ctx.truthy(value) {
+        return
+    }
+    extended_configs(ctx, value, mut out)
+    config_inputs(ctx, value, true, mut out)
+}
+
+/// knip's `toList`: the names of `--presets a,b` and `--plugins a,b`.
+priv fn to_list(values: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in values {
+        for item in value.split(",") {
+            if item.len() > 0 {
+                out.push(item.clone())
+            }
+        }
+    }
+    out
+}
+
+/// knip's `getDependenciesFromArgs`: the presets and plugins named on a command line.
+/// The babel-node plugin calls it too.
+pub fn args_inputs(parsed: fknip.shell.ParsedArgs) -> Vec<fknip.model.Input> {
+    let out = fknip.plugins.Inputs.new()
+    named_inputs(to_list(fknip.plugins.arg_texts(parsed, "presets")), to_list(fknip.plugins.arg_texts(parsed, "plugins")), true, false, mut out)
+    out.items
+}
+
+/// knip: `args.resolveInputs`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    args_inputs(parsed)
+}

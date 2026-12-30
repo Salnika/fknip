@@ -1,0 +1,20 @@
+namespace fknip.plugins.unplugin_icons
+
+/// knip's `getIconSetDependencies`: the icon set packages the workspace lists: nothing
+/// imports them by name. The unocss plugin calls it too.
+pub fn icon_set_inputs(ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    let .Some(at) = ctx.manifests.find(ctx.cwd) else {
+        return
+    }
+    for name in ctx.manifests.manifests[at.to_u64()].all_dependencies.items_view() {
+        if name == "@iconify/json" || name.starts_with("@iconify-json/") {
+            out.dependency(name)
+        }
+    }
+}
+
+/// knip: `resolve`: `~icons/...` modules are made at build time.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    out.ignore("~icons/.*", fknip.model.IssueType.Unresolved)
+    icon_set_inputs(ctx, mut out)
+}

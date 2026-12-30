@@ -1,0 +1,45 @@
+namespace fknip.plugins.buf
+
+/// knip's `toShellCommand` for one argument: the word in single quotes.
+priv fn quoted(word: str) -> str {
+    "'${word.replace("'", "'\\''")}'"
+}
+
+/// The command line of one entry of `plugins` in `buf.gen.yaml`: the program `local` or
+/// `path` names, with its arguments, else the `protoc-gen-x` that `plugin: x` stands
+/// for. Empty for a remote plugin.
+priv fn plugin_command(ctx: fknip.plugins.Ctx, plugin: u32) -> str {
+    for key in ["local", "path"] {
+        let command = ctx.get(plugin, key)
+        if ctx.is_nullish(command) {
+            continue
+        }
+        let words: Vec<str> = []
+        for word in ctx.strs(command) {
+            words.push(quoted(word))
+        }
+        // An empty text counts as "no command" in knip; an empty list is an empty script.
+        return if ctx.is_str(command) && ctx.str(command).len() == 0 { "" } else { fknip.plugins.join_strs(words, " ") }
+    }
+    let named = ctx.get(plugin, "plugin")
+    if ctx.is_nullish(named) {
+        named = ctx.get(plugin, "name")
+    }
+    let name = ctx.str(named)
+    if name.len() == 0 || name.contains("/") { "" } else { quoted("protoc-gen-$name") }
+}
+
+/// knip: `resolveConfig`: what the commands of the code generation plugins run.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for plugin in ctx.items(ctx.get(config, "plugins")) {
+        let script = plugin_command(ctx, plugin)
+        if script.len() == 0 {
+            continue
+        }
+        let found = ctx.inputs_from_scripts([script], fknip.plugins.ScriptRun { optional_binaries: true })
+        for input in move found {
+            let dir = if input.dir.len() > 0 { input.dir.clone() } else { ctx.cwd.clone() }
+            out.push(fknip.model.Input { dir, ..input })
+        }
+    }
+}

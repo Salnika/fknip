@@ -1,0 +1,80 @@
+namespace fknip.plugins.prisma
+
+// The expected values are the real knip's for the same files and commands.
+// Their commands run Node.js: fknip.plugins.node.meta must be there.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("prisma ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: seed and schema in package.json" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"prisma":"1","tsx":"1"},"prisma":{"seed":"node prisma/seed.js","schema":"db/schema.prisma"}}"#)?
+        fknip.plugins.fixture_put("/p/db/schema.prisma", "")?
+        assert found()? == [
+            "prisma entry:prisma/schema.prisma",
+            "prisma entry:schema.prisma",
+            "prisma binary:node dir=/p",
+            "prisma deferResolveEntry:prisma/seed.js optional dir=/p",
+            "prisma deferResolveEntry:db/schema.prisma dir=/p",
+        ]
+    }
+}
+
+test "resolve_config: a schema directory" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"prisma":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/prisma.config.ts", "export default { schema: './db', migrations: { seed: 'bash ./seed.sh', path: 'x' } }")?
+        fknip.plugins.fixture_put("/p/db/a.prisma", "")?
+        assert found()? == [
+            "prisma binary:bash dir=/p",
+            "prisma entry:/p/db/**/*.prisma",
+            "prisma entry:/p/prisma.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: a missing schema" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"prisma":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.config/prisma.ts", "export default { schema: 'none.prisma', migrations: {} }")?
+        assert found()? == [
+            "prisma deferResolveEntry:none.prisma dir=/p/.config",
+            "prisma entry:/p/.config/prisma.ts",
+        ]
+    }
+}
+
+test "args: what the command line names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/prisma/schema/a.prisma", "")?
+        fknip.plugins.fixture_put("/p/prisma/one.prisma", "")?
+        assert used_by("prisma generate --schema prisma/one.prisma") == [
+            "binary:prisma",
+            "deferResolveEntry:prisma/one.prisma dir=/p",
+        ]
+        assert used_by("prisma generate --schema=./prisma/schema/") == [
+            "binary:prisma",
+            "entry:/p/prisma/schema/**/*.prisma",
+        ]
+        assert used_by("prisma generate --schema a --schema b") == [
+            "binary:prisma",
+        ]
+    }
+}

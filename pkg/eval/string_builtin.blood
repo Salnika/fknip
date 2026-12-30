@@ -1,0 +1,576 @@
+namespace fknip.eval
+
+// `String` and the methods of strings. Positions are JavaScript's: UTF-16 code units.
+
+priv fn is_string_method(key: u32) -> bool {
+    (key >= S_CHAR_AT && key <= S_NORMALIZE) || key == S_INCLUDES || key == S_INDEX_OF || key == S_LAST_INDEX_OF || key == S_CONCAT || key == S_SLICE || key == S_AT || key == S_SEARCH
+}
+
+/// The text of string value `v`, copied.
+priv fn owned(ev: Evaluator, v: u32) -> str {
+    let out: str = ""
+    out.push(ev.doc.as_str(v))
+    out
+}
+
+/// Argument `i` of a call; `undefined` when it was not given.
+@inline
+priv fn arg(args: [u32], i: u64) -> u32 {
+    if i < args.len() { args[i] } else { 0 }
+}
+
+/// The first unknown value among `args`, or 0: a built-in given one answers it.
+priv fn unknown_arg(ev: Evaluator, args: [u32]) -> u32 {
+    for a in args {
+        if is_unknown(ev, a) {
+            return a
+        }
+    }
+    0
+}
+
+/// Argument `i` as an integer position (`ToIntegerOrInfinity`), `fallback` when it is
+/// `undefined`. Infinite values are held at the `i64` limits.
+priv fn arg_int(mut ev: Evaluator, args: [u32], i: u64, fallback: i64) -> i64 {
+    let v = arg(args, i)
+    if ev.doc.is_undefined(v) {
+        return fallback
+    }
+    let x = to_number(mut ev, v)
+    if x.is_nan() {
+        return 0
+    }
+    if x > 4.0e15 {
+        return 4_000_000_000_000_000
+    }
+    if x < 0.0 - 4.0e15 {
+        return 0 - 4_000_000_000_000_000
+    }
+    std.f64.trunc(x).to_i64()
+}
+
+/// A position that counts from the end when negative, held within `0..=len`.
+priv fn clamp_index(i: i64, len: u64) -> u64 {
+    let n = len.to_i64()
+    let at = if i < 0 { i + n } else { i }
+    if at < 0 {
+        return 0
+    }
+    if at > n {
+        return len
+    }
+    at.to_u64()
+}
+
+/// Bytes of the UTF-8 character that starts with byte `lead`.
+priv fn char_len(lead: u8) -> u64 {
+    if lead < 0x80 {
+        1
+    } else if lead < 0xE0 {
+        2
+    } else if lead < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// The characters of string `v`, each a string value.
+priv fn string_chars(mut ev: Evaluator, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = ev.doc.as_str(v).len()
+    let i: u64 = 0
+    while i < n {
+        let b: [u8] = ev.doc.as_str(v)
+        let len = char_len(b[i])
+        out.push(ev.doc.add_substr(v, i, i + len))
+        i += len
+    }
+    out
+}
+
+/// The part of string `s` between UTF-16 positions `from` and `to`.
+priv fn substring(mut ev: Evaluator, s: u32, from: u64, to: u64) -> u32 {
+    if from >= to {
+        return ev.empty_str
+    }
+    let a = byte_of_unit(mut ev, s, from)
+    let b = byte_of_unit(mut ev, s, to)
+    if a >= b {
+        return ev.empty_str
+    }
+    ev.doc.add_substr(s, a, b)
+}
+
+/// `String.raw`, `String.fromCharCode`...
+priv fn string_static(mut ev: Evaluator, key: u32, args: [u32]) -> u32 {
+    if key == S_FROM_CHAR_CODE || key == S_FROM_CODE_POINT {
+        let out: str = ""
+        for a in args {
+            let code = to_uint32(to_number(mut ev, a))
+            if code >= 0xD800 && code <= 0xDFFF || code > 0x10FFFF {
+                out.push("\u{FFFD}")
+            } else {
+                std.text.push_scalar(mut out, code)
+            }
+        }
+        return ev.doc.add_str(out)
+    }
+    NO_METHOD
+}
+
+priv fn string_method(mut ev: Evaluator, s: u32, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if !is_string_method(key) {
+        if key == S_TO_STRING || key == S_VALUE_OF {
+            return s
+        }
+        return NO_METHOD
+    }
+    let unknown = unknown_arg(ev, args)
+    if unknown != 0 {
+        return unknown
+    }
+    let first = arg(args, 0)
+    let len = length_in_units(mut ev, s)
+    match key {
+        S_SLICE => {
+            let from = clamp_index(arg_int(mut ev, args, 0, 0), len)
+            let to = clamp_index(arg_int(mut ev, args, 1, len.to_i64()), len)
+            substring(mut ev, s, from, to)
+        },
+        S_SUBSTRING => {
+            let a = arg_int(mut ev, args, 0, 0)
+            let b = arg_int(mut ev, args, 1, len.to_i64())
+            let from = clamp_index(if a < 0 { 0 } else { a }, len)
+            let to = clamp_index(if b < 0 { 0 } else { b }, len)
+            if from <= to { substring(mut ev, s, from, to) } else { substring(mut ev, s, to, from) }
+        },
+        S_SUBSTR => {
+            let from = clamp_index(arg_int(mut ev, args, 0, 0), len)
+            let count = arg_int(mut ev, args, 1, len.to_i64())
+            if count <= 0 {
+                return ev.empty_str
+            }
+            let to = if from + count.to_u64() > len { len } else { from + count.to_u64() }
+            substring(mut ev, s, from, to)
+        },
+        S_CHAR_AT => {
+            let i = arg_int(mut ev, args, 0, 0)
+            if i < 0 || i.to_u64() >= len {
+                return ev.empty_str
+            }
+            string_at(mut ev, s, i.to_u64())
+        },
+        S_AT => {
+            let i = arg_int(mut ev, args, 0, 0)
+            let at = if i < 0 { i + len.to_i64() } else { i }
+            if at < 0 || at.to_u64() >= len {
+                return 0
+            }
+            string_at(mut ev, s, at.to_u64())
+        },
+        S_CHAR_CODE_AT => char_code(mut ev, s, arg_int(mut ev, args, 0, 0), len, false),
+        S_CODE_POINT_AT => char_code(mut ev, s, arg_int(mut ev, args, 0, 0), len, true),
+        S_INDEX_OF => {
+            let needle = text_arg(mut ev, first)
+            let from = clamp_index(arg_int(mut ev, args, 1, 0), len)
+            let start = byte_of_unit(mut ev, s, from)
+            let found = try std.text.find_from(ev.doc.as_str(s), needle, start)
+            match found {
+                .Ok(at) => num_u(mut ev, unit_of_byte(mut ev, s, at)),
+                .Err(_) => num(mut ev, 0.0 - 1.0),
+            }
+        },
+        S_LAST_INDEX_OF => {
+            let needle = text_arg(mut ev, first)
+            let found = try std.text.rfind(ev.doc.as_str(s), needle)
+            match found {
+                .Ok(at) => num_u(mut ev, unit_of_byte(mut ev, s, at)),
+                .Err(_) => num(mut ev, 0.0 - 1.0),
+            }
+        },
+        S_SEARCH => {
+            if ev.doc.tag(first) != TAG_REGEXP {
+                return opaque_why(mut ev, "search without a regular expression")
+            }
+            let re = regex_of(mut ev, first)
+            if re == NO_REGEX {
+                return refused_regexp(mut ev, first)
+            }
+            let found = regex_find(mut ev, re, s, 0)?
+            match found {
+                .Some(m) => num_u(mut ev, unit_of_byte(mut ev, s, m.start)),
+                .None => num(mut ev, 0.0 - 1.0),
+            }
+        },
+        S_INCLUDES => {
+            let needle = text_arg(mut ev, first)
+            let from = clamp_index(arg_int(mut ev, args, 1, 0), len)
+            let start = byte_of_unit(mut ev, s, from)
+            boolean((try std.text.find_from(ev.doc.as_str(s), needle, start)) is .Ok(_))
+        },
+        S_STARTS_WITH => {
+            let needle = text_arg(mut ev, first)
+            let from = clamp_index(arg_int(mut ev, args, 1, 0), len)
+            let start = byte_of_unit(mut ev, s, from)
+            let b: [u8] = ev.doc.as_str(s)
+            let nb: [u8] = needle
+            boolean(start + nb.len() <= b.len() && std.bytes.eq(b[start..start + nb.len()], nb))
+        },
+        S_ENDS_WITH => {
+            let needle = text_arg(mut ev, first)
+            let to = clamp_index(arg_int(mut ev, args, 1, len.to_i64()), len)
+            let end = byte_of_unit(mut ev, s, to)
+            let b: [u8] = ev.doc.as_str(s)
+            let nb: [u8] = needle
+            boolean(nb.len() <= end && std.bytes.eq(b[end - nb.len()..end], nb))
+        },
+        S_TRIM => trimmed(mut ev, s, true, true),
+        S_TRIM_START => trimmed(mut ev, s, true, false),
+        S_TRIM_LEFT => trimmed(mut ev, s, true, false),
+        S_TRIM_END => trimmed(mut ev, s, false, true),
+        S_TRIM_RIGHT => trimmed(mut ev, s, false, true),
+        S_TO_LOWER_CASE => {
+            let t = fknip.text.to_lower_case(owned(ev, s))
+            ev.doc.add_str(t)
+        },
+        S_TO_LOCALE_LOWER_CASE => {
+            let t = fknip.text.to_lower_case(owned(ev, s))
+            ev.doc.add_str(t)
+        },
+        S_TO_UPPER_CASE => {
+            let t = fknip.text.to_upper_case(owned(ev, s))
+            ev.doc.add_str(t)
+        },
+        S_TO_LOCALE_UPPER_CASE => {
+            let t = fknip.text.to_upper_case(owned(ev, s))
+            ev.doc.add_str(t)
+        },
+        S_PAD_START => {
+            let width = arg_int(mut ev, args, 0, 0)
+            let fill = if args.len() > 1 { text_arg(mut ev, args[1]) } else { " " }
+            if width <= 0 || width > 10_000_000 {
+                return s
+            }
+            let t = fknip.text.pad_start(owned(ev, s), width.to_u64(), fill)
+            ev.doc.add_str(t)
+        },
+        S_PAD_END => {
+            let width = arg_int(mut ev, args, 0, 0)
+            let fill = if args.len() > 1 { text_arg(mut ev, args[1]) } else { " " }
+            if width <= 0 || width > 10_000_000 {
+                return s
+            }
+            let t = fknip.text.pad_end(owned(ev, s), width.to_u64(), fill)
+            ev.doc.add_str(t)
+        },
+        S_REPEAT => {
+            let count = arg_int(mut ev, args, 0, 0)
+            if count < 0 || count.to_u64() * ev.doc.as_str(s).len() > 50_000_000 {
+                abort(mut ev, "huge string")?
+            }
+            let t = std.text.repeat(owned(ev, s), count.to_u64())
+            text(mut ev, t)
+        },
+        S_CONCAT => {
+            let out = owned(ev, s)
+            for a in args {
+                out.push(text_arg(mut ev, a))
+            }
+            ev.doc.add_str(out)
+        },
+        S_SPLIT => string_split(mut ev, s, args)?,
+        S_REPLACE => string_replace(mut ev, s, args, false)?,
+        S_REPLACE_ALL => string_replace(mut ev, s, args, true)?,
+        S_MATCH => {
+            let pattern = if ev.doc.tag(first) == TAG_REGEXP { first } else { regexp_from(mut ev, args) }
+            if is_unknown(ev, pattern) {
+                return pattern
+            }
+            regexp_match(mut ev, pattern, s)?
+        },
+        S_MATCH_ALL => {
+            if ev.doc.tag(first) != TAG_REGEXP {
+                return opaque_why(mut ev, "matchAll without a regular expression")
+            }
+            regexp_match_all(mut ev, first, s)?
+        },
+        S_LOCALE_COMPARE => {
+            let other = text_arg(mut ev, first)
+            if ev.is_script {
+                return compare_words(mut ev, owned(ev, s), other, arg(args, 1), arg(args, 2))
+            }
+            let order = fknip.text.compare(ev.doc.as_str(s), other)
+            num(mut ev, if order == .Less { 0.0 - 1.0 } else if order == .Greater { 1.0 } else { 0.0 })
+        },
+        S_NORMALIZE => {
+            if !is_ascii(ev.doc.as_str(s)) {
+                doubt_why(mut ev, "normalize() of a text that is not ASCII")
+            }
+            s
+        },
+        _ => NO_METHOD,
+    }
+}
+
+/// `String(v)` as owned text; empty for an unknown value.
+priv fn text_arg(mut ev: Evaluator, v: u32) -> str {
+    let s = to_str(mut ev, v)
+    if ev.doc.kind(s) != .Str {
+        return ""
+    }
+    owned(ev, s)
+}
+
+priv fn trimmed(mut ev: Evaluator, s: u32, start: bool, end: bool) -> u32 {
+    let whole = ev.doc.as_str(s).len()
+    let after_start = fknip.text.trim_start(ev.doc.as_str(s)).len()
+    let after_end = fknip.text.trim_end(ev.doc.as_str(s)).len()
+    let from = if start { whole - after_start } else { 0 }
+    let to = if end { after_end } else { whole }
+    if from >= to {
+        return ev.empty_str
+    }
+    ev.doc.add_substr(s, from, to)
+}
+
+/// `s.charCodeAt(i)` or `s.codePointAt(i)`.
+priv fn char_code(mut ev: Evaluator, s: u32, i: i64, len: u64, point: bool) -> u32 {
+    if i < 0 || i.to_u64() >= len {
+        return if point { 0 } else { ev.doc.add_num(std.f64.NAN) }
+    }
+    let from = byte_of_unit(mut ev, s, i.to_u64())
+    let d = std.text.decode_char(ev.doc.as_str(s), from)
+    let code: u32 = d.c
+    if code >= 0x10000 && !point {
+        // The position names one half of a surrogate pair.
+        let back = unit_of_byte(mut ev, s, from)
+        let high = 0xD800 + ((code - 0x10000) >> 10)
+        let low = 0xDC00 + ((code - 0x10000) & 0x3FF)
+        return num_u(mut ev, if back == i.to_u64() { high.to_u64() } else { low.to_u64() })
+    }
+    num_u(mut ev, code.to_u64())
+}
+
+priv fn string_split(mut ev: Evaluator, s: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let sep = arg(args, 0)
+    let limit = arg_int(mut ev, args, 1, 4_000_000_000).to_u64()
+    let parts: Vec<u32> = []
+    if ev.doc.is_undefined(sep) {
+        parts.push(s)
+        return new_array(mut ev, parts)
+    }
+    let n = ev.doc.as_str(s).len()
+    if ev.doc.tag(sep) == TAG_REGEXP {
+        let re = regex_of(mut ev, sep)
+        if re == NO_REGEX {
+            return refused_regexp(mut ev, sep)
+        }
+        if n == 0 {
+            if regex_find(mut ev, re, s, 0)? is .None {
+                parts.push(s)
+            }
+            return new_array(mut ev, parts)
+        }
+        let last: u64 = 0
+        let at: u64 = 0
+        while at < n && parts.len() < limit {
+            let found = regex_captures(mut ev, re, s, at)?
+            let .Some(groups) = found else { break }
+            let .Some(whole) = groups[0] else { break }
+            if whole.start >= n {
+                break
+            }
+            if whole.end == last {
+                // An empty match where the last piece ended splits nothing.
+                let b: [u8] = ev.doc.as_str(s)
+                at = whole.start + char_len(b[whole.start])
+                continue
+            }
+            parts.push(piece(mut ev, s, last, whole.start))
+            push_groups(mut ev, s, groups, mut parts)
+            last = whole.end
+            at = whole.end
+        }
+        if parts.len() < limit {
+            parts.push(piece(mut ev, s, last, n))
+        }
+        return new_array(mut ev, parts)
+    }
+    let needle = text_arg(mut ev, sep)
+    if needle.len() == 0 {
+        let chars = string_chars(mut ev, s)
+        for c in chars {
+            if parts.len() < limit {
+                parts.push(c)
+            }
+        }
+        return new_array(mut ev, parts)
+    }
+    let last: u64 = 0
+    while parts.len() < limit {
+        let found = try std.text.find_from(ev.doc.as_str(s), needle, last)
+        match found {
+            .Ok(at) => {
+                parts.push(piece(mut ev, s, last, at))
+                last = at + needle.len()
+            },
+            .Err(_) => {
+                parts.push(piece(mut ev, s, last, n))
+                break
+            },
+        }
+    }
+    new_array(mut ev, parts)
+}
+
+/// Bytes `from..to` of string `s` as a string value.
+priv fn piece(mut ev: Evaluator, s: u32, from: u64, to: u64) -> u32 {
+    if from >= to {
+        return ev.empty_str
+    }
+    ev.doc.add_substr(s, from, to)
+}
+
+/// Adds the capture groups of a match in string `s` to `out`: `undefined` for a group that
+/// took no part.
+priv fn push_groups(mut ev: Evaluator, s: u32, groups: Vec<Option<fknip.text.Match>>, mut out: Vec<u32>) {
+    for i in 1..groups.len() {
+        if groups[i] is .Some(g) {
+            out.push(piece(mut ev, s, g.start, g.end))
+        } else {
+            out.push(0)
+        }
+    }
+}
+
+/// `s.replace(pattern, replacement)`; `all` for `replaceAll`.
+priv fn string_replace(mut ev: Evaluator, s: u32, args: [u32], all: bool) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let pattern = arg(args, 0)
+    let replacement = arg(args, 1)
+    let n = ev.doc.as_str(s).len()
+    let by_function = is_callable(ev, replacement)
+    if ev.doc.tag(pattern) == TAG_REGEXP {
+        let re = regex_of(mut ev, pattern)
+        if re == NO_REGEX {
+            return refused_regexp(mut ev, pattern)
+        }
+        if !by_function {
+            let with = text_arg(mut ev, replacement)
+            if regex_find(mut ev, re, s, 0)? is .None {
+                return s
+            }
+            ev.steps += ev.doc.as_str(s).len() / 16
+            let t = if all { ev.regexes[re].replace_all(ev.doc.as_str(s), with) } else { ev.regexes[re].replace(ev.doc.as_str(s), with) }
+            return text(mut ev, t)
+        }
+        let global = all || ev.regexes[re].global
+        let out: str = ""
+        let last: u64 = 0
+        let at: u64 = 0
+        while at <= n {
+            let found = regex_captures(mut ev, re, s, at)?
+            let .Some(groups) = found else { break }
+            let .Some(whole) = groups[0] else { break }
+            out.push(ev.doc.as_str(s)[last..whole.start])
+            let call_args: Vec<u32> = []
+            call_args.push(piece(mut ev, s, whole.start, whole.end))
+            push_groups(mut ev, s, groups, mut call_args)
+            call_args.push(num_u(mut ev, unit_of_byte(mut ev, s, whole.start)))
+            call_args.push(s)
+            let r = call_value(mut ev, replacement, 0, call_args)?
+            if is_unknown(ev, r) {
+                return r
+            }
+            out.push(text_arg(mut ev, r))
+            last = whole.end
+            if !global {
+                break
+            }
+            if whole.end == whole.start {
+                if whole.start >= n {
+                    break
+                }
+                let b: [u8] = ev.doc.as_str(s)
+                at = whole.start + char_len(b[whole.start])
+            } else {
+                at = whole.end
+            }
+        }
+        if last < n {
+            out.push(ev.doc.as_str(s)[last..n])
+        }
+        return text(mut ev, out)
+    }
+    let needle = text_arg(mut ev, pattern)
+    let with = if by_function { "" } else { text_arg(mut ev, replacement) }
+    let out: str = ""
+    let last: u64 = 0
+    loop {
+        let found = try std.text.find_from(ev.doc.as_str(s), needle, last)
+        let .Ok(at) = found else { break }
+        out.push(ev.doc.as_str(s)[last..at])
+        if by_function {
+            let m = piece(mut ev, s, at, at + needle.len())
+            let offset = num_u(mut ev, unit_of_byte(mut ev, s, at))
+            let r = call_value(mut ev, replacement, 0, [m, offset, s])?
+            if is_unknown(ev, r) {
+                return r
+            }
+            out.push(text_arg(mut ev, r))
+        } else {
+            push_replacement(mut out, with, ev.doc.as_str(s), at, at + needle.len())
+        }
+        last = at + needle.len()
+        if !all || last > n {
+            break
+        }
+        if needle.len() == 0 {
+            if at >= n {
+                break
+            }
+            let b: [u8] = ev.doc.as_str(s)
+            let step = char_len(b[at])
+            out.push(ev.doc.as_str(s)[at..at + step])
+            last = at + step
+        }
+    }
+    if last < n {
+        out.push(ev.doc.as_str(s)[last..n])
+    }
+    text(mut ev, out)
+}
+
+/// Appends replacement pattern `with` for the match `from..to` of `s`: `$$`, `$&`, `` $` ``
+/// and `$'` mean something, the rest is literal.
+priv fn push_replacement(mut out: str, with: str, s: str, from: u64, to: u64) {
+    let b: [u8] = with
+    if std.bytes.find_byte_opt(b, '$') is .None {
+        out.push(with)
+        return
+    }
+    let i: u64 = 0
+    let copied: u64 = 0
+    while i < b.len() {
+        if b[i] == '$' && i + 1 < b.len() {
+            let c = b[i + 1]
+            if c == '$' || c == '&' || c == '`' || c == '\'' {
+                out.push(with[copied..i])
+                if c == '$' {
+                    out.push("$$")
+                } else if c == '&' {
+                    out.push(s[from..to])
+                } else if c == '`' {
+                    out.push(s[0..from])
+                } else {
+                    out.push(s[to..])
+                }
+                i += 2
+                copied = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(with[copied..])
+}

@@ -1,0 +1,130 @@
+namespace fknip.graph
+
+/// Everything one run builds and analyses (knip: the objects `run` creates and hands to
+/// `build` and `analyze`): the files and their roles, the module graph, the issues, the
+/// dependency bookkeeping. The configuration (`fknip.config.Chief`) stays with the
+/// caller and is passed to each step.
+///
+/// The steps, in order: `Analysis.new`, `prepare`, then for each workspace of
+/// `chief.workspaces` `begin_workspace`, `handle_input` for each configuration file the
+/// plugins name, and `finish_workspace` with their other inputs; then `walk`, and
+/// `analyze`.
+pub struct Analysis {
+    pub options: fknip.model.Options
+    pub files: FileTable = FileTable {}
+    pub glob: GlobState
+    pub principal: Principal
+    pub graph: ModuleGraph = ModuleGraph {}
+    pub collector: fknip.report.Collector
+    pub deputy: Deputy
+    pub counselor: Counselor
+    pub subpaths: SubpathReferences = SubpathReferences {}
+    /// The module resolver of the serial steps, and what it knows about the disk.
+    pub modules: fknip.resolve.ModuleResolver
+    /// The workspaces as module resolution sees them, with their output directories as
+    /// far as the workspaces were begun; after `prepare_walk` also the path mappings and
+    /// the compiler extensions.
+    pub setup: fknip.resolve.ModuleSetup
+    /// Position in `setup.workspaces.entries` by workspace name.
+    priv table_index: Map<str, u32> = Map.new()
+    /// Position in `chief.workspaces` by workspace name.
+    priv chief_index: Map<str, u32> = Map.new()
+    /// The path mappings of the configuration, the tsconfig files and the plugins.
+    pub scoped_paths: Vec<fknip.resolve.ScopedPaths> = []
+    /// The built-in compilers that are on in some workspace.
+    pub builtins: fknip.extract.BuiltinCompilers
+    /// The extensions `builtins` answers for.
+    priv builtin_extensions: Vec<str> = []
+    priv published_types: PublishedTypesCache
+    /// Inputs waiting for their workspace: `pending_inputs[i]` for `chief.workspaces[i]`.
+    priv pending_inputs: Vec<Vec<fknip.model.Input>> = []
+    /// The plugins that are on, per workspace name (knip: `enabledPluginsStore`).
+    pub enabled_plugins: Vec<EnabledPlugins> = []
+    /// What the workspace being built needs between its two steps.
+    priv current: WorkspaceStep = WorkspaceStep {}
+    /// The analysed files, in the order they were analysed.
+    pub analyzed_files: FileSet = FileSet {}
+    /// The project files nothing leads to, after the walk.
+    pub unreferenced_files: Vec<u32> = []
+    /// The manifests by workspace directory, for the scripts found in source files.
+    pub manifests: fknip.shell.ManifestTable
+    pub script_analyzer: fknip.shell.Analyzer
+    /// Forward imports stay in the graph (trace, cycles).
+    pub keep_forward: bool = false
+    priv supplied: Supplied = Supplied {}
+    priv default_module: fknip.resolve.Options
+    priv default_fallback: fknip.resolve.Options
+    priv directory: fknip.resolve.Options
+    priv package_file: fknip.resolve.Options
+}
+
+/// The plugins that are on in one workspace.
+pub struct EnabledPlugins {
+    pub workspace: str
+    pub plugins: Vec<str>
+}
+
+/// An analysis for a run with these options. `walker` and `tree` are the ones the
+/// configuration was read with.
+pub fn Analysis.new(options: fknip.model.Options, project: fknip.config.Project, move walker: fknip.glob.Walker, move tree: fknip.vfs.Tree) -> Analysis {
+    let unused: Vec<str> = []
+    Analysis {
+        options: options.clone(),
+        builtins: fknip.extract.included_compilers([], [], Set.new(), mut unused),
+        glob: GlobState.new(options.cwd, options.gitignore, move walker, move tree),
+        principal: Principal.new(),
+        collector: fknip.report.Collector.new(options),
+        deputy: Deputy.new(options),
+        counselor: Counselor.new(project),
+        modules: fknip.resolve.ModuleResolver.new(),
+        setup: fknip.resolve.ModuleSetup.new(fknip.resolve.WorkspaceTable.new(), [], "", []),
+        published_types: PublishedTypesCache.new(),
+        manifests: fknip.shell.ManifestTable.new(),
+        script_analyzer: fknip.shell.Analyzer.new(),
+        keep_forward: options.is_cache || options.is_session || options.is_watch || options.is_trace || options.is_report_cycles,
+        default_module: fknip.resolve.module_options(fknip.resolve.module_extensions([]), ""),
+        default_fallback: fknip.resolve.module_fallback_options(fknip.resolve.module_extensions([])),
+        directory: fknip.resolve.directory_options(),
+        package_file: fknip.resolve.package_file_options(),
+    }
+}
+
+/// The position of the workspace called `name` in `chief.workspaces`.
+pub fn Analysis.workspace_index(a: Analysis, name: str) -> Option<u64> {
+    match a.chief_index.get_view_str(name) {
+        .Some(i) => .Some(i.to_u64()),
+        .None => .None,
+    }
+}
+
+/// knip's `_resolveModuleSync`: the module resolver without compiler extensions or
+/// path mappings of knip's own. Empty when nothing is found.
+priv fn analysis_resolve_default_module(mut a: Analysis, specifier: str, base_path: str) -> str needs { std.sys.Fs } {
+    match try a.modules.resolver.resolve_from_file(a.default_module, base_path, specifier) {
+        .Ok(id) => a.modules.resolver.full_path(id),
+        .Err(_) => {
+            match try a.modules.resolver.resolve_from_file(a.default_fallback, base_path, specifier) {
+                .Ok(id) => a.modules.resolver.full_path(id),
+                .Err(_) => "",
+            }
+        },
+    }
+}
+
+/// knip's `_resolveSync`: what `specifier` leads to from the directory `dir`.
+priv fn analysis_resolve_from_dir(mut a: Analysis, specifier: str, dir: str) -> str needs { std.sys.Fs } {
+    match try a.modules.resolver.resolve_from_dir(a.directory, dir, specifier) {
+        .Ok(id) => a.modules.resolver.full_path(id),
+        .Err(_) => "",
+    }
+}
+
+/// knip's `resolvePackageManifestPath`: true when the package can be found from `dir`.
+priv fn analysis_has_package_manifest(mut a: Analysis, package_name: str, dir: str) -> bool needs { std.sys.Fs } {
+    (try a.modules.resolver.resolve_from_dir(a.package_file, dir, "$package_name/package.json")) is .Ok(_)
+}
+
+/// knip's `toSourceFilePath` with the default extensions.
+priv fn analysis_to_source_file_path(mut a: Analysis, path: str) -> str needs { std.sys.Fs } {
+    fknip.resolve.to_source_path(mut a.modules.resolver, a.setup.workspaces, path, fknip.model.DEFAULT_EXTENSIONS)
+}

@@ -1,0 +1,79 @@
+namespace fknip.cli
+
+/// A run up to its issues: what it was asked to do and what it found.
+pub struct Run {
+    pub project: fknip.config.Project
+    pub analysed: Analysed
+}
+
+/// Why a run ended before it had issues to report.
+pub enum Stop {
+    /// The options, the configuration or the workspaces make no sense.
+    Config(fknip.config.Error),
+    /// The suppressions file is no good.
+    Report(fknip.report.Error),
+}
+
+/// Prints the reason as the `catch` of knip's `run-cli.ts` does.
+pub fn Stop.print(s: Stop, style: fknip.report.Style, mut sink: fknip.report.Sink) {
+    match s {
+        .Config(e) => {
+            for warning in e.warnings {
+                print_warning(warning, style, mut sink)
+            }
+            for message in e.messages {
+                sink.warn("${style.red("ERROR")}: $message")
+            }
+            if e.reason is .Some(reason) {
+                sink.warn("Reason: $reason")
+            }
+            sink.out.push(e.stdout_text())
+        },
+        .Report(e) => e.print(style, mut sink),
+    }
+}
+
+/// The exit status of a run that ended so.
+pub fn Stop.status(s: Stop) -> u8 {
+    match s {
+        .Config(e) => e.status,
+        .Report(_) => 2,
+    }
+}
+
+/// Reads the options and analyses the project (knip: `createOptions` and `run`). Warnings
+/// and what configuration files print go to `sink`, with `--debug` also what the run does.
+pub fn start_run(args: fknip.config.Args, process: Process, mut measures: Measures, mut sink: fknip.report.Sink) -> Run needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let tree = fknip.vfs.Tree.new()
+    let project = read_project(args, process, mut tree, mut measures, mut sink)?
+    match try analyse(mut project, process, move tree, mut measures, mut sink) {
+        .Ok(analysed) => Run { project, analysed },
+        .Err(e) => fail Stop.Config(e),
+    }
+}
+
+/// Reads the options and the configuration of the project. The directories listed on the
+/// way stay in `tree`, for `analyse`.
+pub fn read_project(args: fknip.config.Args, process: Process, mut tree: fknip.vfs.Tree, mut measures: Measures, mut sink: fknip.report.Sink) -> fknip.config.Project needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let host = fknip.config.Host { cwd: process.cwd.clone(), is_tty: process.is_tty, env: process.env.clone() }
+    let reading = measures.timings.start()
+    let project = match try fknip.config.create_options(args, host, mut tree) {
+        .Ok(project) => project,
+        .Err(e) => fail Stop.Config(e),
+    }
+    measures.timings.stop("options", reading)
+    print_console(project.printed, mut sink)
+    for warning in project.warnings {
+        print_warning(warning, process.style, mut sink)
+    }
+    if project.options.is_debug {
+        debug_options(args, project, process, mut sink)
+        flush(mut sink)
+    }
+    project
+}
+
+/// `WARNING: message` on standard error (knip: `logWarning`).
+pub fn print_warning(message: str, style: fknip.report.Style, mut sink: fknip.report.Sink) {
+    sink.warn("${style.yellow("WARNING")}: $message")
+}

@@ -1,0 +1,385 @@
+namespace fknip.shell
+
+// Word, assignment and here-document nodes of the grammar: each gets its parts and
+// value as soon as it is made, from a fresh scan bounded to its span.
+
+/// A `Word` for a token. A plain word (no quotes, escapes or expansions) only has
+/// pathname pattern parts.
+priv fn to_word(mut t: Script, lx: Lx, src: [u8], tok: Token) -> u32 {
+    if !(tok.raw && tok.keyword_eligible) {
+        return make_word(mut t, lx, src, tok.pos, tok.end)
+    }
+    let w = node_at(mut t, lx, .Word, tok.pos, tok.end)
+    if t.work.dry > 0 {
+        return w
+    }
+    let mark = t.work.ids.len()
+    let has = has_glob_chars(src, tok.pos, tok.end) && glob_parts(mut t, src, lx.base, tok.pos, tok.end, mark, false)
+    finish_word(mut t, src, lx.base, w, tok.pos, tok.end, mark, has)
+    w
+}
+
+/// A `Word` over `[start, end)` with the parts and value a word scan gives.
+priv fn make_word(mut t: Script, lx: Lx, src: [u8], start: u64, end: u64) -> u32 {
+    let w = node_at(mut t, lx, .Word, start, end)
+    if t.work.dry > 0 {
+        return w
+    }
+    if t.work.guard + 2 > GUARD_LIMIT {
+        t.failed = true
+        return w
+    }
+    t.work.guard += 2
+    let wl = lx_open(t, src, start, end, false, lx.depth, lx.base)
+    let mark = t.work.ids.len()
+    let has = build_word_parts(mut t, mut wl, src, start)
+    lx_close(mut t, wl)
+    finish_word(mut t, src, lx.base, w, start, end, mark, has)
+    t.work.guard -= 2
+    w
+}
+
+/// A `Word` over `[start, end)` that is not a shell word: a subscript or a regular
+/// expression, where blanks and operators are text.
+priv fn embedded_word(mut t: Script, lx: Lx, src: [u8], start: u64, end: u64) -> u32 {
+    let w = node_at(mut t, lx, .Word, start, end)
+    if t.work.dry > 0 {
+        return w
+    }
+    let mark = t.work.ids.len()
+    let has = false
+    if has_embedded_structure(src, start, end) && t.work.guard + 2 <= GUARD_LIMIT {
+        t.work.guard += 2
+        let wl = lx_open(t, src, start, end, false, lx.depth, lx.base)
+        wl.build_parts = true
+        wl.pos = start
+        let tm = t.work.txt.len()
+        read_inner_word_text(mut t, mut wl, src, false, false, false)
+        t.work.txt.truncate(tm)
+        has = wl.word_parts
+        lx_close(mut t, wl)
+        t.work.guard -= 2
+    }
+    finish_word(mut t, src, lx.base, w, start, end, mark, has)
+    w
+}
+
+/// An `Assignment` for an assignment token: name, `+=`, subscript and value.
+priv fn assignment(mut t: Script, lx: Lx, src: [u8], tok: Token) -> u32 {
+    let n = node_at(mut t, lx, .Assignment, tok.pos, tok.end)
+    if t.work.dry > 0 {
+        return n
+    }
+    let pos = tok.pos
+    let end = tok.end
+    let equal = tok.assign_op
+    let name_end = equal
+    let append_pos = equal
+    while append_pos >= pos + 2 && src[append_pos - 2] == '\\' && src[append_pos - 1] == '\n' {
+        append_pos -= 2
+    }
+    if append_pos > pos && src[append_pos - 1] == '+' {
+        set_flag(mut t, n, F_MARK)
+        name_end = append_pos - 1
+    }
+    let mark = t.work.ids.len()
+    let bracket = find_byte(src, pos, end, '[')
+    if bracket > pos && bracket < name_end {
+        // The last `]` at or before the operator.
+        let close: u64 = 0
+        let found = false
+        let i = if equal < end { equal + 1 } else { end }
+        while i > pos {
+            i -= 1
+            if src[i] == ']' {
+                close = i
+                found = true
+                break
+            }
+        }
+        if found && close > bracket {
+            let index = embedded_word(mut t, lx, src, bracket + 1, close)
+            t.work.ids.push(index)
+            set_flag(mut t, n, F_ONE)
+            name_end = bracket
+        }
+    }
+    // The name, without line continuations.
+    let continued = false
+    let i = pos
+    while i + 1 < name_end {
+        if src[i] == '\\' && src[i + 1] == '\n' {
+            continued = true
+            break
+        }
+        i += 1
+    }
+    if !continued {
+        t.nodes[n.to_u64()].a = lx.base + pos.to_u32()
+        t.nodes[n.to_u64()].b = lx.base + name_end.to_u32()
+    } else {
+        let tm = t.work.txt.len()
+        i = pos
+        while i < name_end {
+            if src[i] == '\\' && i + 1 < name_end && src[i + 1] == '\n' {
+                i += 2
+                continue
+            }
+            t.work.txt.push(src[i])
+            i += 1
+        }
+        let from = t.arena.len()
+        let txt = std.mem.take(mut t.work.txt)
+        push_arena(mut t, txt[tm..txt.len()])
+        t.work.txt = txt
+        t.work.txt.truncate(tm)
+        t.nodes[n.to_u64()].a = from.to_u32()
+        t.nodes[n.to_u64()].b = t.arena.len().to_u32()
+    }
+    let start = equal + 1
+    let array_start = skip_continuations(src, start, end)
+    let value: u32 = 0
+    if at(src, array_start) == '(' && end > 0 && src[end - 1] == ')' {
+        value = array_value(mut t, lx, src, array_start, end)
+    } else {
+        value = make_word(mut t, lx, src, start, end)
+    }
+    t.work.ids.push(value)
+    take_kids(mut t, n, mark)
+    n
+}
+
+/// An `ArrayValue` over `( ... )` at `[start, end)` with its element words.
+priv fn array_value(mut t: Script, lx: Lx, src: [u8], start: u64, end: u64) -> u32 {
+    let n = node_at(mut t, lx, .ArrayValue, start, end)
+    if t.work.guard + 2 > GUARD_LIMIT {
+        t.failed = true
+        return n
+    }
+    t.work.guard += 2
+    let inner_end = if end - 1 > start + 1 { end - 1 } else { start + 1 }
+    let al = lx_open(t, src, start + 1, inner_end, false, lx.depth, lx.base)
+    al.pos = start + 1
+    let mark = t.work.ids.len()
+    while peek(mut t, mut al, src, .ArrayElement).kind != .Eof {
+        let tok = next(mut t, mut al, src, .ArrayElement)
+        if tok.kind != .Word && tok.kind != .Assignment {
+            continue
+        }
+        let indexed = src[tok.pos] == '['
+        let w: u32 = 0
+        if !indexed {
+            w = to_word(mut t, al, src, tok)
+        } else {
+            w = node_at(mut t, al, .Word, tok.pos, tok.end)
+            let wl = lx_open(t, src, tok.pos, tok.end, false, lx.depth, lx.base)
+            let pm = t.work.ids.len()
+            let has = array_element_parts(mut t, mut wl, src, tok.pos)
+            lx_close(mut t, wl)
+            finish_word(mut t, src, lx.base, w, tok.pos, tok.end, pm, has)
+        }
+        t.work.ids.push(w)
+        if t.failed {
+            break
+        }
+    }
+    lx_close(mut t, al)
+    take_kids(mut t, n, mark)
+    t.work.guard -= 2
+    n
+}
+
+/// Builds the parts of an array element that starts with `[`: a `[key]=value` element has
+/// a key that is never a pattern; any other is a value whose brackets are patterns. The
+/// parts are left on the id stack; the result says whether there are any.
+priv fn array_element_parts(mut t: Script, mut wl: Lx, src: [u8], start: u64) -> bool {
+    let close_at = find_closing_bracket(mut t, mut wl, src, start + 1, wl.end)
+    if close_at == -1 {
+        return build_word_parts(mut t, mut wl, src, start)
+    }
+    let close = close_at.to_u64()
+    wl.build_parts = true
+    let mark = t.work.ids.len()
+    let tm = t.work.txt.len()
+    let head: u32 = 0
+    let head_has = false
+    if has_embedded_structure(src, start, close + 1) {
+        head = sub_field_word(mut t, mut wl, src, start, close + 1, 2)
+        let node = t.nodes[head.to_u64()]
+        if node.flags & F_PARTS != 0 {
+            head_has = true
+            for i in 0..node.count.to_u64() {
+                t.work.ids.push(t.links[node.kids.to_u64() + i])
+            }
+        }
+    }
+    let tail_mark = t.work.ids.len()
+    wl.pos = close + 1
+    let tail_txt = t.work.txt.len()
+    read_word_text(mut t, mut wl, src, false, .ArrayElement, false)
+    let end = wl.pos
+    let tail_has = wl.word_parts
+    let operator = skip_continuations(src, close + 1, end)
+    let after = at(src, operator)
+    let keyed = after == '=' || (after == '+' && at(src, operator + 1) == '=')
+    if keyed {
+        tail_has = glob_parts(mut t, src, wl.base, close + 1, end, tail_mark, tail_has)
+    }
+    if !head_has && !tail_has {
+        t.work.ids.truncate(mark)
+        t.work.txt.truncate(tm)
+        if keyed {
+            return false
+        }
+        return glob_parts(mut t, src, wl.base, start, end, mark, false)
+    }
+    if !tail_has {
+        t.work.ids.truncate(tail_mark)
+        if end > close + 1 {
+            let lit = node_at(mut t, wl, .Literal, close + 1, end)
+            let txt = std.mem.take(mut t.work.txt)
+            set_value(mut t, lit, txt[tail_txt..txt.len()])
+            t.work.txt = txt
+            t.work.ids.push(lit)
+        }
+    }
+    t.work.txt.truncate(tm)
+    if !head_has {
+        let lit = node_at(mut t, wl, .Literal, start, close + 1)
+        if head != 0 {
+            push_node_value(mut t, head)
+            set_value_from_txt(mut t, lit, tm)
+        } else {
+            set_flag(mut t, lit, F_SAME)
+        }
+        // The head goes before the tail parts.
+        t.work.ids.push(lit)
+        let i = t.work.ids.len() - 1
+        while i > mark {
+            t.work.ids[i] = t.work.ids[i - 1]
+            i -= 1
+        }
+        t.work.ids[mark] = lit
+        tail_mark = mark + 1
+    }
+    // Two literals that touch become one.
+    if tail_mark < t.work.ids.len() && tail_mark > mark {
+        let last = t.work.ids[tail_mark - 1]
+        let first = t.work.ids[tail_mark]
+        let ln = t.nodes[last.to_u64()]
+        let fnode = t.nodes[first.to_u64()]
+        if ln.kind == .Literal && fnode.kind == .Literal && ln.end == fnode.start {
+            let joined = add_node(mut t, .Literal, ln.start.to_u64(), fnode.end.to_u64())
+            push_node_value(mut t, last)
+            push_node_value(mut t, first)
+            set_value_from_txt(mut t, joined, tm)
+            t.work.ids[tail_mark - 1] = joined
+            let i = tail_mark
+            while i + 1 < t.work.ids.len() {
+                t.work.ids[i] = t.work.ids[i + 1]
+                i += 1
+            }
+            if t.work.ids.len() > 0 { t.work.ids.truncate(t.work.ids.len() - 1) }
+        }
+    }
+    if !keyed {
+        let _ = glob_parts(mut t, src, wl.base, start, end, mark, true)
+    }
+    let count = t.work.ids.len() - mark
+    if count > 1 || (count == 1 && t.nodes[t.work.ids[mark].to_u64()].kind != .Literal) {
+        return true
+    }
+    t.work.ids.truncate(mark)
+    false
+}
+
+/// Gives the body of here-document `hd` its parts: the expansions an unquoted body holds.
+/// Blanks, newlines and quotes are plain text there.
+priv fn heredoc_body_parts(mut t: Script, src: [u8], base: u32, depth: u32, hd: u32) {
+    let node = t.nodes[hd.to_u64()]
+    if node.count == 0 {
+        return
+    }
+    let body = t.links[(node.kids + node.count - 1).to_u64()]
+    let bn = t.nodes[body.to_u64()]
+    if bn.kind != .HereDocBody || bn.flags & F_MARK != 0 || bn.end <= bn.start {
+        return
+    }
+    if t.work.guard + 2 > GUARD_LIMIT {
+        t.failed = true
+        return
+    }
+    t.work.guard += 2
+    let body_pos = (bn.start - base).to_u64()
+    let body_end = (bn.end - base).to_u64()
+    let hl = lx_open(t, src, body_pos, body_end, false, depth, base)
+    hl.build_parts = true
+    let mark = t.work.ids.len()
+    let lit_mark = t.work.lit.len()
+    let tm = t.work.txt.len()
+    let has = false
+    let lit_start = body_pos
+    let i = body_pos
+    while i < body_end {
+        let ch = src[i]
+        if ch == '\\' {
+            if i + 1 < body_end {
+                let nc = src[i + 1]
+                if nc == '\n' {
+                    i += 2
+                    continue
+                }
+                if nc == '$' || nc == '`' || nc == '\\' {
+                    t.work.lit.push(nc)
+                    i += 2
+                    continue
+                }
+            }
+            t.work.lit.push('\\')
+            i += 1
+            continue
+        }
+        let expansion = (ch == '$' && at(src, i + 1) != '\'' && at(src, i + 1) != '"') || ch == '`'
+        if expansion {
+            if i > lit_start {
+                push_literal(mut t, hl, lit_start, i, lit_mark)
+            }
+            lit_start = i
+            hl.pos = i
+            hl.result_part = 0
+            if ch == '$' {
+                read_dollar(mut t, mut hl, src, false)
+            } else {
+                read_backtick(mut t, mut hl, src, false)
+            }
+            t.work.txt.truncate(tm)
+            if hl.result_part != 0 {
+                has = true
+                t.work.ids.push(hl.result_part)
+                lit_start = hl.pos
+            } else {
+                let stop = if hl.pos < src.len() { hl.pos } else { src.len() }
+                t.work.lit.push_bytes(src[i..stop])
+            }
+            if hl.pos <= i {
+                hl.pos = i + 1
+            }
+            i = hl.pos
+            continue
+        }
+        t.work.lit.push(ch)
+        i += 1
+    }
+    if i > lit_start {
+        push_literal(mut t, hl, lit_start, i, lit_mark)
+    }
+    t.work.lit.truncate(lit_mark)
+    lx_close(mut t, hl)
+    if has {
+        take_kids(mut t, body, mark)
+        set_flag(mut t, body, F_PARTS)
+    } else {
+        t.work.ids.truncate(mark)
+    }
+    t.work.guard -= 2
+}

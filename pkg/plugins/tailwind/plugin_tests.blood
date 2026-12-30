@@ -1,0 +1,29 @@
+namespace fknip.plugins.tailwind
+
+/// What a package script uses, with `manifest` as its package.json. The expected values
+/// below are the real knip's for the same script.
+priv fn script_uses(script: str, manifest: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(manifest)?, "")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "command line: the style sheet of `--input`" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("tailwindcss -i src/in.css -o out.css", manifest)? == [
+            "binary:tailwindcss",
+            "deferResolveEntry:src/in.css production dir=/p",
+        ]
+        assert script_uses("tailwindcss build a.css", manifest)? == ["binary:tailwindcss"]
+        assert script_uses("tailwindcss --input", manifest)? == ["binary:tailwindcss"]
+        assert script_uses("tailwindcss -c tw.config.js -i ./a.css", manifest)? == [
+            "binary:tailwindcss",
+            "config:tw.config.js plugin=tailwind",
+            "deferResolveEntry:./a.css production dir=/p",
+        ]
+    }
+}

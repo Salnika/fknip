@@ -1,0 +1,1197 @@
+namespace fknip.syntax
+
+// Expressions, from the comma operator down to literals. Arrow functions are in
+// parse_arrow.blood, functions in parse_function.blood, classes in parse_class.blood.
+
+/// True when a token of kind `t` can start an expression.
+priv fn can_start_expression(t: Tok) -> bool {
+    match t {
+        .Number | .BigInt | .String | .Regex | .TemplateFull | .TemplateHead | .PrivateName => true,
+        .LBrace | .LParen | .LBracket | .At | .Tilde | .Bang | .PlusPlus | .MinusMinus | .Plus | .Minus => true,
+        .Lt | .Slash | .SlashEq => true,
+        .Class | .Delete | .False | .Function | .Import | .New | .Null | .Super | .This | .True | .Typeof | .Void => true,
+        _ => t.is_ident(),
+    }
+}
+
+/// Precedence of the binary operator `t`, 0 when `t` is not one. A higher number binds
+/// tighter.
+@inline
+priv fn binary_prec(t: Tok) -> u8 {
+    match t {
+        .QuestionQuestion => 1,
+        .PipePipe => 2,
+        .AmpAmp => 3,
+        .Pipe => 4,
+        .Caret => 5,
+        .Amp => 6,
+        .EqEq | .NotEq | .EqEqEq | .NotEqEq => 7,
+        .Lt | .Gt | .LtEq | .GtEq | .Instanceof | .In => 8,
+        .Shl | .Shr | .UShr => 9,
+        .Plus | .Minus => 10,
+        .Star | .Slash | .Percent => 11,
+        .StarStar => 12,
+        _ => 0,
+    }
+}
+
+/// Precedence of the relational operators, which `as` and `satisfies` share.
+priv const PREC_RELATIONAL: u8 = 8
+/// Precedence of `**`, the one right-associative binary operator.
+priv const PREC_EXP: u8 = 12
+
+/// The `OP_*` code of the binary operator `t`.
+priv fn binary_op(t: Tok) -> u8 {
+    match t {
+        .QuestionQuestion => OP_NULLISH,
+        .PipePipe => OP_OR,
+        .AmpAmp => OP_AND,
+        .Pipe => OP_BIT_OR,
+        .Caret => OP_BIT_XOR,
+        .Amp => OP_BIT_AND,
+        .EqEq => OP_EQ,
+        .NotEq => OP_NE,
+        .EqEqEq => OP_STRICT_EQ,
+        .NotEqEq => OP_STRICT_NE,
+        .Lt => OP_LT,
+        .Gt => OP_GT,
+        .LtEq => OP_LE,
+        .GtEq => OP_GE,
+        .Instanceof => OP_INSTANCEOF,
+        .In => OP_IN,
+        .Shl => OP_SHL,
+        .Shr => OP_SHR,
+        .UShr => OP_USHR,
+        .Plus => OP_ADD,
+        .Minus => OP_SUB,
+        .Star => OP_MUL,
+        .Slash => OP_DIV,
+        .Percent => OP_MOD,
+        .StarStar => OP_EXP,
+        _ => OP_NONE,
+    }
+}
+
+/// The `OP_*` code of the assignment operator `t`: `OP_ASSIGN` plus the binary operator.
+priv fn assign_op(t: Tok) -> u8 {
+    let op: u8 = match t {
+        .PlusEq => OP_ADD,
+        .MinusEq => OP_SUB,
+        .StarEq => OP_MUL,
+        .SlashEq => OP_DIV,
+        .PercentEq => OP_MOD,
+        .StarStarEq => OP_EXP,
+        .ShlEq => OP_SHL,
+        .ShrEq => OP_SHR,
+        .UShrEq => OP_USHR,
+        .AmpEq => OP_BIT_AND,
+        .PipeEq => OP_BIT_OR,
+        .CaretEq => OP_BIT_XOR,
+        .AmpAmpEq => OP_AND,
+        .PipePipeEq => OP_OR,
+        .QuestionQuestionEq => OP_NULLISH,
+        _ => OP_NONE,
+    }
+    OP_ASSIGN + op
+}
+
+/// Lets `in` and member access with `[` back in for a nested expression (inside
+/// brackets, an argument list, a function body...). Returns the context to restore.
+@inline
+priv fn open_context(mut p: Parser) -> u32 {
+    let saved = p.ctx
+    p.ctx = saved & ~(CTX_NO_IN | CTX_DECORATOR | CTX_TERNARY_ARROW)
+    saved
+}
+
+// --- Identifiers.
+
+/// Makes an Identifier of the current token, which is a word (a keyword is fine: the
+/// caller decides where one is allowed), and moves on.
+@inline
+priv fn parse_ident_name(mut p: Parser) -> u32 {
+    let start = p.start
+    let end = p.end
+    let n = if (p.tok_flags & TF_ESCAPE) != 0 || end - start > 0xffff {
+        ident_slow(mut p, start, end)
+    } else {
+        p.ast.add_ident(start, end - start)
+    }
+    next(mut p)
+    n
+}
+
+/// An Identifier whose name is spelled with escapes: the name goes to `Ast.cooked`.
+@cold
+priv fn ident_slow(mut p: Parser, start: u32, end: u32) -> u32 {
+    if (p.tok_flags & TF_ESCAPE) == 0 {
+        fail_at(mut p, start, "Identifier is too long")
+        return 0
+    }
+    let name = cook_identifier(mut p, start.to_u64(), end.to_u64())
+    if name.len > 0xffff {
+        fail_at(mut p, start, "Identifier is too long")
+        return 0
+    }
+    let n = p.ast.add_with(.Identifier, start, end, IDENT_COOKED, name.len.to_u16())
+    let at = p.ast.ident_slots(n)
+    p.ast.extra[at + IDENT_SLOT_COOKED] = name.from
+    n
+}
+
+/// Makes a PrivateIdentifier of the current token, `#name`, and moves on.
+priv fn parse_private_name(mut p: Parser) -> u32 {
+    let start = p.start
+    let end = p.end
+    let n: u32 = 0
+    if (p.tok_flags & TF_ESCAPE) != 0 {
+        let name = cook_identifier(mut p, start.to_u64() + 1, end.to_u64())
+        if name.len > 0xffff {
+            fail_at(mut p, start, "Identifier is too long")
+            return 0
+        }
+        n = p.ast.add_with(.PrivateIdentifier, start, end, IDENT_COOKED, name.len.to_u16())
+        p.ast.nodes[n].data = name.from
+    } else {
+        if end - start > 0xffff {
+            fail_at(mut p, start, "Identifier is too long")
+            return 0
+        }
+        n = p.ast.add_with(.PrivateIdentifier, start, end, 0, (end - start - 1).to_u16())
+    }
+    next(mut p)
+    n
+}
+
+/// Notes that `await` is used as a name where the current token is: an error where
+/// `await` is a keyword; at the top level, a reason to parse the file again if it turns
+/// out to be a module.
+priv fn note_await_name(mut p: Parser) {
+    if (p.ctx & CTX_AMBIENT) != 0 {
+        return
+    }
+    if (p.ctx & CTX_AWAIT) != 0 {
+        error_at(mut p, p.start, "Cannot use `await` as an identifier in an async context")
+    } else if (p.ctx & CTX_TOP_LEVEL) != 0 {
+        p.saw_await_ident = true
+    }
+}
+
+/// Parses the name a declaration binds: a variable, a parameter, a function or class.
+priv fn parse_binding_ident(mut p: Parser) -> u32 {
+    let t = p.tok
+    if !t.is_ident() {
+        unexpected(mut p)
+        return 0
+    }
+    if t == .Await {
+        note_await_name(mut p)
+    } else if t == .Yield && (p.ctx & CTX_YIELD) != 0 {
+        error_at(mut p, p.start, "Cannot use `yield` as an identifier in a generator context")
+    }
+    parse_ident_name(mut p)
+}
+
+/// Parses the name after `.` or `?.`: any word, or a `#private` name.
+priv fn parse_member_name(mut p: Parser) -> u32 {
+    if p.tok.is_word() {
+        return parse_ident_name(mut p)
+    }
+    if p.tok == .PrivateName {
+        return parse_private_name(mut p)
+    }
+    unexpected(mut p)
+    0
+}
+
+// --- Literals.
+
+/// Makes a `Literal` of the current token with sub-kind `lit`, and moves on.
+@inline
+priv fn parse_literal(mut p: Parser, lit: u8) -> u32 {
+    let n = p.ast.add_with(.Literal, p.start, p.end, lit, 0)
+    next(mut p)
+    n
+}
+
+/// Makes a string `Literal` of the current token and moves on. A value with escapes
+/// goes to `Ast.cooked`.
+priv fn parse_string(mut p: Parser) -> u32 {
+    let start = p.start
+    let end = p.end
+    let n = p.ast.add_with(.Literal, start, end, LIT_STRING, 0)
+    if (p.tok_flags & TF_ESCAPE) != 0 {
+        let c = cook(mut p, start.to_u64() + 1, end.to_u64() - 1, false)
+        if c.invalid {
+            error_at(mut p, start, "Invalid escape sequence")
+        }
+        let at = p.ast.extra.len().to_u32()
+        p.ast.extra.push(c.off)
+        p.ast.extra.push(c.len)
+        p.ast.nodes[n].data = at
+        p.ast.nodes[n].flags = FLAG_COOKED | (if c.lone_surrogate { FLAG_LONE_SURROGATE } else { 0u16 })
+    }
+    next(mut p)
+    n
+}
+
+/// Makes a `TemplateElement` of the current token, a piece of template text. The span
+/// is the text only, without the delimiters.
+priv fn template_element(mut p: Parser, tagged: bool) -> u32 {
+    let tail = p.tok == .TemplateFull || p.tok == .TemplateTail
+    let from = p.start + 1
+    let to = p.end - (if tail { 1u32 } else { 2u32 })
+    let flags: u16 = if tail { FLAG_TAIL } else { 0 }
+    let n = p.ast.add_with(.TemplateElement, from, to, 0, flags)
+    let tf = p.tok_flags
+    if (tf & (TF_ESCAPE | TF_CR)) != 0 {
+        let raw_off: u32 = 0
+        let raw_len: u32 = 0
+        if (tf & TF_CR) != 0 {
+            let raw = cook_template_raw(mut p, from.to_u64(), to.to_u64())
+            raw_off = raw.from
+            raw_len = raw.len
+            flags = flags | FLAG_RAW_STORED
+        }
+        let c = cook(mut p, from.to_u64(), to.to_u64(), true)
+        if c.invalid {
+            flags = flags | FLAG_NO_COOKED
+            if !tagged {
+                error_at(mut p, from, "Bad escape sequence in untagged template literal")
+            }
+        } else {
+            flags = flags | FLAG_COOKED
+            if c.lone_surrogate {
+                flags = flags | FLAG_LONE_SURROGATE
+            }
+        }
+        let at = p.ast.extra.len().to_u32()
+        p.ast.extra.push(c.off)
+        p.ast.extra.push(c.len)
+        p.ast.extra.push(raw_off)
+        p.ast.extra.push(raw_len)
+        p.ast.nodes[n].data = at
+        p.ast.nodes[n].flags = flags
+    }
+    n
+}
+
+/// Parses a template literal; the current token is its first piece of text.
+priv fn parse_template(mut p: Parser, tagged: bool) -> u32 {
+    let start = p.start
+    let mark = p.scratch.len()
+    let first = template_element(mut p, tagged)
+    p.scratch.push(first)
+    if p.tok == .TemplateFull {
+        next(mut p)
+    } else {
+        // Quasis and expressions take turns on the scratch stack.
+        let saved = open_context(mut p)
+        while true {
+            next(mut p)
+            let e = parse_expression(mut p)
+            p.scratch.push(e)
+            if p.tok != .RBrace {
+                unexpected(mut p)
+                break
+            }
+            rescan_template(mut p)
+            if p.failed {
+                break
+            }
+            let q = template_element(mut p, tagged)
+            p.scratch.push(q)
+            if p.tok == .TemplateTail {
+                next(mut p)
+                break
+            }
+        }
+        p.ctx = saved
+    }
+    if p.failed {
+        p.scratch.truncate(mark)
+        return 0
+    }
+    // Split the turns into the two lists.
+    let to = p.scratch.len()
+    let count = to - mark
+    let quasis_from = p.ast.extra.len().to_u32()
+    let i = mark
+    while i < to {
+        p.ast.extra.push(p.scratch[i])
+        i += 2
+    }
+    let exprs_from = p.ast.extra.len().to_u32()
+    i = mark + 1
+    while i < to {
+        p.ast.extra.push(p.scratch[i])
+        i += 2
+    }
+    p.scratch.truncate(mark)
+    let quasis = (count + 1) / 2
+    let n = p.ast.begin(.TemplateLiteral, start, p.prev_end, 0, 0)
+    p.ast.put_list(List { from: quasis_from, len: quasis.to_u32() })
+    p.ast.put_list(List { from: if count > 1 { exprs_from } else { 0u32 }, len: (count - quasis).to_u32() })
+    n
+}
+
+// --- Expression, assignment, conditional.
+
+/// Parses an expression: assignment expressions separated by commas.
+priv fn parse_expression(mut p: Parser) -> u32 {
+    let start = p.start
+    let first = parse_assign(mut p)
+    if p.tok != .Comma {
+        return first
+    }
+    let mark = p.scratch.len()
+    p.scratch.push(first)
+    while p.tok == .Comma {
+        next(mut p)
+        let e = parse_assign(mut p)
+        p.scratch.push(e)
+    }
+    let items = take_list(mut p, mark)
+    node_list(mut p, .SequenceExpression, start, p.prev_end, items)
+}
+
+/// Parses an assignment expression: everything but the comma operator.
+priv fn parse_assign(mut p: Parser) -> u32 {
+    p.depth += 1
+    if p.depth > MAX_DEPTH {
+        fail_at(mut p, p.start, "Maximum nesting depth exceeded")
+        p.depth -= 1
+        return 0
+    }
+    let n = parse_assign_inner(mut p)
+    p.depth -= 1
+    n
+}
+
+priv fn parse_assign_inner(mut p: Parser) -> u32 {
+    let start = p.start
+    let t = p.tok
+    // Only an arrow function that starts right here is "the consequent of a `?:`".
+    let in_ternary = (p.ctx & CTX_TERNARY_ARROW) != 0
+    if t == .LParen || t == .Async || t == .Lt {
+        let arrow = try_parse_arrow(mut p, in_ternary)
+        if arrow != 0 || p.failed {
+            return arrow
+        }
+    } else if t == .Yield {
+        if is_yield_expression(mut p) {
+            return parse_yield(mut p)
+        }
+    }
+    let lhs = parse_conditional(mut p)
+    let after = p.tok
+    if after == .Arrow {
+        // `x => ...`
+        let node = p.ast.nodes[lhs]
+        if node.kind == .Identifier && node.start == start && node.end == p.prev_end && node.data == 0 {
+            let params = p.ast.add_list([lhs])
+            return parse_arrow_rest(mut p, start, 0, params, 0, false)
+        }
+        unexpected(mut p)
+        return 0
+    }
+    if after.is_assign() {
+        let op = assign_op(after)
+        let target = if op == OP_ASSIGN { to_assignment_target(mut p, lhs) } else { to_simple_target(mut p, lhs) }
+        next(mut p)
+        let rhs = parse_assign(mut p)
+        let n = p.ast.begin(.AssignmentExpression, start, p.prev_end, op, 0)
+        p.ast.put(target)
+        p.ast.put(rhs)
+        return n
+    }
+    lhs
+}
+
+/// At `yield` outside a generator: true when it reads as a yield expression all the
+/// same (oxc reports it and carries on) and not as an identifier.
+priv fn is_yield_expression(mut p: Parser) -> bool {
+    if (p.ctx & CTX_YIELD) != 0 {
+        return true
+    }
+    let s = lex_state(p)
+    next(mut p)
+    let t = p.tok
+    let yes = !nl_before(p) && (t == .Number || t == .BigInt || t == .String || (t.is_word() && t != .In && t != .Instanceof))
+    lex_restore(mut p, s)
+    if yes {
+        error_at(mut p, p.start, "A 'yield' expression is only allowed in a generator body.")
+    }
+    yes
+}
+
+/// Parses `yield`, `yield expr` or `yield* expr`.
+priv fn parse_yield(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let arg: u32 = 0
+    let flags: u16 = 0
+    if !nl_before(p) {
+        if p.tok == .Star {
+            flags = FLAG_DELEGATE
+            next(mut p)
+            arg = parse_assign(mut p)
+        } else if can_start_expression(p.tok) {
+            arg = parse_assign(mut p)
+        }
+    }
+    let n = p.ast.begin(.YieldExpression, start, p.prev_end, 0, flags)
+    p.ast.put(arg)
+    n
+}
+
+/// Parses a conditional expression `a ? b : c`, or what is below it.
+priv fn parse_conditional(mut p: Parser) -> u32 {
+    let start = p.start
+    let cond = parse_binary(mut p, 1)
+    if p.tok != .Question {
+        return cond
+    }
+    next(mut p)
+    let saved = open_context(mut p)
+    if p.ts {
+        p.ctx = p.ctx | CTX_TERNARY_ARROW
+    }
+    let consequent = parse_assign(mut p)
+    p.ctx = saved
+    expect(mut p, .Colon)
+    let alternate = parse_assign(mut p)
+    node3(mut p, .ConditionalExpression, start, p.prev_end, cond, consequent, alternate)
+}
+
+// --- Binary and unary operators.
+
+/// Parses a chain of binary operators that bind at least as tight as `min_prec`.
+priv fn parse_binary(mut p: Parser, min_prec: u8) -> u32 {
+    let start = p.start
+    let left = parse_unary(mut p)
+    parse_binary_rest(mut p, start, left, min_prec)
+}
+
+/// Continues a binary expression whose left operand `lhs` starts at `start`.
+priv fn parse_binary_rest(mut p: Parser, start: u32, lhs: u32, min_prec: u8) -> u32 {
+    let left = lhs
+    while true {
+        if p.tok == .Gt {
+            rescan_gt(mut p)
+        }
+        let t = p.tok
+        let prec = binary_prec(t)
+        if prec == 0 {
+            // `x as T` and `x satisfies T` bind like a relational operator.
+            if (t == .As || t == .Satisfies) && min_prec <= PREC_RELATIONAL && !nl_before(p) {
+                typescript_only(mut p, p.start, "Type assertion expressions can only be used in TypeScript files.")
+                next(mut p)
+                let ty = parse_type(mut p)
+                let kind = if t == .As { Kind.TSAsExpression } else { Kind.TSSatisfiesExpression }
+                left = node2(mut p, kind, start, p.prev_end, left, ty)
+                continue
+            }
+            break
+        }
+        if prec < min_prec || (t == .In && (p.ctx & CTX_NO_IN) != 0) {
+            break
+        }
+        next(mut p)
+        let op = binary_op(t)
+        let right: u32 = 0
+        if prec == PREC_EXP {
+            if p.ast.nodes[left].kind == .UnaryExpression || p.ast.nodes[left].kind == .TSTypeAssertion {
+                error_at(mut p, start, "A unary expression cannot be used as the left operand of an exponentiation expression")
+            }
+            // Right-associative: the right operand takes the following `**` too.
+            enter(mut p)
+            right = parse_binary(mut p, prec)
+            leave(mut p)
+        } else {
+            right = parse_binary(mut p, prec + 1)
+        }
+        let logical = prec <= 3
+        if logical {
+            let lk = p.ast.nodes[left]
+            let rk = p.ast.nodes[right]
+            let mixed = if op == OP_NULLISH {
+                (lk.kind == .LogicalExpression && lk.op != OP_NULLISH) || (rk.kind == .LogicalExpression && rk.op != OP_NULLISH)
+            } else {
+                (lk.kind == .LogicalExpression && lk.op == OP_NULLISH) || (rk.kind == .LogicalExpression && rk.op == OP_NULLISH)
+            }
+            if mixed {
+                error_at(mut p, start, "Logical expressions and coalesce expressions cannot be mixed")
+            }
+        }
+        let n = p.ast.begin(if logical { Kind.LogicalExpression } else { Kind.BinaryExpression }, start, p.prev_end, op, 0)
+        p.ast.put(left)
+        p.ast.put(right)
+        left = n
+    }
+    left
+}
+
+/// Parses a unary expression: prefix operators, `await`, a type assertion, or a
+/// postfix expression.
+priv fn parse_unary(mut p: Parser) -> u32 {
+    let start = p.start
+    let t = p.tok
+    let op: u8 = match t {
+        .Bang => OP_NOT,
+        .Tilde => OP_BIT_NOT,
+        .Plus => OP_ADD,
+        .Minus => OP_SUB,
+        .Typeof => OP_TYPEOF,
+        .Void => OP_VOID,
+        .Delete => OP_DELETE,
+        .PlusPlus => OP_INC,
+        .MinusMinus => OP_DEC,
+        _ => OP_NONE,
+    }
+    if op != OP_NONE {
+        next(mut p)
+        enter(mut p)
+        let arg = parse_unary(mut p)
+        leave(mut p)
+        if op == OP_INC || op == OP_DEC {
+            let target = to_simple_target(mut p, arg)
+            let n = p.ast.begin(.UpdateExpression, start, p.prev_end, op, FLAG_PREFIX)
+            p.ast.put(target)
+            return n
+        }
+        let n = p.ast.begin(.UnaryExpression, start, p.prev_end, op, 0)
+        p.ast.put(arg)
+        return n
+    }
+    if t == .Await {
+        if is_await_expression(mut p) {
+            next(mut p)
+            enter(mut p)
+            let arg = parse_unary(mut p)
+            leave(mut p)
+            return node1(mut p, .AwaitExpression, start, p.prev_end, arg)
+        }
+    } else if t == .Lt && p.ts && !p.jsx {
+        // `<T>expr`
+        next(mut p)
+        let ty = parse_type(mut p)
+        if p.tok != .Gt {
+            unexpected(mut p)
+            return 0
+        }
+        next(mut p)
+        enter(mut p)
+        let arg = parse_unary(mut p)
+        leave(mut p)
+        return node2(mut p, .TSTypeAssertion, start, p.prev_end, ty, arg)
+    }
+    let expr = parse_lhs(mut p)
+    let after = p.tok
+    if (after == .PlusPlus || after == .MinusMinus) && !nl_before(p) {
+        let target = to_simple_target(mut p, expr)
+        next(mut p)
+        let n = p.ast.begin(.UpdateExpression, start, p.prev_end, if after == .PlusPlus { OP_INC } else { OP_DEC }, 0)
+        p.ast.put(target)
+        return n
+    }
+    expr
+}
+
+/// At `await`: true when it reads as an await expression. Where `await` is not a
+/// keyword (a script, a plain function) oxc decides by the token that follows.
+priv fn is_await_expression(mut p: Parser) -> bool {
+    if (p.ctx & CTX_AMBIENT) != 0 {
+        return false
+    }
+    if (p.ctx & CTX_AWAIT) != 0 {
+        return true
+    }
+    let s = lex_state(p)
+    next(mut p)
+    let t = p.tok
+    let yes = false
+    if !nl_before(p) {
+        if t.is_word() {
+            yes = t != .In && t != .Instanceof
+        } else if t == .PlusPlus || t == .MinusMinus {
+            // `await ++x`, but not `await++` at the end of a statement.
+            next(mut p)
+            yes = !nl_before(p) && can_start_expression(p.tok)
+        } else {
+            yes = t == .Number || t == .BigInt || t == .String || t == .LBrace || t == .Bang || t == .Tilde || t == .At || t == .Slash || t == .SlashEq || t == .PrivateName
+        }
+    }
+    lex_restore(mut p, s)
+    if yes {
+        if (p.ctx & CTX_TOP_LEVEL) != 0 {
+            // A top-level await makes the file a module.
+            p.ast.has_module_syntax = true
+        } else {
+            error_at(mut p, p.start, "`await` is only allowed within async functions and at the top levels of modules")
+        }
+    } else if (p.ctx & CTX_TOP_LEVEL) != 0 {
+        p.saw_await_ident = true
+    }
+    yes
+}
+
+// --- Member access, calls, `new`.
+
+/// Parses a left-hand-side expression: a primary expression followed by member
+/// accesses, calls, tagged templates and (TypeScript) `!` and type arguments.
+priv fn parse_lhs(mut p: Parser) -> u32 {
+    let start = p.start
+    let base = if p.tok == .New { parse_new(mut p) } else { parse_primary(mut p) }
+    parse_subscripts(mut p, start, base, false)
+}
+
+/// Parses what follows the expression `base`, which starts at `start`: `.name`,
+/// `[expr]`, `(args)`, `?.`, a template, `!`, `<T>`. With `no_call` (the callee of
+/// `new`) an argument list is left alone.
+priv fn parse_subscripts(mut p: Parser, start: u32, base: u32, no_call: bool) -> u32 {
+    let expr = base
+    let chain = false
+    while true {
+        let t = p.tok
+        if t == .Dot {
+            next(mut p)
+            let prop = parse_member_name(mut p)
+            expr = node2(mut p, .MemberExpression, start, p.prev_end, expr, prop)
+        } else if t == .LParen {
+            if no_call {
+                break
+            }
+            let args = parse_arguments(mut p)
+            let n = p.ast.begin(.CallExpression, start, p.prev_end, 0, 0)
+            p.ast.put(expr)
+            p.ast.put(0)
+            p.ast.put_list(args)
+            expr = n
+        } else if t == .LBracket {
+            if (p.ctx & CTX_DECORATOR) != 0 {
+                break
+            }
+            next(mut p)
+            let saved = open_context(mut p)
+            let prop = parse_expression(mut p)
+            p.ctx = saved
+            expect(mut p, .RBracket)
+            let n = p.ast.begin(.MemberExpression, start, p.prev_end, 0, FLAG_COMPUTED)
+            p.ast.put(expr)
+            p.ast.put(prop)
+            expr = n
+        } else if t == .QuestionDot {
+            if no_call {
+                fail_at(mut p, p.start, "Invalid optional chain from new expression.")
+                return 0
+            }
+            chain = true
+            next(mut p)
+            let u = p.tok
+            if u == .LBracket {
+                next(mut p)
+                let saved = open_context(mut p)
+                let prop = parse_expression(mut p)
+                p.ctx = saved
+                expect(mut p, .RBracket)
+                let n = p.ast.begin(.MemberExpression, start, p.prev_end, 0, FLAG_COMPUTED | FLAG_OPTIONAL)
+                p.ast.put(expr)
+                p.ast.put(prop)
+                expr = n
+            } else if u == .LParen || (p.ts && (u == .Lt || u == .Shl)) {
+                let targs: u32 = 0
+                if u != .LParen {
+                    rescan_lt(mut p)
+                    targs = parse_type_arguments(mut p)
+                    if p.tok != .LParen {
+                        unexpected(mut p)
+                        return 0
+                    }
+                }
+                let args = parse_arguments(mut p)
+                let n = p.ast.begin(.CallExpression, start, p.prev_end, 0, FLAG_OPTIONAL)
+                p.ast.put(expr)
+                p.ast.put(targs)
+                p.ast.put_list(args)
+                expr = n
+            } else {
+                let prop = parse_member_name(mut p)
+                let n = p.ast.begin(.MemberExpression, start, p.prev_end, 0, FLAG_OPTIONAL)
+                p.ast.put(expr)
+                p.ast.put(prop)
+                expr = n
+            }
+        } else if t == .TemplateFull || t == .TemplateHead {
+            if chain {
+                error_at(mut p, p.start, "Tagged template expressions are not permitted in an optional chain")
+                chain = false
+            }
+            let quasi = parse_template(mut p, true)
+            expr = node3(mut p, .TaggedTemplateExpression, start, p.prev_end, expr, 0, quasi)
+        } else if t == .Bang {
+            if !p.ts || nl_before(p) {
+                break
+            }
+            next(mut p)
+            expr = node1(mut p, .TSNonNullExpression, start, p.prev_end, expr)
+        } else if t == .Lt || t == .Shl {
+            if !p.ts {
+                break
+            }
+            // Type arguments of a call or of a tagged template, or an instantiation
+            // expression; or a plain `<` operator.
+            let before = checkpoint(p)
+            let targs = try_parse_type_arguments(mut p)
+            if targs == 0 {
+                break
+            }
+            let u = p.tok
+            if no_call && u != .Dot {
+                // `new A<B>(c)`: the type arguments are the `new` expression's.
+                rewind(mut p, before)
+                break
+            }
+            if u == .LParen {
+                let args = parse_arguments(mut p)
+                let n = p.ast.begin(.CallExpression, start, p.prev_end, 0, 0)
+                p.ast.put(expr)
+                p.ast.put(targs)
+                p.ast.put_list(args)
+                expr = n
+            } else if u == .TemplateFull || u == .TemplateHead {
+                let quasi = parse_template(mut p, true)
+                expr = node3(mut p, .TaggedTemplateExpression, start, p.prev_end, expr, targs, quasi)
+            } else {
+                if chain {
+                    // The optional chain ends before the type arguments.
+                    expr = node1(mut p, .ChainExpression, start, p.ast.nodes[targs].start, expr)
+                    chain = false
+                }
+                expr = node2(mut p, .TSInstantiationExpression, start, p.prev_end, expr, targs)
+                if u == .Dot || (u == .QuestionDot && peek(mut p) != .LParen) {
+                    error_at(mut p, p.start, "An instantiation expression cannot be followed by a property access.")
+                }
+            }
+        } else {
+            break
+        }
+        if p.failed {
+            return 0
+        }
+    }
+    if chain {
+        expr = node1(mut p, .ChainExpression, start, p.prev_end, expr)
+    }
+    expr
+}
+
+/// Parses an argument list, from `(` to `)`.
+priv fn parse_arguments(mut p: Parser) -> List {
+    next(mut p)
+    let saved = open_context(mut p)
+    let mark = p.scratch.len()
+    while p.tok != .RParen && p.tok != .Eof {
+        if p.tok == .Ellipsis {
+            let s = p.start
+            next(mut p)
+            let arg = parse_assign(mut p)
+            let spread = node1(mut p, .SpreadElement, s, p.prev_end, arg)
+            p.scratch.push(spread)
+        } else {
+            let arg = parse_assign(mut p)
+            p.scratch.push(arg)
+        }
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    expect(mut p, .RParen)
+    p.ctx = saved
+    take_list(mut p, mark)
+}
+
+/// Parses `new Callee(args)`, or `new.target`.
+priv fn parse_new(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    if p.tok == .Dot {
+        let meta = p.ast.add_ident(start, 3)
+        next(mut p)
+        if p.tok != .Target {
+            unexpected(mut p)
+            return 0
+        }
+        let prop = parse_ident_name(mut p)
+        if (p.ctx & CTX_FUNCTION) == 0 {
+            error_at(mut p, start, "Unexpected new.target expression")
+        }
+        return node2(mut p, .MetaProperty, start, p.prev_end, meta, prop)
+    }
+    enter(mut p)
+    let callee_start = p.start
+    let base = if p.tok == .New { parse_new(mut p) } else { parse_primary(mut p) }
+    let callee = parse_subscripts(mut p, callee_start, base, true)
+    leave(mut p)
+    let targs: u32 = 0
+    if p.ts && (p.tok == .Lt || p.tok == .Shl) {
+        targs = try_parse_type_arguments(mut p)
+    }
+    let args = List { from: 0, len: 0 }
+    if p.tok == .LParen {
+        args = parse_arguments(mut p)
+    }
+    let n = p.ast.begin(.NewExpression, start, p.prev_end, 0, 0)
+    p.ast.put(callee)
+    p.ast.put(targs)
+    p.ast.put_list(args)
+    n
+}
+
+/// Parses `import(source, options)`, `import.meta`, `import.source(...)` or
+/// `import.defer(...)`; the current token is `import`.
+priv fn parse_import_call(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let phase = PHASE_NONE
+    if p.tok == .Dot {
+        next(mut p)
+        if p.tok == .Meta {
+            let meta = p.ast.add_ident(start, 6)
+            let prop = parse_ident_name(mut p)
+            p.ast.has_module_syntax = true
+            return node2(mut p, .MetaProperty, start, p.prev_end, meta, prop)
+        }
+        if p.tok == .Source {
+            phase = PHASE_SOURCE
+        } else if p.tok == .Defer {
+            phase = PHASE_DEFER
+        } else {
+            unexpected(mut p)
+            return 0
+        }
+        next(mut p)
+    }
+    if p.tok != .LParen {
+        unexpected(mut p)
+        return 0
+    }
+    next(mut p)
+    let saved = open_context(mut p)
+    let source = parse_assign(mut p)
+    let options: u32 = 0
+    if p.tok == .Comma {
+        next(mut p)
+        if p.tok != .RParen {
+            options = parse_assign(mut p)
+            if p.tok == .Comma {
+                next(mut p)
+            }
+        }
+    }
+    p.ctx = saved
+    expect(mut p, .RParen)
+    let n = p.ast.begin(.ImportExpression, start, p.prev_end, phase, 0)
+    p.ast.put(source)
+    p.ast.put(options)
+    n
+}
+
+// --- Primary expressions.
+
+/// Parses a primary expression: an identifier, a literal, a parenthesized expression,
+/// an array or object literal, a function or class expression, a template, JSX.
+priv fn parse_primary(mut p: Parser) -> u32 {
+    let start = p.start
+    let t = p.tok
+    if t.is_ident() {
+        if t == .Async {
+            // `async function` on one line is a function expression.
+            if peek_same_line_is(mut p, .Function) {
+                next(mut p)
+                return parse_function(mut p, start, FN_EXPRESSION, true, 0)
+            }
+        } else if t == .Yield && (p.ctx & CTX_YIELD) != 0 {
+            error_at(mut p, start, "Cannot use `yield` as an identifier in a generator context")
+        }
+        return parse_ident_name(mut p)
+    }
+    match t {
+        .Number => parse_literal(mut p, LIT_NUMBER),
+        .String => parse_string(mut p),
+        .LParen => {
+            next(mut p)
+            let saved = open_context(mut p)
+            let e = parse_expression(mut p)
+            p.ctx = saved
+            expect(mut p, .RParen)
+            node1(mut p, .ParenthesizedExpression, start, p.prev_end, e)
+        },
+        .LBracket => parse_array_literal(mut p),
+        .LBrace => parse_object_literal(mut p),
+        .This => {
+            next(mut p)
+            node0(mut p, .ThisExpression, start, p.prev_end)
+        },
+        .TemplateFull | .TemplateHead => parse_template(mut p, false),
+        .Function => parse_function(mut p, start, FN_EXPRESSION, false, 0),
+        .True => parse_literal(mut p, LIT_TRUE),
+        .False => parse_literal(mut p, LIT_FALSE),
+        .Null => parse_literal(mut p, LIT_NULL),
+        .Slash | .SlashEq => {
+            rescan_regex(mut p)
+            if p.failed {
+                return 0
+            }
+            parse_literal(mut p, LIT_REGEXP)
+        },
+        .BigInt => parse_literal(mut p, LIT_BIGINT),
+        .Class => parse_class(mut p, start, List { from: 0, len: 0 }, false, 0),
+        .At => {
+            let decorators = parse_decorators(mut p)
+            if p.tok != .Class {
+                unexpected(mut p)
+                return 0
+            }
+            parse_class(mut p, start, decorators, false, 0)
+        },
+        .Super => {
+            next(mut p)
+            node0(mut p, .Super, start, p.prev_end)
+        },
+        .Import => parse_import_call(mut p),
+        .Lt => {
+            if p.jsx {
+                return parse_jsx(mut p)
+            }
+            unexpected(mut p)
+            0
+        },
+        .PrivateName => {
+            // `#name in object`
+            let n = parse_private_name(mut p)
+            if p.tok != .In {
+                unexpected(mut p)
+                return 0
+            }
+            n
+        },
+        _ => {
+            unexpected(mut p)
+            0
+        },
+    }
+}
+
+/// Parses an array literal. A hole is the absent node 0.
+priv fn parse_array_literal(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let saved = open_context(mut p)
+    let mark = p.scratch.len()
+    while p.tok != .RBracket && p.tok != .Eof {
+        if p.tok == .Comma {
+            next(mut p)
+            p.scratch.push(0)
+            continue
+        }
+        if p.tok == .Ellipsis {
+            let s = p.start
+            next(mut p)
+            let arg = parse_assign(mut p)
+            let spread = node1(mut p, .SpreadElement, s, p.prev_end, arg)
+            p.scratch.push(spread)
+        } else {
+            let e = parse_assign(mut p)
+            p.scratch.push(e)
+        }
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    p.ctx = saved
+    expect(mut p, .RBracket)
+    let items = take_list(mut p, mark)
+    node_list(mut p, .ArrayExpression, start, p.prev_end, items)
+}
+
+/// Parses a property key: a word, a string, number or bigint literal, `[expr]`, or
+/// (when `private_ok`, in a class) a `#private` name. Returns the key and sets
+/// `computed` for `[expr]`.
+priv fn parse_property_key(mut p: Parser, mut computed: bool, private_ok: bool) -> u32 {
+    let t = p.tok
+    if t.is_word() {
+        return parse_ident_name(mut p)
+    }
+    match t {
+        .String => parse_string(mut p),
+        .Number => parse_literal(mut p, LIT_NUMBER),
+        .BigInt => parse_literal(mut p, LIT_BIGINT),
+        .LBracket => {
+            computed = true
+            next(mut p)
+            let saved = open_context(mut p)
+            let key = parse_assign(mut p)
+            p.ctx = saved
+            expect(mut p, .RBracket)
+            key
+        },
+        .PrivateName => {
+            if !private_ok {
+                error_at(mut p, p.start, "Private identifiers are not allowed in property names")
+            }
+            parse_private_name(mut p)
+        },
+        _ => {
+            unexpected(mut p)
+            0
+        },
+    }
+}
+
+/// True when the current token, a modifier word such as `get`, `async` or `static`, is
+/// just the name of the member: what follows ends a key (`(`, `:`, `,`, `}`, `=`, `;`,
+/// `?`, `!`, `<`) instead of starting one.
+priv fn modifier_is_key(mut p: Parser) -> bool {
+    let t = peek(mut p)
+    t == .LParen || t == .Colon || t == .Comma || t == .RBrace || t == .Eq || t == .Semi || t == .Question || t == .Bang || t == .Lt || t == .Eof
+}
+
+/// Flag of a `Property` whose value is `name = default`, which is only legal when the
+/// object literal turns out to be a pattern. Cleared before the tree is handed out.
+priv const FLAG_COVER_INIT: u16 = 4096
+
+/// Parses an object literal.
+priv fn parse_object_literal(mut p: Parser) -> u32 {
+    let start = p.start
+    next(mut p)
+    let saved = open_context(mut p)
+    let mark = p.scratch.len()
+    while p.tok != .RBrace && p.tok != .Eof {
+        let member = parse_object_member(mut p)
+        p.scratch.push(member)
+        if p.tok != .Comma {
+            break
+        }
+        next(mut p)
+    }
+    p.ctx = saved
+    expect(mut p, .RBrace)
+    let items = take_list(mut p, mark)
+    node_list(mut p, .ObjectExpression, start, p.prev_end, items)
+}
+
+/// Parses one member of an object literal: a property, a method, an accessor or a
+/// spread.
+priv fn parse_object_member(mut p: Parser) -> u32 {
+    let start = p.start
+    if p.tok == .Ellipsis {
+        next(mut p)
+        let arg = parse_assign(mut p)
+        return node1(mut p, .SpreadElement, start, p.prev_end, arg)
+    }
+    let is_async = false
+    let generator = false
+    let kind = PROP_INIT
+    if p.tok == .Async && !modifier_is_key(mut p) {
+        is_async = true
+        next(mut p)
+    }
+    if p.tok == .Star {
+        generator = true
+        next(mut p)
+    }
+    if (p.tok == .Get || p.tok == .Set) && !is_async && !generator && !modifier_is_key(mut p) {
+        kind = if p.tok == .Get { PROP_GET } else { PROP_SET }
+        next(mut p)
+    }
+    let key_tok = p.tok
+    let key_start = p.start
+    let key_end = p.end
+    let key_escaped = (p.tok_flags & TF_ESCAPE) != 0
+    let computed = false
+    let key = parse_property_key(mut p, mut computed, false)
+    let flags: u16 = if computed { FLAG_COMPUTED } else { 0 }
+    let t = p.tok
+    if t == .LParen || t == .Lt || is_async || generator || kind != PROP_INIT {
+        let value = parse_method(mut p, is_async, generator)
+        if kind == PROP_INIT {
+            flags = flags | FLAG_METHOD
+        }
+        let n = p.ast.begin(.Property, start, p.prev_end, kind, flags)
+        p.ast.put(key)
+        p.ast.put(value)
+        return n
+    }
+    if t == .Colon {
+        next(mut p)
+        let value = parse_assign(mut p)
+        let n = p.ast.begin(.Property, start, p.prev_end, PROP_INIT, flags)
+        p.ast.put(key)
+        p.ast.put(value)
+        return n
+    }
+    // Shorthand: `{ a }`, or `{ a = 1 }` in what will be a pattern.
+    if !key_tok.is_ident() || computed {
+        unexpected(mut p)
+        return 0
+    }
+    if key_tok == .Await {
+        // The shorthand also reads the variable.
+        if (p.ctx & CTX_TOP_LEVEL) != 0 && (p.ctx & CTX_AWAIT) == 0 {
+            p.saw_await_ident = true
+        }
+    }
+    let value = if key_escaped { clone_ident(mut p, key) } else { p.ast.add_ident(key_start, key_end - key_start) }
+    flags = flags | FLAG_SHORTHAND
+    if t == .Eq {
+        next(mut p)
+        let init = parse_assign(mut p)
+        let pattern = p.ast.begin(.AssignmentPattern, start, p.prev_end, 0, 0)
+        p.ast.put_list(List { from: 0, len: 0 })
+        p.ast.put(value)
+        p.ast.put(init)
+        p.ast.put(0)
+        value = pattern
+        flags = flags | FLAG_COVER_INIT
+    }
+    let n = p.ast.begin(.Property, start, p.prev_end, PROP_INIT, flags)
+    p.ast.put(key)
+    p.ast.put(value)
+    if (flags & FLAG_COVER_INIT) != 0 {
+        p.cover_inits.push(n)
+    }
+    n
+}
+
+/// A second Identifier node with the name and span of Identifier `n`.
+priv fn clone_ident(mut p: Parser, n: u32) -> u32 {
+    let node = p.ast.nodes[n]
+    let copy = p.ast.add_with(.Identifier, node.start, node.end, node.op & IDENT_COOKED, node.flags)
+    if node.data != 0 {
+        let at = p.ast.ident_slots(copy)
+        let from = p.ast.extra[node.data.to_u64() + IDENT_SLOT_NAME_START]
+        let cooked = p.ast.extra[node.data.to_u64() + IDENT_SLOT_COOKED]
+        p.ast.extra[at + IDENT_SLOT_NAME_START] = from
+        p.ast.extra[at + IDENT_SLOT_COOKED] = cooked
+    }
+    copy
+}
+
+/// Parses decorators, `@expr @expr ...`, and returns them as a list.
+priv fn parse_decorators(mut p: Parser) -> List {
+    let mark = p.scratch.len()
+    while p.tok == .At {
+        let start = p.start
+        next(mut p)
+        let saved = p.ctx
+        p.ctx = saved | CTX_DECORATOR
+        let e = parse_lhs(mut p)
+        p.ctx = saved
+        let d = node1(mut p, .Decorator, start, p.prev_end, e)
+        p.scratch.push(d)
+    }
+    take_list(mut p, mark)
+}

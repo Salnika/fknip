@@ -1,0 +1,37 @@
+namespace fknip.plugins.yarn
+
+/// knip: `isEnabled`: `packageManager` is yarn, or a `yarn.lock` exists.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool needs { std.sys.Fs } {
+    o.manifest.text("packageManager").starts_with("yarn@") || o.is_file("yarn.lock")
+}
+
+/// Fails when `value`, an item of the configuration, is blank: knip reads its property
+/// `name` and reports the file.
+priv fn refuse_blank(ctx: fknip.plugins.Ctx, value: u32, name: str) fails { fknip.plugins.LoadFailure } {
+    if ctx.is_nullish(value) {
+        fail fknip.plugins.LoadFailure { message: "Cannot read properties of null (reading '$name')" }
+    }
+}
+
+/// knip: `resolveConfig`: the constraints file, the plugins and the release of Yarn that
+/// `.yarnrc.yml` names, and the peer dependencies it adds to other packages.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) fails { fknip.plugins.LoadFailure } {
+    out.entries(meta().entry)
+    for plugin in ctx.items(ctx.get(config, "plugins")) {
+        refuse_blank(ctx, plugin, "path")?
+        let path = if ctx.is_str(plugin) { plugin } else { ctx.get(plugin, "path") }
+        if ctx.is_str(path) {
+            out.push(fknip.plugins.in_dir(fknip.model.to_entry_path(ctx.str(path)), ctx.cwd))
+        }
+    }
+    let yarn_path = ctx.str(ctx.get(config, "yarnPath"))
+    if yarn_path.len() > 0 {
+        out.push(fknip.plugins.in_dir(fknip.model.to_entry_path(yarn_path), ctx.cwd))
+    }
+    for extension in ctx.values(ctx.get(config, "packageExtensions")) {
+        refuse_blank(ctx, extension, "peerDependencies")?
+        for name in ctx.keys(ctx.get(extension, "peerDependencies")) {
+            out.optional_dependency(name)
+        }
+    }
+}

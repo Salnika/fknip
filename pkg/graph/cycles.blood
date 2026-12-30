@@ -1,0 +1,333 @@
+namespace fknip.graph
+
+/// The import flags that keep an import out of cycle detection: entry references, and
+/// dynamic imports unless `cycles.dynamicImports` is on (knip:
+/// `getIgnoredCycleImportFlags`).
+pub fn ignored_cycle_import_flags(include_dynamic_imports: bool) -> u32 {
+    if include_dynamic_imports {
+        return fknip.model.IMPORT_ENTRY
+    }
+    fknip.model.IMPORT_ENTRY | fknip.model.IMPORT_DYNAMIC
+}
+
+/// The files `node` imports at run time through an import without `ignored_flags`, in
+/// the order of its imports, each once (knip: `getRuntimeSuccessors`). Needs the forward
+/// imports of the node.
+priv fn runtime_successors(files: FileTable, node: Node, ignored_flags: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for item in node.facts.imports {
+        if item.file_path.len() == 0 || item.is_type_only || (item.modifiers & ignored_flags) != 0 {
+            continue
+        }
+        let .Some(target) = files.find(item.file_path) else {
+            continue
+        }
+        if node.internal_at(target) is .None {
+            continue
+        }
+        let known = false
+        for f in out {
+            if f == target {
+                known = true
+                break
+            }
+        }
+        if !known {
+            out.push(target)
+        }
+    }
+    out
+}
+
+/// The successors of the file `file`; none for a file without a node.
+priv fn successors_of(g: ModuleGraph, files: FileTable, file: u32, ignored_flags: u32) -> Vec<u32> {
+    match g.at(file) {
+        .Some(at) => runtime_successors(files, g.nodes[at], ignored_flags),
+        .None => [],
+    }
+}
+
+/// knip's `findShortestCycles`: the shortest cycle through each import between the
+/// files of one strongly connected component. Files are taken in path order and imports
+/// followed in that order, so the result does not depend on the order of the graph. A
+/// cycle starts at its first file in path order and ends with that file again.
+priv fn shortest_cycles(g: ModuleGraph, files: FileTable, move component: Vec<u32>, ignored_flags: u32, mut cycles: Vec<Vec<u32>>) {
+    component.sort_by({ x, y => fknip.report.compare_utf16(files.path(x), files.path(y)) })
+    let size = component.len()
+    let indices: Map<u32, u32> = Map.new()
+    let successors: Vec<Vec<u32>> = []
+    let predecessors: Vec<Vec<u32>> = []
+    for i in 0..size {
+        indices.insert(component[i], i.to_u32())
+        successors.push([])
+        predecessors.push([])
+    }
+    for i in 0..size {
+        for target in successors_of(g, files, component[i], ignored_flags) {
+            let .Some(successor) = indices.lookup(target) else {
+                continue
+            }
+            if successor.to_u64() == i {
+                continue
+            }
+            successors[i].push(successor)
+            predecessors[successor.to_u64()].push(i.to_u32())
+        }
+        successors[i].sort_by({ x, y => x.cmp(y) })
+    }
+
+    let none: i64 = -1
+    let queue: Vec<u32> = Vec.filled(size, 0u32)
+    let parent: Vec<u32> = Vec.filled(size, 0u32)
+    let reached_from: Vec<i64> = Vec.filled(size, none)
+    let closes_from: Vec<i64> = Vec.filled(size, none)
+    let seen: Set<str> = Set.new()
+
+    for source in 0..size {
+        let src = source.to_i64()
+        let pending = predecessors[source].len()
+        for origin in predecessors[source] {
+            closes_from[origin.to_u64()] = src
+        }
+        reached_from[source] = src
+        queue[0] = source.to_u32()
+        let head: u64 = 0
+        let tail: u64 = 1
+        while pending > 0 && head < tail {
+            let id = queue[head].to_u64()
+            for next32 in successors[id] {
+                let next = next32.to_u64()
+                if reached_from[next] == src {
+                    continue
+                }
+                reached_from[next] = src
+                parent[next] = id.to_u32()
+                queue[tail] = next32
+                tail += 1
+                if closes_from[next] != src {
+                    continue
+                }
+                // A cycle: source ... next, and next imports source.
+                let path: Vec<u32> = []
+                let at = next
+                while at != source {
+                    path.push(at.to_u32())
+                    at = parent[at].to_u64()
+                }
+                path.push(source.to_u32())
+                path.reverse()
+                let start: u64 = 0
+                for i in 1..path.len() {
+                    if path[i] < path[start] {
+                        start = i
+                    }
+                }
+                let key = ""
+                let members: Vec<u32> = []
+                for i in 0..path.len() {
+                    let m = path[(start + i) % path.len()]
+                    members.push(m)
+                    if i > 0 {
+                        key.push_byte(',')
+                    }
+                    key.push("$m")
+                }
+                if seen.insert(key) {
+                    let cycle: Vec<u32> = []
+                    for m in members {
+                        cycle.push(component[m.to_u64()])
+                    }
+                    cycle.push(cycle[0])
+                    cycles.push(cycle)
+                }
+                pending -= 1
+                if pending == 0 {
+                    break
+                }
+            }
+            head += 1
+        }
+    }
+}
+
+/// Circular dependencies of the whole graph (knip: `findAllCycles`): the strongly
+/// connected components over the run-time imports without `ignored_flags` (Tarjan),
+/// then the shortest cycle through each import of a component. Each cycle lists its
+/// files and ends with the first one again; a file that imports itself is `[f, f]`.
+pub fn find_all_cycles(g: ModuleGraph, files: FileTable, ignored_flags: u32) -> Vec<Vec<u32>> {
+    let cycles: Vec<Vec<u32>> = []
+    let done: u64 = 0xffff_ffff_ffff
+    // By file id: 1 + the visit number, 0 for a file not visited yet.
+    let ids: Vec<u32> = Vec.filled(files.len(), 0u32)
+    let order: Vec<u32> = []
+    let low: Vec<u64> = []
+    let stack: Vec<u64> = []
+    let path: Vec<u64> = []
+    let pending: Vec<Vec<u32>> = []
+    let cursor: Vec<u64> = []
+
+    for n in 0..g.nodes.len() {
+        let root = g.nodes[n].file
+        if ids[root.to_u64()] != 0 {
+            continue
+        }
+        {
+            let id = order.len()
+            ids[root.to_u64()] = (id + 1).to_u32()
+            order.push(root)
+            low.push(id)
+            stack.push(id)
+            path.push(id)
+            pending.push(successors_of(g, files, root, ignored_flags))
+            cursor.push(0)
+        }
+        while path.len() > 0 {
+            let id = path[path.len() - 1]
+            let top = pending.len() - 1
+            if cursor[top] < pending[top].len() {
+                let next = pending[top][cursor[top]]
+                cursor[top] += 1
+                let known = ids[next.to_u64()]
+                if known == 0 {
+                    let fresh = order.len()
+                    ids[next.to_u64()] = (fresh + 1).to_u32()
+                    order.push(next)
+                    low.push(fresh)
+                    stack.push(fresh)
+                    path.push(fresh)
+                    pending.push(successors_of(g, files, next, ignored_flags))
+                    cursor.push(0)
+                } else {
+                    let successor = (known - 1).to_u64()
+                    if successor == id {
+                        cycles.push([next, next])
+                    } else if low[successor] < low[id] {
+                        low[id] = low[successor]
+                    }
+                }
+                continue
+            }
+            let _ = path.pop() ?? 0
+            let _ = pending.pop() ?? []
+            let _ = cursor.pop() ?? 0
+            if low[id] != id {
+                if path.len() > 0 {
+                    let caller = path[path.len() - 1]
+                    if low[id] < low[caller] {
+                        low[caller] = low[id]
+                    }
+                }
+            } else if stack[stack.len() - 1] == id {
+                let _ = stack.pop() ?? 0
+                low[id] = done
+            } else {
+                let from = stack.len() - 1
+                while stack[from] != id {
+                    from -= 1
+                }
+                let component: Vec<u32> = []
+                for i in from..stack.len() {
+                    low[stack[i]] = done
+                    component.push(order[stack[i]])
+                }
+                stack.truncate(from)
+                shortest_cycles(g, files, move component, ignored_flags, mut cycles)
+            }
+        }
+    }
+    cycles
+}
+
+/// How one file imports another at run time, for a cycle report.
+pub struct RuntimeImport {
+    /// "import", "dynamicImport", "reExport", "reExportStar", "reExportNS", "reExportAs",
+    /// "importNS", "importAs" or "sideEffectImport".
+    pub kind: str
+    pub specifier: str
+    pub at: fknip.model.Pos
+}
+
+/// knip's `getImportKind`.
+priv fn import_kind(uses: fknip.model.Uses, identifier: str, modifiers: u32) -> str {
+    if (modifiers & fknip.model.IMPORT_DYNAMIC) != 0 {
+        return "dynamicImport"
+    }
+    let has_id = identifier.len() > 0
+    if identifier == fknip.model.IMPORT_STAR {
+        for id in uses.re_export {
+            if id == fknip.model.IMPORT_STAR {
+                return "reExportStar"
+            }
+        }
+    }
+    if has_id {
+        for id in uses.re_export_ns {
+            if id == identifier {
+                return "reExportNS"
+            }
+        }
+        for p in uses.re_export_as {
+            if p.id == identifier {
+                return "reExportAs"
+            }
+        }
+        for id in uses.re_export {
+            if id == identifier {
+                return "reExport"
+            }
+        }
+    }
+    if identifier == fknip.model.IMPORT_STAR && uses.import_ns.len() > 0 {
+        return "importNS"
+    }
+    if has_id {
+        for p in uses.import_as {
+            if p.id == identifier {
+                return "importAs"
+            }
+        }
+    }
+    if identifier == fknip.model.OPAQUE || identifier == fknip.model.LOADER_DEFAULT {
+        return "dynamicImport"
+    }
+    if identifier == fknip.model.SIDE_EFFECTS {
+        return "sideEffectImport"
+    }
+    "import"
+}
+
+/// The first run-time import (by line, then column) through which `node` imports the
+/// file `target`, leaving out imports with `ignored_flags` (knip: `getRuntimeImport`).
+pub fn runtime_import(files: FileTable, node: Node, target: u32, ignored_flags: u32) -> Option<RuntimeImport> {
+    let .Some(slot) = node.internal_at(target) else {
+        return .None
+    }
+    let target_path: view str = files.path(target)
+    let best: Option<u64> = .None
+    for i in 0..node.facts.imports.len() {
+        let item: view fknip.model.Import = node.facts.imports[i]
+        if item.file_path != target_path || item.is_type_only || (item.modifiers & ignored_flags) != 0 {
+            continue
+        }
+        match best {
+            .None => {
+                best = .Some(i)
+            },
+            .Some(b) => {
+                let known: view fknip.model.Import = node.facts.imports[b]
+                if item.at.line < known.at.line || (item.at.line == known.at.line && item.at.col < known.at.col) {
+                    best = .Some(i)
+                }
+            },
+        }
+    }
+    let .Some(b) = best else {
+        return .None
+    }
+    let item: view fknip.model.Import = node.facts.imports[b]
+    .Some(RuntimeImport {
+        kind: import_kind(node.facts.internal[slot], item.identifier, item.modifiers),
+        specifier: item.specifier.clone(),
+        at: item.at,
+    })
+}

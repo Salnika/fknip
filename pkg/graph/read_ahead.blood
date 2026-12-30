@@ -1,0 +1,214 @@
+namespace fknip.graph
+
+// The walk takes the files one after the other in knip's order, because what a file says
+// decides which files come next and what is known when they are looked at. Reading and
+// analysing a file depends on nothing of the sort, and is most of the work: it is done
+// ahead of the walk, on every core. Workers start from the files the walk is about to take
+// and follow their imports; the walk then finds the facts of nearly every file ready.
+//
+// A file is read ahead with what is known at that time about its role. When its turn comes
+// and its role has changed (it became a project file, its exports matter after all), the
+// walk drops what was read ahead and analyses the file itself, so the result never depends
+// on the order the workers ran in.
+
+/// Below this number of project files, threads cost more than they save.
+priv const READ_AHEAD_MIN_FILES: u64 = 12
+
+/// What was read ahead from one file.
+priv struct FileAhead {
+    path: str
+    /// The role the file was read for: a project file, or a file outside the project, of
+    /// which only the import specifiers are taken.
+    is_project: bool
+    /// Its exports were not collected.
+    skip_exports: bool
+    /// Of a project file.
+    facts: fknip.model.FileFacts = fknip.model.FileFacts {}
+    /// Of a file outside the project: its specifiers and where each leads.
+    specifiers: Vec<str> = []
+    targets: Vec<fknip.model.Resolved> = []
+}
+
+/// The files read ahead and not taken yet.
+priv struct ReadAhead {
+    /// Threads to use; 1 turns reading ahead off.
+    width: u64 = 1
+    files: Vec<FileAhead> = []
+    /// Path to position in `files`.
+    index: Map<str, u32> = Map.new()
+    /// Every path a worker was given, also those it had nothing to say about.
+    tried: Set<str> = Set.new()
+    /// How many files the last round read.
+    last_round: u64 = 1000
+}
+
+priv fn read_ahead_new(a: Analysis) -> ReadAhead needs { std.tasks.Tasks } {
+    let is_supplied = a.supplied.facts.len() > 0 || a.supplied.texts.len() > 0
+    if is_supplied || a.principal.project_paths.len() < READ_AHEAD_MIN_FILES {
+        return ReadAhead {}
+    }
+    ReadAhead { width: std.tasks.Tasks.width() }
+}
+
+/// Reads the file `path` for the role it has now. `.None` when the walk has to do it, or
+/// when there is nothing to read.
+priv fn read_file_ahead<H: fknip.extract.Host>(a: Analysis, chief: fknip.config.Chief, host: H, functions: [str], mut scratch: fknip.extract.Scratch, mut modules: fknip.resolve.ModuleResolver, mut timings: fknip.model.Timings, path: str) -> Option<FileAhead> needs { std.sys.Fs } {
+    let ext = fknip.vfs.extname(path)
+    for f in functions {
+        if f == ext {
+            return .None
+        }
+    }
+    let file = a.files.find(path) ?? NO_FILE
+    if !a.principal.project_paths.has(file) {
+        let reading = timings.start()
+        let text = fknip.extract.load_source_text(host, a.builtins, path)
+        timings.stop("reading", reading)
+        let ahead = FileAhead { path: path.clone(), is_project: false, skip_exports: false }
+        if text.len() > 0 {
+            let parsing = timings.start()
+            ahead.specifiers = fknip.extract.extract_specifiers(mut scratch, path, text)
+            timings.stop("parsing", parsing)
+        }
+        for specifier in ahead.specifiers {
+            let resolving = timings.start()
+            ahead.targets.push(modules.resolve(a.setup, specifier, path).to_owned())
+            timings.stop("resolving", resolving)
+        }
+        return .Some(ahead)
+    }
+    let .Some(workspace) = chief.find_workspace_by_file_path(path) else {
+        return .None
+    }
+    let params = file_params(a, chief, workspace, file, path)
+    let reading = timings.start()
+    let text = fknip.extract.load_source_text(host, a.builtins, path)
+    timings.stop("reading", reading)
+    let facts = analyze_with(mut scratch, host, a.setup, mut modules, mut timings, path, text, params)
+    .Some(FileAhead { path: path.clone(), is_project: true, skip_exports: params.skip_exports_for_file, facts })
+}
+
+/// Analyses `text`, the content of the file `path`, resolving its imports with `modules`.
+priv fn analyze_with<H: fknip.extract.Host>(mut scratch: fknip.extract.Scratch, host: H, setup: fknip.resolve.ModuleSetup, mut modules: fknip.resolve.ModuleResolver, mut timings: fknip.model.Timings, path: str, text: str, params: fknip.extract.Params) -> fknip.model.FileFacts needs { std.sys.Fs } {
+    let parsing = timings.start()
+    // The time spent in the resolver is not part of the time of the analysis.
+    let resolved: u64 = 0
+    let facts = fknip.extract.analyze(mut scratch, host, path, text, params) { specifier, from =>
+        let name: str = "$specifier"
+        let importer: str = "$from"
+        let resolving = timings.start()
+        let target = modules.resolve(setup, name, importer).to_owned()
+        if timings.on {
+            let ns = std.perf.now_ns() - resolving
+            timings.add("resolving", ns)
+            resolved += ns
+        }
+        target
+    }
+    timings.stop("parsing", parsing + resolved)
+    facts
+}
+
+/// The files outside `node_modules` that a file read ahead leads to.
+priv fn files_led_to(ahead: FileAhead) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..ahead.facts.internal.len() {
+        if !fknip.vfs.is_in_node_modules(ahead.facts.internal[i].path) {
+            out.push(ahead.facts.internal[i].path.clone())
+        }
+    }
+    for target in ahead.targets {
+        if target.found && !fknip.vfs.is_in_node_modules(target.path) {
+            out.push(target.path.clone())
+        }
+    }
+    out
+}
+
+/// What one worker of a round comes back with.
+priv struct WorkerHarvest {
+    files: Vec<FileAhead> = []
+    timings: fknip.model.Timings
+}
+
+/// Runs a round: reads the files of the queue of the walk from position `from` on that no
+/// round read yet, and what they lead to.
+priv fn read_ahead_round<H: fknip.extract.Host>(a: Analysis, chief: fknip.config.Chief, host: H, functions: [str], from: u64, mut ahead: ReadAhead, mut timings: fknip.model.Timings) needs { std.sys.Fs, std.tasks.Tasks } {
+    let seeds: Vec<str> = []
+    for i in from..a.principal.queue.len() {
+        let path = a.files.path(a.principal.queue[i]).to_owned()
+        if ahead.tried.insert(path.clone()) {
+            seeds.push(path)
+        }
+    }
+    let pending = std.sync.Atomic<u64>.new(seeds.len())
+    let jobs = std.sync.Channel.unbounded<str>()
+    for path in move seeds {
+        let _ = jobs.send(path)
+    }
+    let tried = std.sync.Mutex.new(std.mem.take(mut ahead.tried))
+    let is_timed = timings.on
+    let found = std.tasks.run_workers<WorkerHarvest>(ahead.width) { _worker =>
+        let scratch = fknip.extract.Scratch.new()
+        let modules = fknip.resolve.ModuleResolver.new()
+        let out = WorkerHarvest { timings: fknip.model.Timings { on: is_timed } }
+        loop {
+            let .Ok(path) = try jobs.recv() else {
+                break
+            }
+            if read_file_ahead(a, chief, host, functions, mut scratch, mut modules, mut out.timings, path) is .Some(file) {
+                let led_to = files_led_to(file)
+                out.files.push(file)
+                let fresh: Vec<str> = tried.with { mut known =>
+                    let news: Vec<str> = []
+                    for target in led_to {
+                        if known.insert(target.clone()) {
+                            news.push(target.clone())
+                        }
+                    }
+                    news
+                }
+                let _ = pending.fetch_add(fresh.len(), std.sync.Ordering.AcqRel)
+                for target in move fresh {
+                    let _ = jobs.send(target)
+                }
+            }
+            if pending.fetch_sub(1, std.sync.Ordering.AcqRel) == 1 {
+                jobs.close()
+            }
+        }
+        out
+    }
+    std.sync.Channel.release(move jobs)
+    ahead.tried = std.sync.Mutex.into_inner(move tried)
+    ahead.last_round = 0
+    for harvest in move found {
+        timings.take_over(harvest.timings)
+        for file in move harvest.files {
+            ahead.index.insert(file.path.clone(), ahead.files.len().to_u32())
+            ahead.files.push(file)
+            ahead.last_round += 1
+        }
+    }
+}
+
+/// What was read ahead from the file at position `at` of the queue of the walk, once.
+/// Starts a round when the file was in none so far.
+priv fn take_ahead<H: fknip.extract.Host>(a: Analysis, chief: fknip.config.Chief, host: H, functions: [str], at: u64, mut ahead: ReadAhead, mut timings: fknip.model.Timings) -> Option<FileAhead> needs { std.sys.Fs, std.tasks.Tasks } {
+    if ahead.width < 2 {
+        return .None
+    }
+    let path: str = a.files.path(a.principal.queue[at]).to_owned()
+    if !ahead.tried.contains(path) {
+        // A round that only reads a file or two is slower than reading them in the walk.
+        if a.principal.queue.len() - at < 4 && ahead.last_round < 16 {
+            return .None
+        }
+        read_ahead_round(a, chief, host, functions, at, mut ahead, mut timings)
+    }
+    let .Some(i) = ahead.index.lookup(path) else {
+        return .None
+    }
+    let _ = ahead.index.remove(path)
+    .Some(std.mem.replace(mut ahead.files[i.to_u64()], FileAhead { path: "", is_project: false, skip_exports: false }))
+}

@@ -1,0 +1,14 @@
+/// Per-file analysis: what one source file imports, exports and references (knip's
+/// `getImportsAndExports`), and the compilers that turn non-JS files into import lists.
+Package {
+    name: "fknip.extract"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "fknip.text" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.syntax" },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.resolve", caps: [.Fs] },
+    ]
+}

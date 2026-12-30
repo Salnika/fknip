@@ -1,0 +1,87 @@
+namespace fknip.plugins.angular
+
+/// knip's `isAngularBuilderRefWithName`: `builder` is the builder `name` of one of
+/// Angular's own packages.
+priv fn is_angular_builder(builder: str, name: str) -> bool {
+    for package_name in ["@angular-devkit/build-angular", "@angular/build"] {
+        // JavaScript: `builder.split(':')` compares the first two parts only.
+        if builder == "$package_name:$name" || builder.starts_with("$package_name:$name:") {
+            return true
+        }
+    }
+    false
+}
+
+/// JavaScript's `v?.length` as a condition.
+priv fn has_length(ctx: fknip.plugins.Ctx, v: u32) -> bool {
+    (ctx.is_array(v) && ctx.len(v) > 0) || ctx.str(v).len() > 0
+}
+
+/// The packages and files of a target of Angular's `karma` builder with the options
+/// `options`: its test files, and its Karma configuration or the default one.
+priv fn karma_target_inputs(ctx: fknip.plugins.Ctx, options: u32, mut out: fknip.plugins.Inputs) {
+    // https://github.com/angular/angular-cli/blob/19.0.6/packages/angular_devkit/build_angular/src/builders/karma/schema.json#L143
+    let include = ctx.get(options, "include")
+    if ctx.is_nullish(include) {
+        out.entry("**/*.spec.ts")
+    }
+    out.entries(ctx.strs(include))
+    for pattern in ctx.strs(ctx.get(options, "exclude")) {
+        out.entry("!$pattern")
+    }
+    let karma_config = ctx.str(ctx.get(options, "karmaConfig"))
+    if karma_config.len() == 0 {
+        // https://github.com/angular/angular-cli/blob/19.0.6/packages/angular_devkit/build_angular/src/builders/karma/index.ts#L115
+        for name in ["karma-jasmine", "karma-chrome-launcher", "karma-jasmine-html-reporter", "karma-coverage"] {
+            out.push(fknip.plugins.karma.plugin_input(name))
+        }
+        out.push(fknip.plugins.karma.framework_input("jasmine"))
+    } else if !fknip.plugins.is_one_of(karma_config, fknip.plugins.karma.CONFIG_FILES) {
+        out.config("karma", karma_config)
+    }
+}
+
+/// knip: `resolveConfig`: the builder package, the TypeScript configuration and the
+/// files of every target of every project of `angular.json`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for project in ctx.values(ctx.get(config, "projects")) {
+        let targets = ctx.get(project, "architect")
+        for target_name in ctx.keys(targets) {
+            let target = ctx.get(targets, target_name)
+            let options = ctx.get(target, "options")
+            let builder = ctx.str(ctx.get(target, "builder"))
+            let package_name = builder.split(":")[0].clone()
+            if package_name.len() > 0 {
+                out.dependency(package_name)
+            }
+            let ts_config = ctx.get(options, "tsConfig")
+            if ctx.is_str(ts_config) {
+                out.config("typescript", ctx.str(ts_config))
+            }
+            out.append(builder_entries(ctx, target_name, target, ctx.cwd))
+            if is_angular_builder(builder, "unit-test") {
+                let runner = ctx.get(options, "runner")
+                if (ctx.is_undefined(runner) || ctx.str(runner) == "vitest") && !has_length(ctx, ctx.get(options, "browsers")) {
+                    out.optional_dependency("happy-dom")
+                    out.optional_dependency("jsdom")
+                }
+            }
+            if is_angular_builder(builder, "karma") && ctx.truthy(options) {
+                karma_target_inputs(ctx, options, mut out)
+            }
+        }
+    }
+}
+
+/// knip: `registerVisitors`: the style sheets `@Component` options name.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    let kinds: Vec<fknip.syntax.Kind> = []
+    for kind in fknip.plugins.component_style_urls.STYLE_URL_KINDS {
+        kinds.push(kind)
+    }
+    kinds
+}
+
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    fknip.plugins.component_style_urls.visit_style_urls(ast, src, path, n, "@angular/core", mut vc)
+}

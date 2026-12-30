@@ -1,0 +1,104 @@
+namespace fknip.report
+
+priv const SARIF_SCHEMA: str = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json"
+
+priv fn sarif_level(severity: fknip.model.Severity) -> str {
+    match severity {
+        .Error => "error",
+        .Warn => "warning",
+        .Off => "note",
+    }
+}
+
+priv fn sarif_problem_severity(severity: fknip.model.Severity) -> str {
+    match severity {
+        .Error => "error",
+        .Warn => "warning",
+        .Off => "recommendation",
+    }
+}
+
+/// `encodeURIComponent` applied to every segment of a path: the slashes stay.
+priv fn encode_path(path: str) -> str {
+    let hex: [u8; 16] = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = path
+    for c in b {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/'
+            || c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')'
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(c >> 4).to_u64()])
+            out.push_byte(hex[(c & 15).to_u64()])
+        }
+    }
+    out.into_str() ?? ""
+}
+
+/// The SARIF reporter (knip: `reporters/sarif.ts`): one run with a rule per kind of issue
+/// that has issues and a result per issue, sorted by location.
+pub fn report_sarif(results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) {
+    let rules = std.bytes.Bytes.new()
+    let items = std.bytes.Bytes.new()
+    let rule_index: u64 = 0
+    for kind in included_kinds(options) {
+        let k = results.issues.of(kind)
+        let refs = k.flatten()
+        if refs.len() == 0 {
+            continue
+        }
+        sort_refs(k, mut refs) { a, b =>
+            let by_file = fknip.text.compare(a.file_path, b.file_path)
+            if by_file != Ordering.Equal {
+                by_file
+            } else if a.at.line != b.at.line {
+                a.at.line.cmp(b.at.line)
+            } else if a.at.col != b.at.col {
+                a.at.col.cmp(b.at.col)
+            } else {
+                fknip.text.compare(a.symbol, b.symbol)
+            }
+        }
+        let severity = k.at(refs[0]).severity
+        if rule_index > 0 {
+            rules.push_byte(',')
+        }
+        rules.push_str("{\"id\":\"knip/${kind.key()}\",\"name\":\"${kind.key()}\",\"shortDescription\":{\"text\":")
+        fknip.data.write_json_string(mut rules, kind.title())
+        rules.push_str("},\"helpUri\":\"https://knip.dev/reference/issue-types\",\"defaultConfiguration\":{\"level\":\"${sarif_level(severity)}\"},\"properties\":{\"problem.severity\":\"${sarif_problem_severity(severity)}\"}}")
+        for r in refs {
+            let issue = k.at(r)
+            if items.len() > 0 {
+                items.push_byte(',')
+            }
+            items.push_str("{\"ruleId\":\"knip/${kind.key()}\",\"ruleIndex\":${rule_index},\"level\":\"${sarif_level(issue.severity)}\",\"message\":{\"text\":")
+            fknip.data.write_json_string(mut items, issue_description(issue))
+            items.push_str("},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":")
+            fknip.data.write_json_string(mut items, encode_path(fknip.vfs.to_relative(issue.file_path, options.cwd)))
+            items.push_byte('}')
+            if issue.at.is_set() {
+                let col: u64 = if issue.at.col > 1 { issue.at.col.to_u64() } else { 1 }
+                let length = fknip.text.utf16_len(issue.symbol)
+                if length < 1 {
+                    length = 1
+                }
+                items.push_str(",\"region\":{\"startLine\":${issue.at.line},\"startColumn\":${col},\"endColumn\":${col + length}}")
+            }
+            items.push_str("}}]}")
+        }
+        rule_index += 1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"$$schema\":\"${SARIF_SCHEMA}\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"knip\",\"version\":")
+    fknip.data.write_json_string(mut out, env.version)
+    out.push_str(",\"semanticVersion\":")
+    fknip.data.write_json_string(mut out, env.version)
+    out.push_str(",\"informationUri\":\"https://knip.dev\",\"rules\":[")
+    out.push_bytes(rules.view_of())
+    out.push_str("]}},\"results\":[")
+    out.push_bytes(items.view_of())
+    out.push_str("]}]}")
+    sink.write(out.into_str() ?? "")
+}

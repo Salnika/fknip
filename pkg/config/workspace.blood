@@ -1,0 +1,180 @@
+namespace fknip.config
+
+/// A `package.json` found for a workspace pattern (knip's `WorkspacePackage`), whether or
+/// not the workspace takes part in the run.
+pub struct WorkspacePackage {
+    /// The directory relative to the root of the run; `.` for the root.
+    pub name: str
+    /// Absolute path of the directory.
+    pub dir: str
+    /// The `name` of the manifest, or a name made from the directory when it has none.
+    pub pkg_name: str
+    pub manifest_path: str
+    /// The text of the manifest, without a byte order mark.
+    pub manifest_text: str
+    pub manifest: fknip.model.Manifest
+    /// The dependencies that are another workspace under a different name
+    /// (`"lib-alias": "workspace:@scope/lib@*"`): alias and package name, in manifest order.
+    pub aliases: Vec<Alias> = []
+}
+
+/// A name that stands for a workspace package.
+pub struct Alias {
+    pub alias: str
+    pub pkg_name: str
+}
+
+/// `ignoreExportsUsedInFile`: whether an export that is only used in its own file is left
+/// alone. Either one answer for every kind of export, or one per kind.
+pub struct IgnoreExports {
+    /// The setting is `true`.
+    pub all: bool = false
+    /// The setting is an object. An empty one still switches the tracking of local
+    /// references on, as in knip.
+    pub is_object: bool = false
+    /// The entries of the object, in its order.
+    pub kinds: Vec<IgnoreExportsKind> = []
+}
+
+/// One entry of `ignoreExportsUsedInFile` written as an object: `interface: true`.
+@derive(Copy, Eq)
+pub struct IgnoreExportsKind {
+    pub kind: fknip.model.SymbolType
+    pub on: bool
+}
+
+/// JavaScript's truthiness of the setting: `true` or any object.
+pub fn IgnoreExports.is_set(i: IgnoreExports) -> bool {
+    i.all || i.is_object
+}
+
+/// True when an export of the kind `kind` that is only used in its file is ignored.
+pub fn IgnoreExports.covers(i: IgnoreExports, kind: fknip.model.SymbolType) -> bool {
+    if i.all {
+        return true
+    }
+    for k in i.kinds {
+        if k.kind == kind {
+            return k.on
+        }
+    }
+    false
+}
+
+/// Reads the setting from value `v` of a configuration; `.None` when `v` is undefined
+/// or null.
+priv fn ignore_exports_of(doc: fknip.data.Doc, v: u32) -> Option<IgnoreExports> {
+    if doc.is_nullish(v) {
+        return .None
+    }
+    if doc.is_object(v) {
+        let out = IgnoreExports { is_object: true }
+        for i in 0..doc.len(v) {
+            let key = doc.key(v, i)
+            for n in 0..fknip.model.SYMBOL_TYPE_NAMES.len() {
+                if fknip.model.SYMBOL_TYPE_NAMES[n] == key {
+                    out.kinds.push(IgnoreExportsKind { kind: std.arena.Ordinal.of<fknip.model.SymbolType>(n), on: doc.as_bool(doc.value(v, i)) })
+                }
+            }
+        }
+        return .Some(out)
+    }
+    .Some(IgnoreExports { all: doc.as_bool(v) })
+}
+
+/// The settings of one plugin (knip's normalized plugin configuration).
+pub struct PluginConfig {
+    /// The name of the plugin: `eslint`, `vite`...
+    pub name: str
+    /// The setting is `true` or `false`: the plugin is switched on or off and the lists
+    /// below mean nothing.
+    pub is_switch: bool = false
+    /// The value of that switch.
+    pub enabled: bool = true
+    /// Configuration files of the tool, replacing the plugin's own; `.None` keeps those.
+    pub config: Option<Vec<str>> = Option.None
+    /// Entry patterns, replacing the plugin's own; `.None` keeps those.
+    pub entry: Option<Vec<str>> = Option.None
+    /// Project patterns.
+    pub project: Vec<str> = []
+}
+
+/// One `paths` mapping of a workspace, like a tsconfig `paths` entry.
+pub struct PathMapping {
+    pub key: str
+    pub targets: Vec<str>
+}
+
+/// The configuration of one workspace with the defaults filled in (knip's
+/// `WorkspaceConfiguration`). Patterns that end in `!` also apply in production mode.
+pub struct WorkspaceConfig {
+    pub entry: Vec<str>
+    pub project: Vec<str>
+    pub paths: Vec<PathMapping> = []
+    pub ignore: Vec<str> = []
+    pub ignore_files: Vec<str> = []
+    pub ignore_global_binaries: bool = true
+    pub ignore_exports_used_in_file: IgnoreExports = IgnoreExports {}
+    pub is_include_entry_exports: bool = false
+    pub is_include_subpath_exports: bool = false
+    /// The plugin settings that apply: those of the root configuration, then those of the
+    /// workspace, which win; in the order of the configuration.
+    pub plugins: Vec<PluginConfig> = []
+}
+
+/// The settings of the plugin called `name`; `.None` when the configuration has none.
+pub fn WorkspaceConfig.plugin(c: WorkspaceConfig, name: str) -> Option<u64> {
+    for i in 0..c.plugins.len() {
+        if c.plugins[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// A workspace that takes part in the run (knip's `Workspace`).
+pub struct Workspace {
+    /// The directory relative to the root of the run; `.` for the root.
+    pub name: str
+    pub pkg_name: str
+    /// Absolute path of the directory.
+    pub dir: str
+    /// The names of the workspaces whose directory holds this one, deepest first.
+    pub ancestors: Vec<str>
+    /// The aliases of workspace packages seen from here: those of the ancestors, then its own.
+    pub aliases: Vec<Alias>
+    pub config: WorkspaceConfig
+    pub manifest_path: str
+    /// The position of its package in `Chief.packages`; `.None` for a workspace without a
+    /// readable `package.json`.
+    pub package: Option<u64>
+    /// The `ignoreMembers` of its configuration.
+    pub ignore_members: Vec<IgnorePattern>
+    /// The key under `workspaces` its configuration comes from when that key is not its
+    /// own name (`packages/*`); for the root, `.` when `workspaces` has that key.
+    pub config_key: Option<str>
+}
+
+/// The package name an alias stands for, as seen from this workspace.
+pub fn Workspace.alias(w: Workspace, alias: str) -> Option<str> {
+    for a in w.aliases {
+        if a.alias == alias {
+            return .Some(a.pkg_name.clone())
+        }
+    }
+    .None
+}
+
+/// One entry of an ignore list with the configuration it comes from (knip's `IgnoreItem`).
+pub struct IgnoreItem {
+    pub pattern: IgnorePattern
+    /// See `Workspace.config_key`.
+    pub config_key: Option<str>
+}
+
+/// The ignore lists that apply to one workspace.
+pub struct Ignores {
+    pub binaries: Vec<IgnoreItem> = []
+    pub dependencies: Vec<IgnoreItem> = []
+    pub unresolved: Vec<IgnoreItem> = []
+}

@@ -1,0 +1,655 @@
+namespace fknip.resolve
+
+/// Collects every string found in an `exports` (or `imports`, `browser`) value, in order,
+/// whatever the conditions around it (knip: `getEntriesFromExports`).
+pub fn entries_from_exports(doc: fknip.data.Doc, value: u32, mut out: Vec<str>) {
+    if doc.is_str(value) {
+        out.push(doc.as_str(value).to_owned())
+    } else if doc.is_array(value) {
+        for i in 0..doc.len(value) {
+            entries_from_exports(doc, doc.item(value, i), mut out)
+        }
+    } else if doc.is_object(value) {
+        for i in 0..doc.len(value) {
+            entries_from_exports(doc, doc.value(value, i), mut out)
+        }
+    }
+}
+
+/// The declaration file next to a JavaScript file: `a.d.ts` for `a.js`, `a.d.mts` for
+/// `a.mjs`, `a.d.cts` for `a.cjs`; a declaration file is itself. Empty for anything else.
+pub fn to_declaration_specifier(specifier: str) -> str {
+    let n = specifier.len()
+    if specifier.ends_with(".js") {
+        let out = copy_range(specifier, 0, n - 3)
+        out.push(".d.ts")
+        return out
+    }
+    if specifier.ends_with(".mjs") {
+        let out = copy_range(specifier, 0, n - 4)
+        out.push(".d.mts")
+        return out
+    }
+    if specifier.ends_with(".cjs") {
+        let out = copy_range(specifier, 0, n - 4)
+        out.push(".d.cts")
+        return out
+    }
+    if fknip.model.is_dts(specifier) {
+        return specifier.clone()
+    }
+    ""
+}
+
+/// The entry of an `exports` or `imports` map that serves a key.
+pub struct MapTarget {
+    pub found: bool = false
+    /// The value in the map, an id in the manifest's `Doc`.
+    pub target: u32 = 0
+    /// The key of the map that matched (`./*` for the request `./a`).
+    pub subpath: str = ""
+    /// For a `*` key: what the star stands for in the request.
+    pub has_pattern: bool = false
+    pub pattern: str = ""
+}
+
+/// Looks `key` (`.`, `./sub`, `#name`) up in an `exports` or `imports` value the way knip
+/// does (`getPackageMapTarget`): a map without subpath keys serves `.` as a whole; else
+/// the key itself, or the `*` key with the longest prefix, then the longest key.
+pub fn package_map_target(doc: fknip.data.Doc, map: u32, key: str) -> MapTarget {
+    let has_subpaths = false
+    if doc.is_object(map) {
+        for i in 0..doc.len(map) {
+            let subpath: view str = doc.key(map, i)
+            if subpath.starts_with(".") || subpath.starts_with("#") {
+                has_subpaths = true
+                break
+            }
+        }
+    }
+    if !has_subpaths {
+        if key == "." {
+            return MapTarget { found: true, target: map, subpath: "." }
+        }
+        return MapTarget {}
+    }
+    let count = doc.len(map)
+    for i in 0..count {
+        if doc.key(map, i) == key {
+            return MapTarget { found: true, target: doc.value(map, i), subpath: key.clone() }
+        }
+    }
+    let best = count
+    let best_prefix: u64 = 0
+    let best_suffix: u64 = 0
+    let kb: [u8] = key
+    for i in 0..count {
+        let subpath: view str = doc.key(map, i)
+        let sb: [u8] = subpath
+        let star = index_of_byte(sb, '*')
+        if star == sb.len() {
+            continue
+        }
+        let prefix: view str = subpath[..star]
+        let suffix: view str = subpath[star + 1..]
+        if !key.starts_with(prefix) || !key.ends_with(suffix) || kb.len() < prefix.len() + suffix.len() {
+            continue
+        }
+        if best == count || star > best_prefix || (star == best_prefix && sb.len() > best_prefix + 1 + best_suffix) {
+            best = i
+            best_prefix = star
+            best_suffix = suffix.len()
+        }
+    }
+    if best == count {
+        return MapTarget {}
+    }
+    MapTarget {
+        found: true,
+        target: doc.value(map, best),
+        subpath: doc.key(map, best).to_owned(),
+        has_pattern: true,
+        pattern: copy_range(key, best_prefix, kb.len() - best_suffix),
+    }
+}
+
+/// True when a path has a segment that would leave the package: `.`, `..` (also written
+/// `%2e`) or `node_modules`.
+priv fn has_invalid_segment(text: str) -> bool {
+    let b: [u8] = text
+    let n = b.len()
+    let from: u64 = 0
+    for i in 0..n + 1 {
+        if i < n && b[i] != '/' && b[i] != '\\' {
+            continue
+        }
+        let segment: view str = text[from..i]
+        from = i + 1
+        if std.text.eq_ignore_ascii_case(segment, "node_modules") {
+            return true
+        }
+        let sb: [u8] = segment
+        let at: u64 = 0
+        let dots: u64 = 0
+        while at < sb.len() {
+            if sb[at] == '.' {
+                at += 1
+            } else if at + 3 <= sb.len() && sb[at] == '%' && sb[at + 1] == '2' && (sb[at + 2] == 'e' || sb[at + 2] == 'E') {
+                at += 3
+            } else {
+                dots = 3
+                break
+            }
+            dots += 1
+        }
+        if dots == 1 || dots == 2 {
+            return true
+        }
+    }
+    false
+}
+
+/// A target of `exports` with `*` filled in, when it may be used: it starts with `./` and
+/// stays inside the package (knip: `expandPackageTarget`). Empty otherwise.
+pub fn expand_package_target(target: str, has_pattern: bool, pattern: str) -> str {
+    if !target.starts_with("./") || has_invalid_segment(target[2..]) {
+        return ""
+    }
+    if !has_byte(target, '*') {
+        return target.clone()
+    }
+    if !has_pattern || has_invalid_segment(pattern) {
+        return ""
+    }
+    std.text.replace(target, "*", pattern)
+}
+
+/// `target` below the package directory `dir`; empty when it would not be below it.
+pub fn to_package_path(dir: str, target: str) -> str {
+    let candidate = fknip.vfs.join(dir, target)
+    let cb: [u8] = candidate
+    if candidate.starts_with(dir) && cb.len() > dir.len() && cb[dir.len()] == '/' {
+        return candidate
+    }
+    ""
+}
+
+/// Collects the paths every string target of an `exports` value leads to, below `dir`
+/// (knip: `getPackageTargetPaths`). Without `include_types` the `types` condition is left out.
+pub fn package_target_paths(doc: fknip.data.Doc, value: u32, dir: str, has_pattern: bool, pattern: str, include_types: bool, mut out: Vec<str>) {
+    if doc.is_str(value) {
+        let target = expand_package_target(doc.as_str(value).to_owned(), has_pattern, pattern)
+        if target.len() > 0 {
+            let candidate = to_package_path(dir, target)
+            if candidate.len() > 0 {
+                out.push(candidate)
+            }
+        }
+    } else if doc.is_array(value) {
+        for i in 0..doc.len(value) {
+            package_target_paths(doc, doc.item(value, i), dir, has_pattern, pattern, include_types, mut out)
+        }
+    } else if doc.is_object(value) {
+        for i in 0..doc.len(value) {
+            if include_types || doc.key(value, i) != "types" {
+                package_target_paths(doc, doc.value(value, i), dir, has_pattern, pattern, include_types, mut out)
+            }
+        }
+    }
+}
+
+/// The string an `exports` value most plainly stands for: itself, the first usable item of
+/// an array, or in a condition object the first of `default`, `node`, `import`, `require`
+/// (in the order they are written) that has one, else any condition. Empty when none.
+pub fn pick_string_target(doc: fknip.data.Doc, value: u32) -> str {
+    if doc.is_str(value) {
+        return doc.as_str(value).to_owned()
+    }
+    if doc.is_array(value) {
+        for i in 0..doc.len(value) {
+            let target = pick_string_target(doc, doc.item(value, i))
+            if target.len() > 0 {
+                return target
+            }
+        }
+        return ""
+    }
+    if !doc.is_object(value) {
+        return ""
+    }
+    for i in 0..doc.len(value) {
+        let key: view str = doc.key(value, i)
+        if key != "default" && key != "node" && key != "import" && key != "require" {
+            continue
+        }
+        let target = pick_string_target(doc, doc.value(value, i))
+        if target.len() > 0 {
+            return target
+        }
+    }
+    for i in 0..doc.len(value) {
+        let target = pick_string_target(doc, doc.value(value, i))
+        if target.len() > 0 {
+            return target
+        }
+    }
+    ""
+}
+
+/// One subpath of an `exports` value with what it maps to.
+pub struct ExportEntry {
+    pub subpath: str
+    pub value: u32
+}
+
+/// The subpaths of an `exports` value: its keys that start with `.`, or `.` for the whole
+/// value when it has none (knip: `getExportEntries`).
+pub fn export_entries(doc: fknip.data.Doc, exports: u32) -> Vec<ExportEntry> {
+    let out: Vec<ExportEntry> = []
+    if doc.is_object(exports) {
+        for i in 0..doc.len(exports) {
+            if doc.key(exports, i).starts_with(".") {
+                out.push(ExportEntry { subpath: doc.key(exports, i).to_owned(), value: doc.value(exports, i) })
+            }
+        }
+        if out.len() > 0 {
+            return out
+        }
+    }
+    out.push(ExportEntry { subpath: ".", value: exports })
+    out
+}
+
+priv fn push_unique(mut list: Vec<str>, move item: str) {
+    for i in 0..list.len() {
+        if list[i] == item {
+            return
+        }
+    }
+    list.push(item)
+}
+
+priv fn is_local_type_target(target: str) -> bool {
+    if target.starts_with("/") {
+        return false
+    }
+    let parts = std.text.split(target, "/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." || parts[i] == "node_modules" {
+            return false
+        }
+    }
+    true
+}
+
+/// Collects the declaration files an `exports` value publishes: under `types` (or
+/// `types@...`) conditions where an object has them, else under every condition; a `.js`
+/// target counts as its `.d.ts` (knip: `getPublishedTypeExportSpecifiers`). No duplicates.
+pub fn published_type_targets(doc: fknip.data.Doc, value: u32, mut out: Vec<str>) {
+    if doc.is_str(value) {
+        let specifier = to_declaration_specifier(doc.as_str(value).to_owned())
+        if specifier.len() > 0 && is_local_type_target(specifier) {
+            push_unique(mut out, move specifier)
+        }
+        return
+    }
+    if doc.is_array(value) {
+        for i in 0..doc.len(value) {
+            published_type_targets(doc, doc.item(value, i), mut out)
+        }
+        return
+    }
+    if !doc.is_object(value) {
+        return
+    }
+    let typed = false
+    for i in 0..doc.len(value) {
+        let key: view str = doc.key(value, i)
+        if key == "types" || key.starts_with("types@") {
+            typed = true
+        }
+    }
+    for i in 0..doc.len(value) {
+        let key: view str = doc.key(value, i)
+        if !typed || key == "types" || key.starts_with("types@") {
+            published_type_targets(doc, doc.value(value, i), mut out)
+        }
+    }
+}
+
+/// A manifest field as it is published: `publishConfig` overrides `main`, `exports`,
+/// `types`, `typings` and `typesVersions` (knip: `getPublishedTypeManifest`).
+pub fn published_field(doc: fknip.data.Doc, manifest: u32, name: str) -> u32 {
+    let publish = doc.get(manifest, "publishConfig")
+    if doc.truthy(publish) && doc.has(publish, name) && (name == "main" || name == "exports" || name == "types" || name == "typings" || name == "typesVersions") {
+        return doc.get(publish, name)
+    }
+    doc.get(manifest, name)
+}
+
+/// The declaration entry files of a manifest outside `exports`.
+pub struct TypeEntries {
+    /// From `types`, `typings`, `main`, then `index.d.ts`: the first that exists counts.
+    pub candidates: Vec<str>
+    /// Every target of `typesVersions`.
+    pub versioned: Vec<str>
+}
+
+/// knip's `getPublishedTypeEntrySpecifiers`. Pass the published manifest fields: see
+/// `published_field`; `manifest` is read through it.
+pub fn published_type_entries(doc: fknip.data.Doc, manifest: u32) -> TypeEntries {
+    let out = TypeEntries { candidates: [], versioned: [] }
+    let versions = published_field(doc, manifest, "typesVersions")
+    if doc.is_object(versions) || doc.is_array(versions) {
+        let ranges: Vec<u32> = []
+        if doc.is_object(versions) {
+            for i in 0..doc.len(versions) {
+                ranges.push(doc.value(versions, i))
+            }
+        } else {
+            for i in 0..doc.len(versions) {
+                ranges.push(doc.item(versions, i))
+            }
+        }
+        for r in 0..ranges.len() {
+            let paths = ranges[r]
+            if !doc.is_object(paths) {
+                continue
+            }
+            for p in 0..doc.len(paths) {
+                let targets = doc.value(paths, p)
+                if !doc.is_array(targets) {
+                    continue
+                }
+                for t in 0..doc.len(targets) {
+                    let target = doc.item(targets, t)
+                    if doc.is_str(target) && is_local_type_target(doc.as_str(target)) {
+                        push_unique(mut out.versioned, doc.as_str(target).to_owned())
+                    }
+                }
+            }
+        }
+    }
+    let fields: [str; 3] = ["types", "typings", "main"]
+    for f in 0..fields.len() {
+        let value = published_field(doc, manifest, fields[f])
+        if !doc.is_str(value) {
+            continue
+        }
+        let specifier = to_declaration_specifier(doc.as_str(value).to_owned())
+        if specifier.len() > 0 && is_local_type_target(specifier) {
+            push_unique(mut out.candidates, move specifier)
+        }
+    }
+    push_unique(mut out.candidates, "index.d.ts")
+    out
+}
+
+/// What `*` stands for when `candidate` is an instance of `pattern` (every `*` the same
+/// text). `matched` is false when it is not one.
+priv struct StarMatch {
+    priv matched: bool
+    priv has_pattern: bool
+    priv pattern: str
+}
+
+priv fn match_published_type_target(pattern: str, candidate: str) -> StarMatch {
+    let parts = std.text.split(pattern, "*")
+    if parts.len() == 1 {
+        return StarMatch { matched: pattern == candidate, has_pattern: false, pattern: "" }
+    }
+    let stars = parts.len() - 1
+    let fixed = pattern.len() - stars
+    if candidate.len() < fixed || (candidate.len() - fixed) % stars != 0 {
+        return StarMatch { matched: false, has_pattern: false, pattern: "" }
+    }
+    let each = (candidate.len() - fixed) / stars
+    if parts[0].len() + each > candidate.len() {
+        return StarMatch { matched: false, has_pattern: false, pattern: "" }
+    }
+    let filler = copy_range(candidate, parts[0].len(), parts[0].len() + each)
+    let joined: str = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            joined.push(filler)
+        }
+        joined.push(parts[i])
+    }
+    StarMatch { matched: joined == candidate, has_pattern: true, pattern: filler }
+}
+
+/// Says which declaration files a package publishes through `exports`
+/// (knip: `getPublishedTypeExportMatcher`).
+pub struct PublishedTypes {
+    priv exact: Vec<str>
+    priv pattern_subpaths: Vec<str>
+    priv patterns: Vec<str>
+}
+
+pub fn PublishedTypes.of(doc: fknip.data.Doc, exports: u32) -> PublishedTypes {
+    let out = PublishedTypes { exact: [], pattern_subpaths: [], patterns: [] }
+    let entries = export_entries(doc, exports)
+    for e in 0..entries.len() {
+        if entries[e].subpath == "." && !package_map_target(doc, exports, ".").found {
+            continue
+        }
+        let targets: Vec<str> = []
+        published_type_targets(doc, entries[e].value, mut targets)
+        for t in 0..targets.len() {
+            if has_byte(targets[t], '*') {
+                out.pattern_subpaths.push(entries[e].subpath.clone())
+                out.patterns.push(targets[t].clone())
+            } else {
+                push_unique(mut out.exact, targets[t].clone())
+            }
+        }
+    }
+    out
+}
+
+/// True when `candidate` (`./dist/a.d.ts`) is published. `doc` and `exports` are the ones
+/// the matcher was made of.
+pub fn PublishedTypes.matches(m: PublishedTypes, doc: fknip.data.Doc, exports: u32, candidate: str) -> bool {
+    for i in 0..m.exact.len() {
+        if m.exact[i] == candidate {
+            return true
+        }
+    }
+    for i in 0..m.patterns.len() {
+        let hit = match_published_type_target(m.patterns[i], candidate)
+        if !hit.matched {
+            continue
+        }
+        let public: str = if hit.has_pattern { std.text.replace(m.pattern_subpaths[i], "*", hit.pattern) } else { m.pattern_subpaths[i].clone() }
+        let resolved = package_map_target(doc, exports, public)
+        if !resolved.found {
+            continue
+        }
+        let selected: Vec<str> = []
+        published_type_targets(doc, resolved.target, mut selected)
+        for s in 0..selected.len() {
+            if match_published_type_target(selected[s], candidate).matched {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `/*` at the end, `/*.` and `/*/` made recursive: `./dist/*.js` gives `./dist/**/*.js`.
+priv fn expand_wildcards(specifier: str) -> str {
+    let text: str = specifier.clone()
+    if text.ends_with("/*") {
+        text.push("*")
+    }
+    let b: [u8] = text
+    let at = std.bytes.find(b, 0, b.len(), "/*.")
+    if at < b.len() {
+        let next = copy_range(text, 0, at)
+        next.push("/**/*.")
+        let rest: view str = text[at + 3..]
+        next.push(rest)
+        text = next
+    }
+    let c: [u8] = text
+    let slash = std.bytes.find(c, 0, c.len(), "/*/")
+    if slash < c.len() {
+        let next = copy_range(text, 0, slash)
+        next.push("/**/")
+        let rest: view str = text[slash + 3..]
+        next.push(rest)
+        text = next
+    }
+    text
+}
+
+priv fn without_dot_slash(specifier: str) -> str {
+    if specifier.starts_with("./") { copy_range(specifier, 2, specifier.len()) } else { specifier.clone() }
+}
+
+/// For a subpath exported as `null` and a `*` key that would otherwise serve it: what
+/// the star stands for. `found` is false when the key does not cover the subpath.
+priv fn hidden_pattern_match(null_subpath: str, key: str) -> StarMatch {
+    let none = StarMatch { matched: false, has_pattern: false, pattern: "" }
+    let kb: [u8] = key
+    let star = index_of_byte(kb, '*')
+    let prefix: view str = key[..star]
+    let suffix: view str = key[star + 1..]
+    let nb: [u8] = null_subpath
+    let null_star = index_of_byte(nb, '*')
+    if null_star == nb.len() {
+        if null_subpath.starts_with(prefix) && null_subpath.ends_with(suffix) && nb.len() >= kb.len() {
+            return StarMatch { matched: true, has_pattern: true, pattern: copy_range(null_subpath, prefix.len(), nb.len() - suffix.len()) }
+        }
+        return none
+    }
+    let head: view str = null_subpath[..null_star]
+    let tail: view str = null_subpath[null_star + 1..]
+    if !(head.starts_with(prefix) && (head.len() > prefix.len() || nb.len() > kb.len())) {
+        return none
+    }
+    let out = copy_range(null_subpath, prefix.len(), null_star)
+    out.push("*")
+    if tail.ends_with(suffix) {
+        let rest: view str = tail[..tail.len() - suffix.len()]
+        out.push(rest)
+        return StarMatch { matched: true, has_pattern: true, pattern: out }
+    }
+    if suffix.ends_with(tail) {
+        return StarMatch { matched: true, has_pattern: true, pattern: out }
+    }
+    none
+}
+
+/// The entry files a manifest names: `main`, `module`, `browser`, `bin`, `types`,
+/// `typings` and every target of `exports` (with `*` made recursive), plus `!pattern` for
+/// what `exports` hides with `null` (knip: `getEntrySpecifiersFromManifest`). In order,
+/// without duplicates. `skip_exports` leaves `exports` out.
+pub fn entry_specifiers_from_manifest(doc: fknip.data.Doc, manifest: u32, skip_exports: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let fields: [str; 4] = ["main", "module", "browser", "bin"]
+    for f in 0..fields.len() {
+        let value = doc.get(manifest, fields[f])
+        if doc.is_str(value) && doc.as_str(value).len() > 0 {
+            push_unique(mut out, doc.as_str(value).to_owned())
+        }
+        if fields[f] == "bin" && doc.is_object(value) {
+            for i in 0..doc.len(value) {
+                let id = doc.value(value, i)
+                if doc.is_str(id) && doc.as_str(id).len() > 0 {
+                    push_unique(mut out, doc.as_str(id).to_owned())
+                }
+            }
+        }
+    }
+    let types = doc.get(manifest, "types")
+    if doc.is_str(types) && doc.as_str(types).len() > 0 {
+        push_unique(mut out, doc.as_str(types).to_owned())
+    }
+    let typings = doc.get(manifest, "typings")
+    if doc.is_str(typings) && doc.as_str(typings).len() > 0 {
+        push_unique(mut out, doc.as_str(typings).to_owned())
+    }
+    let exports = doc.get(manifest, "exports")
+    if skip_exports || !doc.truthy(exports) {
+        return out
+    }
+    let items: Vec<str> = []
+    entries_from_exports(doc, exports, mut items)
+    for i in 0..items.len() {
+        if items[i] == "./*" || std.text.trim(items[i]).len() == 0 {
+            continue
+        }
+        push_unique(mut out, expand_wildcards(items[i]))
+    }
+    let known: Vec<str> = []
+    for i in 0..out.len() {
+        known.push(without_dot_slash(out[i]))
+    }
+    let entries = export_entries(doc, exports)
+    for n in 0..entries.len() {
+        if !doc.is_null(entries[n].value) || entries[n].subpath == "." {
+            continue
+        }
+        for k in 0..entries.len() {
+            if doc.is_null(entries[k].value) || !has_byte(entries[k].subpath, '*') {
+                continue
+            }
+            let hit = hidden_pattern_match(entries[n].subpath, entries[k].subpath)
+            if !hit.matched {
+                continue
+            }
+            let targets: Vec<str> = []
+            entries_from_exports(doc, entries[k].value, mut targets)
+            for t in 0..targets.len() {
+                if !has_byte(targets[t], '*') {
+                    continue
+                }
+                let hidden = expand_wildcards(std.text.replace(targets[t], "*", hit.pattern))
+                let glob = without_dot_slash(hidden)
+                let covers = for e in 0..known.len() {
+                    if fknip.glob.is_match(known[e], glob, fknip.glob.Options.dot()) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !covers {
+                    let negated: str = "!"
+                    negated.push(hidden)
+                    push_unique(mut out, move negated)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The packages a manifest refers to in `imports` (`"#x": "pkg"`) and in a `browser`
+/// object (knip: `getManifestImportDependencies`). No duplicates.
+pub fn manifest_import_dependencies(doc: fknip.data.Doc, manifest: u32) -> Vec<str> {
+    let items: Vec<str> = []
+    let browser = doc.get(manifest, "browser")
+    if doc.is_object(browser) || doc.is_array(browser) {
+        entries_from_exports(doc, browser, mut items)
+    }
+    let imports = doc.get(manifest, "imports")
+    if doc.is_object(imports) {
+        for i in 0..doc.len(imports) {
+            if doc.key(imports, i).starts_with("#") {
+                entries_from_exports(doc, doc.value(imports, i), mut items)
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if items[i].starts_with(".") || items[i].starts_with("!") {
+            continue
+        }
+        let name: view str = package_name_from_specifier(items[i])
+        if name.len() > 0 {
+            push_unique(mut out, name.to_owned())
+        }
+    }
+    out
+}

@@ -1,0 +1,173 @@
+namespace fknip.resolve
+
+/// Brings the `customConditions` and `moduleSuffixes` of the governing tsconfig into the
+/// question being answered.
+priv fn use_module_options(mut r: Resolver) {
+    if r.custom_conditions.len() > 0 {
+        r.custom_conditions = []
+    }
+    if r.module_suffixes.len() > 0 {
+        r.module_suffixes = []
+    }
+    if r.tsconfig < SLOT_FIRST {
+        return
+    }
+    let t = (r.tsconfig - SLOT_FIRST).to_u64()
+    if r.tsconfigs[t].custom_conditions.len() > 0 {
+        r.custom_conditions = r.tsconfigs[t].custom_conditions.clone()
+    }
+    if r.tsconfigs[t].module_suffixes.len() > 0 {
+        r.module_suffixes = r.tsconfigs[t].module_suffixes.clone()
+    }
+}
+
+/// The `paths` key of a tsconfig that serves a specifier.
+@derive(Copy)
+priv struct PathsMatch {
+    priv found: bool
+    priv key: u64
+    /// What `*` stands for: `spec[from..to]`. `wildcard` is false for a key met as written.
+    priv wildcard: bool
+    priv from: u64
+    priv to: u64
+}
+
+/// Finds the `paths` key for `spec`: the key itself, or else the first wildcard key, in
+/// their order of preference, whose prefix and suffix fit.
+priv fn match_paths(cfg: Tsconfig, spec: str) -> PathsMatch {
+    for k in 0..cfg.path_keys.len() {
+        if cfg.path_keys[k] == spec {
+            return PathsMatch { found: true, key: k, wildcard: false, from: 0, to: 0 }
+        }
+    }
+    let sb: [u8] = spec
+    for w in 0..cfg.wildcards.len() {
+        let k = cfg.wildcards[w].to_u64()
+        let key: view str = cfg.path_keys[k]
+        let kb: [u8] = key
+        let star = index_of_byte(kb, '*')
+        let prefix: view str = key[..star]
+        let suffix: view str = key[star + 1..]
+        if sb.len() < prefix.len() + suffix.len() || !spec.starts_with(prefix) || !spec.ends_with(suffix) {
+            continue
+        }
+        return PathsMatch { found: true, key: k, wildcard: true, from: prefix.len(), to: sb.len() - suffix.len() }
+    }
+    PathsMatch { found: false, key: 0, wildcard: false, from: 0, to: 0 }
+}
+
+/// True when the path `path` is `dir` or below it.
+priv fn is_at_or_below(path: str, dir: str) -> bool {
+    if !path.starts_with(dir) {
+        return false
+    }
+    let pb: [u8] = path
+    dir.len() == pb.len() || dir == "/" || pb[dir.len()] == '/'
+}
+
+/// What the governing tsconfig makes of a specifier written in `dir`: a `paths` target,
+/// a sibling under another of the `rootDirs`, or a file below `baseUrl`. `NO_PATH` when
+/// none of them exists.
+priv fn tsconfig_resolve(mut r: Resolver, o: Options, dir: u32, spec: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    if r.tsconfig < SLOT_FIRST || r.paths.in_node_modules(dir) {
+        return NO_PATH
+    }
+    let t = (r.tsconfig - SLOT_FIRST).to_u64()
+    if is_relative_specifier(spec) {
+        if r.tsconfigs[t].root_dirs.len() == 0 {
+            return NO_PATH
+        }
+        return root_dirs_resolve(mut r, o, t, dir, spec)?
+    }
+    if r.tsconfigs[t].path_keys.len() > 0 {
+        let m = match_paths(r.tsconfigs[t], spec)
+        if m.found {
+            for j in 0..r.tsconfigs[t].path_targets[m.key].len() {
+                let candidate = NO_PATH
+                if m.wildcard && has_byte(r.tsconfigs[t].path_targets[m.key][j], '*') {
+                    let filled: str = ""
+                    {
+                        let target: view str = r.tsconfigs[t].path_targets[m.key][j]
+                        let tb: [u8] = target
+                        let star = index_of_byte(tb, '*')
+                        let head: view str = target[..star]
+                        let tail: view str = target[star + 1..]
+                        let filler: view str = spec[m.from..m.to]
+                        filled.push(head)
+                        filled.push(filler)
+                        filled.push(tail)
+                    }
+                    candidate = r.paths.intern(filled)
+                } else {
+                    candidate = r.paths.intern(r.tsconfigs[t].path_targets[m.key][j])
+                }
+                let found = load_as_file_or_directory(mut r, o, candidate, false)?
+                if found != NO_PATH {
+                    return found
+                }
+            }
+        }
+    }
+    if r.tsconfigs[t].has & T_BASE_URL != 0 {
+        let base = r.paths.intern(r.tsconfigs[t].paths_base)
+        let candidate = r.paths.join(base, spec)
+        return load_as_file_or_directory(mut r, o, candidate, false)?
+    }
+    NO_PATH
+}
+
+/// `rootDirs` of a tsconfig are layers of one virtual directory: `./x` next to a file in
+/// one of them may be the `x` at the same place in another.
+priv fn root_dirs_resolve(mut r: Resolver, o: Options, t: u64, dir: u32, spec: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let candidate = r.paths.join(dir, spec)
+    let matched = longest_root_dir(r, t, candidate)
+    if matched == r.tsconfigs[t].root_dirs.len() {
+        let .Ok(real_dir) = try r.paths.canonical(dir) else {
+            return NO_PATH
+        }
+        candidate = r.paths.join(real_dir, spec)
+        matched = longest_root_dir(r, t, candidate)
+        if matched == r.tsconfigs[t].root_dirs.len() {
+            return NO_PATH
+        }
+    }
+    let found = load_as_file_or_directory(mut r, o, candidate, false)?
+    if found != NO_PATH {
+        return found
+    }
+    let suffix: str = ""
+    {
+        let text: view str = r.paths.text(candidate)
+        let rest: view str = text[r.tsconfigs[t].root_dirs[matched].len()..]
+        suffix.push(".")
+        suffix.push(rest)
+    }
+    for i in 0..r.tsconfigs[t].root_dirs.len() {
+        if r.tsconfigs[t].root_dirs[i] == r.tsconfigs[t].root_dirs[matched] {
+            continue
+        }
+        let base = r.paths.intern(r.tsconfigs[t].root_dirs[i])
+        let other = r.paths.join(base, suffix)
+        let hit = load_as_file_or_directory(mut r, o, other, false)?
+        if hit != NO_PATH {
+            return hit
+        }
+    }
+    NO_PATH
+}
+
+/// The index of the longest of the `rootDirs` that `candidate` is in; their count when
+/// it is in none.
+priv fn longest_root_dir(r: Resolver, t: u64, candidate: u32) -> u64 {
+    let best = r.tsconfigs[t].root_dirs.len()
+    let text: view str = r.paths.text(candidate)
+    for i in 0..r.tsconfigs[t].root_dirs.len() {
+        if !is_at_or_below(text, r.tsconfigs[t].root_dirs[i]) {
+            continue
+        }
+        if best == r.tsconfigs[t].root_dirs.len() || r.tsconfigs[t].root_dirs[i].len() >= r.tsconfigs[t].root_dirs[best].len() {
+            best = i
+        }
+    }
+    best
+}

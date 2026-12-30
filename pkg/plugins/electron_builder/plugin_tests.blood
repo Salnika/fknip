@@ -1,0 +1,74 @@
+namespace fknip.plugins.electron_builder
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: hooks and signing scripts" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"electron-builder":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/electron-builder.yml", "beforePack: ./a.js\nafterSign: sign-mod\nonNodeModuleFile: x.js\nbeforeBuild: 4\nmac: { sign: ./mac.js }\nmas: { sign: ./mas.js }\nmasDev: no\nwin: { signtoolOptions: { sign: ./win.js }, sign: ./no.js }\n")?
+        assert found("electron-builder", [])? == [
+            "electron-builder deferResolve:./a.js dir=/p",
+            "electron-builder deferResolve:sign-mod dir=/p",
+            "electron-builder deferResolve:x.js dir=/p",
+            "electron-builder deferResolve:./mac.js dir=/p",
+            "electron-builder deferResolve:./mas.js dir=/p",
+            "electron-builder deferResolve:./win.js dir=/p",
+            "electron-builder entry:/p/electron-builder.yml",
+        ]
+    }
+}
+
+test "resolve_config: an async function is given the request" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"electron-builder":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/electron-builder.js", "module.exports = async request => { const m = await request.packageMetadata.value; return { afterPack: './' + m.name + '-' + request.packageKey + '-' + request.configFilename + '.js', beforePack: request.projectDir + '/abs.js' }; };")?
+        assert found("electron-builder", [])? == [
+            "electron-builder deferResolve:/p/abs.js dir=/p",
+            "electron-builder deferResolve:./p-build-electron-builder.js dir=/p",
+            "electron-builder entry:/p/electron-builder.js",
+        ]
+    }
+}
+
+test "resolve_config: a function that returns nothing" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"electron-builder":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/electron-builder.js", "module.exports = () => null;")?
+        assert found("electron-builder", [])? == [
+            "electron-builder entry:/p/electron-builder.js",
+        ]
+    }
+}
+
+test "resolve_config: a function that throws is a load error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"electron-builder":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/electron-builder.js", "module.exports = () => { throw new Error('nope') };")?
+        assert found("electron-builder", [])? == [
+            "electron-builder entry:/p/electron-builder.js",
+            "error Error loading electron-builder.js (nope)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_inputs: options of the configuration are not files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0","electron-builder":"1.0.0"},"gitHooks":{"h0":"electron-builder -c eb.json","h1":"electron-builder -c.mac.identity=null --config.x=1 --config eb.json"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:electron-builder",
+            "yorkie binary:electron-builder",
+        ]
+    }
+}

@@ -1,0 +1,97 @@
+namespace fknip.plugins.vue_auto_import
+
+/// knip's `toKebabCase`: `AppHeader` becomes `app-header`.
+priv fn kebab_case(name: str) -> str {
+    let b: [u8] = name
+    let out = ""
+    let copied: u64 = 0
+    for i in 0..b.len() {
+        if b[i] >= 'A' && b[i] <= 'Z' {
+            out.push(name[copied..i])
+            if i > 0 {
+                out.push("-")
+            }
+            out.push_byte(b[i] + 32)
+            copied = i + 1
+        }
+    }
+    out.push(name[copied..])
+    out
+}
+
+/// True when a template uses the component `name`: `<AppHeader>`, `<app-header>`,
+/// `<LazyAppHeader>` or `<lazy-app-header>`.
+priv fn is_component_used(tags: Set<str>, name: str) -> bool {
+    if tags.contains(name) || tags.contains("Lazy$name") {
+        return true
+    }
+    let kebab = kebab_case(name)
+    tags.contains(kebab) || tags.contains("lazy-$kebab")
+}
+
+/// Adds to `out` the `import` statements for what a file uses without importing it (knip:
+/// `getSyntheticImports`): the values among `identifiers`, then the components among
+/// `tags`. A file does not import itself.
+priv fn push_synthetic_imports(data: str, section: ProjectSection, identifiers: Set<str>, tags: Set<str>, path: str, mut out: Vec<str>) {
+    let b: [u8] = data
+    let at = section.from
+    while at < section.to {
+        let end = line_end(b, at)
+        let is_component = b[at] == 'C'
+        let name_from = at + 2
+        let name_to = name_from
+        while b[name_to] != '\t' {
+            name_to += 1
+        }
+        let name: view str = data[name_from..name_to]
+        let from = name_to + 1
+        at = end + 1
+        if !is_component {
+            let file: view str = data[from..end]
+            if file != path && identifiers.contains_str(name) {
+                out.push("import { $name } from '$file';")
+            }
+            continue
+        }
+        if tags.len() == 0 || !is_component_used(tags, name.to_owned()) {
+            continue
+        }
+        let first = true
+        for_each_field(data, from, end, { file =>
+            if file != path {
+                out.push(if first { "import { default as $name } from '$file';" } else { "import '$file';" })
+                first = false
+            }
+        })
+    }
+}
+
+/// Adds to `out` the imports of the components a file takes from `#components` (knip:
+/// `getImportedComponentImports`).
+priv fn push_imported_components(data: str, section: ProjectSection, names: [str], mut out: Vec<str>) {
+    let b: [u8] = data
+    for imported in names {
+        let wanted: view str = if imported.starts_with("Lazy") { imported[4..] } else { imported[0..] }
+        let at = section.from
+        while at < section.to {
+            let end = line_end(b, at)
+            let after = at + 2 + wanted.len()
+            if b[at] == 'C' && after < end && b[after] == '\t' && data[at + 2..after] == wanted {
+                for_each_field(data, after + 1, end, { file => out.push("import '$file';") })
+            }
+            at = end + 1
+        }
+    }
+}
+
+/// Calls `visit` with each field of `data[from..to]`, tabs between them.
+priv fn for_each_field(data: str, from: u64, to: u64, visit: (view str) -> ()) {
+    let b: [u8] = data
+    let start = from
+    for i in from..to + 1 {
+        if i == to || b[i] == '\t' {
+            visit(data[start..i])
+            start = i + 1
+        }
+    }
+}

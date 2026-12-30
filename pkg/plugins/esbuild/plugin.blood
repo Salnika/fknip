@@ -1,0 +1,37 @@
+namespace fknip.plugins.esbuild
+
+/// knip: `args.args`: `--inject:x` is read as `--inject=x`.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        if arg.starts_with("--inject:") {
+            out.push("--inject=${arg[9..]}")
+        } else {
+            out.push(arg.clone())
+        }
+    }
+    out
+}
+
+/// knip: `args.resolveInputs`: the entry points and the injected files.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for v in parsed.positionals {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry(v.text)))
+    }
+    for v in parsed.get("inject") {
+        out.push(fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_entry_path(v.text), cwd)))
+    }
+    out
+}
+
+/// knip: `resolveFromAST`: the `entryPoints` and `inject` lists of a build script,
+/// wherever they are in the file.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    for id in fknip.plugins.collect_property_values(file, "entryPoints") {
+        out.production_entry(fknip.vfs.join(ctx.config_file_dir, id))
+    }
+    for id in fknip.plugins.collect_property_values(file, "inject") {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry_path(id)))
+    }
+}

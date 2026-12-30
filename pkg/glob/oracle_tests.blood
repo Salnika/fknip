@@ -1,0 +1,370 @@
+namespace fknip.glob
+
+// What the real picomatch answers, row by row: `testdata/picomatch.txt` is written by
+// `tools/generate/picomatch-table.cjs` (the format is described there) and every row is asserted here.
+
+/// The lines of the oracle file. The tests run from the workspace root.
+priv fn oracle_lines() -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("pkg/glob/testdata/picomatch.txt") ?? ""
+    text.split("\n")
+}
+
+/// Turns `%XX` back into the byte it stands for.
+priv fn oracle_field(field: str) -> str {
+    if !field.contains("%") {
+        return field.clone()
+    }
+    let b: [u8] = field
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() + 0 && hex_value(b[i + 1]) != 0xFF && hex_value(b[i + 2]) != 0xFF {
+            out.push_byte((hex_value(b[i + 1]) * 16 + hex_value(b[i + 2])).to_u8())
+            i += 3
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The options an option field of the oracle file stands for.
+priv fn oracle_options(letters: str) -> Options {
+    Options {
+        dot: letters.contains("d"),
+        nocase: letters.contains("i"),
+        nonegate: letters.contains("n"),
+        posix: letters.contains("p"),
+        match_base: letters.contains("b"),
+    }
+}
+
+test "oracle: the regular expression of every pattern" {
+    provide { std.sys.SystemFs } {
+        let lines = oracle_lines()
+        assert lines.len() > 1000
+        let total: u64 = 0
+        let bad: u64 = 0
+        let pattern: str = ""
+        let raw: str = ""
+        let letters: str = ""
+        for line in lines {
+            if line.starts_with("G\t") {
+                let f = line.split("\t")
+                letters = f[1].clone()
+                raw = f[2].clone()
+                pattern = oracle_field(f[2])
+            } else if line.starts_with("R\t") {
+                let f = line.split("\t")
+                total += 1
+                let source = regex_source(pattern, oracle_options(letters))
+                let checked: str = if regex_is_valid(source) { source.clone() } else { "$$^" }
+                if std.text.fmt_hex_u64(fnv1a(checked), 16) != f[1] {
+                    bad += 1
+                    if bad <= 400 {
+                        dbg("DIFF\t$letters\t$raw\t$checked")
+                    }
+                }
+            }
+        }
+        dbg("sources: $total rows, $bad differ")
+        assert total > 20000
+        assert bad == 0
+    }
+}
+
+/// Decodes the expected matches of an `X` row into `out`, one flag per path of the set.
+priv fn oracle_bits(data: str, count: u64, mut out: Vec<bool>) {
+    out.clear()
+    for _ in 0..count {
+        out.push(false)
+    }
+    let b: [u8] = data
+    if data.starts_with("h:") {
+        for i in 2..b.len() {
+            let v = hex_value(b[i])
+            for j in 0..4 {
+                let at = (i - 2) * 4 + j
+                if at < count && (v >> j.to_u32()) & 1 == 1 {
+                    out[at] = true
+                }
+            }
+        }
+        return
+    }
+    // `s:` and the distances between matching indexes, in base 36.
+    let at: u64 = 0
+    let value: u64 = 0
+    let have = false
+    for i in 2..b.len() {
+        let c = b[i]
+        if c == '.' {
+            at += value
+            out[at] = true
+            value = 0
+            have = false
+        } else {
+            let digit: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else { (c - 'a').to_u64() + 10 }
+            value = value * 36 + digit
+            have = true
+        }
+    }
+    if have {
+        at += value
+        out[at] = true
+    }
+}
+
+/// The paths of the oracle file, by set name.
+priv struct OracleSets {
+    names: Vec<str>
+    paths: Vec<Vec<str>>
+}
+
+priv fn oracle_sets(lines: Vec<str>) -> OracleSets {
+    let sets = OracleSets { names: [], paths: [] }
+    for line in lines {
+        if line.starts_with("S\t") {
+            sets.names.push(line[2..].clone())
+            sets.paths.push([])
+        } else if line.starts_with("p\t") {
+            let last = sets.paths.len() - 1
+            let field: str = line[2..].clone()
+            sets.paths[last].push(oracle_field(field))
+        }
+    }
+    sets
+}
+
+priv fn oracle_set_index(sets: OracleSets, name: str) -> u64 {
+    for i in 0..sets.names.len() {
+        if sets.names[i] == name {
+            return i
+        }
+    }
+    0
+}
+
+test "oracle: every pattern against every path" {
+    provide { std.sys.SystemFs } {
+        let lines = oracle_lines()
+        let sets = oracle_sets(lines)
+        assert sets.names.len() == 3
+        let rows: u64 = 0
+        let bad: u64 = 0
+        let letters: str = ""
+        let raw: str = ""
+        let pattern = Pattern.compile("a", Options {})
+        let expected: Vec<bool> = []
+        let in_group = false
+        for line in lines {
+            if line.starts_with("G\t") {
+                let f = line.split("\t")
+                letters = f[1].clone()
+                raw = f[2].clone()
+                pattern = Pattern.compile(oracle_field(f[2]), oracle_options(letters))
+                in_group = true
+            } else if line.starts_with("L\t") {
+                in_group = false
+            } else if in_group && line.starts_with("X\t") {
+                let f = line.split("\t")
+                let set = oracle_set_index(sets, f[1])
+                let count = sets.paths[set].len()
+                oracle_bits(f[2], count, mut expected)
+                for i in 0..count {
+                    rows += 1
+                    if pattern.matches(sets.paths[set][i]) != expected[i] {
+                        bad += 1
+                        if bad <= 300 {
+                            let want = expected[i]
+                            let path = sets.paths[set][i]
+                            dbg("MISS\t$letters\t$raw\t$path\t$want")
+                        }
+                    }
+                }
+            } else if in_group && line.starts_with("x\t") {
+                let f = line.split("\t")
+                rows += 1
+                let want = f[2] == "1"
+                if pattern.matches(oracle_field(f[1])) != want {
+                    bad += 1
+                    if bad <= 300 {
+                        let path = f[1]
+                        dbg("MISS\t$letters\t$raw\t$path\t$want")
+                    }
+                }
+            }
+        }
+        dbg("matches: $rows rows, $bad differ")
+        assert rows > 1000000
+        assert bad == 0
+    }
+}
+
+test "oracle: pattern lists with ignore" {
+    provide { std.sys.SystemFs } {
+        let lines = oracle_lines()
+        let sets = oracle_sets(lines)
+        let rows: u64 = 0
+        let bad: u64 = 0
+        let lists: u64 = 0
+        let head: str = ""
+        let matcher = Matcher.compile([], Options {})
+        let expected: Vec<bool> = []
+        let in_list = false
+        for line in lines {
+            if line.starts_with("L\t") {
+                let f = line.split("\t")
+                let n = std.num.parse_u64(f[2]) ?? 0
+                let m = std.num.parse_u64(f[3]) ?? 0
+                let patterns: Vec<str> = []
+                let ignore: Vec<str> = []
+                for i in 0..n {
+                    patterns.push(oracle_field(f[4 + i]))
+                }
+                for i in 0..m {
+                    ignore.push(oracle_field(f[4 + n + i]))
+                }
+                matcher = Matcher.compile_with_ignore(patterns, ignore, oracle_options(f[1]))
+                head = line.clone()
+                in_list = true
+                lists += 1
+            } else if line.starts_with("G\t") {
+                in_list = false
+            } else if in_list && line.starts_with("X\t") {
+                let f = line.split("\t")
+                let set = oracle_set_index(sets, f[1])
+                let count = sets.paths[set].len()
+                oracle_bits(f[2], count, mut expected)
+                for i in 0..count {
+                    rows += 1
+                    if matcher.matches(sets.paths[set][i]) != expected[i] {
+                        bad += 1
+                        if bad <= 100 {
+                            let want = expected[i]
+                            let path = sets.paths[set][i]
+                            dbg("LMISS\t$head\t$path\t$want")
+                        }
+                    }
+                }
+            }
+        }
+        dbg("lists: $lists lists, $rows rows, $bad differ")
+        assert lists > 500
+        assert bad == 0
+    }
+}
+
+priv fn oracle_flag(mut out: str, on: bool, letter: str) {
+    if on {
+        out.push(letter)
+    }
+}
+
+priv fn oracle_scan_flags(s: Scan) -> str {
+    let out: str = ""
+    oracle_flag(mut out, s.is_glob, "g")
+    oracle_flag(mut out, s.negated, "n")
+    oracle_flag(mut out, s.is_brace, "b")
+    oracle_flag(mut out, s.is_bracket, "k")
+    oracle_flag(mut out, s.is_extglob, "e")
+    oracle_flag(mut out, s.is_globstar, "s")
+    oracle_flag(mut out, s.negated_extglob, "x")
+    if out.len() == 0 {
+        out.push("-")
+    }
+    out
+}
+
+priv fn oracle_token_flags(t: ScanToken) -> str {
+    let out: str = ""
+    oracle_flag(mut out, t.is_glob, "g")
+    oracle_flag(mut out, t.negated, "n")
+    oracle_flag(mut out, t.is_brace, "b")
+    oracle_flag(mut out, t.is_bracket, "k")
+    oracle_flag(mut out, t.is_extglob, "e")
+    oracle_flag(mut out, t.is_globstar, "s")
+    oracle_flag(mut out, t.backslashes, "q")
+    oracle_flag(mut out, t.is_prefix, "p")
+    if out.len() == 0 {
+        out.push("-")
+    }
+    out
+}
+
+/// Joins fields the way the oracle file writes them, to compare a whole row at once.
+priv fn oracle_row(fields: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..fields.len() {
+        if i > 0 {
+            out.push("\t")
+        }
+        out.push(fields[i])
+    }
+    out
+}
+
+test "oracle: scan, parse tokens, is_dynamic and escape" {
+    provide { std.sys.SystemFs } {
+        let lines = oracle_lines()
+        let rows: u64 = 0
+        let bad: u64 = 0
+        for line in lines {
+            let kind: view str = if line.len() >= 2 { line[0..2] } else { "" }
+            if kind != "C\t" && kind != "T\t" && kind != "K\t" && kind != "Y\t" {
+                continue
+            }
+            let f = line.split("\t")
+            let pattern = oracle_field(f[1])
+            let got: Vec<str> = []
+            let want: Vec<str> = []
+            for i in 2..f.len() {
+                want.push(oracle_field(f[i]))
+            }
+            if kind == "C\t" {
+                let s = scan(pattern)
+                got.push(s.prefix.clone())
+                got.push("${s.start}")
+                got.push(s.base.clone())
+                got.push(s.glob.clone())
+                got.push(oracle_scan_flags(s))
+            } else if kind == "T\t" {
+                let s = scan_tokens(pattern)
+                got.push(oracle_scan_flags(s))
+                got.push("${s.parts.len()}")
+                for part in s.parts {
+                    got.push(part.clone())
+                }
+                got.push("${s.tokens.len()}")
+                for t in s.tokens {
+                    got.push(oracle_token_flags(t))
+                    got.push(t.value.clone())
+                }
+            } else if kind == "K\t" {
+                let parsed = parse(pattern, Options {}, false)
+                got.push("${parsed.tokens.len()}")
+                for t in parsed.tokens {
+                    got.push(t.kind.name())
+                    got.push(t.value.clone())
+                }
+            } else {
+                got.push(if is_dynamic(pattern) { "1" } else { "0" })
+                got.push(escape(pattern))
+            }
+            rows += 1
+            let a = oracle_row(got)
+            let b = oracle_row(want)
+            if a != b {
+                bad += 1
+                if bad <= 60 {
+                    let raw = f[1]
+                    dbg("ROW $kind [$raw]\n  got  $a\n  want $b")
+                }
+            }
+        }
+        dbg("rows: $rows, $bad differ")
+        assert rows > 10000
+        assert bad == 0
+    }
+}

@@ -1,0 +1,301 @@
+namespace fknip.syntax
+
+// Escape sequences of identifiers, string literals and templates: reading one escape,
+// and building the value ("cooked" text) of a literal that has some.
+
+/// What the escape readers return for a malformed escape.
+priv const ESC_INVALID: u32 = 0xffff_ffff
+/// What `string_escape` returns for a line continuation: the escape stands for nothing.
+priv const ESC_NOTHING: u32 = 0xffff_fffe
+/// What `string_escape` returns for an octal escape (`\1`, `\07`) when they are not
+/// allowed (templates).
+priv const ESC_OCTAL: u32 = 0xffff_fffd
+
+/// Value of the hexadecimal digit `c`, or 255.
+@inline
+priv fn hex_value(c: u8) -> u32 {
+    if c >= '0' && c <= '9' {
+        return (c - '0').to_u32()
+    }
+    let l = c | 0x20
+    if l >= 'a' && l <= 'f' {
+        return (l - 'a').to_u32() + 10
+    }
+    255
+}
+
+/// Reads the rest of a Unicode escape, `XXXX` or `{X...}`, from `b[i]` (just past the
+/// `u`). Moves `i` past it and returns the code unit or code point, or `ESC_INVALID`.
+priv fn unicode_escape(b: [u8], mut i: u64) -> u32 {
+    let n = b.len()
+    if i < n && b[i] == '{' {
+        i += 1
+        let cp: u32 = 0
+        let digits: u32 = 0
+        while i < n && b[i] != '}' {
+            let h = hex_value(b[i])
+            if h == 255 {
+                return ESC_INVALID
+            }
+            if cp < 0x0110_0000 {
+                cp = cp * 16 + h
+            }
+            digits += 1
+            i += 1
+        }
+        if i >= n || digits == 0 || cp > 0x10ffff {
+            return ESC_INVALID
+        }
+        i += 1
+        return cp
+    }
+    if i + 4 > n {
+        return ESC_INVALID
+    }
+    let cp: u32 = 0
+    for k in 0..4u64 {
+        let h = hex_value(b[i + k])
+        if h == 255 {
+            return ESC_INVALID
+        }
+        cp = cp * 16 + h
+    }
+    i += 4
+    cp
+}
+
+/// Reads the escape of an identifier at `b[i]` (the backslash): only `\uXXXX` and
+/// `\u{X...}` are allowed there. Moves `i` past it (always forward) and returns the
+/// code point, or `ESC_INVALID`.
+priv fn identifier_escape(b: [u8], mut i: u64) -> u32 {
+    let n = b.len()
+    i += 1
+    if i >= n || b[i] != 'u' {
+        return ESC_INVALID
+    }
+    i += 1
+    let cp = unicode_escape(b, mut i)
+    if cp >= 0xd800 && cp <= 0xdfff {
+        return ESC_INVALID
+    }
+    cp
+}
+
+/// Reads the escape of a string or template at `b[i]` (the backslash), which ends
+/// before `end`. Moves `i` past it and returns what it stands for: a code point, a lone
+/// surrogate code unit (0xD800..0xDFFF), `ESC_NOTHING`, `ESC_OCTAL` (an octal escape,
+/// when `octal` is false) or `ESC_INVALID`.
+priv fn string_escape(b: [u8], mut i: u64, end: u64, octal: bool) -> u32 {
+    i += 1
+    if i >= end {
+        return ESC_INVALID
+    }
+    let c = b[i]
+    i += 1
+    match c {
+        'n' => 10,
+        't' => 9,
+        'r' => 13,
+        'b' => 8,
+        'f' => 12,
+        'v' => 11,
+        '\n' => ESC_NOTHING,
+        '\r' => {
+            if i < end && b[i] == '\n' {
+                i += 1
+            }
+            ESC_NOTHING
+        },
+        'x' => {
+            if i + 2 > end {
+                return ESC_INVALID
+            }
+            let h = hex_value(b[i])
+            let l = hex_value(b[i + 1])
+            if h == 255 || l == 255 {
+                return ESC_INVALID
+            }
+            i += 2
+            h * 16 + l
+        },
+        'u' => {
+            let cp = unicode_escape(b, mut i)
+            if cp == ESC_INVALID || i > end {
+                return ESC_INVALID
+            }
+            // A high surrogate followed by an escaped low surrogate is one code point.
+            if cp >= 0xd800 && cp <= 0xdbff && i + 1 < end && b[i] == '\\' && b[i + 1] == 'u' {
+                let j = i + 2
+                let low = unicode_escape(b, mut j)
+                if low >= 0xdc00 && low <= 0xdfff && j <= end {
+                    i = j
+                    return 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00)
+                }
+            }
+            cp
+        },
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            let next_is_digit = i < end && b[i] >= '0' && b[i] <= '9'
+            if c == '0' && !next_is_digit {
+                return 0
+            }
+            if !octal {
+                return ESC_OCTAL
+            }
+            // Legacy octal: up to three digits, at most 0o377.
+            let v = (c - '0').to_u32()
+            if i < end && b[i] >= '0' && b[i] <= '7' {
+                v = v * 8 + (b[i] - '0').to_u32()
+                i += 1
+                if c <= '3' && i < end && b[i] >= '0' && b[i] <= '7' {
+                    v = v * 8 + (b[i] - '0').to_u32()
+                    i += 1
+                }
+            }
+            v
+        },
+        '8' | '9' => {
+            if octal { c.to_u32() } else { ESC_OCTAL }
+        },
+        _ => {
+            if c < 0x80 {
+                return c.to_u32()
+            }
+            // A non-ASCII character stands for itself; U+2028 and U+2029 continue the line.
+            let cp = utf8_at(b, i - 1)
+            i += utf8_len(c) - 1
+            if cp == 0x2028 || cp == 0x2029 {
+                return ESC_NOTHING
+            }
+            cp
+        },
+    }
+}
+
+/// What `cook` found while it decoded a literal.
+@derive(Copy)
+priv struct Cooked {
+    /// Where the value starts in `Ast.cooked`, and its byte length.
+    off: u32
+    len: u32
+    /// An unpaired surrogate escape was replaced with U+FFFD.
+    lone_surrogate: bool
+    /// A malformed escape, or (in a template) an octal one.
+    invalid: bool
+}
+
+/// Appends the value of the string or template text `from..to` of the source to
+/// `Ast.cooked`. `template` selects the rules of templates: no octal escapes, and a
+/// carriage return reads as a line feed.
+priv fn cook(mut p: Parser, from: u64, to: u64, template: bool) -> Cooked {
+    // The buffer leaves the parser while views of the source are alive.
+    let out = std.mem.take(mut p.ast.cooked)
+    let b = p.src
+    let text = p.text
+    let off = out.len()
+    let lone = false
+    let invalid = false
+    let i = from
+    let run = from
+    while i < to {
+        let c = b[i]
+        if c == '\\' {
+            if run < i {
+                out.push(text[run..i])
+            }
+            let cp = string_escape(b, mut i, to, !template)
+            if cp == ESC_INVALID || cp == ESC_OCTAL {
+                invalid = true
+            } else if cp != ESC_NOTHING {
+                if cp >= 0xd800 && cp <= 0xdfff {
+                    lone = true
+                    out.push_scalar(0xfffd)
+                } else {
+                    out.push_scalar(cp)
+                }
+            }
+            run = i
+        } else if c == '\r' && template {
+            if run < i {
+                out.push(text[run..i])
+            }
+            out.push_byte('\n')
+            i += 1
+            if i < to && b[i] == '\n' {
+                i += 1
+            }
+            run = i
+        } else {
+            i += 1
+        }
+    }
+    if run < to {
+        out.push(text[run..to])
+    }
+    let len = out.len() - off
+    p.ast.cooked = out
+    Cooked { off: off.to_u32(), len: len.to_u32(), lone_surrogate: lone, invalid }
+}
+
+/// Appends the raw text of the template span `from..to` to `Ast.cooked`, with `\r\n`
+/// and `\r` read as `\n`, and returns where it is (`from` is the offset there).
+priv fn cook_template_raw(mut p: Parser, from: u64, to: u64) -> List {
+    let out = std.mem.take(mut p.ast.cooked)
+    let b = p.src
+    let text = p.text
+    let off = out.len()
+    let i = from
+    let run = from
+    while i < to {
+        if b[i] == '\r' {
+            if run < i {
+                out.push(text[run..i])
+            }
+            out.push_byte('\n')
+            i += 1
+            if i < to && b[i] == '\n' {
+                i += 1
+            }
+            run = i
+        } else {
+            i += 1
+        }
+    }
+    if run < to {
+        out.push(text[run..to])
+    }
+    let len = out.len() - off
+    p.ast.cooked = out
+    List { from: off.to_u32(), len: len.to_u32() }
+}
+
+/// Appends the name of the identifier `from..to` of the source, which has escapes, to
+/// `Ast.cooked`, and returns where it is (`from` is the offset there).
+priv fn cook_identifier(mut p: Parser, from: u64, to: u64) -> List {
+    let out = std.mem.take(mut p.ast.cooked)
+    let b = p.src
+    let text = p.text
+    let off = out.len()
+    let i = from
+    let run = from
+    while i < to {
+        if b[i] == '\\' {
+            if run < i {
+                out.push(text[run..i])
+            }
+            let cp = identifier_escape(b, mut i)
+            if cp != ESC_INVALID {
+                out.push_scalar(cp)
+            }
+            run = i
+        } else {
+            i += 1
+        }
+    }
+    if run < to {
+        out.push(text[run..to])
+    }
+    let len = out.len() - off
+    p.ast.cooked = out
+    List { from: off.to_u32(), len: len.to_u32() }
+}

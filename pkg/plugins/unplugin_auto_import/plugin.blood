@@ -1,0 +1,18 @@
+namespace fknip.plugins.unplugin_auto_import
+
+/// knip: `registerCompilers`: `.vue` and `.ts` files get the imports the generated definition files
+/// list.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) needs { std.sys.Fs } {
+    if setup.has_dependency("unplugin-auto-import") {
+        fknip.plugins.vue_auto_import.register_project_compiler(mut setup, ".vue", 0)
+        fknip.plugins.vue_auto_import.register_project_compiler(mut setup, ".ts", 1)
+    }
+}
+
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    if local == 0 {
+        fknip.plugins.vue_auto_import.compile_vue(data, source, path)
+    } else {
+        fknip.plugins.vue_auto_import.compile_script(data, source, path)
+    }
+}

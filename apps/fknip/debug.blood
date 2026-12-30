@@ -1,0 +1,196 @@
+namespace fknip.cli
+
+// What `--debug` prints on the way, with the headings and the layout of knip: a line
+// `[context] heading`, below it the thing itself as Node prints JavaScript values.
+
+/// `[context] message`, the context in yellow.
+priv fn debug_line(context: str, message: str, process: Process, mut sink: fknip.report.Sink) {
+    sink.write("${process.style.yellow("[$context]")} $message")
+}
+
+/// A heading and the value `v` of `d`. knip colours these values unless `NO_COLOR` is set,
+/// also when the output is no terminal.
+priv fn debug_value(context: str, heading: str, d: fknip.data.Doc, v: u32, process: Process, mut sink: fknip.report.Sink) {
+    debug_line(context, heading, process, mut sink)
+    sink.write(inspect(d, v, (process.env.lookup("NO_COLOR") ?? "") == ""))
+}
+
+/// A heading with the number of `items` and the items, sorted.
+priv fn debug_list(context: str, heading: str, items: [str], process: Process, mut sink: fknip.report.Sink) {
+    let sorted: Vec<str> = []
+    for item in items {
+        sorted.push(item.clone())
+    }
+    sorted.sort_by { a, b => fknip.report.compare_utf16(a, b) }
+    let d = fknip.data.Doc.new()
+    let v = d.add_str_array(sorted)
+    debug_value(context, "$heading (${sorted.len()})", d, v, process, mut sink)
+}
+
+/// A search for files: the patterns, and the paths found as a set.
+priv fn debug_search(context: str, heading: str, patterns: [str], paths: [str], process: Process, mut sink: fknip.report.Sink) {
+    let d = fknip.data.Doc.new()
+    let shown = d.add_str_array(patterns)
+    let items = d.add_str_array(paths)
+    let found = d.add_tagged(fknip.eval.TAG_SET, items, fknip.data.UNDEFINED)
+    d.begin_object()
+    d.entry("patterns", shown)
+    d.entry("paths", found)
+    let v = d.end_object()
+    debug_value(context, heading, d, v, process, mut sink)
+}
+
+/// Prints and forgets what the analysis noted.
+priv fn debug_events(mut log: fknip.model.DebugLog, process: Process, mut sink: fknip.report.Sink) {
+    for event in std.mem.take(mut log.events) {
+        match event.shape {
+            .Line => debug_line(event.context, event.heading, process, mut sink),
+            .Search => debug_search(event.context, event.heading, event.patterns, event.paths, process, mut sink),
+            .List => debug_list(event.context, event.heading, event.paths, process, mut sink),
+        }
+    }
+}
+
+/// The keys of knip's options, in its order.
+priv const OPTION_KEYS: [str; 59] = [
+    "cacheLocation", "catalog", "config", "configFilePath", "cwd", "cycles", "dependencies", "exports", "files", "fixTypes",
+    "gitignore", "includedIssueTypes", "isCache", "isDebug", "isDisableConfigHints", "isDisableTagHints", "isFix", "isFixCatalog",
+    "isFixDependencies", "isFixFiles", "isFixUnusedExports", "isFixUnusedTypes", "isFormat", "isIncludeEntryExports",
+    "isIncludeSubpathExports", "isProduction", "isReportDependencies", "isReportExports", "isReportCycles", "isReportFiles",
+    "isReportTypes", "isReportValues", "isSession", "isShowProgress", "isStrict", "isPruneSuppressions", "isSuppressAll", "isTrace",
+    "isTreatConfigHintsAsErrors", "isTreatTagHintsAsErrors", "isUseTscFiles", "isWatch", "maxIssues", "maxShowIssues",
+    "parsedConfig", "preprocessor", "preprocessorInputs", "preprocessorOptions", "checkSuppressions", "noSuppressions", "rules",
+    "tags", "suppressionsLocation", "traceDependency", "traceExport", "traceFile", "tsConfigFile", "workspace", "workspaces",
+]
+
+/// The options of the run: what the command line and the configuration file make together.
+pub fn debug_options(args: fknip.config.Args, project: fknip.config.Project, process: Process, mut sink: fknip.report.Sink) {
+    let d = fknip.data.Doc.new()
+    let given = args.to_doc(mut d)
+    let known = parse_event(mut d, fknip.config.options_event(project))
+    let options = d.get(known, "options")
+    let catalogs = d.get(options, "catalog")
+    for i in 0..d.len(catalogs) {
+        let catalog = d.item(catalogs, i)
+        for key in ["catalog", "catalogs", "overrides"] {
+            d.set(catalog, key, d.get(catalog, key))
+        }
+    }
+    let bare = d.add_tagged(TAG_BARE_OBJECT, given, fknip.data.UNDEFINED)
+    d.begin_object()
+    d.entry("args", bare)
+    let created_from = d.end_object()
+    d.begin_object()
+    d.entry("createdFrom", created_from)
+    for key in OPTION_KEYS {
+        // knip leaves these two undefined unless the flag is there.
+        let is_unset = (key == "isFixFiles" && !args.allow_remove_files) || (key == "isUseTscFiles" && !args.use_tsconfig_files)
+        d.entry(key, if is_unset { fknip.data.UNDEFINED } else { d.get(options, key) })
+    }
+    let v = d.end_object()
+    debug_value("*", "Unresolved configuration", d, v, process, mut sink)
+    debug_value("*", "Included issue types", d, d.get(options, "includedIssueTypes"), process, mut sink)
+}
+
+/// The workspaces of the run and the configuration of each.
+pub fn debug_workspaces(chief: fknip.config.Chief, process: Process, mut sink: fknip.report.Sink) {
+    let d = fknip.data.Doc.new()
+    let known = parse_event(mut d, fknip.config.workspaces_event(chief))
+    let workspaces = d.get(known, "workspaces")
+    let names: Vec<u32> = []
+    let configs: Vec<u32> = []
+    for i in 0..d.len(workspaces) {
+        let w = d.item(workspaces, i)
+        names.push(d.get(w, "pkgName"))
+        d.begin_object()
+        for key in ["pkgName", "name", "config", "ancestors"] {
+            d.entry(key, d.get(w, key))
+        }
+        configs.push(d.end_object())
+    }
+    let name_list = d.add_array(names)
+    let config_list = d.add_array(configs)
+    debug_value("*", "Included workspaces", d, name_list, process, mut sink)
+    debug_value("*", "Included workspace configs", d, config_list, process, mut sink)
+}
+
+/// The plugins that are on in the workspace called `name`, by the titles of their tools.
+priv fn debug_plugins(name: str, enabled: [u64], registry: fknip.plugins.Registry, process: Process, mut sink: fknip.report.Sink) {
+    let titles: Vec<str> = []
+    for id in enabled {
+        titles.push(registry.metas[id].title.clone())
+    }
+    let d = fknip.data.Doc.new()
+    let v = d.add_str_array(titles)
+    debug_value(name, "Enabled plugins", d, v, process, mut sink)
+}
+
+/// The configuration files each plugin looked for in the workspace called `name`, then
+/// what all of them asked for; forgets the runs.
+priv fn debug_plugin_runs(name: str, mut runs: Vec<fknip.plugins.PluginRunTrace>, inputs: [fknip.model.Input], cwd: str, process: Process, mut sink: fknip.report.Sink) {
+    for run in std.mem.take(mut runs) {
+        let patterns: Vec<str> = []
+        for p in run.patterns {
+            patterns.push(if p.ends_with("!") { "${p[..p.len() - 1]}" } else { p.clone() })
+        }
+        debug_search(name, "Finding config file", patterns, run.config_file_paths, process, mut sink)
+    }
+    let texts: Vec<str> = []
+    let had: Set<str> = Set.new()
+    for input in inputs {
+        let text = fknip.graph.input_text(input, cwd)
+        if had.insert(text.clone()) {
+            texts.push(text)
+        }
+    }
+    debug_list(name, "Plugin dependencies", texts, process, mut sink)
+}
+
+/// Reads the text of a probe event into `d`, its notation for what JSON has not
+/// (`{"$$regexp": ...}`, `$$map`, `$$set`, `$$function`) turned into values.
+priv fn parse_event(mut d: fknip.data.Doc, text: str) -> u32 {
+    let v = fknip.data.parse_json_into(mut d, text) ?? fknip.data.UNDEFINED
+    revive(mut d, v, 0)
+}
+
+priv fn revive(mut d: fknip.data.Doc, v: u32, depth: u64) -> u32 {
+    if depth > 100 {
+        return v
+    }
+    if d.is_array(v) {
+        for i in 0..d.len(v) {
+            let item = revive(mut d, d.item(v, i), depth + 1)
+            d.set_item(v, i, item)
+        }
+        return v
+    }
+    if !d.is_object(v) {
+        return v
+    }
+    let marks: [str; 4] = ["$$regexp", "$$map", "$$set", "$$function"]
+    for i in 0..marks.len() {
+        if !d.has(v, marks[i]) {
+            continue
+        }
+        let payload = d.get(v, marks[i])
+        if i == 0 {
+            let flags = d.get(v, "flags")
+            d.begin_object()
+            d.entry("source", payload)
+            d.entry("flags", flags)
+            let parts = d.end_object()
+            return d.add_tagged(fknip.eval.TAG_REGEXP, parts, fknip.data.UNDEFINED)
+        }
+        if i == 3 {
+            return d.add_func(0)
+        }
+        let items = revive(mut d, payload, depth + 1)
+        return d.add_tagged(if i == 1 { fknip.eval.TAG_MAP } else { fknip.eval.TAG_SET }, items, fknip.data.UNDEFINED)
+    }
+    for i in 0..d.len(v) {
+        let key: str = "${d.key(v, i)}"
+        let value = revive(mut d, d.value(v, i), depth + 1)
+        d.set(v, key, value)
+    }
+    v
+}

@@ -1,0 +1,15 @@
+/// Dev tool: answers module resolution questions read from a file, to compare
+/// `fknip.resolve` with oxc-resolver and with knip's probe recordings
+/// (`tools/layers/resolve/diff.cjs`, `tools/layers/resolve/libraries-diff.cjs`). Not part of the fknip tool.
+Package {
+    name: "fknip-resolve"
+    version: "0.1.0"
+    entry: "fknip_resolve.main"
+    deps: [
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.glob", caps: [.Fs] },
+        Dep { name: "fknip.resolve", caps: [.Fs] },
+    ]
+}

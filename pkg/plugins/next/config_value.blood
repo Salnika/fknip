@@ -1,0 +1,78 @@
+namespace fknip.plugins.next
+
+// Reading the value of a Next.js configuration (knip: `resolveConfig`).
+
+/// How deep lists and rules inside each other are followed.
+priv const MAX_DEPTH: u32 = 100
+
+/// Adds a specifier when the value is a text.
+priv fn add_text(ctx: fknip.plugins.Ctx, value: u32, mut list: Vec<str>) {
+    if ctx.is_str(value) {
+        add_specifier(ctx.str(value), mut list)
+    }
+}
+
+/// knip's `collectLoaderValues`: the loaders of a Turbopack rule.
+priv fn collect_loaders(ctx: fknip.plugins.Ctx, value: u32, depth: u32, mut loaders: Vec<str>) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    if ctx.is_array(value) {
+        for item in ctx.items(value) {
+            collect_loaders(ctx, item, depth + 1, mut loaders)
+        }
+    } else if ctx.is_object(value) {
+        add_text(ctx, ctx.get(value, "loader"), mut loaders)
+        collect_loaders(ctx, ctx.get(value, "loaders"), depth + 1, mut loaders)
+    } else {
+        add_text(ctx, value, mut loaders)
+    }
+}
+
+/// knip's `collectAliasTargetValues`: what an alias stands for.
+priv fn collect_alias(ctx: fknip.plugins.Ctx, alias: str, value: u32, mut facts: ConfigFacts) {
+    let target = value
+    let depth: u32 = 0
+    while ctx.is_object(target) && depth < MAX_DEPTH {
+        target = ctx.get(target, "browser")
+        depth += 1
+    }
+    if !ctx.is_array(target) {
+        add_text(ctx, target, mut facts.alias_targets)
+        return
+    }
+    for item in ctx.items(target) {
+        if ctx.is_str(item) {
+            add_alias_item(alias, ctx.str(item), mut facts)
+        }
+    }
+}
+
+/// An option of Turbopack: `turbopack` wins over the older `experimental.turbo`.
+priv fn turbopack_option(ctx: fknip.plugins.Ctx, config: u32, key: str) -> u32 {
+    let turbopack = ctx.get(config, "turbopack")
+    ctx.get(if ctx.has(turbopack, key) { turbopack } else { ctx.get_path(config, ["experimental", "turbo"]) }, key)
+}
+
+/// The facts the value of a configuration gives.
+priv fn facts_of_value(ctx: fknip.plugins.Ctx, config: u32) -> ConfigFacts {
+    let facts = ConfigFacts {}
+    for extension in ctx.items(ctx.get(config, "pageExtensions")) {
+        if ctx.is_str(extension) {
+            facts.page_extensions.push(ctx.str(extension))
+        }
+    }
+    for rule in ctx.values(turbopack_option(ctx, config, "rules")) {
+        collect_loaders(ctx, rule, 0, mut facts.loaders)
+    }
+    let aliases = turbopack_option(ctx, config, "resolveAlias")
+    for alias in ctx.keys(aliases) {
+        collect_alias(ctx, alias, ctx.get(aliases, alias), mut facts)
+    }
+    add_text(ctx, ctx.get_path(config, ["images", "loaderFile"]), mut facts.files)
+    add_text(ctx, ctx.get(config, "cacheHandler"), mut facts.files)
+    for handler in ctx.values(ctx.get(config, "cacheHandlers")) {
+        add_text(ctx, handler, mut facts.files)
+    }
+    facts
+}

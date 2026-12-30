@@ -1,0 +1,836 @@
+namespace fknip.eval
+
+// `util.inspect`: how Node shows a value in `console.log`. The rules for what goes on one
+// line, how arrays are laid out in columns and how strings are quoted are Node's.
+
+/// The options of `util.inspect`, with Node's defaults.
+@derive(Copy)
+priv struct InspectOptions {
+    /// How many levels of nested objects are shown; what is deeper prints as `[Object]`.
+    depth: i64 = 2
+    colors: bool = false
+    /// How many items of an array, a `Map` or a `Set` are shown.
+    max_array: u64 = 100
+    /// How many UTF-16 units of a string are shown.
+    max_string: u64 = 10_000
+    /// The width a line should stay within.
+    break_length: u64 = 80
+    /// How many of the innermost levels may be put on one line; 0 for `compact: false`.
+    compact: i64 = 3
+    /// The entries of objects are sorted.
+    sorted: bool = false
+}
+
+/// The deepest level shown for `depth: null`.
+priv const MAX_INSPECT_DEPTH: i64 = 150
+/// Stands for `breakLength: Infinity`.
+priv const NO_BREAK: u64 = 0xffff_ffff
+
+/// One inspection under way.
+priv struct Inspection {
+    options: InspectOptions
+    /// The column the text being made starts at.
+    indentation: u64 = 0
+    /// The level of the object that was entered last.
+    current_depth: i64 = 0
+    /// The objects being shown, the outermost first.
+    seen: Vec<u32> = []
+    /// The objects found inside themselves: `<ref *1>` is the first one.
+    circular: Vec<u32> = []
+}
+
+/// What the entries of an object are, for the layout.
+@derive(Copy, Eq)
+priv enum EntryKind {
+    Property
+    Item
+}
+
+/// `util.inspect(v, options)`.
+priv fn inspect_text(mut ev: Evaluator, v: u32, options: InspectOptions) -> str needs { std.sys.Fs } fails { Signal } {
+    let ins = Inspection { options }
+    show(mut ev, mut ins, v, 0)?
+}
+
+/// `text` in the colour Node gives to `code` (the first number of the escape sequence).
+priv fn paint(ins: Inspection, text: str, code: u32) -> str {
+    if !ins.options.colors {
+        return text.clone()
+    }
+    let close: u32 = if code == 1 { 22 } else { 39 }
+    "\u{1b}[${code}m${text}\u{1b}[${close}m"
+}
+
+priv const PAINT_SPECIAL: u32 = 36
+priv const PAINT_NUMBER: u32 = 33
+priv const PAINT_STRING: u32 = 32
+priv const PAINT_UNDEFINED: u32 = 90
+priv const PAINT_NULL: u32 = 1
+priv const PAINT_DATE: u32 = 35
+priv const PAINT_REGEXP: u32 = 31
+
+/// The text of value `v`, `level` levels below the value that was asked for.
+priv fn show(mut ev: Evaluator, mut ins: Inspection, v: u32, level: i64) -> str needs { std.sys.Fs } fails { Signal } {
+    match ev.doc.kind(v) {
+        .Undefined => paint(ins, "undefined", PAINT_UNDEFINED),
+        .Null => paint(ins, "null", PAINT_NULL),
+        .Bool => paint(ins, if v == fknip.data.TRUE { "true" } else { "false" }, PAINT_NUMBER),
+        .Num => paint(ins, inspected_number(ev.doc.as_num(v)), PAINT_NUMBER),
+        .Str => show_string(ins, ev.doc.as_str(v)),
+        .Opaque => show_opaque(mut ev, mut ins, v, level)?,
+        _ => show_object(mut ev, mut ins, v, level)?,
+    }
+}
+
+/// A number as `util.inspect` writes it: `-0` keeps its sign.
+priv fn inspected_number(x: f64) -> str {
+    if x == 0.0 && std.f64.to_bits(x) != 0 {
+        return "-0"
+    }
+    fknip.data.js_number_text(x)
+}
+
+/// A string with quotes; a long one is cut at its line breaks into pieces joined by `+`.
+priv fn show_string(ins: Inspection, s: str) -> str {
+    let units = fknip.text.utf16_len(s)
+    let shown = s[0..]
+    let trailer = ""
+    if units > ins.options.max_string {
+        let left = units - ins.options.max_string
+        shown = s[0..fknip.text.utf16_to_byte(s, ins.options.max_string)]
+        trailer = "... ${left} more character${if left > 1 { "s" } else { "" }}"
+        units = ins.options.max_string
+    }
+    if units <= 16 || units + ins.indentation + 4 <= ins.options.break_length {
+        return "${paint(ins, quoted(shown), PAINT_STRING)}$trailer"
+    }
+    let b: [u8] = shown
+    let out = ""
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '\n' || i + 1 == b.len() {
+            if from > 0 {
+                out.push(" +\n")
+                push_spaces(mut out, ins.indentation + 2)
+            }
+            out.push(paint(ins, quoted(shown[from..i + 1]), PAINT_STRING))
+            from = i + 1
+        }
+    }
+    out.push(trailer)
+    out
+}
+
+priv fn push_spaces(mut out: str, n: u64) {
+    for _ in 0..n {
+        out.push(" ")
+    }
+}
+
+/// `s` between quotes: single ones, or double ones or backquotes when that saves escaping.
+/// Control characters are escaped.
+priv fn quoted(s: str) -> str {
+    let quote = "'"
+    if std.text.contains(s, "'") {
+        if !std.text.contains(s, "\"") {
+            quote = "\""
+        } else if !std.text.contains(s, "`") && !std.text.contains(s, "$${") {
+            quote = "`"
+        }
+    }
+    let out = ""
+    out.push(quote)
+    let b: [u8] = s
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let width: u64 = 1
+        let escape = ""
+        if c == '\'' && quote == "'" {
+            escape = "\\'"
+        } else if c == '\\' {
+            escape = "\\\\"
+        } else if c < 32 || c == 127 {
+            escape = control_escape(c)
+        } else if c == 0xc2 && i + 1 < b.len() && b[i + 1] < 0xa0 {
+            // U+0080 to U+009F.
+            escape = control_escape(b[i + 1])
+            width = 2
+        }
+        if escape.len() > 0 {
+            out.push(s[from..i])
+            out.push(escape)
+            from = i + width
+        }
+        i += width
+    }
+    out.push(s[from..])
+    out.push(quote)
+    out
+}
+
+/// How a control character is written inside quotes.
+priv fn control_escape(c: u8) -> str {
+    match c {
+        8 => "\\b",
+        9 => "\\t",
+        10 => "\\n",
+        12 => "\\f",
+        13 => "\\r",
+        _ => {
+            let digits = "0123456789ABCDEF"
+            let high = (c >> 4).to_u64()
+            let low = (c & 15).to_u64()
+            "\\x${digits[high..high + 1]}${digits[low..low + 1]}"
+        },
+    }
+}
+
+/// The name of the class of object `v` as `util.inspect` finds it; `.None` for an object
+/// without a prototype.
+priv fn constructor_name(ev: Evaluator, v: u32) -> Option<str> {
+    if ev.doc.is_marked(v) {
+        let class = instance_class(ev, v)
+        if ev.doc.kind(class) == .Func {
+            let name = ev.sym_names[func_rec(ev, class).name]
+            if name.len() > 0 {
+                return .Some(name.clone())
+            }
+        }
+    }
+    if ev.bare_objects.contains(v) {
+        return .None
+    }
+    .Some("Object")
+}
+
+/// `Name ` or `[Name: null prototype] `, the words before the opening brace.
+priv fn inspect_prefix(name: Option<str>, fallback: str, size: str) -> str {
+    match name {
+        .Some(n) => "$n$size ",
+        .None => "[$fallback$size: null prototype] ",
+    }
+}
+
+/// The text of an object, an array or a function.
+priv fn show_object(mut ev: Evaluator, mut ins: Inspection, v: u32, level: i64) -> str needs { std.sys.Fs } fails { Signal } {
+    if custom_inspect(mut ev, mut ins, v, level)? is .Some(own) {
+        return own
+    }
+    if shown_above(mut ins, v) is .Some(reference) {
+        return reference
+    }
+    let k = ev.doc.kind(v)
+    if k == .Array {
+        let info = ev.match_info.lookup(v) ?? 0
+        if ev.doc.len(v) == 0 && info == 0 {
+            return "[]"
+        }
+        if level > ins.options.depth {
+            return paint(ins, "[Array]", PAINT_SPECIAL)
+        }
+        enter_object(mut ev, mut ins, v, level)?
+        let output: Vec<str> = []
+        let n = ev.doc.len(v)
+        let numbers = true
+        ins.indentation += 2
+        for i in 0..n {
+            let item = ev.doc.item(v, i)
+            if i >= ins.options.max_array {
+                break
+            }
+            let ik = ev.doc.kind(item)
+            if ik != .Num && !(ik == .Opaque && ev.doc.tag(item) == TAG_BIGINT) {
+                numbers = false
+            }
+            output.push(show(mut ev, mut ins, item, level + 1)?)
+        }
+        ins.indentation -= 2
+        let cut = n > ins.options.max_array
+        if cut {
+            output.push(more_items(n - ins.options.max_array))
+        }
+        if info != 0 {
+            numbers = false
+            show_properties(mut ev, mut ins, info, level, mut output)?
+        }
+        return layout(ins, move output, leave_object(mut ins, v, ""), "[", "]", EntryKind.Item, level + 1, numbers, cut)
+    }
+    if k == .Func {
+        let base = function_label(ev, v)
+        let props = func_rec(ev, v).props
+        let shown: u64 = 0
+        if props != 0 {
+            for i in 0..ev.doc.len(props) {
+                if ev.doc.key(props, i) != "prototype" {
+                    shown += 1
+                }
+            }
+        }
+        if shown == 0 {
+            return paint(ins, base, PAINT_SPECIAL)
+        }
+        if level > ins.options.depth {
+            return paint(ins, "[Function]", PAINT_SPECIAL)
+        }
+        enter_object(mut ev, mut ins, v, level)?
+        let output: Vec<str> = []
+        show_properties(mut ev, mut ins, props, level, mut output)?
+        return layout(ins, move output, leave_object(mut ins, v, base), "{", "}", EntryKind.Property, level + 1, false, false)
+    }
+    if ns_instance(ev, NS_ERROR, v) {
+        return show_error(mut ev, mut ins, v, v, level)?
+    }
+    let name = constructor_name(ev, v)
+    let plain = name is .Some(n) && n == "Object"
+    let prefix = if plain { "" } else { inspect_prefix(name, "Object", "") }
+    if ev.doc.len(v) == 0 && symbol_count(ev, v) == 0 {
+        return "$prefix{}"
+    }
+    if level > ins.options.depth {
+        return paint(ins, if plain { "[Object]" } else if name is .None { "[Object: null prototype]" } else { "[${prefix[0..prefix.len() - 1]}]" }, PAINT_SPECIAL)
+    }
+    enter_object(mut ev, mut ins, v, level)?
+    let output: Vec<str> = []
+    show_properties(mut ev, mut ins, v, level, mut output)?
+    layout(ins, move output, leave_object(mut ins, v, ""), "$prefix{", "}", EntryKind.Property, level + 1, false, false)
+}
+
+/// The text of a value of a built-in type.
+priv fn show_opaque(mut ev: Evaluator, mut ins: Inspection, v: u32, level: i64) -> str needs { std.sys.Fs } fails { Signal } {
+    let tag = ev.doc.tag(v)
+    let a = ev.doc.tag_a(v)
+    if tag == TAG_SYMBOL {
+        return paint(ins, "Symbol(${ev.doc.as_str(a)})", PAINT_STRING)
+    }
+    if tag == TAG_BIGINT {
+        return paint(ins, "${ev.doc.as_str(a)}n", PAINT_NUMBER)
+    }
+    if tag == TAG_REGEXP {
+        return paint(ins, "/${ev.doc.as_str(ev.doc.get(a, "source"))}/${ev.doc.as_str(ev.doc.get(a, "flags"))}", PAINT_REGEXP)
+    }
+    if tag == TAG_DATE && ev.doc.kind(a) == .Str {
+        return paint(ins, ev.doc.as_str(a).to_owned(), PAINT_DATE)
+    }
+    if tag == TAG_BYTES && ev.doc.kind(a) == .Str {
+        return show_bytes(ev.doc.as_str(a))
+    }
+    if tag == TAG_NAMESPACE {
+        let name = ns_label(ev.doc.tag_b(v))
+        return if is_callable(ev, v) { paint(ins, "[Function: $name]", PAINT_SPECIAL) } else { "Object [$name] {}" }
+    }
+    if tag == TAG_PROMISE {
+        let state = ev.doc.tag_b(v)
+        if state != 1 && state != 2 {
+            return "Promise { ${paint(ins, "<pending>", PAINT_SPECIAL)} }"
+        }
+        ins.indentation += 2
+        let inner = show(mut ev, mut ins, a, level + 1)?
+        ins.indentation -= 2
+        return layout(ins, ["${paint(ins, "<rejected>", PAINT_SPECIAL)} $inner"], "", "Promise {", "}", EntryKind.Property, level + 1, false, false)
+    }
+    if tag == TAG_ERROR {
+        if shown_above(mut ins, v) is .Some(reference) {
+            return reference
+        }
+        return show_error(mut ev, mut ins, v, a, level)?
+    }
+    if tag != TAG_MAP && tag != TAG_SET {
+        doubt_value(mut ev, v)
+        return "[Object]"
+    }
+    if shown_above(mut ins, v) is .Some(reference) {
+        return reference
+    }
+    let is_map = tag == TAG_MAP
+    let n = ev.doc.len(a)
+    let prefix = if is_map { "Map($n) " } else { "Set($n) " }
+    if n == 0 {
+        return "$prefix{}"
+    }
+    if level > ins.options.depth {
+        return paint(ins, if is_map { "[Map]" } else { "[Set]" }, PAINT_SPECIAL)
+    }
+    enter_object(mut ev, mut ins, v, level)?
+    let output: Vec<str> = []
+    ins.indentation += 2
+    for i in 0..n {
+        if i >= ins.options.max_array {
+            output.push(more_items(n - i))
+            break
+        }
+        let item = ev.doc.item(a, i)
+        if is_map {
+            let key = show(mut ev, mut ins, ev.doc.item(item, 0), level + 1)?
+            let value = show(mut ev, mut ins, ev.doc.item(item, 1), level + 1)?
+            output.push("$key => $value")
+        } else {
+            output.push(show(mut ev, mut ins, item, level + 1)?)
+        }
+    }
+    ins.indentation -= 2
+    layout(ins, move output, leave_object(mut ins, v, ""), "$prefix{", "}", EntryKind.Property, level + 1, false, false)
+}
+
+/// `... 3 more items`.
+priv fn more_items(n: u64) -> str {
+    "... $n more item${if n > 1 { "s" } else { "" }}"
+}
+
+/// `<Buffer 61 62>` for bytes holding `text`.
+priv fn show_bytes(text: str) -> str {
+    let b: [u8] = text
+    let out = "<Buffer"
+    let digits = "0123456789abcdef"
+    for i in 0..b.len() {
+        if i == 50 {
+            let left = b.len() - 50
+            out.push(" ... $left more byte${if left > 1 { "s" } else { "" }}")
+            break
+        }
+        let high = (b[i] >> 4).to_u64()
+        let low = (b[i] & 15).to_u64()
+        out.push(" ")
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out.push(">")
+    out
+}
+
+/// The text of an error: its name and message, a stack (which the evaluator does not have:
+/// one line stands for it), then the other properties it was given. `fields` is the object
+/// that holds its properties.
+priv fn show_error(mut ev: Evaluator, mut ins: Inspection, v: u32, fields: u32, level: i64) -> str needs { std.sys.Fs } fails { Signal } {
+    let head = to_text(mut ev, v)?
+    let base = if ev.doc.kind(head) == .Str { ev.doc.as_str(head).to_owned() } else { "Error" }
+    base.push("\n    at <anonymous>")
+    if ins.indentation > 0 {
+        let gap = "\n"
+        push_spaces(mut gap, ins.indentation)
+        base = std.text.replace(base, "\n", gap)
+    }
+    let others: u64 = 0
+    for i in 0..ev.doc.len(fields) {
+        if !is_error_field(ev.doc.key(fields, i)) {
+            others += 1
+        }
+    }
+    if others == 0 || level > ins.options.depth {
+        return base
+    }
+    enter_object(mut ev, mut ins, v, level)?
+    let output: Vec<str> = []
+    for i in 0..ev.doc.len(fields) {
+        let key = owned_key(ev, fields, i)
+        if is_error_field(key) {
+            continue
+        }
+        ins.indentation += 2
+        let value = show(mut ev, mut ins, ev.doc.value(fields, i), level + 1)?
+        ins.indentation -= 2
+        output.push(if key == "cause" { "[cause]: $value" } else { "${property_label(ins, key)}: $value" })
+    }
+    layout(ins, move output, leave_object(mut ins, v, base), "{", "}", EntryKind.Property, level + 1, false, false)
+}
+
+/// True for the properties of an error that its first line already says.
+priv fn is_error_field(name: str) -> bool {
+    name == "message" || name == "name" || name == "stack"
+}
+
+/// Adds the properties of `obj` to `output`, each as `key: value`. A property with a getter
+/// is not read.
+priv fn show_properties(mut ev: Evaluator, mut ins: Inspection, obj: u32, level: i64, mut output: Vec<str>) needs { std.sys.Fs } fails { Signal } {
+    let extra = if ev.doc.is_marked(obj) { ev.extras.lookup(obj) ?? Extra {} } else { Extra {} }
+    let of_function = ev.doc.kind(ins.seen[ins.seen.len() - 1]) == .Func
+    for i in 0..ev.doc.len(obj) {
+        let key = owned_key(ev, obj, i)
+        if of_function && key == "prototype" {
+            continue
+        }
+        let reads = extra.getters != 0 && ev.doc.has(extra.getters, key)
+        let writes = extra.setters != 0 && ev.doc.has(extra.setters, key)
+        let value = if reads || writes {
+            paint(ins, if reads && writes { "[Getter/Setter]" } else if reads { "[Getter]" } else { "[Setter]" }, PAINT_SPECIAL)
+        } else {
+            ins.indentation += 2
+            let inner = show(mut ev, mut ins, ev.doc.value(obj, i), level + 1)?
+            ins.indentation -= 2
+            inner
+        }
+        output.push("${property_label(ins, key)}: $value")
+    }
+    if extra.hidden != 0 {
+        for i in 0..ev.doc.len(extra.hidden) {
+            let key = owned_key(ev, extra.hidden, i)
+            if !key.starts_with("\x01@") || is_unlisted(ev, obj, key) {
+                continue
+            }
+            ins.indentation += 2
+            let inner = show(mut ev, mut ins, ev.doc.value(extra.hidden, i), level + 1)?
+            ins.indentation -= 2
+            output.push("${paint(ins, "Symbol(${key[2..]})", PAINT_STRING)}: $inner")
+        }
+    }
+}
+
+/// How many properties of object `v` have a symbol for a key.
+priv fn symbol_count(ev: Evaluator, v: u32) -> u64 {
+    if !ev.doc.is_marked(v) {
+        return 0
+    }
+    let extra = ev.extras.lookup(v) ?? Extra {}
+    let n: u64 = 0
+    if extra.hidden != 0 {
+        for i in 0..ev.doc.len(extra.hidden) {
+            if ev.doc.key(extra.hidden, i).starts_with("\x01@") && !is_unlisted(ev, v, ev.doc.key(extra.hidden, i)) {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+/// The name of a property before its colon: bare when it is made of letters, digits and
+/// `_`, else between quotes.
+priv fn property_label(ins: Inspection, key: str) -> str {
+    let b: [u8] = key
+    let bare = b.len() > 0 && !(b[0] >= '0' && b[0] <= '9')
+    for c in b {
+        if !(std.text.is_ascii_alnum(c) || c == '_') {
+            bare = false
+        }
+    }
+    if !bare {
+        return paint(ins, quoted(key), PAINT_STRING)
+    }
+    if key == "__proto__" {
+        return "['__proto__']"
+    }
+    key.clone()
+}
+
+/// `[Function: name]`, `[AsyncFunction: name]`, `[class A extends B]`.
+priv fn function_label(ev: Evaluator, f: u32) -> str {
+    let rec = func_rec(ev, f)
+    let name = ev.sym_names[rec.name].clone()
+    if rec.kind == F_CLASS {
+        let out = "[class ${if name.len() > 0 { name } else { "(anonymous)" }}"
+        let parent = ev.classes[rec.extra].parent
+        if ev.doc.kind(parent) == .Func {
+            out.push(" extends ${ev.sym_names[func_rec(ev, parent).name]}")
+        } else if ev.doc.kind(parent) == .Opaque && ev.doc.tag(parent) == TAG_NAMESPACE {
+            out.push(" extends ${ns_label(ev.doc.tag_b(parent))}")
+        }
+        out.push("]")
+        return out
+    }
+    let kind = "Function"
+    if rec.kind == F_JS {
+        let flags = ev.modules[rec.module].ast.nodes[rec.node].flags
+        if (flags & fknip.syntax.FLAG_GENERATOR) != 0 {
+            kind = "GeneratorFunction"
+        }
+        if (flags & fknip.syntax.FLAG_ASYNC) != 0 {
+            kind = "Async$kind"
+        }
+    }
+    if name.len() == 0 { "[$kind (anonymous)]" } else { "[$kind: $name]" }
+}
+
+/// The name of built-in object `ns`.
+priv fn ns_label(ns: u32) -> str {
+    match ns {
+        NS_OBJECT => "Object",
+        NS_ARRAY => "Array",
+        NS_STRING => "String",
+        NS_NUMBER => "Number",
+        NS_BOOLEAN => "Boolean",
+        NS_SYMBOL => "Symbol",
+        NS_JSON => "JSON",
+        NS_MATH => "Math",
+        NS_PROMISE => "Promise",
+        NS_MAP => "Map",
+        NS_SET => "Set",
+        NS_REGEXP => "RegExp",
+        NS_ERROR => "Error",
+        NS_TYPE_ERROR => "TypeError",
+        NS_RANGE_ERROR => "RangeError",
+        NS_SYNTAX_ERROR => "SyntaxError",
+        NS_REFERENCE_ERROR => "ReferenceError",
+        NS_DATE => "Date",
+        NS_URL => "URL",
+        NS_CONSOLE => "console",
+        NS_PROCESS => "process",
+        NS_REFLECT => "Reflect",
+        NS_FUNCTION => "Function",
+        NS_GLOBAL_THIS => "global",
+        NS_BUFFER => "Buffer",
+        NS_BIGINT => "BigInt",
+        _ => "Module",
+    }
+}
+
+/// What `v[util.inspect.custom](depth, options)` answers when the program gave `v` such a
+/// method.
+priv fn custom_inspect(mut ev: Evaluator, mut ins: Inspection, v: u32, level: i64) -> Option<str> needs { std.sys.Fs } fails { Signal } {
+    if !ev.doc.is_marked(v) {
+        return .None
+    }
+    let key = known_sym(ev, "\x01@nodejs.util.inspect.custom")
+    if key == NO_KEY {
+        return .None
+    }
+    let f = get_member(mut ev, v, key)?
+    if ev.doc.kind(f) != .Func {
+        return .None
+    }
+    let depth = num(mut ev, (ins.options.depth - level).to_f64())
+    let options = new_object(mut ev)
+    let shown = call_value(mut ev, f, v, [depth, options])?
+    if shown == v {
+        return .None
+    }
+    if ev.doc.kind(shown) != .Str {
+        return .Some(show(mut ev, mut ins, shown, level)?)
+    }
+    let gap = "\n"
+    push_spaces(mut gap, ins.indentation)
+    let text = owned(ev, shown)
+    .Some(std.text.replace(text, "\n", gap))
+}
+
+/// `[Circular *1]` when `v` is one of the objects being shown.
+priv fn shown_above(mut ins: Inspection, v: u32) -> Option<str> {
+    if !ins.seen.contains(v) {
+        return .None
+    }
+    let at = ins.circular.len()
+    for i in 0..ins.circular.len() {
+        if ins.circular[i] == v {
+            at = i
+        }
+    }
+    if at == ins.circular.len() {
+        ins.circular.push(v)
+    }
+    .Some(paint(ins, "[Circular *${at + 1}]", PAINT_SPECIAL))
+}
+
+/// Notes that the entries of `v` are about to be shown.
+priv fn enter_object(mut ev: Evaluator, mut ins: Inspection, v: u32, level: i64) fails { Signal } {
+    charge(mut ev, 1 + ev.doc.len(v))?
+    ins.seen.push(v)
+    ins.current_depth = level + 1
+}
+
+/// The end of what `enter_object` began. Answers `base` with `<ref *1>` before it when `v`
+/// was met inside itself.
+priv fn leave_object(mut ins: Inspection, v: u32, base: str) -> str {
+    ins.seen.truncate(ins.seen.len() - 1)
+    for i in 0..ins.circular.len() {
+        if ins.circular[i] == v {
+            let reference = paint(ins, "<ref *${i + 1}>", PAINT_SPECIAL)
+            return if base.len() == 0 { reference } else { "$reference $base" }
+        }
+    }
+    base.clone()
+}
+
+/// The entries of an object between its braces: on one line when they are few, short and
+/// not deep, else one per line. `level` is the level of the entries; `numbers` says every
+/// item of an array is a number, `cut` that the last entry stands for more items.
+priv fn layout(ins: Inspection, move output: Vec<str>, base: str, open: str, close: str, kind: EntryKind, level: i64, numbers: bool, cut: bool) -> str {
+    let lines = output
+    if ins.options.sorted && kind == EntryKind.Property {
+        lines.sort_by { a, b => utf16_order(a, b) }
+    }
+    let head = if base.len() > 0 { "$base $open" } else { open.clone() }
+    if ins.options.compact >= 1 {
+        let entries = lines.len()
+        if kind == EntryKind.Item && entries > 6 {
+            lines = in_columns(ins, move lines, numbers, cut)
+        }
+        if ins.current_depth - level < ins.options.compact && entries == lines.len() {
+            let start = lines.len() + ins.indentation + open.len() + base.len() + 10
+            if fits_line(ins, lines, start, base) {
+                let joined = std.text.join(lines, ", ")
+                if !std.text.contains(joined, "\n") {
+                    return "$head $joined $close"
+                }
+            }
+        }
+    }
+    let gap = "\n"
+    push_spaces(mut gap, ins.indentation)
+    let between = ",$gap  "
+    "$head$gap  ${std.text.join(lines, between)}$gap$close"
+}
+
+/// True when `entries` fit on one line after `start` columns.
+priv fn fits_line(ins: Inspection, entries: [str], start: u64, base: str) -> bool {
+    let total = entries.len() + start
+    if total + entries.len() > ins.options.break_length {
+        return false
+    }
+    for e in entries {
+        total += if ins.options.colors { fknip.text.utf16_len(without_colors(e)) } else { fknip.text.utf16_len(e) }
+        if total > ins.options.break_length {
+            return false
+        }
+    }
+    base.len() == 0 || !std.text.contains(base, "\n")
+}
+
+/// Puts the items of a long array in columns: one entry of the answer per line. The items
+/// come back as they are when their widths are too different.
+priv fn in_columns(ins: Inspection, move output: Vec<str>, numbers: bool, cut: bool) -> Vec<str> {
+    let count = if cut { output.len() - 1 } else { output.len() }
+    let widths: Vec<u64> = []
+    let total: u64 = 0
+    let longest: u64 = 0
+    for i in 0..count {
+        let w = text_width(output[i], ins.options.colors)
+        widths.push(w)
+        total += w + 2
+        if w > longest {
+            longest = w
+        }
+    }
+    let actual = longest + 2
+    if actual * 3 + ins.indentation >= ins.options.break_length {
+        return output
+    }
+    if !(total.to_f64() / actual.to_f64() > 5.0 || longest <= 6) {
+        return output
+    }
+    let bias = std.f64.sqrt(actual.to_f64() - total.to_f64() / output.len().to_f64())
+    let biased = actual.to_f64() - 3.0 - bias
+    if biased < 1.0 {
+        biased = 1.0
+    }
+    // A square is aimed at: a character is about 2.5 times as high as wide.
+    let columns = std.f64.floor(std.f64.sqrt(2.5 * biased * count.to_f64()) / biased + 0.5).to_u64()
+    columns = min_of(columns, (ins.options.break_length - ins.indentation) / actual)
+    columns = min_of(columns, ins.options.compact.to_u64() * 4)
+    columns = min_of(columns, 15)
+    if columns <= 1 {
+        return output
+    }
+    let column_widths: Vec<u64> = []
+    for c in 0..columns {
+        let widest: u64 = 0
+        let j = c
+        while j < count {
+            if widths[j] > widest {
+                widest = widths[j]
+            }
+            j += columns
+        }
+        column_widths.push(widest + 2)
+    }
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < count {
+        let end = min_of(i + columns, count)
+        let line = ""
+        for j in i..end {
+            let last = j + 1 == end
+            let width = widths[j] + (if last { 0 } else { 2 })
+            let room = column_widths[j - i] - (if last { 2 } else { 0 })
+            if numbers {
+                push_spaces(mut line, room - width)
+            }
+            line.push(output[j])
+            if !last {
+                line.push(", ")
+                if !numbers {
+                    push_spaces(mut line, room - width)
+                }
+            }
+        }
+        lines.push(line)
+        i += columns
+    }
+    if cut {
+        lines.push(output[count].clone())
+    }
+    lines
+}
+
+priv fn min_of(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// `text` without its colour sequences (`util.stripVTControlCharacters`).
+priv fn without_colors(text: str) -> str {
+    let b: [u8] = text
+    if std.bytes.find_byte_opt(b, 0x1b) is .None && !std.text.contains(text, "\u{9b}") {
+        return text.clone()
+    }
+    let .Ok(re) = try fknip.text.JsRegex.compile("[\\u001B\\u009B][[\\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\\d\\/\\#&.:=?%@~_]+)*|[a-zA-Z\\d]+(?:;[-a-zA-Z\\d\\/\\#&.:=?%@~_]*)*)?(?:\\u0007|\\u001B\\u005C|\\u009C))|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-nq-uy=><~]))", "g") else {
+        return text.clone()
+    }
+    re.replace_all(text, "")
+}
+
+/// How many columns of a terminal `text` takes: wide characters count for two, combining
+/// marks for none. `colored` says it may hold colour sequences, which take no room.
+priv fn text_width(text: str, colored: bool) -> u64 {
+    let plain = if colored { without_colors(text) } else { text.clone() }
+    let b: [u8] = plain
+    let n: u64 = 0
+    let ascii = true
+    for c in b {
+        if c >= 128 {
+            ascii = false
+        }
+    }
+    if ascii {
+        for c in b {
+            if c >= 32 && c != 127 {
+                n += 1
+            }
+        }
+        return if colored { n } else { b.len() }
+    }
+    let code: u32 = 0
+    for i in 0..b.len() {
+        let c = b[i].to_u32()
+        // The first byte of a character says how many follow; each brings six bits.
+        code = if c < 0x80 { c } else if c < 0xC0 { (code << 6) | (c & 0x3F) } else if c < 0xE0 { c & 0x1F } else if c < 0xF0 { c & 0x0F } else { c & 0x07 }
+        if i + 1 == b.len() || (b[i + 1] & 0xC0) != 0x80 {
+            n += char_width(code)
+        }
+    }
+    n
+}
+
+/// The columns of one character.
+priv fn char_width(c: u32) -> u64 {
+    if c < 32 || (c >= 0x7f && c < 0xa0) {
+        return 0
+    }
+    if (c >= 0x300 && c <= 0x36f) || (c >= 0x200b && c <= 0x200f) || (c >= 0x20d0 && c <= 0x20ff) || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xfe20 && c <= 0xfe2f) || (c >= 0xe0100 && c <= 0xe01ef) {
+        return 0
+    }
+    let wide = (c >= 0x1100 && c <= 0x115f) || c == 0x231a || c == 0x231b || c == 0x2329 || c == 0x232a || (c >= 0x23e9 && c <= 0x23ec) || c == 0x23f0 || c == 0x23f3 || c == 0x25fd || c == 0x25fe || c == 0x2614 || c == 0x2615 || (c >= 0x2648 && c <= 0x2653) || c == 0x267f || c == 0x2693 || c == 0x26a1 || c == 0x26aa || c == 0x26ab || c == 0x26bd || c == 0x26be || c == 0x26c4 || c == 0x26c5 || c == 0x26ce || c == 0x26d4 || c == 0x26ea || c == 0x26f2 || c == 0x26f3 || c == 0x26f5 || c == 0x26fa || c == 0x26fd || c == 0x2705 || c == 0x270a || c == 0x270b || c == 0x2728 || c == 0x274c || c == 0x274e || (c >= 0x2753 && c <= 0x2755) || c == 0x2757 || (c >= 0x2795 && c <= 0x2797) || c == 0x27b0 || c == 0x27bf || c == 0x2b1b || c == 0x2b1c || c == 0x2b50 || c == 0x2b55
+    if wide {
+        return 2
+    }
+    if (c >= 0x2e80 && c <= 0x303e) || (c >= 0x3041 && c <= 0x33ff) || (c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) || (c >= 0xa000 && c <= 0xa4cf) || (c >= 0xa960 && c <= 0xa97f) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) {
+        return 2
+    }
+    if (c >= 0x1f300 && c <= 0x1f64f) || (c >= 0x1f680 && c <= 0x1f6ff) || (c >= 0x1f7e0 && c <= 0x1f7eb) || (c >= 0x1f900 && c <= 0x1f9ff) || (c >= 0x1fa70 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd) {
+        return 2
+    }
+    1
+}
+
+/// True for a property of `obj` with a symbol for a key that is not enumerable.
+priv fn is_unlisted(ev: Evaluator, obj: u32, key: str) -> bool {
+    let sym = known_sym(ev, key)
+    sym != NO_KEY && ev.unlisted.contains((obj.to_u64() << 32) | sym.to_u64())
+}

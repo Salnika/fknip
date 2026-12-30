@@ -1,0 +1,145 @@
+namespace fknip.cli
+
+/// How long nothing must happen before a burst of changes counts as over, and how long a
+/// burst can last at most, in milliseconds.
+priv const QUIET_MS: i32 = 40
+priv const BURST_MS: u64 = 1000
+/// How often files are looked at where the system does not tell about changes.
+priv const POLL_MS: u64 = 1000
+/// Looking takes at most one part in this many of the time.
+priv const POLL_SHARE: u64 = 20
+
+/// Waits for changes of the files of a project.
+pub struct Watcher {
+    priv scope: WatchScope
+    /// What the system tells: one item, or none when snapshots are compared instead.
+    priv events: Vec<FileEvents> = []
+    priv snapshot: FileSnapshot = FileSnapshot {}
+    /// The system would not watch every directory, and files are looked at instead.
+    pub is_limited: bool = false
+}
+
+/// What `Watcher.next` came back with.
+pub struct Burst {
+    pub changes: Vec<Change> = []
+    /// Files whose changes mean nothing, for `--debug`.
+    pub ignored: Vec<Change> = []
+    /// See `EventBatch.raw`.
+    pub raw: Vec<str> = []
+}
+
+/// Starts watching the files of `scope`. `is_polling` asks for looking at the files even
+/// where the system tells about changes (it does not for network drives).
+pub fn Watcher.start(move scope: WatchScope, is_polling: bool) -> Watcher needs { std.sys.Fs } {
+    let w = Watcher { scope }
+    w.watch_all(is_polling)
+    w
+}
+
+/// Has the system tell about every directory of the scope, or takes the first snapshot.
+priv fn Watcher.watch_all(mut w: Watcher, is_polling: bool) needs { std.sys.Fs } {
+    w.stop_events()
+    if !is_polling {
+        if FileEvents.open() is .Some(opened) {
+            let events = opened
+            let files: Vec<str> = []
+            let root = w.scope.root.clone()
+            events.add_tree(mut w.scope, root, mut files)
+            w.events.push(events)
+            if !w.events[0].is_partial {
+                return
+            }
+            w.is_limited = true
+            w.stop_events()
+        }
+    }
+    w.snapshot = FileSnapshot.take(mut w.scope)
+}
+
+priv fn Watcher.stop_events(mut w: Watcher) needs { std.sys.Fs } {
+    for events in mut w.events {
+        events.close()
+    }
+    w.events = []
+}
+
+/// Waits for the next changes and until they are over. Never comes back without any; fails
+/// when the system stops telling.
+pub fn Watcher.next(mut w: Watcher) -> Burst needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let burst = if w.events.len() > 0 { w.next_events()? } else { w.next_poll() }
+        if burst.changes.len() > 0 || burst.ignored.len() > 0 {
+            return burst
+        }
+    }
+}
+
+priv fn Watcher.next_events(mut w: Watcher) -> Burst needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !w.events[0].wait(-1)? {
+        return Burst {}
+    }
+    let batch = EventBatch {}
+    let start = std.perf.now_ns()
+    loop {
+        w.events[0].read(mut w.scope, mut batch)
+        if (std.perf.now_ns() - start) / 1_000_000 > BURST_MS || !w.events[0].wait(QUIET_MS)? {
+            break
+        }
+    }
+    let changes = batch.changes()
+    if batch.is_overflow {
+        // Nobody knows what happened: say that something did.
+        changes.push(Change { kind: .Modified, path: w.scope.root.clone() })
+    }
+    if batch.is_overflow || w.events[0].is_partial {
+        w.start_over()
+    }
+    w.sort_out(move changes, std.mem.take(mut batch.raw))
+}
+
+priv fn Watcher.next_poll(mut w: Watcher) -> Burst needs { std.sys.Fs, std.sys.Clock } {
+    let pause = POLL_MS * 1_000_000
+    loop {
+        std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() })
+        let start = std.perf.now_ns()
+        let after = FileSnapshot.take(mut w.scope)
+        let spent = std.perf.now_ns() - start
+        let changes = w.snapshot.changes(after)
+        w.snapshot = after
+        if changes.len() > 0 {
+            return w.sort_out(move changes, [])
+        }
+        if spent * POLL_SHARE > pause {
+            pause = spent * POLL_SHARE
+        }
+    }
+}
+
+/// Sets apart the changes that mean nothing. A changed `.gitignore` changes what is
+/// watched.
+priv fn Watcher.sort_out(mut w: Watcher, move changes: Vec<Change>, move raw: Vec<str>) -> Burst needs { std.sys.Fs } {
+    let burst = Burst { raw }
+    let has_new_rules = false
+    for change in changes {
+        if fknip.vfs.basename(change.path) == ".gitignore" {
+            has_new_rules = true
+        }
+    }
+    if has_new_rules {
+        w.start_over()
+    }
+    for change in move changes {
+        if w.scope.leaves_out(change.path) {
+            burst.ignored.push(change)
+        } else {
+            burst.changes.push(change)
+        }
+    }
+    burst
+}
+
+/// Forgets the rules and the directories, and looks at everything again.
+priv fn Watcher.start_over(mut w: Watcher) needs { std.sys.Fs } {
+    w.scope.forget()
+    w.watch_all(w.events.len() == 0)
+}

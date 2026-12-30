@@ -1,0 +1,961 @@
+namespace fknip.shell
+
+// Scanning of words: where a word ends, what it is made of (its parts) and what it reads
+// as once quotes are removed (its value).
+
+/// Adds a node over source `[start, end)` of the lexer's source.
+@inline
+priv fn node_at(mut t: Script, lx: Lx, kind: Kind, start: u64, end: u64) -> u32 {
+    add_node(mut t, kind, lx.base.to_u64() + start, lx.base.to_u64() + end)
+}
+
+/// Pushes a `Literal` part over `[from, to)` whose value is the bytes above `lit_mark` on
+/// the literal stack, and empties that stack down to the mark.
+priv fn push_literal(mut t: Script, lx: Lx, from: u64, to: u64, lit_mark: u64) {
+    let n = node_at(mut t, lx, .Literal, from, to)
+    set_value_from_lit(mut t, n, lit_mark)
+    t.work.ids.push(n)
+}
+
+/// Copies the bytes above `mark` of the text stack onto the literal stack.
+priv fn txt_to_lit(mut t: Script, mark: u64) {
+    let i = mark
+    while i < t.work.txt.len() {
+        t.work.lit.push(t.work.txt[i])
+        i += 1
+    }
+}
+
+/// Removes the last character unit from the literal stack (never below `mark`).
+priv fn lit_drop_last(mut t: Script, mark: u64) {
+    let n = t.work.lit.len()
+    if n <= mark {
+        return
+    }
+    let last = t.work.lit[n - 1]
+    if last < 0x80 {
+        t.work.lit.truncate(n - 1)
+        return
+    }
+    let i = n - 1
+    while i > mark && t.work.lit[i] >= 0x80 && t.work.lit[i] < 0xC0 {
+        i -= 1
+    }
+    if t.work.lit[i] >= 0xF0 && n - i == 4 {
+        t.work.lit.truncate(n - 2)
+    } else {
+        t.work.lit.truncate(i)
+    }
+}
+
+/// Wraps the parts a double-quoted string left on the id stack (above `ids_mark`) into a
+/// node of `kind` over `[start, lx.pos)`. Without parts the node gets one literal: the
+/// content from `content` to the closing quote, whose value is the text above `txt_mark`.
+priv fn quoted_node(mut t: Script, lx: Lx, kind: Kind, start: u64, content: u64, ids_mark: u64, txt_mark: u64) -> u32 {
+    let n = node_at(mut t, lx, kind, start, lx.pos)
+    if !lx.dq_parts {
+        let lit = node_at(mut t, lx, .Literal, content, lx.dq_end)
+        let txt = std.mem.take(mut t.work.txt)
+        set_value(mut t, lit, txt[txt_mark..txt.len()])
+        t.work.txt = txt
+        t.work.ids.push(lit)
+    }
+    take_kids(mut t, n, ids_mark)
+    n
+}
+
+/// A script expansion part of `kind` over `[pos, lx.pos)` whose script is the source
+/// `[inner_start, inner_end)`. Past the nesting budget the part has no script.
+priv fn script_part(mut t: Script, lx: Lx, src: [u8], kind: Kind, pos: u64, inner_start: u64, inner_end: u64, paren_boundary: bool) -> u32 {
+    let n = node_at(mut t, lx, kind, pos, lx.pos)
+    if lx.depth <= MAX_NESTING {
+        let script = parse_region(mut t, src, lx.base, inner_start, inner_end, lx.depth + 1, paren_boundary, false)
+        set_kid(mut t, n, script)
+    }
+    n
+}
+
+/// Scans one word at the lexer position. `subscripts` re-reads a word known to stop
+/// inside an array subscript, where metacharacters are text; `ctx` is the token context;
+/// `scanning` marks the first scan of a token, which decides where the word ends.
+/// Results go to `lx.word_*`; the processed text is appended to the text stack when a
+/// value or parts are being built, and parts are left on the id stack.
+priv fn read_word_text(mut t: Script, mut lx: Lx, src: [u8], subscripts: bool, ctx: Ctx, scanning: bool) {
+    let len = lx.end
+    let pos = lx.pos
+    let fast_start = pos
+    let exit: u8 = 0
+    while pos < len {
+        let c = src[pos]
+        if CHAR_TYPE[c.to_u64()] != 0 {
+            exit = c
+            break
+        }
+        pos += 1
+    }
+    let bp = lx.build_parts
+    let bt = bp || lx.build_value
+    if pos >= len || (CHAR_TYPE[exit.to_u64()] & 1 != 0 && !(exit == '(' && pos > fast_start && EXTGLOB_PREFIX[src[pos - 1].to_u64()] != 0) && !((exit == '<' || exit == '>') && at(src, pos + 1) == '(') && !subscripts) {
+        lx.pos = pos
+        if bt && pos > fast_start {
+            t.work.txt.push_bytes(src[fast_start..pos])
+        }
+        lx.word_raw = true
+        lx.word_quoted = false
+        lx.word_expands = false
+        lx.word_keyword = true
+        lx.word_assign_known = false
+        if bp {
+            lx.word_parts = false
+            if ctx != .ArrayElement && has_glob_chars(src, fast_start, pos) {
+                let mark = t.work.ids.len()
+                lx.word_parts = glob_parts(mut t, src, lx.base, fast_start, pos, mark, false)
+            }
+        }
+        return
+    }
+    let ids_mark = t.work.ids.len()
+    let lit_mark = t.work.lit.len()
+    if bt && pos > fast_start {
+        t.work.txt.push_bytes(src[fast_start..pos])
+    }
+    let quoted = false
+    let has_expansions = false
+    let keyword_eligible = true
+    let value_is_raw = true
+    let last: u8 = if pos > fast_start { src[pos - 1] } else { 0 }
+    let state = scan_assignment_prefix(src, fast_start, pos, ASSIGN_NAME_START)
+    let lit_start: u64 = 0
+    let has_globs = false
+    let brace_scan: u64 = 0
+    if bp {
+        if pos > fast_start {
+            t.work.lit.push_bytes(src[fast_start..pos])
+        }
+        lit_start = fast_start
+        has_globs = has_glob_chars(src, fast_start, pos)
+    }
+    while pos < len {
+        let ch = src[pos]
+        let kind = CHAR_TYPE[ch.to_u64()]
+        if kind == 0 {
+            let run_start = pos
+            pos += 1
+            while pos < len && CHAR_TYPE[src[pos].to_u64()] == 0 {
+                pos += 1
+            }
+            last = at(src, pos - 1)
+            state = scan_assignment_prefix(src, run_start, pos, state)
+            if bt {
+                t.work.txt.push_bytes(src[run_start..pos])
+                if bp {
+                    t.work.lit.push_bytes(src[run_start..pos])
+                    has_globs = has_globs || has_glob_chars(src, run_start, pos)
+                }
+            }
+            continue
+        }
+        if kind & 1 != 0 {
+            if subscripts && state >= ASSIGN_INDEX_BASE {
+                let close = find_closing_bracket(mut t, mut lx, src, pos, lx.end)
+                if close != -1 {
+                    let span_end = close.to_u64() + 1
+                    state = if state == ASSIGN_INDEX_BASE + 1 { ASSIGN_AFTER_INDEX } else { state - 1 }
+                    last = src[close.to_u64()]
+                    if bt {
+                        t.work.txt.push_bytes(src[pos..span_end])
+                        if bp {
+                            t.work.lit.push_bytes(src[pos..span_end])
+                            has_globs = has_globs || has_glob_chars(src, pos, span_end)
+                        }
+                    }
+                    pos = span_end
+                    continue
+                }
+            }
+            if ch == '(' && EXTGLOB_PREFIX[last.to_u64()] != 0 {
+                if ctx == .FunctionName || (state >= ASSIGN_INDEX_BASE && (ctx == .CommandStart || ctx == .CommandPrefix)) {
+                    break
+                }
+                if ctx == .CommandStart && last == '!' && keyword_eligible && src[fast_start] == '!' && skip_continuations(src, fast_start + 1, len) == pos {
+                    break
+                }
+                let prefix = last
+                if prefix == '=' && scanning {
+                    let assigns = (ctx == .CommandStart || ctx == .CommandPrefix || ctx == .Declaration || ctx == .EvalArgument) && state < ASSIGN_INVALID && skip_continuations(src, (0 - state - 2).to_u64() + 1, len) == pos
+                    if !assigns {
+                        break
+                    }
+                }
+                let inner_start = pos + 1
+                let close: i64 = if prefix == '=' { find_closing_delimiter(mut t, mut lx, src, inner_start, len, ')', true, true, 0, 0) } else { find_extglob_end(mut t, mut lx, src, inner_start) }
+                if close == -1 && !scanning && !subscripts && state >= ASSIGN_INDEX_BASE {
+                    break
+                }
+                if ctx == .CommandStart && prefix != '=' && close != -1 && skip_blanks(src, inner_start, close.to_u64()) == close.to_u64() {
+                    break
+                }
+                keyword_eligible = false
+                let pattern_end = if close == -1 { len } else { close.to_u64() }
+                pos = if close == -1 { len } else { close.to_u64() + 1 }
+                if close == -1 {
+                    lex_fault(mut t, lx, inner_start - 2, "unterminated extended glob")
+                }
+                last = at(src, pos - 1)
+                if bt {
+                    t.work.txt.push('(')
+                    t.work.txt.push_bytes(src[inner_start..pos])
+                    if bp && prefix != '=' {
+                        let prefix_pos = inner_start - 2
+                        while prefix_pos >= 1 && src[prefix_pos] == '\n' && src[prefix_pos - 1] == '\\' {
+                            prefix_pos -= 2
+                        }
+                        if t.work.lit.len() > lit_mark {
+                            lit_drop_last(mut t, lit_mark)
+                            if prefix_pos > lit_start {
+                                push_literal(mut t, lx, lit_start, prefix_pos, lit_mark)
+                            }
+                            t.work.lit.truncate(lit_mark)
+                        }
+                        let eg = node_at(mut t, lx, .ExtendedGlob, prefix_pos, pos)
+                        t.nodes[eg.to_u64()].op = match prefix {
+                            '?' => Op.Question,
+                            '@' => Op.At,
+                            '*' => Op.Star,
+                            '+' => Op.Plus,
+                            _ => Op.Bang,
+                        }
+                        t.nodes[eg.to_u64()].a = lx.base + inner_start.to_u32()
+                        t.nodes[eg.to_u64()].b = lx.base + pattern_end.to_u32()
+                        let km = t.work.ids.len()
+                        if sub_field_parts(mut t, mut lx, src, inner_start, pattern_end) {
+                            take_kids(mut t, eg, km)
+                            set_flag(mut t, eg, F_PARTS)
+                        }
+                        t.work.ids.push(eg)
+                        lit_start = pos
+                    } else if bp {
+                        t.work.lit.push('(')
+                        t.work.lit.push_bytes(src[inner_start..pos])
+                        has_globs = has_globs || has_glob_chars(src, inner_start, pos)
+                    }
+                }
+                continue
+            }
+            if (ch == '<' || ch == '>') && pos + 1 < len && src[pos + 1] == '(' {
+                let ps_start = pos
+                if state >= 0 && state < ASSIGN_INDEX_BASE {
+                    state = ASSIGN_INVALID
+                }
+                keyword_eligible = false
+                has_expansions = true
+                lx.pos = pos + 2
+                let inner_end = extract_balanced(mut t, mut lx, src, true, false)
+                if lx.unbalanced {
+                    lex_fault(mut t, lx, ps_start, "unterminated process substitution")
+                }
+                pos = lx.pos
+                last = at(src, pos - 1)
+                if bt {
+                    push_span(mut t.work.txt, src, ps_start, pos)
+                    if bp {
+                        if ps_start > lit_start {
+                            push_literal(mut t, lx, lit_start, ps_start, lit_mark)
+                        }
+                        let ps = script_part(mut t, lx, src, .ProcessSubstitution, ps_start, ps_start + 2, inner_end, !lx.unbalanced)
+                        t.nodes[ps.to_u64()].op = if ch == '<' { Op.Lt } else { Op.Gt }
+                        t.work.ids.push(ps)
+                        lit_start = pos
+                    }
+                }
+                continue
+            }
+            break
+        }
+        if ch == '\\' {
+            pos += 1
+            if pos < len {
+                if src[pos] == '\n' {
+                    pos += 1
+                    value_is_raw = false
+                } else {
+                    if state >= 0 && state < ASSIGN_INDEX_BASE {
+                        state = ASSIGN_INVALID
+                    }
+                    quoted = true
+                    keyword_eligible = false
+                    value_is_raw = false
+                    last = src[pos]
+                    let stop = pos + unit_len(src[pos])
+                    if stop > src.len() {
+                        stop = src.len()
+                    }
+                    if bt {
+                        t.work.txt.push_bytes(src[pos..stop])
+                        if bp {
+                            t.work.lit.push_bytes(src[pos..stop])
+                        }
+                    }
+                    pos = stop
+                }
+            } else {
+                if state >= 0 && state < ASSIGN_INDEX_BASE {
+                    state = ASSIGN_INVALID
+                }
+                quoted = true
+                keyword_eligible = false
+                last = '\\'
+                if bt {
+                    t.work.txt.push('\\')
+                    if bp {
+                        t.work.lit.push('\\')
+                    }
+                }
+            }
+            continue
+        }
+        if ch == '\'' {
+            let sq_start = pos
+            if state >= 0 && state < ASSIGN_INDEX_BASE {
+                state = ASSIGN_INVALID
+            }
+            quoted = true
+            keyword_eligible = false
+            value_is_raw = false
+            pos += 1
+            let start = pos
+            while pos < len && src[pos] != '\'' {
+                pos += 1
+            }
+            if pos > start {
+                last = at(src, pos - 1)
+            }
+            let content_end = pos
+            if bt {
+                t.work.txt.push_bytes(src[start..pos])
+            }
+            if pos < len {
+                pos += 1
+            } else {
+                lex_fault(mut t, lx, start - 1, "unterminated single quote")
+            }
+            if bp {
+                if sq_start > lit_start {
+                    push_literal(mut t, lx, lit_start, sq_start, lit_mark)
+                }
+                let sq = node_at(mut t, lx, .SingleQuoted, sq_start, pos)
+                set_value(mut t, sq, src[start..content_end])
+                t.work.ids.push(sq)
+                lit_start = pos
+            }
+            continue
+        }
+        if ch == '"' {
+            let dq_start = pos
+            if state >= 0 && state < ASSIGN_INDEX_BASE {
+                state = ASSIGN_INVALID
+            }
+            quoted = true
+            keyword_eligible = false
+            value_is_raw = false
+            pos += 1
+            lx.pos = pos
+            let tm = t.work.txt.len()
+            let km = t.work.ids.len()
+            read_double_quoted(mut t, mut lx, src, false)
+            pos = lx.pos
+            if lx.dq_end > dq_start + 1 {
+                last = at(src, lx.dq_end - 1)
+            }
+            if lx.dq_expands {
+                has_expansions = true
+            }
+            if bp {
+                let dq = quoted_node(mut t, lx, .DoubleQuoted, dq_start, dq_start + 1, km, tm)
+                if dq_start > lit_start {
+                    push_literal(mut t, lx, lit_start, dq_start, lit_mark)
+                }
+                t.work.ids.push(dq)
+                lit_start = pos
+            }
+            continue
+        }
+        if ch == '$' {
+            keyword_eligible = false
+            let dollar_start = pos
+            if state >= 0 && state < ASSIGN_INDEX_BASE {
+                state = ASSIGN_INVALID
+            }
+            let nx = if pos + 1 < len { src[pos + 1] } else { 0 }
+            if nx == '\'' || nx == '"' {
+                quoted = true
+            }
+            lx.pos = pos
+            let tm = t.work.txt.len()
+            read_dollar(mut t, mut lx, src, false)
+            pos = lx.pos
+            if !lx.result_raw {
+                value_is_raw = false
+            }
+            if pos > dollar_start {
+                last = at(src, pos - 1)
+            }
+            if lx.result_expands {
+                has_expansions = true
+            }
+            if bp {
+                if lx.result_part != 0 {
+                    let part = lx.result_part
+                    if dollar_start > lit_start {
+                        push_literal(mut t, lx, lit_start, dollar_start, lit_mark)
+                    }
+                    t.work.ids.push(part)
+                    lit_start = pos
+                } else {
+                    txt_to_lit(mut t, tm)
+                }
+            }
+            continue
+        }
+        if ch == '`' {
+            keyword_eligible = false
+            let bt_start = pos
+            if state >= 0 && state < ASSIGN_INDEX_BASE {
+                state = ASSIGN_INVALID
+            }
+            lx.pos = pos
+            read_backtick(mut t, mut lx, src, false)
+            pos = lx.pos
+            value_is_raw = false
+            last = at(src, pos - 1)
+            has_expansions = true
+            if bp {
+                let part = lx.result_part
+                if bt_start > lit_start {
+                    push_literal(mut t, lx, lit_start, bt_start, lit_mark)
+                }
+                t.work.ids.push(part)
+                lit_start = pos
+            }
+            continue
+        }
+        // `{`
+        if state >= 0 && state < ASSIGN_INDEX_BASE {
+            state = ASSIGN_INVALID
+        }
+        let first = if pos + 1 < len { src[pos + 1] } else { 0 }
+        let brace_end: i64 = -1
+        if !(first <= ' ' || first == '}') {
+            if brace_scan == 0 {
+                t.work.brace_seq += 1
+                brace_scan = t.work.brace_seq
+            }
+            brace_end = scan_brace_expansion(mut t, mut lx, src, pos, brace_scan)
+        }
+        if brace_end > 0 {
+            let be = brace_end.to_u64()
+            keyword_eligible = false
+            last = at(src, be - 1)
+            if bt {
+                t.work.txt.push_bytes(src[pos..be])
+                if bp {
+                    if pos > lit_start {
+                        push_literal(mut t, lx, lit_start, pos, lit_mark)
+                    }
+                    let br = node_at(mut t, lx, .BraceExpansion, pos, be)
+                    let km = t.work.ids.len()
+                    if sub_field_parts(mut t, mut lx, src, pos + 1, be - 1) {
+                        take_kids(mut t, br, km)
+                        set_flag(mut t, br, F_PARTS)
+                    }
+                    t.work.ids.push(br)
+                    lit_start = be
+                }
+            }
+            pos = be
+            continue
+        }
+        last = '{'
+        if bt {
+            t.work.txt.push('{')
+            if bp {
+                t.work.lit.push('{')
+            }
+        }
+        pos += 1
+    }
+    if bp && pos > lit_start {
+        push_literal(mut t, lx, lit_start, pos, lit_mark)
+    }
+    t.work.lit.truncate(lit_mark)
+    lx.pos = pos
+    lx.word_raw = value_is_raw
+    lx.word_quoted = quoted
+    lx.word_expands = has_expansions
+    lx.word_keyword = keyword_eligible
+    lx.word_assign_known = true
+    lx.word_assign = state
+    if bp {
+        let n = t.work.ids.len() - ids_mark
+        let has = n > 1 || (n == 1 && t.nodes[t.work.ids[ids_mark].to_u64()].kind != .Literal)
+        if !has {
+            t.work.ids.truncate(ids_mark)
+        }
+        if has_globs && ctx != .ArrayElement {
+            has = glob_parts(mut t, src, lx.base, fast_start, pos, ids_mark, has)
+        }
+        lx.word_parts = has
+    }
+}
+
+/// Scans the bounded window `[lx.pos, lx.end)` as word text in which shell operators and
+/// blanks are ordinary characters: an operand of a parameter expansion, a subscript, an
+/// arithmetic word. `in_dq` reads it as the inside of double quotes; `arithmetic` leaves
+/// out process substitutions; `globs` splits pathname patterns. Parts are left on the id
+/// stack when they are being built (`lx.word_parts`).
+priv fn read_inner_word_text(mut t: Script, mut lx: Lx, src: [u8], in_dq: bool, arithmetic: bool, globs: bool) {
+    let len = lx.end
+    let pos = lx.pos
+    let start = pos
+    let bp = lx.build_parts
+    let ids_mark = t.work.ids.len()
+    let lit_mark = t.work.lit.len()
+    let txt_mark = t.work.txt.len()
+    let lit_start = pos
+    let preserve = false
+    let has_globs = false
+    let single_quoted = false
+    while pos < len {
+        let ch = src[pos]
+        if ch == '\\' {
+            pos += 1
+            if pos < len {
+                if src[pos] == '\n' {
+                    pos += 1
+                } else {
+                    let nx = src[pos]
+                    if in_dq && nx != '$' && nx != '`' && nx != '"' && nx != '\\' && nx != '}' {
+                        if bp {
+                            t.work.lit.push('\\')
+                        }
+                        preserve = true
+                    }
+                    let stop = pos + unit_len(nx)
+                    if stop > src.len() {
+                        stop = src.len()
+                    }
+                    if bp {
+                        t.work.lit.push_bytes(src[pos..stop])
+                    }
+                    pos = stop
+                }
+            } else if arithmetic && lx.stop > src.len() && pos == src.len() {
+                // unbash reads the character after a backslash that ends the source of an
+                // unterminated arithmetic word: JavaScript gives it the text "undefined".
+                if bp {
+                    let missing: [u8] = "undefined"
+                    t.work.lit.push_bytes(missing)
+                }
+                pos += 1
+            }
+            continue
+        }
+        if ch == '\'' && !in_dq {
+            let sq_start = pos
+            pos += 1
+            let from = pos
+            while pos < len && src[pos] != '\'' {
+                pos += 1
+            }
+            let content_end = pos
+            if pos < len {
+                pos += 1
+            }
+            if bp {
+                if sq_start > lit_start {
+                    push_literal(mut t, lx, lit_start, sq_start, lit_mark)
+                }
+                let sq = node_at(mut t, lx, .SingleQuoted, sq_start, pos)
+                set_value(mut t, sq, src[from..content_end])
+                t.work.ids.push(sq)
+                lit_start = pos
+            }
+            continue
+        }
+        if ch == '"' {
+            let dq_start = pos
+            pos += 1
+            lx.pos = pos
+            let tm = t.work.txt.len()
+            let km = t.work.ids.len()
+            read_double_quoted(mut t, mut lx, src, in_dq)
+            pos = lx.pos
+            if bp {
+                let dq = quoted_node(mut t, lx, .DoubleQuoted, dq_start, dq_start + 1, km, tm)
+                if dq_start > lit_start {
+                    push_literal(mut t, lx, lit_start, dq_start, lit_mark)
+                }
+                t.work.ids.push(dq)
+                lit_start = pos
+            }
+            t.work.txt.truncate(txt_mark)
+            continue
+        }
+        if ch == '$' && !(single_quoted && at(src, pos + 1) == '\'') {
+            let dollar_start = pos
+            lx.pos = pos
+            let tm = t.work.txt.len()
+            read_dollar(mut t, mut lx, src, in_dq)
+            pos = lx.pos
+            if bp {
+                if lx.result_part != 0 {
+                    let part = lx.result_part
+                    if dollar_start > lit_start {
+                        push_literal(mut t, lx, lit_start, dollar_start, lit_mark)
+                    }
+                    t.work.ids.push(part)
+                    lit_start = pos
+                } else {
+                    txt_to_lit(mut t, tm)
+                }
+            }
+            t.work.txt.truncate(txt_mark)
+            continue
+        }
+        if ch == '`' {
+            let bt_start = pos
+            lx.pos = pos
+            read_backtick(mut t, mut lx, src, in_dq)
+            pos = lx.pos
+            if bp {
+                let part = lx.result_part
+                if bt_start > lit_start {
+                    push_literal(mut t, lx, lit_start, bt_start, lit_mark)
+                }
+                t.work.ids.push(part)
+                lit_start = pos
+            }
+            t.work.txt.truncate(txt_mark)
+            continue
+        }
+        if !in_dq && !arithmetic && (ch == '<' || ch == '>') && pos + 1 < len && src[pos + 1] == '(' {
+            let ps_start = pos
+            lx.pos = pos + 2
+            let inner_end = extract_balanced(mut t, mut lx, src, true, false)
+            pos = lx.pos
+            if bp {
+                if ps_start > lit_start {
+                    push_literal(mut t, lx, lit_start, ps_start, lit_mark)
+                }
+                let ps = script_part(mut t, lx, src, .ProcessSubstitution, ps_start, ps_start + 2, inner_end, !lx.unbalanced)
+                t.nodes[ps.to_u64()].op = if ch == '<' { Op.Lt } else { Op.Gt }
+                t.work.ids.push(ps)
+                lit_start = pos
+            }
+            continue
+        }
+        if ch == '\'' {
+            single_quoted = !single_quoted
+        }
+        if bp {
+            t.work.lit.push(ch)
+            if globs && (ch == '*' || ch == '?' || ch == '[') {
+                has_globs = true
+            }
+        }
+        pos += 1
+    }
+    if bp && pos > lit_start {
+        push_literal(mut t, lx, lit_start, pos, lit_mark)
+    }
+    t.work.lit.truncate(lit_mark)
+    t.work.txt.truncate(txt_mark)
+    lx.pos = pos
+    lx.word_raw = false
+    lx.word_quoted = false
+    lx.word_expands = false
+    lx.word_keyword = false
+    if bp {
+        let n = t.work.ids.len() - ids_mark
+        let has = n > 1 || (n == 1 && (t.nodes[t.work.ids[ids_mark].to_u64()].kind != .Literal || preserve))
+        if !has {
+            t.work.ids.truncate(ids_mark)
+        }
+        if has_globs {
+            has = glob_parts(mut t, src, lx.base, start, pos, ids_mark, has)
+        }
+        lx.word_parts = has
+    }
+}
+
+/// The parts of the sub-field `[start, end)` of a word (an extended glob pattern, the
+/// inside of a brace expansion), left on the id stack. Returns whether there are any.
+priv fn sub_field_parts(mut t: Script, mut lx: Lx, src: [u8], start: u64, end: u64) -> bool {
+    if lx.depth >= MAX_NESTING {
+        return false
+    }
+    if has_embedded_structure(src, start, end) {
+        return sub_field_scan(mut t, mut lx, src, start, end, 0, false)
+    }
+    let mark = t.work.ids.len()
+    glob_parts(mut t, src, lx.base, start, end, mark, false)
+}
+
+/// Scans the sub-field `[start, end)` one nesting level down and leaves its parts on the
+/// id stack. `context` is 0 for a word (patterns are split), 1 inside double quotes, 2 for
+/// embedded text (a subscript, a slice bound).
+priv fn sub_field_scan(mut t: Script, mut lx: Lx, src: [u8], start: u64, end: u64, context: u8, arithmetic: bool) -> bool {
+    if start >= end || lx.depth >= MAX_NESTING {
+        return false
+    }
+    if t.work.guard + 2 > GUARD_LIMIT {
+        t.failed = true
+        return false
+    }
+    t.work.guard += 2
+    lx.depth += 1
+    let saved = lx
+    lx.end = end
+    lx.pos = start
+    read_inner_word_text(mut t, mut lx, src, context == 1, arithmetic, context == 0)
+    let has = lx.build_parts && lx.word_parts
+    lx.end = saved.end
+    lx.bracket_window = saved.bracket_window
+    lx.arith_window = saved.arith_window
+    lx.pos = saved.pos
+    lx.word_parts = saved.word_parts
+    lx.word_quoted = saved.word_quoted
+    lx.word_keyword = saved.word_keyword
+    lx.depth -= 1
+    t.work.guard -= 2
+    has
+}
+
+/// A `Word` node for the sub-field `[start, end)` of a parameter expansion, with its
+/// parts and value.
+priv fn sub_field_word(mut t: Script, mut lx: Lx, src: [u8], start: u64, end_in: u64, context: u8) -> u32 {
+    let end = if start >= end_in { start } else { end_in }
+    let w = node_at(mut t, lx, .Word, start, end)
+    let mark = t.work.ids.len()
+    let has = sub_field_scan(mut t, mut lx, src, start, end, context, false)
+    finish_word(mut t, src, lx.base, w, start, end, mark, has)
+    w
+}
+
+/// Gives word node `w` over `[start, end)` the parts above `mark` on the id stack (when
+/// `has`) and its value: what the parts read as, or the text unescaped.
+priv fn finish_word(mut t: Script, src: [u8], base: u32, w: u32, start: u64, end: u64, mark: u64, has: bool) {
+    if has {
+        take_kids(mut t, w, mark)
+        set_flag(mut t, w, F_PARTS)
+        let tm = t.work.txt.len()
+        let node = t.nodes[w.to_u64()]
+        push_parts_value(mut t, node.kids.to_u64(), node.count.to_u64())
+        set_value_from_txt(mut t, w, tm)
+        return
+    }
+    t.work.ids.truncate(mark)
+    if find_byte(src, start, end, '\\') >= end {
+        set_flag(mut t, w, F_SAME)
+        return
+    }
+    let tm = t.work.txt.len()
+    push_unescaped(mut t.work.txt, src, start, end)
+    set_value_from_txt(mut t, w, tm)
+    let _ = base
+}
+
+/// Reads a double-quoted string; the lexer stands after the opening quote. With
+/// `unescape_all` every backslash escape loses its backslash. Results go to `lx.dq_*`;
+/// the text is appended to the text stack when building, parts are left on the id stack.
+priv fn read_double_quoted(mut t: Script, mut lx: Lx, src: [u8], unescape_all: bool) {
+    let len = lx.end
+    let content_start = lx.pos
+    let has_expansions = false
+    let bp = lx.build_parts
+    let bt = bp || lx.build_value
+    if !bp {
+        let p = lx.pos
+        while p < len {
+            let c = src[p]
+            if c == '"' {
+                if bt {
+                    t.work.txt.push_bytes(src[content_start..p])
+                }
+                lx.dq_end = p
+                lx.pos = p + 1
+                lx.dq_expands = false
+                lx.dq_parts = false
+                return
+            }
+            if c == '$' || c == '`' || c == '\\' {
+                break
+            }
+            p += 1
+        }
+    }
+    let ids_mark = t.work.ids.len()
+    let lit_mark = t.work.lit.len()
+    let has_parts = false
+    let lit_start: u64 = if bp { lx.pos } else { 0 }
+    while lx.pos < len && src[lx.pos] != '"' {
+        let run_start = lx.pos
+        while lx.pos < len {
+            let c = src[lx.pos]
+            if c == '"' || c == '\\' || c == '$' || c == '`' {
+                break
+            }
+            lx.pos += 1
+        }
+        if bt && lx.pos > run_start {
+            t.work.txt.push_bytes(src[run_start..lx.pos])
+            if bp {
+                t.work.lit.push_bytes(src[run_start..lx.pos])
+            }
+        }
+        if lx.pos >= len || src[lx.pos] == '"' {
+            break
+        }
+        let ch = src[lx.pos]
+        if ch == '\\' {
+            lx.pos += 1
+            if lx.pos < len {
+                let nx = src[lx.pos]
+                if nx == '\n' {
+                    lx.pos += 1
+                    continue
+                }
+                let stop = lx.pos + unit_len(nx)
+                if stop > src.len() {
+                    stop = src.len()
+                }
+                if bt {
+                    if !(unescape_all || nx == '$' || nx == '`' || nx == '"' || nx == '\\') {
+                        t.work.txt.push('\\')
+                        if bp {
+                            t.work.lit.push('\\')
+                        }
+                    }
+                    t.work.txt.push_bytes(src[lx.pos..stop])
+                    if bp {
+                        t.work.lit.push_bytes(src[lx.pos..stop])
+                    }
+                }
+                lx.pos = stop
+            }
+            continue
+        }
+        if ch == '$' {
+            let after = if lx.pos + 1 < len { src[lx.pos + 1] } else { 0 }
+            if after == '"' || after == '\'' {
+                if bt {
+                    t.work.txt.push('$')
+                    if bp {
+                        t.work.lit.push('$')
+                    }
+                }
+                lx.pos += 1
+                continue
+            }
+            let exp_start = lx.pos
+            let tm = t.work.txt.len()
+            read_dollar(mut t, mut lx, src, true)
+            if lx.result_expands {
+                has_expansions = true
+            }
+            if bp {
+                let rp = lx.result_part
+                if rp != 0 && is_dq_child(t.nodes[rp.to_u64()].kind) {
+                    has_parts = true
+                    if exp_start > lit_start {
+                        push_literal(mut t, lx, lit_start, exp_start, lit_mark)
+                    }
+                    t.work.ids.push(rp)
+                    lit_start = lx.pos
+                } else {
+                    txt_to_lit(mut t, tm)
+                }
+            }
+            continue
+        }
+        // A backtick.
+        let bt_start = lx.pos
+        read_backtick(mut t, mut lx, src, true)
+        has_expansions = true
+        if bp && lx.result_part != 0 {
+            let rp = lx.result_part
+            has_parts = true
+            if bt_start > lit_start {
+                push_literal(mut t, lx, lit_start, bt_start, lit_mark)
+            }
+            t.work.ids.push(rp)
+            lit_start = lx.pos
+        }
+    }
+    if bp && has_parts && lx.pos > lit_start {
+        push_literal(mut t, lx, lit_start, lx.pos, lit_mark)
+    }
+    t.work.lit.truncate(lit_mark)
+    lx.dq_end = lx.pos
+    if lx.pos < len {
+        lx.pos += 1
+    } else {
+        lex_fault(mut t, lx, content_start - 1, "unterminated double quote")
+    }
+    lx.dq_expands = has_expansions
+    lx.dq_parts = has_parts
+    let _ = ids_mark
+}
+
+/// Whether a part of this kind may stand directly inside double quotes.
+priv fn is_dq_child(kind: Kind) -> bool {
+    match kind {
+        .Literal | .SimpleExpansion | .ParameterExpansion | .CommandExpansion | .ArithmeticExpansion => true,
+        _ => false,
+    }
+}
+
+/// Appends to the text stack the processed text of the word `[start, end)`: a bounded
+/// re-scan that reports no errors and leaves the lexer where it was.
+priv fn word_value_of(mut t: Script, mut lx: Lx, src: [u8], start: u64, end: u64) {
+    let saved = lx
+    let fault_mark = t.work.faults.len()
+    let mark = t.work.txt.len()
+    lx.pos = start
+    lx.end = end
+    lx.build_value = true
+    read_word_text(mut t, mut lx, src, false, .Normal, false)
+    if lx.pos < end && lx.word_assign_known && lx.word_assign >= ASSIGN_INDEX_BASE {
+        t.work.txt.truncate(mark)
+        if lx.build_parts {
+            // Not reached: values are never re-scanned while parts are built.
+        }
+        lx.pos = start
+        read_word_text(mut t, mut lx, src, true, .Normal, false)
+    }
+    lx.pos = saved.pos
+    lx.end = saved.end
+    lx.bracket_window = saved.bracket_window
+    lx.arith_window = saved.arith_window
+    lx.build_value = saved.build_value
+    lx.unbalanced = saved.unbalanced
+    t.work.faults.truncate(fault_mark)
+}
+
+/// Builds the parts of the word that starts at `start` in a lexer bounded to the word;
+/// they are left on the id stack. Returns whether the word has parts.
+priv fn build_word_parts(mut t: Script, mut lx: Lx, src: [u8], start: u64) -> bool {
+    lx.build_parts = true
+    lx.pos = start
+    let mark = t.work.ids.len()
+    let tm = t.work.txt.len()
+    read_word_text(mut t, mut lx, src, false, .Normal, false)
+    if lx.pos < lx.end && lx.word_assign_known && lx.word_assign >= ASSIGN_INDEX_BASE {
+        t.work.ids.truncate(mark)
+        t.work.txt.truncate(tm)
+        lx.pos = start
+        read_word_text(mut t, mut lx, src, true, .Normal, false)
+    }
+    t.work.txt.truncate(tm)
+    lx.word_parts
+}

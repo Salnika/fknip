@@ -1,0 +1,41 @@
+namespace fknip.plugins.mdx
+
+/// The packages that map content for MDX in a tsconfig (knip: `contentMappers`).
+pub const CONTENT_MAPPERS: [str; 2] = ["mdx-content-mapper", "@mdx-js/content-mapper"]
+
+/// knip's `takeDependencies`: the plugins of a list, each a name or `[name, options]`.
+priv fn take_dependencies(ctx: fknip.plugins.Ctx, plugins: u32) -> Vec<str> {
+    ctx.specifiers(plugins)
+}
+
+/// knip's `toProviderInput`: the module that provides the MDX components.
+pub fn provider_input(provider: str, dir: str) -> fknip.model.Input {
+    if fknip.vfs.is_internal(provider) || provider.starts_with("#") {
+        return fknip.model.Input { production: true, ..fknip.model.to_entry_path(provider) }
+    }
+    fknip.model.Input { production: true, dir: dir.clone(), ..fknip.model.to_module(provider) }
+}
+
+/// knip's `resolveContentMapperOptions`: what the options of an MDX content mapper in
+/// a tsconfig refer to.
+pub fn content_mapper_inputs(ctx: fknip.plugins.Ctx, options: u32, dir: str, mut out: fknip.plugins.Inputs) {
+    for name in take_dependencies(ctx, ctx.get(options, "remarkPlugins")) {
+        if name != "remark-mdx-frontmatter" {
+            out.dependency(name)
+        }
+    }
+    let provider = ctx.get(options, "providerImportSource")
+    if ctx.is_str(provider) {
+        out.push(provider_input(ctx.str(provider), dir))
+    }
+}
+
+/// knip: `resolveConfig`: the plugins of the `mdx` section of a tsconfig, read by
+/// `@mdx-js/typescript-plugin`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    if ctx.config_file_name == "tsconfig.json" && ctx.has(config, "mdx") {
+        for name in take_dependencies(ctx, ctx.get_path(config, ["mdx", "plugins"])) {
+            out.dependency(name)
+        }
+    }
+}

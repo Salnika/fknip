@@ -1,0 +1,65 @@
+namespace fknip.resolve
+
+/// True when the version part of a comparator is a wildcard (`*`, `x`, `X` or empty).
+priv fn is_wildcard_version(v: str) -> bool {
+    let b: [u8] = v
+    b.len() == 0 || b[0] == '*' || b[0] == 'x' || b[0] == 'X'
+}
+
+/// True when one comparator (`>=5.2`, `<6`, `~5.0`, `5.x`) admits a version newer than
+/// every version named.
+priv fn comparator_holds(c: str) -> bool {
+    if c.starts_with(">=") {
+        return true
+    }
+    if c.starts_with("<=") {
+        return is_wildcard_version(c[2..])
+    }
+    if c.starts_with(">") {
+        return !is_wildcard_version(c[1..])
+    }
+    if c.starts_with("<") {
+        return false
+    }
+    if c.starts_with("~") || c.starts_with("^") || c.starts_with("=") {
+        return is_wildcard_version(c[1..])
+    }
+    is_wildcard_version(c)
+}
+
+/// The test behind a `types@RANGE` condition key of `exports` (`"types@>=5.2"`): does
+/// the range, written in TypeScript's version range syntax, admit the newest TypeScript?
+/// The resolver has no TypeScript version of its own and stands for the latest, as
+/// oxc-resolver does.
+pub fn range_holds_for_latest(range: str) -> bool {
+    let rest: str = ""
+    if range.starts_with("@") {
+        let tail: view str = range[1..]
+        rest.push(tail)
+    } else {
+        rest.push(range)
+    }
+    let alternatives = std.text.split(rest, "||")
+    for a in 0..alternatives.len() {
+        let words = std.text.split_whitespace(alternatives[a])
+        let holds = true
+        let w: u64 = 0
+        while w < words.len() {
+            if w + 2 < words.len() && words[w + 1] == "-" {
+                if !is_wildcard_version(words[w + 2]) {
+                    holds = false
+                }
+                w += 3
+                continue
+            }
+            if !comparator_holds(words[w]) {
+                holds = false
+            }
+            w += 1
+        }
+        if holds {
+            return true
+        }
+    }
+    false
+}

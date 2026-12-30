@@ -1,0 +1,186 @@
+namespace fknip.plugins.jest
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("jest ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: every kind of module a configuration names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jest":"29"}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/jest-runner-eslint/index.js", "")?
+        fknip.plugins.fixture_put("/p/node_modules/jest-watch-typeahead/index.js", "")?
+        fknip.plugins.fixture_put("/p/jest.config.js", r#"module.exports={preset:'ts-jest/presets/default',runner:['eslint',{}],runtime:'rt',testRunner:'jasmine2',testEnvironment:'miniflare',resolver:'<rootDir>/res.js',reporters:['default','summary',['rep',{}]],watchPlugins:['typeahead',['other',{}]],setupFiles:['./a.js','<rootDir>/b.js','c'],transform:{a:'ts-jest',b:['babel-jest',{presets:['env'],configFile:'<rootDir>/b.js'}],d:['swc',{}]},moduleNameMapper:{a:'<rootDir>/m/$1',b:'identity-obj-proxy',c:['first','second']},snapshotSerializers:['ss1'],testSequencer:'./seq.js',prettierPath:'/abs/node_modules/prettier/i.js',haste:{hasteImplModulePath:'<rootDir>/hi.js'},globalSetup:'./gs.js',globalTeardown:'td'}"#)?
+        assert found([])? == [
+            "jest entry:**/__tests__/**/*.?(c|m)[jt]s?(x)",
+            "jest entry:**/?(*.)+(spec|test).?(c|m)[jt]s?(x)",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "jest deferResolve:ts-jest/presets/default/jest-preset",
+            "jest deferResolve:jest-runner-eslint",
+            "jest deferResolve:rt",
+            "jest deferResolve:jest-jasmine2",
+            "jest deferResolve:miniflare",
+            "jest deferResolve:/p/res.js",
+            "jest deferResolve:rep",
+            "jest deferResolve:jest-watch-typeahead",
+            "jest deferResolve:other",
+            "jest deferResolve:/p/a.js",
+            "jest deferResolve:/p/b.js",
+            "jest deferResolve:c",
+            "jest deferResolve:ts-jest",
+            "jest deferResolve:babel-jest",
+            "jest deferResolve:babel-preset-env",
+            "jest deferResolve:swc",
+            "jest deferResolve:identity-obj-proxy",
+            "jest deferResolve:first",
+            "jest deferResolve:ss1",
+            "jest deferResolve:seq.js",
+            "jest deferResolve:/abs/node_modules/prettier/i.js optional",
+            "jest deferResolve:/p/hi.js",
+            "jest deferResolve:gs.js",
+            "jest deferResolve:td",
+            "jest entry:/p/jest.config.js",
+        ]
+    }
+}
+
+test "resolve_config: projects written inside the configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jest":"29"}}"#)?
+        fknip.plugins.fixture_put("/p/jest.config.js", "module.exports={projects:[{displayName:'in',rootDir:'<rootDir>/packages/a',testMatch:['<rootDir>/t/*.js','x/*.js'],setupFiles:['./s.js','<rootDir>/z.js']},{testMatch:['!no','yes']},{runner:'eslint',testMatch:'two'},{roots:[],testMatch:'three'},{projects:[{testMatch:['deep']}]}]}")?
+        assert found([])? == [
+            "jest entry:**/__tests__/**/*.?(c|m)[jt]s?(x)",
+            "jest entry:**/?(*.)+(spec|test).?(c|m)[jt]s?(x)",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "jest entry:/p/packages/a/t/*.js dir=/p/packages/a",
+            "jest entry:x/*.js dir=/p/packages/a",
+            "jest deferResolve:/p/packages/a/s.js",
+            "jest deferResolve:/p/packages/a/z.js",
+            "jest deferResolve:eslint",
+            "jest entry:deep dir=/p",
+            "jest entry:/p/jest.config.js",
+        ]
+    }
+}
+
+test "resolve_config: a function, `rootDir`, `testMatch` with its mocks" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jest":"29"}}"#)?
+        fknip.plugins.fixture_put("/p/jest.config.js", "module.exports=async()=>({rootDir:'sub',testEnvironment:'node',testMatch:['<rootDir>/**/*.t.js'],testRunner:'jest-circus/runner',runtime:'jest-circus',setupFiles:['./s.js']})")?
+        assert found([])? == [
+            "jest entry:/p/sub/**/*.t.js",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "jest dependency:jest-environment-node optional",
+            "jest deferResolve:/p/sub/s.js",
+            "jest entry:/p/jest.config.js",
+        ]
+    }
+}
+
+test "resolve_config: a function that returns nothing is a load error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jest":"29"}}"#)?
+        fknip.plugins.fixture_put("/p/jest.config.js", "module.exports=()=>undefined")?
+        assert found([])? == [
+            "jest entry:/p/jest.config.js",
+            "error Error loading jest.config.js (Cannot read properties of undefined (reading 'rootDir'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: an empty `testMatch` leaves the mocks only" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jest":"29"},"jest":{"testMatch":[],"testEnvironment":"jsdom","prettierPath":null}}"#)?
+        assert found([])? == [
+            "jest entry:**/__tests__/**/*.?(c|m)[jt]s?(x)",
+            "jest entry:**/?(*.)+(spec|test).?(c|m)[jt]s?(x)",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "jest dependency:jest-environment-jsdom",
+        ]
+    }
+}
+
+test "resolve_config: no mocks when the knip configuration sets the entries" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jest":"29"},"jest":{"testMatch":"a.js"}}"#)?
+        fknip.plugins.fixture_put("/p/knip.json", r#"{"jest":{"entry":["z.js"]}}"#)?
+        assert found([])? == [
+            "jest entry:z.js",
+            "jest entry:a.js",
+        ]
+    }
+}
+
+test "resolve_config: `jest-junit` without options throws in knip" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jest":"29"},"jest":{"reporters":[["jest-junit"]]}}"#)?
+        assert found([])? == [
+            "jest entry:**/__tests__/**/*.?(c|m)[jt]s?(x)",
+            "jest entry:**/?(*.)+(spec|test).?(c|m)[jt]s?(x)",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "error Error loading package.json (Cannot destructure property 'testCasePropertiesFile' of 'reporter[1]' as it is undefined.)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: the property files of `jest-junit`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jest":"29"},"jest":{"reporters":["jest-junit",["jest-junit",{"testCasePropertiesFile":"q.js","testCasePropertiesDirectory":"dd"}]]}}"#)?
+        assert found([])? == [
+            "jest entry:**/__tests__/**/*.?(c|m)[jt]s?(x)",
+            "jest entry:**/?(*.)+(spec|test).?(c|m)[jt]s?(x)",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "jest entry:**/__tests__/**/*.?(c|m)[jt]s?(x)",
+            "jest entry:**/?(*.)+(spec|test).?(c|m)[jt]s?(x)",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "jest deferResolve:jest-junit",
+            "jest deferResolve:jest-junit",
+            "jest deferResolve:dd/q.js",
+        ]
+    }
+}
+
+test "resolve_config: a local preset is merged below the configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jest":"29"},"jest":{"preset":"./presets/one.json","setupFiles":["own"]}}"#)?
+        fknip.plugins.fixture_put("/p/presets/one.json", r#"{"preset":"./two.js","setupFiles":["one"],"resolver":"./r1.js"}"#)?
+        fknip.plugins.fixture_put("/p/presets/two.js", "module.exports={resolver:'./r2.js',globalSetup:'./g2.js'}")?
+        assert found([])? == [
+            "jest entry:**/__tests__/**/*.?(c|m)[jt]s?(x)",
+            "jest entry:**/?(*.)+(spec|test).?(c|m)[jt]s?(x)",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "jest entry:**/__tests__/**/*.?(c|m)[jt]s?(x)",
+            "jest entry:**/?(*.)+(spec|test).?(c|m)[jt]s?(x)",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "jest deferResolve:/p/presets/one.json",
+            "jest deferResolve:r1.js",
+            "jest deferResolve:own",
+            "jest deferResolve:g2.js",
+        ]
+    }
+}
+
+test "is_enabled: a package named `jest-presets...`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"jest-presets-x","jest":{"testEnvironment":"./env.js"}}"#)?
+        assert found([])? == [
+            "jest entry:**/__tests__/**/*.?(c|m)[jt]s?(x)",
+            "jest entry:**/?(*.)+(spec|test).?(c|m)[jt]s?(x)",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "jest entry:**/__tests__/**/*.?(c|m)[jt]s?(x)",
+            "jest entry:**/?(*.)+(spec|test).?(c|m)[jt]s?(x)",
+            "jest entry:**/__mocks__/**/*.[jt]s?(x)",
+            "jest deferResolve:env.js",
+        ]
+    }
+}

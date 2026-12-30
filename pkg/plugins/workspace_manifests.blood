@@ -1,0 +1,26 @@
+namespace fknip.plugins
+
+/// The `package.json` of every workspace of the run by directory, for the scripts that
+/// name a binary of another workspace.
+pub fn workspace_manifests(chief: fknip.config.Chief) -> fknip.shell.ManifestTable {
+    let table = fknip.shell.ManifestTable.new()
+    for w in chief.workspaces {
+        if w.package is .Some(p) {
+            table.add(w.dir, chief.packages[p].manifest.clone())
+        } else {
+            table.add_missing(w.dir)
+        }
+    }
+    for name in chief.available {
+        let known = false
+        for w in chief.workspaces {
+            if w.name == name {
+                known = true
+            }
+        }
+        if !known {
+            table.add_missing(fknip.vfs.join(chief.cwd, name))
+        }
+    }
+    table
+}

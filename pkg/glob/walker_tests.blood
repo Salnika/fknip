@@ -1,0 +1,115 @@
+namespace fknip.glob
+
+/// A small project at `/p` in the in-memory file system.
+priv fn seed_project() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p/.git")?
+    std.sys.Fs.make_dir_all("/p/src/lib")?
+    std.sys.Fs.make_dir_all("/p/.config")?
+    std.sys.Fs.make_dir_all("/p/dist")?
+    std.sys.Fs.make_dir_all("/p/node_modules/dep")?
+    std.sys.Fs.make_dir_all("/p/packages/a/src")?
+    std.sys.Fs.make_dir_all("/p/packages/b")?
+    std.sys.write_text("/p/.gitignore", "dist\n")?
+    std.sys.write_text("/p/package.json", "{}")?
+    std.sys.write_text("/p/index.ts", "")?
+    std.sys.write_text("/p/src/index.ts", "")?
+    std.sys.write_text("/p/src/main.js", "")?
+    std.sys.write_text("/p/src/lib/util.ts", "")?
+    std.sys.write_text("/p/src/lib/.hidden.ts", "")?
+    std.sys.write_text("/p/.config/tool.ts", "")?
+    std.sys.write_text("/p/dist/index.js", "")?
+    std.sys.write_text("/p/node_modules/dep/index.js", "")?
+    std.sys.write_text("/p/packages/a/package.json", "{}")?
+    std.sys.write_text("/p/packages/a/src/index.ts", "")?
+    std.sys.write_text("/p/packages/b/package.json", "{}")?
+    std.sys.Fs.symlink("src", "/p/linked")?
+}
+
+priv fn walked(patterns: [str], options: WalkOptions) -> str needs { std.sys.Fs } {
+    let tree = fknip.vfs.Tree.new()
+    let walker = Walker.new()
+    std.text.join(walker.glob(mut tree, patterns, options), " ")
+}
+
+test "walker: patterns, dot files and negation" {
+    provide { std.sys.MemFs } {
+        seed_project()?
+        assert walked(["**/*.ts"], WalkOptions { cwd: "/p" }) == "index.ts packages/a/src/index.ts src/index.ts src/lib/util.ts"
+        assert walked(["**/*.ts"], WalkOptions { cwd: "/p", dot: true }) == ".config/tool.ts index.ts packages/a/src/index.ts src/index.ts src/lib/.hidden.ts src/lib/util.ts"
+        assert walked(["src/**", "!src/lib/**"], WalkOptions { cwd: "/p" }) == "src/index.ts src/main.js"
+        assert walked(["{index,main}.{js,ts}", "src/{index,main}.{js,ts}"], WalkOptions { cwd: "/p" }) == "index.ts src/index.ts src/main.js"
+        assert walked(["**/*.js"], WalkOptions { cwd: "/p", exclude: .NodeModules }) == "dist/index.js src/main.js"
+        assert walked(["package.json", "missing.json"], WalkOptions { cwd: "/p", absolute: true }) == "/p/package.json"
+        // Each path once, where it came first: the group of base `src` stands before the
+        // group without a base.
+        assert walked(["src/*.ts", "**/index.ts", "src/index.ts"], WalkOptions { cwd: "/p" }) == "src/index.ts index.ts packages/a/src/index.ts"
+    }
+}
+
+test "walker: directories, parents and symbolic links" {
+    provide { std.sys.MemFs } {
+        seed_project()?
+        assert walked(["packages/*"], WalkOptions { cwd: "/p", only_directories: true }) == "packages/a/ packages/b/"
+        assert walked([".", "packages/*"], WalkOptions { cwd: "/p", only_directories: true, absolute: true }) == "/p /p/packages/a/ /p/packages/b/"
+        assert walked(["../*.json", "../../index.ts"], WalkOptions { cwd: "/p/packages/a" }) == "../../index.ts"
+        assert walked(["/p/src/*.ts"], WalkOptions { cwd: "/p/packages" }) == "../src/index.ts"
+        // A link is not followed while walking, but a walk may start in one.
+        assert walked(["**/main.js"], WalkOptions { cwd: "/p" }) == "src/main.js"
+        assert walked(["linked/*.js"], WalkOptions { cwd: "/p" }) == "linked/main.js"
+    }
+}
+
+test "walker: ignore rules prune directories" {
+    provide { std.sys.MemFs } {
+        seed_project()?
+        let tree = fknip.vfs.Tree.new()
+        let walker = Walker.new()
+        let g = Gitignore.create("/p", .NodeModulesAndGit)
+        let found = walker.glob_ignoring(mut tree, mut g, ["**/*.{js,ts}"], WalkOptions { cwd: "/p", dot: true })
+        assert std.text.join(found, " ") == ".config/tool.ts index.ts packages/a/src/index.ts src/index.ts src/lib/.hidden.ts src/lib/util.ts src/main.js"
+        // Ignored and excluded directories were never listed.
+        assert !tree.is_listed("/p/dist")
+        assert !tree.is_listed("/p/node_modules")
+        assert !tree.is_listed("/p/.git")
+    }
+}
+
+test "walker: only the directories a pattern can match under are listed" {
+    provide { std.sys.MemFs } {
+        seed_project()?
+        let tree = fknip.vfs.Tree.new()
+        let walker = Walker.new()
+        // Literal paths are looked up in the listing of their directory.
+        let found = walker.glob(mut tree, ["src/index.ts", "packages/a/package.json"], WalkOptions { cwd: "/p" })
+        assert found.len() == 2
+        assert tree.listed_count() == 4
+        assert !tree.is_listed("/p/src/lib")
+        assert !tree.is_listed("/p/node_modules")
+        let more = walker.glob(mut tree, ["packages/*/package.json"], WalkOptions { cwd: "/p" })
+        assert more.len() == 2
+        assert !tree.is_listed("/p/packages/a/src")
+    }
+}
+
+test "walker: results come in globster's order" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/o/vite/component")?
+        std.sys.Fs.make_dir_all("/o/src/a")?
+        std.sys.Fs.make_dir_all("/o/lib")?
+        std.sys.write_text("/o/vite/component/file.ts", "")?
+        std.sys.write_text("/o/vite.config.ts", "")?
+        std.sys.write_text("/o/a.ts", "")?
+        std.sys.write_text("/o/src/a/deep.ts", "")?
+        std.sys.write_text("/o/src/a.ts", "")?
+        std.sys.write_text("/o/src/b.ts", "")?
+        std.sys.write_text("/o/lib/z.ts", "")?
+        // Depth first, entries by name: the directory `vite` stands before the file
+        // `vite.config.ts`, so what is in it comes first. Whole paths would sort the other way.
+        assert walked(["**/*.ts"], WalkOptions { cwd: "/o" }) == "a.ts lib/z.ts src/a/deep.ts src/a.ts src/b.ts vite/component/file.ts vite.config.ts"
+        // Groups in the order of their first pattern; pattern order inside a group is nothing.
+        assert walked(["src/**", "lib/**"], WalkOptions { cwd: "/o" }) == "src/a/deep.ts src/a.ts src/b.ts lib/z.ts"
+        assert walked(["src/b.ts", "lib/**", "src/a.ts"], WalkOptions { cwd: "/o" }) == "src/a.ts src/b.ts lib/z.ts"
+        assert walked(["*.ts", "!a.ts", "src/*.ts", "**/a.ts"], WalkOptions { cwd: "/o" }) == "src/a.ts vite.config.ts src/b.ts"
+        assert walked(["src/*", "."], WalkOptions { cwd: "/o", only_directories: true }) == "src/a/ ."
+    }
+}

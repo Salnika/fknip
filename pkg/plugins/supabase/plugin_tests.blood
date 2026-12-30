@@ -1,0 +1,27 @@
+namespace fknip.plugins.supabase
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("supabase ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: edge functions and their entry points" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"supabase":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/supabase/config.toml", "[functions.a]\nentrypoint = './functions/a/main.ts'\n[functions.b]\nverify_jwt = false\n[functions.c]\nentrypoint = '../x.ts'\n")?
+        assert found()? == [
+            "supabase entry:supabase/functions/[a-zA-Z]*/index.ts production dir=/p",
+            "supabase deferResolveEntry:./functions/a/main.ts production dir=/p/supabase",
+            "supabase deferResolveEntry:../x.ts production dir=/p/supabase",
+            "supabase entry:/p/supabase/config.toml",
+        ]
+    }
+}

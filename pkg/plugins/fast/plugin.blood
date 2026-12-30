@@ -1,0 +1,13 @@
+namespace fknip.plugins.fast
+
+priv const LIBRARY: fknip.plugins.custom_elements.ElementLibrary = fknip.plugins.custom_elements.ElementLibrary { key: "fast", base_class: "FASTElement" }
+
+/// knip: `registerVisitors`: classes registered with `@customElement`, or by the
+/// `define()` of a class that extends `FASTElement`.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    fknip.plugins.custom_elements.registration_kinds(LIBRARY)
+}
+
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    fknip.plugins.custom_elements.visit_element_registration(ast, src, n, LIBRARY, { module => module == "@microsoft/fast-element" }, mut vc)
+}

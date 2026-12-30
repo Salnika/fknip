@@ -1,0 +1,236 @@
+namespace fknip.glob
+
+// How a glob walk tests directory entries against a list of patterns, with globster's
+// rules: most patterns never reach the pattern engine. A literal path is looked up by
+// directory and name, `**/name` (with `dot`) by name alone, `dir/name.{a,b}` becomes
+// plain names, `**/*.ext` is tested against the name only, and what is left is tested
+// against the path relative to the walk's directory.
+
+/// Marks "no slot": the directory has no literal names to look up.
+priv const NO_SLOT: u32 = 0xFFFFFFFF
+
+/// The compiled patterns of a walker, shared by every matcher it builds.
+priv struct PatternCache {
+    patterns: Vec<Pattern> = []
+    ids: Map<str, u32> = Map.new()
+}
+
+/// The id of `glob` compiled as globster does (`posix`, `nonegate`, and `dot` as asked).
+priv fn pattern_id(mut c: PatternCache, glob: str, dot: bool) -> u32 {
+    let key: str = if dot { "+" } else { "-" }
+    key.push(glob)
+    if c.ids.get_view(key) is .Some(id) {
+        return id
+    }
+    let options = Options { dot, posix: true, nonegate: true }
+    c.patterns.push(Pattern.compile(glob, options))
+    let id = (c.patterns.len() - 1).to_u32()
+    c.ids.insert(key, id)
+    id
+}
+
+/// A list of patterns prepared for testing entries.
+priv struct EntryMatcher {
+    /// Entry names that match in any directory.
+    names: Set<str> = Set.new()
+    /// Patterns tested against the entry name.
+    by_name: Vec<u32> = []
+    /// Directory (relative to the walk's directory) to an index in `exact`.
+    exact_dirs: Map<str, u32> = Map.new()
+    /// Names that match in one directory.
+    exact: Vec<Set<str>> = []
+    /// Patterns tested against the relative path.
+    by_path: Vec<u32> = []
+}
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// For a pattern such as `dir/name.{js,ts}` (letters, digits and `_ . - @ /` only, at
+/// least two alternatives): where the name before the brace starts and where the brace
+/// opens. `.None` for any other pattern.
+priv fn literal_brace(p: str) -> Option<(u64, u64)> {
+    let b: [u8] = p
+    let n = b.len()
+    if n > 255 || n < 5 || b[n - 1] != '}' {
+        return .None
+    }
+    let open = n - 1
+    while open > 0 && b[open] != '{' {
+        open -= 1
+    }
+    if b[open] != '{' {
+        return .None
+    }
+    // The alternatives: words separated by single commas, at least two.
+    let count: u64 = 1
+    let len: u64 = 0
+    for i in open + 1..n - 1 {
+        let c = b[i]
+        if c == ',' {
+            if len == 0 {
+                return .None
+            }
+            count += 1
+            len = 0
+        } else if is_word(c) || c == '-' {
+            len += 1
+        } else {
+            return .None
+        }
+    }
+    if len == 0 || count < 2 {
+        return .None
+    }
+    let name_start = open
+    while name_start > 0 && b[name_start - 1] != '/' {
+        name_start -= 1
+    }
+    for i in name_start..open {
+        let c = b[i]
+        if !(is_word(c) || c == '.' || c == '-') {
+            return .None
+        }
+    }
+    for i in 0..name_start {
+        let c = b[i]
+        if !(is_word(c) || c == '@' || c == '.' || c == '/' || c == '-') {
+            return .None
+        }
+    }
+    .Some((name_start, open))
+}
+
+/// True when the regular expression text holds a back reference or a look-behind: such a
+/// pattern is only right when tested against the whole path.
+priv fn needs_whole_path(source: str) -> bool {
+    let b: [u8] = source
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        if b[i] == '\\' && b[i + 1] >= '1' && b[i + 1] <= '9' {
+            return true
+        }
+        if b[i] == '(' && i + 2 < b.len() && b[i + 1] == '?' && b[i + 2] == '<' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn EntryMatcher.exact_set(mut m: EntryMatcher, dir: str) -> u64 {
+    if m.exact_dirs.get_view(dir) is .Some(id) {
+        return id.to_u64()
+    }
+    m.exact.push(Set.new())
+    let id = m.exact.len() - 1
+    m.exact_dirs.insert(dir.clone(), id.to_u32())
+    id
+}
+
+/// Prepares `patterns` (normalized, relative to the walk's directory). `base` is the
+/// static directory the patterns share, empty when they share none.
+priv fn build_entry_matcher(mut cache: PatternCache, patterns: [str], dot: bool, base: str) -> EntryMatcher {
+    let m = EntryMatcher {}
+    for pattern in patterns {
+        let pb: [u8] = pattern
+        let rel_from: u64 = if base.len() > 0 { base.len() + 1 } else { 0 }
+        if rel_from > pb.len() {
+            rel_from = pb.len()
+        }
+        let relative: str = pattern[rel_from..].clone()
+        let rb: [u8] = relative
+        let by_name = dot && relative.starts_with("**/") && std.bytes.find_byte(rb, 3, rb.len(), '/') == rb.len()
+        let p: str = if by_name { relative[3..].clone() } else { pattern.clone() }
+        let sc = scan_tokens(p)
+        let is_literal = !sc.is_glob && !sc.negated && std.bytes.find_byte(p, 0, p.len(), '\\') == p.len()
+        if by_name && is_literal {
+            m.names.insert(p)
+            continue
+        }
+        let slash = pb.len()
+        while slash > 0 && pb[slash - 1] != '/' {
+            slash -= 1
+        }
+        let dir: str = if slash == 0 { "" } else { pattern[0..slash - 1].clone() }
+        let set = m.exact_set(dir)
+        m.exact[set].insert(pattern[slash..].clone())
+        if is_literal {
+            continue
+        }
+        if base.len() > 0 {
+            if literal_brace(p) is .Some((name_start, open)) {
+                let prefix: str = p[name_start..open].clone()
+                let body: str = p[open + 1..p.len() - 1].clone()
+                for alternative in body.split(",") {
+                    let literal = prefix.clone()
+                    literal.push(alternative)
+                    if by_name {
+                        m.names.insert(literal)
+                    } else {
+                        m.exact[set].insert(literal)
+                    }
+                }
+                continue
+            }
+        }
+        let id = pattern_id(mut cache, p, dot)
+        if needs_whole_path(cache.patterns[id.to_u64()].regex_source()) {
+            m.by_path.push(pattern_id(mut cache, pattern, dot))
+        } else if by_name {
+            m.by_name.push(id)
+        } else {
+            m.by_path.push(id)
+        }
+    }
+    m
+}
+
+/// The slot of the directory `rel_dir`: ask once per directory, pass it to `matches`.
+priv fn entry_slot(m: EntryMatcher, rel_dir: str) -> u32 {
+    if m.exact.len() == 0 {
+        return NO_SLOT
+    }
+    if m.exact_dirs.get_view(rel_dir) is .Some(id) {
+        return id
+    }
+    NO_SLOT
+}
+
+/// True when the entry `name` of the directory `rel_dir` matches. `slot` is
+/// `entry_slot(m, rel_dir)`; `buf` is scratch space for the relative path.
+priv fn entry_matches(m: EntryMatcher, cache: PatternCache, slot: u32, rel_dir: str, name: str, mut buf: Vec<u8>) -> bool {
+    if m.names.len() > 0 && m.names.contains_str(name) {
+        return true
+    }
+    for id in m.by_name {
+        if cache.patterns[id.to_u64()].regex_matches(name) {
+            return true
+        }
+    }
+    if slot != NO_SLOT && m.exact[slot.to_u64()].contains_str(name) {
+        return true
+    }
+    if m.by_path.len() == 0 {
+        return false
+    }
+    buf.clear()
+    if rel_dir.len() > 0 {
+        let d: [u8] = rel_dir
+        for c in d {
+            buf.push(c)
+        }
+        buf.push('/')
+    }
+    let nb: [u8] = name
+    for c in nb {
+        buf.push(c)
+    }
+    for id in m.by_path {
+        if cache.patterns[id.to_u64()].regex_matches(buf) {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,126 @@
+namespace fknip.cli
+
+/// Clears the terminal and puts the cursor in its corner.
+priv const CLEAR_SCREEN: str = "\x1b[2J\x1b[1;1f"
+
+/// `--watch` (knip: `watchSession`): analyses the project, prints its issues, and does so
+/// again each time its files change, until the program is stopped. Every run is a full
+/// one: the configuration, the plugins and the files are read afresh.
+///
+/// The report goes to a terminal, or with `--debug` anywhere; elsewhere knip prints
+/// nothing, and so does this. Comes back, with an exit status, only when the first run
+/// fails or the system stops telling about changes; when a later run fails the reason is
+/// printed and the watch goes on.
+pub fn watch(args: fknip.config.Args, process: Process, mut measures: Measures, mut sink: fknip.report.Sink) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let tree = fknip.vfs.Tree.new()
+    let project = match try read_project(args, process, mut tree, mut measures, mut sink) {
+        .Ok(project) => project,
+        .Err(stop) => {
+            stop.print(process.style, mut sink)
+            return stop.status()
+        },
+    }
+    // Watching begins before the files are read: a change during the first run counts.
+    let options = project.options.clone()
+    let is_polling = (process.env.lookup("FKNIP_WATCH_POLLING") ?? "") != ""
+    let watcher = Watcher.start(WatchScope.new(options.cwd, options.gitignore, options.cache_location), is_polling)
+    if watcher.is_limited {
+        print_warning("The system does not allow to watch this many directories, looking for changes every second instead", process.style, mut sink)
+    }
+    let chief = match try watched_run(move project, process, move tree, start, mut measures, mut sink) {
+        .Ok(chief) => chief,
+        .Err(stop) => {
+            stop.print(process.style, mut sink)
+            return stop.status()
+        },
+    }
+    loop {
+        let burst = match try watcher.next() {
+            .Ok(burst) => burst,
+            .Err(e) => {
+                sink.warn("${process.style.red("ERROR")}: Unable to watch ${options.cwd} (${e.kind})")
+                return 2
+            },
+        }
+        let start = std.perf.now_ns()
+        if options.is_debug {
+            debug_burst(burst, chief, options.cwd, process, mut sink)
+            flush(mut sink)
+        }
+        if burst.changes.len() == 0 {
+            continue
+        }
+        match try next_run(args, process, start, mut measures, mut sink) {
+            .Ok(next) => chief = next,
+            .Err(stop) => print_reason(stop, process.style, mut sink),
+        }
+        flush(mut sink)
+    }
+}
+
+/// Runs again from the options on.
+priv fn next_run(args: fknip.config.Args, process: Process, start: u64, mut measures: Measures, mut sink: fknip.report.Sink) -> fknip.config.Chief needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let tree = fknip.vfs.Tree.new()
+    let project = read_project(args, process, mut tree, mut measures, mut sink)?
+    watched_run(move project, process, move tree, start, mut measures, mut sink)?
+}
+
+/// Analyses the project and prints its issues; `start` is when the run began. Answers the
+/// workspaces, to say where the next changes are.
+priv fn watched_run(move project: fknip.config.Project, process: Process, move tree: fknip.vfs.Tree, start: u64, mut measures: Measures, mut sink: fknip.report.Sink) -> fknip.config.Chief needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let analysed = match try analyse(mut project, process, move tree, mut measures, mut sink) {
+        .Ok(analysed) => analysed,
+        .Err(e) => fail Stop.Config(e),
+    }
+    let options: view fknip.model.Options = project.options
+    let results = results_of(mut analysed)
+    if (try fknip.report.read_and_apply_suppressions(mut results, options)) is .Err(e) {
+        fail Stop.Report(e)
+    }
+    let summary = WatchSummary {
+        files: results.counters.processed - results.counters.of(.Files),
+        duration_ns: std.perf.now_ns() - start,
+        memory: std.perf.rss_bytes() ?? 0,
+    }
+    let lines = watch_report(results, options, process.report_env(), summary)
+    if options.is_debug {
+        sink.write(std.text.join(lines, "\n"))
+    } else if options.is_show_progress {
+        // What the run had to say stays on the screen, above the report.
+        std.sys.Stdio.write_out(CLEAR_SCREEN) ?? ()
+        flush(mut sink)
+        sink.write(std.text.join(lines, "\n"))
+    }
+    flush(mut sink)
+    analysed.chief
+}
+
+/// The message of a failed run as knip prints it while it watches.
+priv fn print_reason(stop: Stop, style: fknip.report.Style, mut sink: fknip.report.Sink) {
+    let text = match stop {
+        .Config(e) => {
+            let text = std.text.join(e.messages, "\n")
+            if e.reason is .Some(reason) {
+                text.push("\nReason: $reason")
+            }
+            text
+        },
+        .Report(e) => if e.cause != "" { "${e.message}\nReason: ${e.cause}" } else { e.message.clone() },
+    }
+    sink.warn("${style.red("ERROR")}: $text")
+}
+
+/// With `--debug`: what the system told, and what is made of it.
+priv fn debug_burst(burst: Burst, chief: fknip.config.Chief, cwd: str, process: Process, mut sink: fknip.report.Sink) {
+    for line in burst.raw {
+        debug_line("*", "(raw) $line", process, mut sink)
+    }
+    for change in burst.ignored {
+        debug_line("*", "ignoring ${change.kind.name()} ${fknip.vfs.to_relative(change.path, cwd)}", process, mut sink)
+    }
+    for change in burst.changes {
+        let workspace = if chief.find_workspace_by_file_path(change.path) is .Some(w) { chief.workspaces[w].name.clone() } else { "*" }
+        debug_line(workspace, "Watcher: ${change.kind.sign()} ${fknip.vfs.to_relative(change.path, cwd)}", process, mut sink)
+    }
+}

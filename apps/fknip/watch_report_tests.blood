@@ -1,0 +1,41 @@
+namespace fknip.cli
+
+priv fn summary_of_two() -> WatchSummary {
+    WatchSummary { files: 2, duration_ns: 12_000_000, memory: 1_048_576 }
+}
+
+priv fn put_issue(mut results: fknip.report.Results, kind: fknip.model.IssueType, file: str, symbol: str) {
+    results.issues.put(kind, file, symbol, fknip.model.Issue { kind, file_path: "/p/$file", workspace: ".", symbol: symbol.clone() })
+}
+
+/// The options of a run that reports `kinds`.
+priv fn options_for(kinds: [fknip.model.IssueType]) -> fknip.model.Options {
+    let options = fknip.model.Options { cwd: "/p", included: Vec.filled(32, false) }
+    for kind in kinds {
+        options.included[std.arena.Ordinal.index(kind)] = true
+    }
+    options
+}
+
+test "watch report: no issues" {
+    let lines = watch_report(fknip.report.Results.new(), options_for([]), fknip.report.Env {}, summary_of_two())
+    assert lines.len() == 3
+    assert lines[0] == fknip.report.NO_ISSUES_MESSAGE
+    assert lines[1] == ""
+    assert lines[2] == "2 files (12ms • 1.00MB)"
+}
+
+test "watch report: a title per kind, none for a single one" {
+    let options = options_for([fknip.model.IssueType.Files, fknip.model.IssueType.Exports])
+    let results = fknip.report.Results.new()
+    put_issue(mut results, .Files, "b.ts", "b.ts")
+    put_issue(mut results, .Exports, "a.ts", "unused")
+    let lines = watch_report(results, options, fknip.report.Env {}, summary_of_two())
+    assert lines[0] == "Unused files (1)"
+    assert lines[1].trim() == "b.ts"
+    assert lines[2] == "Unused exports (1)"
+    assert lines[3].starts_with("unused")
+
+    let single = watch_report(results, options_for([fknip.model.IssueType.Exports]), fknip.report.Env {}, summary_of_two())
+    assert single[0].starts_with("unused")
+}

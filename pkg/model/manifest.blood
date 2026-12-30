@@ -1,0 +1,118 @@
+namespace fknip.model
+
+/// The dependency sections of a package.json that knip treats as "listed" dependencies.
+priv const DEPENDENCY_SECTIONS: [str; 4] = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]
+
+/// A `package.json` as fknip uses it (knip: `Manifest`, made by `createManifest`): the parsed
+/// file plus what is asked of it over and over.
+pub struct Manifest {
+    /// The parsed file. `doc.root` is its top-level value; plugins read their own keys from
+    /// it (`manifest.get("jest")`).
+    pub doc: fknip.data.Doc
+    /// Absolute path of the file; empty for a manifest that was made up.
+    pub path: str = ""
+    /// Names of the `scripts`, in file order.
+    pub script_names: Vec<str> = []
+    /// Every name listed in dependencies, devDependencies, peerDependencies and
+    /// optionalDependencies.
+    pub all_dependencies: Set<str> = Set.new()
+}
+
+/// Wraps a parsed `package.json`. `path` is where it was read from.
+pub fn Manifest.of(move doc: fknip.data.Doc, path: str) -> Manifest {
+    let m = Manifest { doc: doc, path: path.clone() }
+    let scripts = m.doc.get(m.doc.root, "scripts")
+    let i: u64 = 0
+    let count = m.doc.len(scripts)
+    if m.doc.is_object(scripts) {
+        while i < count {
+            m.script_names.push(m.doc.key(scripts, i).to_owned())
+            i += 1
+        }
+    }
+    for section in DEPENDENCY_SECTIONS {
+        let deps = m.doc.get(m.doc.root, section)
+        if !m.doc.is_object(deps) {
+            continue
+        }
+        let n = m.doc.len(deps)
+        let k: u64 = 0
+        while k < n {
+            m.all_dependencies.insert(m.doc.key(deps, k).to_owned())
+            k += 1
+        }
+    }
+    m
+}
+
+/// A manifest with no content, for a workspace without a readable package.json.
+pub fn Manifest.empty() -> Manifest {
+    let doc = fknip.data.Doc.new()
+    doc.begin_object()
+    doc.root = doc.end_object()
+    Manifest.of(move doc, "")
+}
+
+/// The value of a top-level key; 0 (`undefined`) when it is absent.
+pub fn Manifest.get(m: Manifest, key: str) -> u32 {
+    m.doc.get(m.doc.root, key)
+}
+
+/// A top-level string value such as `name`, `main` or `packageManager`; empty when the key
+/// is absent or is not a string.
+pub fn Manifest.text(m: Manifest, key: str) -> view str from { m } {
+    m.doc.as_str(m.doc.get(m.doc.root, key))
+}
+
+/// The package name; empty when there is none.
+pub fn Manifest.name(m: Manifest) -> view str from { m } {
+    m.text("name")
+}
+
+/// The command of a script; empty when there is no such script.
+pub fn Manifest.script(m: Manifest, name: str) -> view str from { m } {
+    m.doc.as_str(m.doc.get(m.doc.get(m.doc.root, "scripts"), name))
+}
+
+pub fn Manifest.has_script(m: Manifest, name: str) -> bool {
+    m.doc.is_str(m.doc.get(m.doc.get(m.doc.root, "scripts"), name))
+}
+
+/// Is the package listed in any of the four dependency sections?
+pub fn Manifest.has_dependency(m: Manifest, name: str) -> bool {
+    m.all_dependencies.contains(name)
+}
+
+/// The version range a dependency is listed with in `section` ("dependencies",
+/// "devDependencies", ...); empty when it is not listed there.
+pub fn Manifest.range(m: Manifest, section: str, name: str) -> view str from { m } {
+    m.doc.as_str(m.doc.get(m.doc.get(m.doc.root, section), name))
+}
+
+/// The major version of a dependency: the first run of digits in its range in
+/// `dependencies`, else in `devDependencies` (knip: `getMajor`). `None` when the package is
+/// in neither or its range has no digit ("latest", "workspace:*").
+pub fn Manifest.major(m: Manifest, name: str) -> Option<u64> {
+    let deps = m.doc.get(m.doc.get(m.doc.root, "dependencies"), name)
+    let found = if m.doc.is_undefined(deps) { m.doc.get(m.doc.get(m.doc.root, "devDependencies"), name) } else { deps }
+    if !m.doc.is_str(found) {
+        return .None
+    }
+    let b: [u8] = m.doc.as_str(found)
+    let i: u64 = 0
+    while i < b.len() && !(b[i] >= '0' && b[i] <= '9') {
+        i += 1
+    }
+    if i == b.len() {
+        return .None
+    }
+    let value: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        // Stop growing before the number overflows; versions never get near this.
+        if value < 1_000_000_000_000 {
+            value = value * 10 + (b[i] - '0').to_u64()
+        }
+        i += 1
+    }
+    .Some(value)
+}

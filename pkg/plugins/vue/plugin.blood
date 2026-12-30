@@ -1,0 +1,52 @@
+namespace fknip.plugins.vue
+
+/// The configuration that `configureWebpack` receives when it is a function.
+priv const BASE_WEBPACK_CONFIG: str = "{\"mode\":\"development\",\"entry\":{},\"resolve\":{},\"plugins\":[],\"module\":{\"rules\":[]}}"
+
+/// The packages that come with a compiler for single file components.
+priv const COMPONENT_COMPILERS: [str; 4] = ["vue", "nuxt", "unplugin-vue", "@vitejs/plugin-vue"]
+
+/// True when a script runs `vue-cli-service lint`
+/// (knip: `/(?<=^|\s)vue-cli-service(\s|\s.+\s)lint(?=\s|$)/`).
+priv fn runs_lint(script: str) -> bool {
+    if !script.contains("vue-cli-service") {
+        return false
+    }
+    let .Ok(re) = try fknip.text.JsRegex.compile("(?<=^|\\s)vue-cli-service(\\s|\\s.+\\s)lint(?=\\s|$$)", "") else {
+        return false
+    }
+    re.test(script)
+}
+
+/// knip: `resolveConfig`: what the webpack configuration in `configureWebpack` names, and
+/// the plugin behind `vue-cli-service lint`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let webpack = ctx.get(config, "configureWebpack")
+    if ctx.truthy(webpack) {
+        let base = ctx.json(BASE_WEBPACK_CONFIG)
+        if ctx.is_func(webpack) {
+            webpack = ctx.call(webpack, [base])
+        }
+        fknip.plugins.webpack.config_inputs(mut ctx, if ctx.is_nullish(webpack) { base } else { webpack }, mut out)
+    }
+    for script in ctx.values(ctx.get(ctx.manifest, "scripts")) {
+        if runs_lint(ctx.string_of(script)) {
+            out.dependency("@vue/cli-plugin-eslint")
+            break
+        }
+    }
+}
+
+/// knip: `registerCompilers`: `.vue` files, when a package brings a compiler for them.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) needs { std.sys.Fs } {
+    for name in COMPONENT_COMPILERS {
+        if setup.has_dependency(name) {
+            fknip.plugins.vue_auto_import.register_project_compiler(mut setup, ".vue", 0)
+            return
+        }
+    }
+}
+
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.plugins.vue_auto_import.compile_vue(data, source, path)
+}

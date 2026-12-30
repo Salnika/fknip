@@ -1,0 +1,157 @@
+namespace fknip_plugins
+
+// The events of `tools/probe` that the plugins layer accounts for, as JSON lines.
+
+priv const INPUT_KIND_NAMES: [str; 10] = ["binary", "catalog", "entry", "project", "config", "dependency", "deferResolve", "deferResolveEntry", "alias", "ignore"]
+
+priv fn kind_name(kind: fknip.model.InputKind) -> str {
+    let i: u64 = match kind {
+        .Binary => 0,
+        .Catalog => 1,
+        .Entry => 2,
+        .Project => 3,
+        .Config => 4,
+        .Dependency => 5,
+        .DeferResolve => 6,
+        .DeferResolveEntry => 7,
+        .Alias => 8,
+        .Ignore => 9,
+    }
+    INPUT_KIND_NAMES[i].clone()
+}
+
+priv fn key(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(',')
+    fknip.data.write_json_string(mut out, name)
+    out.push_byte(':')
+}
+
+priv fn text_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    key(mut out, name)
+    fknip.data.write_json_string(mut out, value)
+}
+
+priv fn write_strs(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        fknip.data.write_json_string(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+/// One input as knip's `Input` object: the fields that are set.
+pub fn write_input(mut out: std.bytes.Bytes, input: fknip.model.Input) {
+    out.push_str("{\"type\":")
+    fknip.data.write_json_string(mut out, kind_name(input.kind))
+    text_field(mut out, "specifier", input.specifier)
+    if input.production {
+        key(mut out, "production")
+        out.push_str("true")
+    }
+    if input.optional {
+        key(mut out, "optional")
+        out.push_str("true")
+    }
+    if input.is_type_only {
+        key(mut out, "isTypeOnly")
+        out.push_str("true")
+    }
+    if input.also_reference_owner {
+        key(mut out, "alsoReferenceOwner")
+        out.push_str("true")
+    }
+    if input.dir.len() > 0 {
+        text_field(mut out, "dir", input.dir)
+    }
+    if input.containing_file_path.len() > 0 {
+        text_field(mut out, "containingFilePath", input.containing_file_path)
+    }
+    if input.allow_include_exports {
+        key(mut out, "allowIncludeExports")
+        out.push_str("true")
+    }
+    if input.is_listed {
+        key(mut out, "isListed")
+        out.push_str("true")
+    }
+    if input.group.len() > 0 {
+        text_field(mut out, "group", input.group)
+    }
+    if input.kind == .Config {
+        text_field(mut out, "pluginName", input.plugin_name)
+    }
+    if input.kind == .Catalog {
+        text_field(mut out, "catalogName", input.catalog_name)
+    }
+    if input.kind == .Alias {
+        key(mut out, "prefixes")
+        write_strs(mut out, input.prefixes)
+    }
+    if input.issue_type is .Some(t) {
+        text_field(mut out, "issueType", fknip.model.ISSUE_TYPE_KEYS[std.arena.Ordinal.index(t)])
+    }
+    out.push_byte('}')
+}
+
+priv fn write_inputs(mut out: std.bytes.Bytes, inputs: [fknip.model.Input]) {
+    out.push_byte('[')
+    for i in 0..inputs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        write_input(mut out, inputs[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn begin(mut out: std.bytes.Bytes, kind: str, workspace: str, dir: str) {
+    out.push_str("{\"t\":")
+    fknip.data.write_json_string(mut out, kind)
+    text_field(mut out, "workspace", workspace)
+    text_field(mut out, "dir", dir)
+}
+
+/// The `enabled` event: the plugins that are on in a workspace.
+pub fn enabled_event(mut out: std.bytes.Bytes, workspace: str, dir: str, enabled: [u64]) {
+    begin(mut out, "enabled", workspace, dir)
+    key(mut out, "plugins")
+    out.push_byte('[')
+    for i in 0..enabled.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        fknip.data.write_json_string(mut out, fknip.plugins.plugin_name(enabled[i]))
+    }
+    out.push_str("]}\n")
+}
+
+/// The `plugin` event: one run of a plugin. `unported` names the functions of knip's
+/// plugin that fknip does not have yet (the probe has no such field).
+pub fn plugin_event(mut out: std.bytes.Bytes, workspace: str, dir: str, run: fknip.plugins.PluginRunTrace) {
+    begin(mut out, "plugin", workspace, dir)
+    text_field(mut out, "plugin", fknip.plugins.plugin_name(run.plugin))
+    key(mut out, "patterns")
+    write_strs(mut out, run.patterns)
+    key(mut out, "isResolvedConfigFiles")
+    out.push_str(if run.is_resolved_config_files { "true" } else { "false" })
+    key(mut out, "configFilePaths")
+    write_strs(mut out, run.config_file_paths)
+    key(mut out, "inputs")
+    write_inputs(mut out, run.inputs)
+    let unported = fknip.plugins.unported_input_hooks(run.plugin)
+    if unported.len() > 0 {
+        text_field(mut out, "unported", unported)
+    }
+    out.push_str("}\n")
+}
+
+/// The `inputs` event: everything the scripts and the plugins of a workspace returned.
+pub fn inputs_event(mut out: std.bytes.Bytes, workspace: str, dir: str, inputs: [fknip.model.Input]) {
+    begin(mut out, "inputs", workspace, dir)
+    key(mut out, "inputs")
+    write_inputs(mut out, inputs)
+    out.push_str("}\n")
+}

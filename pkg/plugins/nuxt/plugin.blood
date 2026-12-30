@@ -1,0 +1,248 @@
+namespace fknip.plugins.nuxt
+
+// Extensions of the scripts Nuxt looks for (knip: `scriptExt`).
+priv const SCRIPTS: str = "{js,mjs,cjs,jsx,ts,mts,cts,tsx}"
+priv const COMPONENTS: str = "{vue,jsx,tsx}"
+
+/// The definition files `nuxt prepare` writes: what is imported by itself, and from where.
+priv const DEFINITION_FILES: [str; 6] = [
+    ".nuxt/imports.d.ts",
+    ".nuxt/components.d.ts",
+    ".nuxt/types/components.d.ts",
+    ".nuxt/types/nitro-routes.d.ts",
+    ".nuxt/types/nitro-imports.d.ts",
+    ".nuxt/types/server-imports.d.ts",
+]
+
+/// A layer from one of these is downloaded: it is not a dependency.
+priv const REMOTE_SOURCES: [str; 6] = ["gh:", "github:", "gitlab:", "bitbucket:", "https://", "http://"]
+
+// knip: `setup` defines the global function `defineNuxtConfig`; the evaluator of
+// configuration files knows it.
+pub fn setup(mut ctx: fknip.plugins.Ctx) {}
+
+/// knip: `resolve`: modules that only exist while Nuxt runs.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    for specifier in ["^#build/", "#components", "#imports", "^#internal/", "#spa-template"] {
+        out.ignore(specifier, .Unresolved)
+    }
+}
+
+/// The path behind one of Nuxt's own aliases: `~~/` and `@@/` are the root directory, `~/`
+/// and `@/` the source directory. Any other specifier stays as it is.
+pub fn resolve_alias(specifier: str, src_dir: str, root_dir: str) -> str {
+    if specifier.starts_with("~~/") || specifier.starts_with("@@/") {
+        return fknip.vfs.join(root_dir, specifier[3..])
+    }
+    if specifier.starts_with("~/") || specifier.starts_with("@/") {
+        return fknip.vfs.join(src_dir, specifier[2..])
+    }
+    specifier.clone()
+}
+
+/// The string under `keys` of `config`, or `fallback`.
+priv fn dir_option(ctx: fknip.plugins.Ctx, config: u32, key: str, fallback: str) -> str {
+    ctx.str_or(ctx.get_path(config, ["dir", key.clone()]), fallback)
+}
+
+/// knip: `addAppEntries`: the files Nuxt finds by where they are.
+priv fn app_entries(ctx: fknip.plugins.Ctx, config: u32, src_dir: str, server_dir: str, dir: str, mut out: fknip.plugins.Inputs) {
+    out.entry(fknip.vfs.join(src_dir, "app.config.$SCRIPTS"))
+    out.entry(fknip.vfs.join(src_dir, "**/*.d.vue.ts"))
+    let middleware = dir_option(ctx, config, "middleware", "middleware")
+    let plugins = dir_option(ctx, config, "plugins", "plugins")
+    let layouts = dir_option(ctx, config, "layouts", "layouts")
+    let pages = dir_option(ctx, config, "pages", "pages")
+    let patterns: Vec<str> = [
+        "app.$COMPONENTS",
+        "error.$COMPONENTS",
+        "router.options.ts",
+        fknip.vfs.join(layouts, "**/*.$COMPONENTS"),
+        fknip.vfs.join(middleware, "*.$SCRIPTS"),
+        fknip.vfs.join(middleware, "*/index.$SCRIPTS"),
+        fknip.vfs.join(pages, "**/*.$COMPONENTS"),
+        fknip.vfs.join(plugins, "*.$SCRIPTS"),
+        fknip.vfs.join(plugins, "*/index.$SCRIPTS"),
+        "components/global/**/*.$COMPONENTS",
+    ]
+    for pattern in patterns {
+        out.production_entry(fknip.vfs.join(src_dir, pattern))
+    }
+    for pattern in ["api/**/*.ts", "middleware/**/*.ts", "plugins/**/*.ts", "routes/**/*.ts", "tasks/**/*.ts"] {
+        out.production_entry(fknip.vfs.join(server_dir, pattern))
+    }
+    out.production_entry(fknip.vfs.join(dir, "modules/**/*.{ts,vue}"))
+    for id in ctx.items(ctx.get(config, "css")) {
+        if ctx.is_str(id) {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(resolve_alias(ctx.str(id), src_dir, dir))))
+        }
+    }
+}
+
+/// The sources of the layers in `extends` (knip: `toLayerSources`): `"../base"`,
+/// `["../base", options]` or `{ source: "../base" }`, one or a list of them.
+priv fn layer_sources(ctx: fknip.plugins.Ctx, extends_value: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if !ctx.truthy(extends_value) {
+        return out
+    }
+    for layer in ctx.one_or_many(extends_value) {
+        let source = layer
+        if ctx.is_array(layer) {
+            source = ctx.item(layer, 0)
+        } else if !ctx.is_str(layer) {
+            source = ctx.get(layer, "source")
+        }
+        if ctx.is_str(source) {
+            out.push(ctx.str(source))
+        }
+    }
+    out
+}
+
+/// knip's `_syncGlob`: files of `cwd` as absolute paths, without the names that start with
+/// a dot.
+priv fn plain_glob(mut ctx: fknip.plugins.Ctx, cwd: str, patterns: [str]) -> Vec<str> needs { std.sys.Fs } {
+    ctx.walker.glob(mut ctx.tree, patterns, fknip.glob.WalkOptions { cwd: cwd.clone(), absolute: true })
+}
+
+/// knip: `resolveConfig`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let cwd = ctx.config_file_dir.clone()
+    let app_dir = fknip.vfs.join(cwd, "app")
+    let default_dir = if ctx.is_dir(app_dir) { app_dir } else { cwd.clone() }
+    let src_dir = fknip.vfs.to_absolute(ctx.str_or(ctx.get(config, "srcDir"), default_dir), cwd)
+    let server_option = ctx.str(ctx.get(config, "serverDir"))
+    let server_dir = fknip.vfs.to_absolute(if server_option.len() > 0 { server_option } else { "server" }, cwd)
+
+    for item in ctx.items(ctx.get(config, "modules")) {
+        let id = if ctx.is_array(item) { ctx.item(item, 0) } else { item }
+        if ctx.is_str(id) {
+            let specifier = resolve_alias(ctx.str(id), src_dir, cwd)
+            out.push(fknip.plugins.in_production(if fknip.vfs.is_internal(specifier) { fknip.model.to_entry_path(specifier) } else { fknip.model.to_dependency(specifier) }))
+        }
+    }
+
+    // Plugins listed here are loaded even when they are not where Nuxt looks for them.
+    for item in ctx.items(ctx.get(config, "plugins")) {
+        let id = if ctx.is_str(item) { item } else { ctx.get(item, "src") }
+        if ctx.is_str(id) {
+            let input = fknip.model.to_module(resolve_alias(ctx.str(id), src_dir, cwd))
+            out.push(fknip.plugins.in_production(fknip.plugins.in_dir(input, cwd)))
+        }
+    }
+
+    for item in ctx.items(ctx.get(config, "serverHandlers")) {
+        let id = ctx.get(item, "handler")
+        if ctx.is_str(id) {
+            let handler = ctx.str(id)
+            let specifier = if handler.starts_with("#server/") { fknip.vfs.join(server_dir, handler[8..]) } else { resolve_alias(handler, src_dir, cwd) }
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(specifier)))
+        }
+    }
+
+    app_entries(ctx, config, src_dir, server_dir, cwd, mut out)
+
+    let shared_dir = fknip.vfs.to_absolute(dir_option(ctx, config, "shared", "shared"), cwd)
+    out.alias("#shared", [shared_dir.clone()])
+    out.push(fknip.plugins.in_dir(fknip.model.to_alias("#shared/*", [fknip.vfs.join(shared_dir, "*")]), cwd))
+
+    let aliases = ctx.get(config, "alias")
+    for key in ctx.keys(aliases) {
+        let value = ctx.get(aliases, key)
+        if !ctx.is_str(value) {
+            continue
+        }
+        let prefix = resolve_alias(ctx.str(value), src_dir, cwd)
+        out.alias(key, [prefix.clone()])
+        if prefix.ends_with("/") || ctx.is_dir(prefix) {
+            out.push(fknip.plugins.in_dir(fknip.model.to_alias(fknip.vfs.join(key, "*"), [fknip.vfs.join(prefix, "*")]), cwd))
+        }
+    }
+
+    for source in layer_sources(ctx, ctx.get(config, "extends")) {
+        if is_remote(source) {
+            continue
+        }
+        let target = resolve_alias(source, src_dir, cwd)
+        if !fknip.vfs.is_internal(target) {
+            out.push(fknip.plugins.in_production(fknip.model.to_dependency(source)))
+            continue
+        }
+        let configs = plain_glob(mut ctx, fknip.vfs.to_absolute(target, cwd), meta().config)
+        for file in configs {
+            out.config("nuxt", file)
+        }
+        if configs.len() == 0 {
+            out.dependency(source)
+        }
+    }
+
+    for file in plain_glob(mut ctx, cwd, ["layers/*/nuxt.config.{js,cjs,mjs,ts,cts,mts}"]) {
+        out.config("nuxt", file)
+    }
+
+    if cwd == ctx.cwd {
+        generated_inputs(mut ctx, cwd, mut out)
+    }
+}
+
+priv fn is_remote(source: str) -> bool {
+    for prefix in REMOTE_SOURCES {
+        if source.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// What the files `nuxt prepare` wrote add: the project files the types of modules name,
+/// and the aliases of `.nuxt/tsconfig.json`, for projects without TypeScript.
+priv fn generated_inputs(mut ctx: fknip.plugins.Ctx, cwd: str, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let ast = fknip.syntax.Ast.new()
+    for file in plain_glob(mut ctx, cwd, [".nuxt/module/*.d.ts"]) {
+        for path in fknip.plugins.vue_auto_import.local_import_types(mut ast, file, ctx.read_file(file)) {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(path)))
+        }
+    }
+    let dir = fknip.vfs.join(cwd, ".nuxt")
+    let tsconfig = fknip.resolve.load_tsconfig_for_knip(mut ctx.resolver, fknip.vfs.join(dir, "tsconfig.json"))
+    let paths = tsconfig.doc.get(tsconfig.compiler_options, "paths")
+    for i in 0..tsconfig.doc.len(paths) {
+        let key = tsconfig.doc.key(paths, i).to_owned()
+        if key == "#imports" || key == "#components" {
+            continue
+        }
+        let prefixes: Vec<str> = []
+        for item in tsconfig.doc.items(tsconfig.doc.value(paths, i)) {
+            prefixes.push(tsconfig.doc.as_str(item).to_owned())
+        }
+        out.push(fknip.plugins.in_dir(fknip.model.to_alias(key, prefixes), dir))
+    }
+}
+
+/// knip: `registerCompilers`: `.vue` and `.ts` files get the imports Nuxt adds by itself.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) needs { std.sys.Fs } {
+    if !setup.has_dependency("nuxt") && !setup.has_dependency("nuxt-nightly") && !fknip.vfs.is_dir(fknip.vfs.join(setup.cwd, ".nuxt")) {
+        return
+    }
+    let maps = fknip.plugins.vue_auto_import.AutoImportMaps.new()
+    let reader = fknip.plugins.vue_auto_import.DefinitionReader.new()
+    for name in DEFINITION_FILES {
+        let file = fknip.vfs.join(setup.cwd, name)
+        if fknip.vfs.read_text(file) is .Some(source) {
+            reader.read(file, source, name.ends_with("components.d.ts"), mut maps)
+        }
+    }
+    let data = fknip.plugins.vue_auto_import.shared_data(setup.cwd, maps)
+    setup.register_with(".vue", 0, data)
+    setup.register_with(".ts", 1, data)
+}
+
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    if local == 0 {
+        fknip.plugins.vue_auto_import.compile_vue(data, source, path)
+    } else {
+        fknip.plugins.vue_auto_import.compile_script(data, source, path)
+    }
+}

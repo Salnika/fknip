@@ -1,0 +1,69 @@
+namespace fknip.report
+
+/// How a JSON file was laid out, so it can be written back the same way (knip keeps the
+/// indentation and the line breaks of a `package.json` it changes).
+pub struct JsonLayout {
+    /// What one level of indentation is; empty for a file on one line.
+    pub indent: str
+    /// The line break: `"\n"`, `"\r\n"`, or nothing for a file on one line.
+    pub newline: str
+}
+
+priv const FORMAT: str = r"^\s*[{[]((?:\r?\n)+)([\s\t]*)"
+priv const EMPTY: str = r"^(?:\{\}|\[\])((?:\r?\n)+)?$"
+
+priv fn group_text(text: str, groups: [Option<fknip.text.Match>], at: u64) -> Option<str> {
+    if at >= groups.len() {
+        return .None
+    }
+    let .Some(m) = groups[at] else {
+        return .None
+    }
+    .Some(owned(text[m.start..m.end]))
+}
+
+/// The layout of the JSON `text` (without byte order mark), as knip's `parseJson` works it
+/// out: the white space after the opening bracket is the line break and the indentation.
+/// An empty object or array gives two spaces and `"\n"`; a text that does not start a new
+/// line after its opening bracket gives no indentation and no line break at all.
+pub fn json_layout(text: str) -> JsonLayout {
+    if captures_of(EMPTY, text) is .Some(groups) {
+        return JsonLayout { indent: "  ", newline: group_text(text, groups, 1) ?? "\n" }
+    }
+    if captures_of(FORMAT, text) is .Some(groups) {
+        return JsonLayout { indent: group_text(text, groups, 2) ?? "  ", newline: group_text(text, groups, 1) ?? "\n" }
+    }
+    JsonLayout { indent: "", newline: "" }
+}
+
+priv fn captures_of(pattern: str, text: str) -> Option<Vec<Option<fknip.text.Match>>> {
+    let .Ok(re) = try fknip.text.JsRegex.compile(pattern, "") else {
+        return .None
+    }
+    re.captures(text, 0)
+}
+
+/// The text knip's `save` writes for the value `v` of `doc`:
+/// `JSON.stringify(value, null, indent) + "\n"` with every line break replaced by the
+/// layout's.
+pub fn json_text(doc: fknip.data.Doc, v: u32, layout: JsonLayout) -> str {
+    // JSON.stringify uses at most ten characters of indentation.
+    let indent = owned(layout.indent[0..fknip.text.utf16_to_byte(layout.indent, 10)])
+    let body = fknip.data.to_json_indented(doc, v, indent)
+    body.push("\n")
+    if layout.newline == "\n" {
+        return body
+    }
+    let out = ""
+    let from: u64 = 0
+    let b: [u8] = body
+    for i in 0..b.len() {
+        if b[i] == '\n' {
+            out.push(body[from..i])
+            out.push(layout.newline)
+            from = i + 1
+        }
+    }
+    out.push(body[from..])
+    out
+}

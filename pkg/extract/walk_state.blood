@@ -1,0 +1,493 @@
+namespace fknip.extract
+
+/// The value that stands for "none" wherever an index, an id or an offset is optional.
+pub const NONE: u32 = 0xffff_ffff
+
+// --- NameInfo.flags bits: sets of names knip keeps while it walks a file.
+/// knip: destructuredExports.
+priv const NF_DESTRUCTURED_EXPORT: u32 = 1
+/// knip: bareExprRefs.
+priv const NF_BARE_EXPR_REF: u32 = 2
+/// knip: accessedAliases.
+priv const NF_ACCESSED_ALIAS: u32 = 4
+/// knip: customElementRegistries.
+priv const NF_ELEMENT_REGISTRY: u32 = 8
+/// knip: registeredCustomElements.
+priv const NF_REGISTERED_ELEMENT: u32 = 16
+/// knip: localRefs.
+priv const NF_LOCAL_REF: u32 = 32
+/// knip: importedRefs.
+priv const NF_IMPORTED_REF: u32 = 64
+/// knip: specifierExportNames.
+priv const NF_SPECIFIER_EXPORT: u32 = 128
+/// knip: childProcessNamespaces.
+priv const NF_CHILD_PROCESS_NS: u32 = 256
+/// knip: builtinImports (the local name of an import from a Node.js core module).
+priv const NF_BUILTIN_IMPORT: u32 = 512
+/// knip: localInterfaces has the name with `null` (declared more than once).
+priv const NF_INTERFACE_TWICE: u32 = 1024
+
+/// What the walk knows about one name of the file. Names are interned (`name_id`): every
+/// table knip keys by name is a field here.
+@derive(Copy)
+priv struct NameInfo {
+    /// Index in `Walk.locals` of the import the name is bound to (knip: localImportMap).
+    local: u32 = NONE
+    /// Newest entry of the name in `Walk.shadows` (knip: shadowScopes).
+    shadow: u32 = NONE
+    /// Node of the top-level function, class or variable declarator (knip: localDeclarations).
+    decl: u32 = 0
+    /// Node of the top-level interface declaration (knip: localInterfaces).
+    iface: u32 = 0
+    /// Index in `FileFacts.exports` of the export with this name.
+    export: u32 = NONE
+    /// Newest entry in `Walk.aliases` (knip: importAliases).
+    aliases: u32 = NONE
+    /// Newest entry in `Walk.containers` (knip: nsContainers).
+    containers: u32 = NONE
+    /// Newest entry in `Walk.links` of the names this local is exported as (knip: localToExports).
+    to_exports: u32 = NONE
+    /// Newest entry in `Walk.links` of the exports whose signature mentions the name
+    /// (knip: referencedInExport).
+    in_exports: u32 = NONE
+    /// Name id of the `child_process` function the name is imported from (knip: childProcessMethods).
+    cp_method: u32 = NONE
+    /// 0, or 1 + the ordinal of the `SymbolType` (knip: localDeclarationTypes).
+    decl_type: u32 = 0
+    /// The import specifier node that binds the name at the top level of the file, and
+    /// its `import` declaration; 0 when the name is not a static import.
+    import_spec: u32 = 0
+    import_stmt: u32 = 0
+    flags: u32 = 0
+}
+
+/// A local name bound to an import of a project file (knip: LocalImport).
+@derive(Copy)
+priv struct LocalImport {
+    /// Name id of the imported name: "*", "default" or a named export.
+    imported: u32
+    /// Id of the imported file in `Walk.paths`.
+    path: u32
+    is_namespace: bool
+    is_dynamic: bool = false
+    /// Byte range of the block the binding lives in; `scope_end` is 0 without one.
+    scope_start: u32 = 0
+    scope_end: u32 = 0
+}
+
+/// A byte range in which a name is a local binding that hides an import.
+@derive(Copy)
+priv struct ShadowRange {
+    start: u32
+    end: u32
+    /// The entry of the same name added before this one, or `NONE`.
+    next: u32
+}
+
+/// `const alias = imported` (knip: LocalImportRef in importAliases).
+@derive(Copy)
+priv struct AliasRef {
+    /// Name id of the imported local the alias stands for.
+    id: u32
+    import: LocalImport
+    next: u32
+}
+
+/// `const container = { key: ns }` (knip: an entry of nsContainers).
+@derive(Copy)
+priv struct ContainerRef {
+    key: u32
+    id: u32
+    import: LocalImport
+    accessed: bool
+    next: u32
+}
+
+/// One element of a list of name ids.
+@derive(Copy)
+priv struct Link {
+    name: u32
+    next: u32
+}
+
+/// A binding put in `locals` for the time of a block (knip: scopedImports).
+@derive(Copy)
+priv struct ScopedImport {
+    name: u32
+    end: u32
+    prev: u32
+}
+
+/// `root.path` read somewhere in the file, where `root` is not an import (knip: memberRefsInFile).
+@derive(Copy)
+priv struct MemberRef {
+    root: u32
+    /// Where the path is in `Walk.member_text`.
+    from: u32
+    to: u32
+}
+
+/// `export const symbol = local`, `export default local` (knip: exportAliases).
+@derive(Copy)
+priv struct ExportAlias {
+    local: u32
+    symbol: u32
+    pos: u32
+}
+
+/// A call found in the value of an export, to look into once every declaration is known
+/// (knip: pendingCallRefs and pendingMemberCallRefs).
+@derive(Copy)
+priv struct PendingCall {
+    /// Name of the callee or argument; the object for a member call.
+    name: u32
+    /// Name of the property for a member call, else `NONE`.
+    prop: u32
+    export: u32
+    /// Which "seen" set the entry belongs to.
+    seen: u32
+    is_argument: bool
+}
+
+/// What a module specifier of the file resolved to.
+priv struct Target {
+    found: bool
+    /// Id in `Walk.paths`.
+    path: u32
+    is_external: bool
+    is_declaration_only: bool
+    package_name: str
+}
+
+/// A group of JSDoc tags and the offset of the code they belong to.
+@derive(Copy)
+priv struct TagSet {
+    /// Byte offset of the first token after the comments.
+    reach: u32
+    /// Range in `Walk.tag_spans`.
+    from: u32
+    to: u32
+}
+
+/// `export { local }` at the top level where `local` is a static import: the import is
+/// handed on (an indirect export entry of the module record).
+@derive(Copy)
+priv struct ReExport {
+    export_spec: u32
+    export_stmt: u32
+    import_spec: u32
+    import_stmt: u32
+}
+
+/// A byte range of the source text.
+@derive(Copy)
+priv struct Span {
+    start: u32
+    end: u32
+}
+
+/// The state of the analysis of one file: knip's `WalkState` and the locals of
+/// `getImportsAndExports`. One value is reused for every file a worker analyses.
+priv struct Walk {
+    // --- the file
+    path: str = ""
+    is_js: bool = false
+    is_dts: bool = false
+    is_module_file: bool = false
+    skip_exports: bool = false
+    fix_exports: bool = false
+    fix_types: bool = false
+    /// knip: `localRefs` is defined (exports used in their own file are counted).
+    count_local_refs: bool = false
+    tags_include: Vec<str> = []
+    tags_exclude: Vec<str> = []
+    has_node_module_import: bool = false
+    has_worker_threads_import: bool = false
+    has_child_process_import: bool = false
+    has_path_join_import: bool = false
+    has_path_resolve_import: bool = false
+    lines: fknip.text.LineIndex = fknip.text.LineIndex.new()
+    // --- the result
+    facts: fknip.model.FileFacts = fknip.model.FileFacts {}
+    // --- names
+    names: Map<str, u8> = Map.new()
+    info: Vec<NameInfo> = []
+    locals: Vec<LocalImport> = []
+    shadows: Vec<ShadowRange> = []
+    aliases: Vec<AliasRef> = []
+    containers: Vec<ContainerRef> = []
+    links: Vec<Link> = []
+    scoped: Vec<ScopedImport> = []
+    /// Names that have an entry in `aliases`, in first-seen order.
+    alias_names: Vec<u32> = []
+    /// Names that have an entry in `containers`.
+    container_names: Vec<u32> = []
+    // --- module resolution
+    paths: Map<str, u8> = Map.new()
+    /// Per path id: index in `facts.internal`, or `NONE`.
+    path_uses: Vec<u32> = []
+    targets: Vec<Target> = []
+    /// Specifier to index in `targets`.
+    target_of: Map<str, u32> = Map.new()
+    /// (index in `facts.internal`, list, name id) of every name added to a list of `Uses`.
+    seen_uses: Set<u64> = Set.new()
+    // --- the walk
+    stack: Vec<u32> = []
+    scope_starts: Vec<u32> = []
+    scope_ends: Vec<u32> = []
+    ns_ranges: Vec<Span> = []
+    class_names: Vec<u32> = []
+    static_block_depth: u32 = 0
+    /// knip: caughtTryBlockEnds of every enclosing function, one after the other.
+    try_ends: Vec<u32> = []
+    /// Where the innermost function's part of `try_ends` starts.
+    try_base: u64 = 0
+    try_bases: Vec<u64> = []
+    current_var_decl: u32 = NONE
+    handled_imports: Set<u32> = Set.new()
+    caught_imports: Set<u32> = Set.new()
+    /// Per node: 1 when the member expression is the object of a longer chain.
+    chained: Set<u32> = Set.new()
+    member_refs: Vec<MemberRef> = []
+    member_text: str = ""
+    export_aliases: Vec<ExportAlias> = []
+    pending: Vec<PendingCall> = []
+    seen_calls: Set<u64> = Set.new()
+    seen_sets: u32 = 0
+    /// Names of the groups in `facts.duplicates`.
+    duplicate_names: Vec<u32> = []
+    re_exports: Vec<ReExport> = []
+    order: Vec<u64> = []
+    // --- JSDoc tags
+    tag_sets: Vec<TagSet> = []
+    tag_spans: Vec<Span> = []
+    // --- scratch buffers
+    text: str = ""
+    work: Vec<u32> = []
+    chain: Vec<u32> = []
+    plugin: VisitContext = VisitContext {}
+}
+
+/// Empties everything and keeps the memory.
+priv fn walk_reset(mut w: Walk) {
+    w.facts = fknip.model.FileFacts {}
+    w.names.clear()
+    w.info.clear()
+    w.locals.clear()
+    w.shadows.clear()
+    w.aliases.clear()
+    w.containers.clear()
+    w.links.clear()
+    w.scoped.clear()
+    w.alias_names.clear()
+    w.container_names.clear()
+    w.paths.clear()
+    w.path_uses.clear()
+    w.targets.clear()
+    w.target_of.clear()
+    w.seen_uses.clear()
+    w.stack.clear()
+    w.scope_starts.clear()
+    w.scope_ends.clear()
+    w.ns_ranges.clear()
+    w.class_names.clear()
+    w.static_block_depth = 0
+    w.try_ends.clear()
+    w.try_base = 0
+    w.try_bases.clear()
+    w.current_var_decl = NONE
+    w.handled_imports.clear()
+    w.caught_imports.clear()
+    w.chained.clear()
+    w.member_refs.clear()
+    w.member_text = ""
+    w.export_aliases.clear()
+    w.pending.clear()
+    w.seen_calls.clear()
+    w.seen_sets = 0
+    w.duplicate_names.clear()
+    w.re_exports.clear()
+    w.order.clear()
+    w.tag_sets.clear()
+    w.tag_spans.clear()
+    w.has_node_module_import = false
+    w.has_worker_threads_import = false
+    w.has_child_process_import = false
+    w.has_path_join_import = false
+    w.has_path_resolve_import = false
+}
+
+/// The id of `name`, or `NONE` when the walk has not met it as a name of interest.
+@inline
+priv fn name_find(w: Walk, name: str) -> u32 {
+    match w.names.index_of_str_opt(name) {
+        .Some(i) => i.to_u32(),
+        .None => NONE,
+    }
+}
+
+/// The id of `name`, which is given one when it has none.
+priv fn name_id(mut w: Walk, name: str) -> u32 {
+    match w.names.index_of_str_opt(name) {
+        .Some(i) => i.to_u32(),
+        .None => {
+            let id = w.info.len().to_u32()
+            let v: view str = name[..]
+            w.names.insert_str_view(v, 0)
+            w.info.push(NameInfo {})
+            id
+        },
+    }
+}
+
+/// The text of name `id`.
+@inline
+priv fn name_text(w: Walk, id: u32) -> view str from { w } {
+    w.names.keys_view()[id]
+}
+
+@inline
+priv fn has_flag(w: Walk, id: u32, flag: u32) -> bool {
+    id != NONE && (w.info[id].flags & flag) != 0
+}
+
+@inline
+priv fn set_flag(mut w: Walk, id: u32, flag: u32) {
+    w.info[id].flags = w.info[id].flags | flag
+}
+
+/// The import the name `id` is bound to right now, if any (knip: `localImportMap.get`).
+@inline
+priv fn local_of(w: Walk, id: u32) -> Option<LocalImport> {
+    if id == NONE {
+        return .None
+    }
+    let at = w.info[id].local
+    if at == NONE {
+        return .None
+    }
+    .Some(w.locals[at])
+}
+
+/// Binds the name `id` to an import (knip: `localImportMap.set`).
+priv fn local_set(mut w: Walk, id: u32, import: LocalImport) {
+    let at = w.locals.len().to_u32()
+    w.locals.push(import)
+    w.info[id].local = at
+}
+
+/// The id of `path` in `paths`.
+priv fn path_id(mut w: Walk, path: str) -> u32 {
+    match w.paths.index_of_str_opt(path) {
+        .Some(i) => i.to_u32(),
+        .None => {
+            let id = w.path_uses.len().to_u32()
+            let v: view str = path[..]
+            w.paths.insert_str_view(v, 0)
+            w.path_uses.push(NONE)
+            id
+        },
+    }
+}
+
+/// The index in `facts.internal` of what the file takes from the imported file `path`
+/// (knip: `internal.get(filePath)`), or `NONE`.
+@inline
+priv fn uses_of(w: Walk, path: u32) -> u32 {
+    w.path_uses[path]
+}
+
+/// The JavaScript position of byte offset `at` of the source text `s`.
+priv fn pos_at(w: Walk, s: str, at: u32) -> fknip.model.Pos {
+    let p = w.lines.locate(s, at)
+    fknip.model.Pos { pos: p.offset, line: p.line, col: p.col }
+}
+
+/// True when the byte range of node `n` lies inside a `namespace` block met so far.
+priv fn in_namespace(w: Walk, a: fknip.syntax.Ast, n: u32) -> bool {
+    let start = a.start(n)
+    let end = a.end(n)
+    for r in w.ns_ranges {
+        if start >= r.start && end <= r.end {
+            return true
+        }
+    }
+    false
+}
+
+/// knip's `isShadowedIn`: is `name` at byte offset `pos` a local binding and not the import?
+priv fn is_shadowed(w: Walk, id: u32, pos: u32) -> bool {
+    if id == NONE {
+        return false
+    }
+    let info = w.info[id]
+    if info.shadow == NONE {
+        return false
+    }
+    let at = info.shadow
+    if info.local != NONE && w.locals[info.local].scope_end != 0 {
+        let scope_start = w.locals[info.local].scope_start
+        let scope_end = w.locals[info.local].scope_end
+        while at != NONE {
+            let r = w.shadows[at]
+            if r.start < scope_start {
+                break
+            }
+            if !(r.start == scope_start && r.end >= scope_end) && pos >= r.start && pos < r.end {
+                return true
+            }
+            at = r.next
+        }
+        return false
+    }
+    while at != NONE {
+        let r = w.shadows[at]
+        if pos >= r.start && pos < r.end {
+            return true
+        }
+        at = r.next
+    }
+    false
+}
+
+/// knip's `_addShadowRange`.
+priv fn add_shadow_range(mut w: Walk, id: u32, start: u32, end: u32) {
+    let at = w.shadows.len().to_u32()
+    w.shadows.push(ShadowRange { start, end, next: w.info[id].shadow })
+    w.info[id].shadow = at
+}
+
+/// True when the list of links that starts at `head` holds `name`.
+priv fn links_have(w: Walk, head: u32, name: u32) -> bool {
+    let at = head
+    while at != NONE {
+        if w.links[at].name == name {
+            return true
+        }
+        at = w.links[at].next
+    }
+    false
+}
+
+/// A new list head: `name` put before the list that starts at `head`.
+priv fn links_push(mut w: Walk, head: u32, name: u32) -> u32 {
+    let at = w.links.len().to_u32()
+    w.links.push(Link { name, next: head })
+    at
+}
+
+/// knip: `addLocalToExport`.
+priv fn add_local_to_export(mut w: Walk, local: u32, exported: u32) {
+    let head = w.info[local].to_exports
+    if !links_have(w, head, exported) {
+        w.info[local].to_exports = links_push(mut w, head, exported)
+    }
+}
+
+/// knip: `_addRefInExport`.
+priv fn add_ref_in_export(mut w: Walk, name: u32, export: u32) {
+    let head = w.info[name].in_exports
+    if !links_have(w, head, export) {
+        w.info[name].in_exports = links_push(mut w, head, export)
+    }
+}

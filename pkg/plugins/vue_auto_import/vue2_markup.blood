@@ -1,0 +1,393 @@
+namespace fknip.plugins.vue_auto_import
+
+// How Vue 2 reads HTML (`parseHTML` of `@vue/compiler-sfc` 2.7), for a whole component
+// and for its template.
+
+/// The elements of a Vue 2 template without a closing tag.
+priv const VUE2_VOID: [str; 17] = [
+    "area", "base", "br", "col", "embed", "frame", "hr", "img", "input", "isindex", "keygen", "link", "meta", "param",
+    "source", "track", "wbr",
+]
+
+/// The elements that an element of the same name closes.
+priv const LEFT_OPEN: [str; 12] = [
+    "colgroup", "dd", "dt", "li", "options", "p", "td", "tfoot", "th", "thead", "tr", "source",
+]
+
+/// The elements that close an open `<p>`.
+priv const NOT_PHRASING: [str; 51] = [
+    "address", "article", "aside", "base", "blockquote", "body", "caption", "col", "colgroup", "dd", "details",
+    "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5",
+    "h6", "head", "header", "hgroup", "hr", "html", "legend", "li", "menuitem", "meta", "optgroup", "option", "param",
+    "rp", "rt", "source", "style", "summary", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track",
+]
+
+@derive(Copy, Eq)
+priv enum EventKind {
+    Open
+    Close
+    Text
+}
+
+/// What the reader meets, in order.
+priv struct MarkupEvent {
+    kind: EventKind
+    /// The tag of `Open` and `Close`, as written where the element opens.
+    tag: str
+    attributes: Vec<Attribute>
+    /// `Open` of an element without content: no `Close` follows.
+    unary: bool
+    /// The bytes of the tag or of the text in the source.
+    from: u64
+    to: u64
+}
+
+/// The events of a source, and whether Vue reports an error for its markup (an element
+/// that is never closed, a broken tag).
+priv struct Markup {
+    events: Vec<MarkupEvent>
+    has_error: bool
+}
+
+@inline
+priv fn is_markup_space(c: u8) -> bool {
+    is_space(c) || c == 11
+}
+
+/// The offset behind the tag name at `from`: letters, digits, `-`, `.`, `_` and anything
+/// that is not ASCII, with one `prefix:` in front. `from` itself when there is none.
+priv fn name_end(b: [u8], from: u64) -> u64 {
+    let end = simple_name_end(b, from)
+    if end > from && end < b.len() && b[end] == ':' {
+        let rest = simple_name_end(b, end + 1)
+        if rest > end + 1 {
+            return rest
+        }
+    }
+    end
+}
+
+priv fn simple_name_end(b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    if from >= n || !(is_letter(b[from]) || b[from] == '_') {
+        return from
+    }
+    let i = from + 1
+    while i < n && (is_letter(b[i]) || (b[i] >= '0' && b[i] <= '9') || b[i] == '-' || b[i] == '.' || b[i] == '_' || b[i] >= 0x80) {
+        i += 1
+    }
+    i
+}
+
+/// The offset behind `</name ...>` at `at`, or 0 when there is no closing tag there.
+priv fn close_tag_end(b: [u8], at: u64) -> u64 {
+    if at + 2 >= b.len() || b[at] != '<' || b[at + 1] != '/' || name_end(b, at + 2) == at + 2 {
+        return 0
+    }
+    let end = after_gt(b, at + 2)
+    if b[end - 1] == '>' { end } else { 0 }
+}
+
+/// True when the `<` at `at` starts something: a tag, a comment, a declaration.
+priv fn starts_markup(b: [u8], at: u64) -> bool {
+    let n = b.len()
+    if close_tag_end(b, at) > 0 || name_end(b, at + 1) > at + 1 {
+        return true
+    }
+    at + 2 < n && b[at + 1] == '!' && (b[at + 2] == '[' || (b[at + 2] == '-' && at + 3 < n && b[at + 3] == '-'))
+}
+
+/// The offset behind the attribute name at `from`; `from` when there is none. A dynamic
+/// argument (`:[a b]`) may hold spaces and quotes.
+priv fn attribute_name_end(b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let i = from
+    if i < n && (b[i] == '@' || b[i] == ':' || b[i] == '#') {
+        i += 1
+    } else if i + 1 < n && b[i] == 'v' && b[i + 1] == '-' {
+        i += 2
+        while i < n && (is_letter(b[i]) || (b[i] >= '0' && b[i] <= '9') || b[i] == '-' || b[i] == '_') {
+            i += 1
+        }
+        i = if i < n && b[i] == ':' { i + 1 } else { from }
+    }
+    if i > from && i + 1 < n && b[i] == '[' && b[i + 1] != '=' {
+        let k = i + 2
+        while k < n && b[k] != ']' && b[k] != '=' {
+            k += 1
+        }
+        i = if k < n && b[k] == ']' { k + 1 } else { from }
+    } else {
+        i = from
+    }
+    while i < n && !is_markup_space(b[i]) && b[i] != '"' && b[i] != '\'' && b[i] != '<' && b[i] != '>' && b[i] != '/' && b[i] != '=' {
+        i += 1
+    }
+    i
+}
+
+/// The reader: the open elements and the events so far.
+priv struct MarkupReader {
+    out: Markup
+    open: Vec<str>
+    is_template: bool
+}
+
+/// Closes the elements down to the innermost `tag`, or all of them when `tag` is empty.
+priv fn close_elements(mut r: MarkupReader, tag: str, from: u64, to: u64) {
+    let name = fknip.text.to_lower_case(tag)
+    let at = r.open.len()
+    if tag.len() == 0 {
+        at = 0
+    } else {
+        while at > 0 && fknip.text.to_lower_case(r.open[at - 1]) != name {
+            at -= 1
+        }
+        if at == 0 {
+            if name == "br" || name == "p" {
+                r.out.events.push(MarkupEvent { kind: .Open, tag: tag.clone(), attributes: [], unary: name == "br", from, to })
+                if name == "p" {
+                    r.out.events.push(MarkupEvent { kind: .Close, tag: tag.clone(), attributes: [], unary: false, from, to })
+                }
+            }
+            return
+        }
+        at -= 1
+    }
+    let i = r.open.len()
+    while i > at {
+        i -= 1
+        if i > at || tag.len() == 0 {
+            r.out.has_error = true
+        }
+        r.out.events.push(MarkupEvent { kind: .Close, tag: r.open[i].clone(), attributes: [], unary: false, from, to })
+    }
+    r.open.truncate(at)
+}
+
+/// The attributes of the tag whose name ends at `from`, into `event`, and where the tag
+/// ends. A tag that is not complete gives `ok` false; what was read of it is lost.
+priv struct TagEnd {
+    ok: bool
+    at: u64
+}
+
+priv fn read_attributes(src: str, from: u64, mut event: MarkupEvent) -> TagEnd {
+    let b: [u8] = src
+    let n = b.len()
+    let i = from
+    loop {
+        let k = i
+        while k < n && is_markup_space(b[k]) {
+            k += 1
+        }
+        if k < n && b[k] == '>' {
+            return TagEnd { ok: true, at: k + 1 }
+        }
+        if k + 1 < n && b[k] == '/' && b[k + 1] == '>' {
+            event.unary = true
+            return TagEnd { ok: true, at: k + 2 }
+        }
+        let name_to = attribute_name_end(b, k)
+        if name_to == k {
+            return TagEnd { ok: false, at: i }
+        }
+        let name = src[k..name_to].clone()
+        i = name_to
+        let value = ""
+        let v = name_to
+        while v < n && is_markup_space(b[v]) {
+            v += 1
+        }
+        if v < n && b[v] == '=' {
+            v += 1
+            while v < n && is_markup_space(b[v]) {
+                v += 1
+            }
+            if v < n && (b[v] == '"' || b[v] == '\'') {
+                let quote = b[v]
+                let close = v + 1
+                while close < n && b[close] != quote {
+                    close += 1
+                }
+                if close < n {
+                    value = decode_references(src[v + 1..close], true)
+                    i = close + 1
+                    while i < n && b[i] == quote {
+                        i += 1
+                    }
+                }
+            } else {
+                let to = v
+                while to < n && !is_markup_space(b[to]) && b[to] != '"' && b[to] != '\'' && b[to] != '=' && b[to] != '<' && b[to] != '>' && b[to] != '`' {
+                    to += 1
+                }
+                if to > v {
+                    value = decode_references(src[v..to], true)
+                    i = to
+                }
+            }
+        }
+        event.attributes.push(Attribute { name, value, has_value: true })
+    }
+}
+
+/// True when the content of `tag` is text.
+priv fn is_plain_text(tag: str) -> bool {
+    fknip.plugins.is_one_of(fknip.text.to_lower_case(tag), ["script", "style", "textarea"])
+}
+
+/// Where `</tag` starts at or after `from`, whatever the case of its letters, when a `>`
+/// follows; the length of `b` when it does not.
+priv fn plain_text_end(b: [u8], from: u64, tag: str) -> u64 {
+    let name: [u8] = fknip.text.to_lower_case(tag)
+    let n = b.len()
+    let i = from
+    while i + 2 + name.len() < n {
+        if b[i] == '<' && b[i + 1] == '/' {
+            let k: u64 = 0
+            while k < name.len() && (b[i + 2 + k] | 0x20) == name[k] {
+                k += 1
+            }
+            if k == name.len() && b[after_gt(b, i + 2 + k) - 1] == '>' {
+                return i
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+/// True when `<!doctype ` is at `at`.
+priv fn is_doctype(b: [u8], at: u64) -> bool {
+    let expected: [u8] = "<!doctype "
+    for k in 0..expected.len() {
+        if (b[at + k] | 0x20) != (expected[k] | 0x20) {
+            return false
+        }
+    }
+    true
+}
+
+/// Reads `src`. For a template, elements without a closing tag and those HTML closes by
+/// itself are known; a whole component has none.
+priv fn read_markup(src: str, is_template: bool) -> Markup {
+    let b: [u8] = src
+    let n = b.len()
+    let r = MarkupReader { out: Markup { events: [], has_error: false }, open: [], is_template }
+    let at: u64 = 0
+    while at < n {
+        if r.open.len() > 0 && is_plain_text(r.open[r.open.len() - 1]) {
+            let tag = r.open[r.open.len() - 1].clone()
+            let end = plain_text_end(b, at, tag)
+            if end >= n {
+                close_elements(mut r, tag, at, at)
+                push_text(mut r, at, n)
+                if r.open.len() == 0 {
+                    r.out.has_error = true
+                }
+                break
+            }
+            push_text(mut r, at, end)
+            let after = after_gt(b, end)
+            close_elements(mut r, tag, end, after)
+            at = after
+            continue
+        }
+        let text_from = at
+        if b[at] == '<' {
+            if at + 3 < n && b[at + 1] == '!' && b[at + 2] == '-' && b[at + 3] == '-' {
+                let end = find_bytes(b, "-->", at)
+                if end < n {
+                    at = end + 3
+                    continue
+                }
+            }
+            if at + 2 < n && b[at + 1] == '!' && b[at + 2] == '[' {
+                let end = find_bytes(b, "]>", at)
+                if end < n {
+                    at = end + 2
+                    continue
+                }
+            }
+            if at + 10 < n && is_doctype(b, at) && b[at + 10] != '>' {
+                let end = after_gt(b, at + 10)
+                if b[end - 1] == '>' {
+                    at = end
+                    continue
+                }
+            }
+            let close = close_tag_end(b, at)
+            if close > 0 {
+                let name = src[at + 2..name_end(b, at + 2)].clone()
+                close_elements(mut r, name, at, close)
+                at = close
+                continue
+            }
+            let name_to = name_end(b, at + 1)
+            if name_to > at + 1 {
+                let event = MarkupEvent { kind: .Open, tag: src[at + 1..name_to].clone(), attributes: [], unary: false, from: at, to: at }
+                let end = read_attributes(src, name_to, mut event)
+                at = end.at
+                if end.ok {
+                    event.to = at
+                    open_element(mut r, move event)
+                    continue
+                }
+                // What is left of a broken tag is text.
+                text_from = at
+            }
+        }
+        let end = text_from
+        while end < n && b[end] != '<' {
+            end += 1
+        }
+        while end < n && !starts_markup(b, end) {
+            end += 1
+            while end < n && b[end] != '<' {
+                end += 1
+            }
+        }
+        if end == at && at < n && !starts_text(b, at) {
+            // Vue cannot read on: the rest is text.
+            end = n
+            r.out.has_error = r.out.has_error || r.open.len() == 0
+        }
+        push_text(mut r, text_from, end)
+        at = end
+    }
+    close_elements(mut r, "", n, n)
+    move r.out
+}
+
+/// True when the reader can go on at `at`: a complete tag or comment starts there.
+priv fn starts_text(b: [u8], at: u64) -> bool {
+    close_tag_end(b, at) > 0 || name_end(b, at + 1) > at + 1
+}
+
+priv fn push_text(mut r: MarkupReader, from: u64, to: u64) {
+    if to > from {
+        r.out.events.push(MarkupEvent { kind: .Text, tag: "", attributes: [], unary: false, from, to })
+    }
+}
+
+/// Adds the element that `event` opens, after closing those it ends in a template.
+priv fn open_element(mut r: MarkupReader, move event: MarkupEvent) {
+    if r.is_template {
+        let last = if r.open.len() > 0 { r.open[r.open.len() - 1].clone() } else { "" }
+        if last == "p" && fknip.plugins.is_one_of(event.tag, NOT_PHRASING) {
+            close_elements(mut r, "p", event.from, event.from)
+            last = if r.open.len() > 0 { r.open[r.open.len() - 1].clone() } else { "" }
+        }
+        if last == event.tag && fknip.plugins.is_one_of(event.tag, LEFT_OPEN) {
+            close_elements(mut r, last, event.from, event.from)
+        }
+        if fknip.plugins.is_one_of(event.tag, VUE2_VOID) {
+            event.unary = true
+        }
+    }
+    if !event.unary {
+        r.open.push(event.tag.clone())
+    }
+    r.out.events.push(move event)
+}

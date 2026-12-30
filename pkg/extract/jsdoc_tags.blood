@@ -1,0 +1,138 @@
+namespace fknip.extract
+
+/// The text of a comment without its delimiters (oxc's `comment.value`), as a byte range.
+priv fn comment_value(c: fknip.syntax.Comment) -> Span {
+    let from = c.start + 2
+    let to = if c.block && c.end >= from + 2 { c.end - 2 } else { c.end }
+    Span { start: if from > to { to } else { from }, end: to }
+}
+
+priv fn is_tag_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// knip's `buildJSDocTagLookup`: gathers the `@tags` of every comment and files them under
+/// the offset of the first token after the run of comments they are in. A line comment
+/// only counts when it is alone on its line.
+priv fn build_tag_sets(mut w: Walk, a: fknip.syntax.Ast, s: str) {
+    let b: [u8] = s
+    let len = b.len()
+    let reach = len.to_u32()
+    let count = a.comments.len()
+    for back in 0..count {
+        let i = count - 1 - back
+        let c = a.comments[i]
+        let end = c.end.to_u64()
+        while end < len && (b[end] == ' ' || b[end] == '\t' || b[end] == '\n' || b[end] == '\r') {
+            end += 1
+        }
+        if i + 1 >= count || a.comments[i + 1].start.to_u64() != end {
+            reach = end.to_u32()
+        }
+        let v = comment_value(c)
+        let at = v.start.to_u64()
+        let stop = v.end.to_u64()
+        while at < stop && b[at] != '@' {
+            at += 1
+        }
+        if at >= stop {
+            continue
+        }
+        if !c.block {
+            let start = c.start.to_u64()
+            while start > 0 && (b[start - 1] == ' ' || b[start - 1] == '\t') {
+                start -= 1
+            }
+            if start > 0 && b[start - 1] != '\n' && b[start - 1] != '\r' {
+                continue
+            }
+        }
+        let first = w.tag_spans.len().to_u32()
+        while at < stop {
+            let e = at + 1
+            while e < stop && is_tag_char(b[e]) {
+                e += 1
+            }
+            if e > at + 1 {
+                w.tag_spans.push(Span { start: at.to_u32(), end: e.to_u32() })
+            }
+            at = e
+            while at < stop && b[at] != '@' {
+                at += 1
+            }
+        }
+        let last = w.tag_spans.len().to_u32()
+        if last == first {
+            continue
+        }
+        let sets = w.tag_sets.len()
+        if sets > 0 && w.tag_sets[sets - 1].reach == reach {
+            w.tag_sets[sets - 1].to = last
+        } else {
+            w.tag_sets.push(TagSet { reach, from: first, to: last })
+        }
+    }
+}
+
+/// knip's `getJSDocTags(nodeStart)`: the tag set filed under byte offset `start`, or `NONE`.
+priv fn tags_at(w: Walk, start: u32) -> u32 {
+    // The sets are in descending order of `reach`.
+    let lo: u64 = 0
+    let hi = w.tag_sets.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = w.tag_sets[mid].reach
+        if r == start {
+            return mid.to_u32()
+        }
+        if r > start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    NONE
+}
+
+/// True when tag set `set` holds `tag` (written with its `@`).
+priv fn tag_set_has(w: Walk, s: str, set: u32, tag: str) -> bool {
+    if set == NONE {
+        return false
+    }
+    let t = w.tag_sets[set]
+    for i in t.from..t.to {
+        let sp = w.tag_spans[i]
+        if s[sp.start.to_u64()..sp.end.to_u64()] == tag {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds the tags of `set` to `out`, each once.
+priv fn tag_set_add_to(w: Walk, s: str, set: u32, mut out: Vec<str>) {
+    if set == NONE {
+        return
+    }
+    let t = w.tag_sets[set]
+    for i in t.from..t.to {
+        let sp = w.tag_spans[i]
+        let tag: view str = s[sp.start.to_u64()..sp.end.to_u64()]
+        let known = false
+        for o in out {
+            if o == tag {
+                known = true
+            }
+        }
+        if !known {
+            out.push(own(tag))
+        }
+    }
+}
+
+/// The tags of `set`, each once, in the order knip's set has them.
+priv fn tag_set_texts(w: Walk, s: str, set: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    tag_set_add_to(w, s, set, mut out)
+    out
+}

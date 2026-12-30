@@ -1,0 +1,12 @@
+namespace fknip.plugins.yorkie
+
+/// knip: `resolveConfig`: what the commands of the `gitHooks` section use. Nothing else
+/// refers to yorkie itself.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    out.dependency("yorkie")
+    for hook in ctx.values(config) {
+        for script in ctx.strs(hook) {
+            out.append(ctx.inputs_from_script(script))
+        }
+    }
+}

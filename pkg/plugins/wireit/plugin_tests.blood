@@ -1,0 +1,26 @@
+namespace fknip.plugins.wireit
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("wireit ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: the command of each script" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"wireit":"1"},"wireit":{"a":{"command":"tsc -b","dependencies":["b"]},"b":{"command":"node ./x.js"},"c":{"dependencies":["a"]},"d":{"command":""}}}"#)?
+        fknip.plugins.fixture_put("/p/x.js", "")?
+        assert found()? == [
+            "wireit binary:tsc",
+            "wireit binary:node",
+            "wireit deferResolveEntry:./x.js optional",
+        ]
+    }
+}

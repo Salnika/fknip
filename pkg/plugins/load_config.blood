@@ -1,0 +1,121 @@
+namespace fknip.plugins
+
+// How a configuration file becomes a value (knip: `loadConfigForPlugin` of
+// `util/plugin.ts` and `load` of `util/loader.ts`).
+
+/// `get(obj, "a.b")` of knip's `util/object.ts`: follows the dot-separated keys of `path`.
+pub fn get_dotted(doc: fknip.data.Doc, v: u32, path: str) -> u32 {
+    let at = v
+    for key in path.split(".") {
+        at = doc.get(at, key)
+    }
+    at
+}
+
+/// The message of the JavaScript error for a file that cannot be read.
+priv fn not_found(path: str) -> LoadFailure {
+    LoadFailure { message: "ENOENT: no such file or directory, open '$path'" }
+}
+
+/// The message knip ends up printing for JSON text that is refused: the one of
+/// `JSON.parse` on the text without comments.
+priv fn json_failure(text: str) -> LoadFailure {
+    let stripped = fknip.data.strip_json_comments_compact(text, true)
+    LoadFailure { message: fknip.config.json_parse_error(stripped) ?? "Unexpected token in JSON" }
+}
+
+/// knip's `parseJSONC(path, text)` into `ctx.ev.doc`: JSON with comments and trailing
+/// commas.
+pub fn parse_jsonc(mut ctx: Ctx, text: str) -> u32 fails { LoadFailure } {
+    fknip.data.parse_jsonc_into(mut ctx.ev.doc, text) catch {
+        fknip.data.Error { .. } => fail json_failure(text)
+    }
+}
+
+/// knip's `parseYAML(text)` into `ctx.ev.doc`.
+pub fn parse_yaml(mut ctx: Ctx, text: str) -> u32 fails { LoadFailure } {
+    fknip.data.parse_yaml_into(mut ctx.ev.doc, text) catch {
+        fknip.data.Error { message, .. } => fail LoadFailure { message }
+    }
+}
+
+/// Every document of a YAML stream as one array, into `ctx.ev.doc` (knip:
+/// `parseAllDocuments(text).map(document => document.toJS())`).
+pub fn parse_yaml_all(mut ctx: Ctx, text: str) -> u32 fails { LoadFailure } {
+    fknip.data.parse_yaml_all_into(mut ctx.ev.doc, text) catch {
+        fknip.data.Error { message, .. } => fail LoadFailure { message }
+    }
+}
+
+/// knip's `load(path)`: the value of a configuration file, chosen by its name. A name
+/// ending in `rc` is JSON with comments or else YAML; `.yaml`/`.yml` YAML; no extension
+/// the text itself; `.json` JSON (comments tolerated); `.jsonc`/`.json5` JSON with
+/// comments; `.toml` TOML; anything else is a JavaScript or TypeScript module, evaluated
+/// by `fknip.eval`.
+pub fn load_file(mut ctx: Ctx, path: str) -> u32 needs { std.sys.Fs } fails { LoadFailure } {
+    if ctx.preloaded_errors.get_view(path) is .Some(message) {
+        fail LoadFailure { message: message.to_owned() }
+    }
+    if ctx.preloaded.lookup(path) is .Some(value) {
+        return value
+    }
+    if ctx.preloaded_only {
+        return fknip.data.UNDEFINED
+    }
+    let ext = fknip.vfs.extname(path).to_owned()
+    let is_rc = path.ends_with("rc")
+    let is_data = is_rc || ext == ".yaml" || ext == ".yml" || ext == "" || ext == ".json" || ext == ".jsonc" || ext == ".json5" || ext == ".toml"
+    if !is_data {
+        return ctx.ev.load(path) catch {
+            fknip.eval.LoadError { message } => fail LoadFailure { message }
+        }
+    }
+    let .Some(text) = fknip.vfs.read_text(path) else {
+        fail not_found(path)
+    }
+    if is_rc {
+        if (try fknip.data.parse_jsonc_into(mut ctx.ev.doc, text)) is .Ok(v) {
+            return v
+        }
+        return parse_yaml(mut ctx, text)?
+    }
+    if ext == ".yaml" || ext == ".yml" {
+        return parse_yaml(mut ctx, text)?
+    }
+    if ext == "" {
+        return ctx.ev.doc.add_str(text)
+    }
+    if ext == ".json" {
+        let clean = fknip.vfs.strip_bom(text).to_owned()
+        return fknip.data.parse_json_or_jsonc_into(mut ctx.ev.doc, clean) catch {
+            fknip.data.Error { .. } => fail json_failure(clean)
+        }
+    }
+    if ext == ".jsonc" || ext == ".json5" {
+        return parse_jsonc(mut ctx, text)?
+    }
+    fknip.data.parse_toml_into(mut ctx.ev.doc, text) catch {
+        fknip.data.Error { message, .. } => fail LoadFailure { message }
+    }
+}
+
+/// knip's `loadConfigForPlugin`: the value `resolve_config` of plugin `id` gets for the
+/// configuration file `ctx.config_file_path`. For the workspace's `package.json` it is
+/// the plugin's section of the manifest.
+pub fn load_config_for_plugin(mut ctx: Ctx, id: u64) -> u32 needs { std.sys.Fs } fails { LoadFailure } {
+    if ctx.config_file_name == "package.json" {
+        if plugin_hooks(id) & HOOK_PACKAGE_JSON_PATH != 0 {
+            return call_package_json_path(id, mut ctx)
+        }
+        let key = if ctx.registry.metas[id].package_json_path.len() > 0 { ctx.registry.metas[id].package_json_path.clone() } else { plugin_name(id) }
+        return get_dotted(ctx.ev.doc, ctx.manifest, key)
+    }
+    let path = ctx.config_file_path.clone()
+    if plugin_hooks(id) & HOOK_PARSE_CONFIG != 0 {
+        let .Some(text) = fknip.vfs.read_text(path) else {
+            fail not_found(path)
+        }
+        return call_parse_config(id, mut ctx, text)?
+    }
+    load_file(mut ctx, path)?
+}

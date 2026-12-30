@@ -1,0 +1,111 @@
+namespace fknip.plugins.lefthook
+
+/// knip: `config` as a function: the Lefthook files, and the hook files of the git
+/// repository the workspace is in.
+pub fn config_patterns(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for kind in ["lefthook", ".lefthook", ".config/lefthook", "lefthook-local", ".lefthook-local", ".config/lefthook-local"] {
+        out.push("$kind.{yml,yaml,json,jsonc,toml}")
+    }
+    for path in fknip.plugins.git_hook_paths(".git/hooks", true, cwd) {
+        out.push(path.clone())
+    }
+    out
+}
+
+/// One `run` command of the configuration and the `root` it runs in.
+priv struct Command {
+    run: str
+    root: str
+}
+
+/// knip's `findCommands`: every `run` text at any depth, with the nearest `root` above it.
+priv fn find_commands(ctx: fknip.plugins.Ctx, value: u32, parent_root: str, depth: u32, mut commands: Vec<Command>) {
+    if !ctx.is_object_like(value) || depth > 100 {
+        return
+    }
+    let own_root = ctx.get(value, "root")
+    let root = if ctx.is_str(own_root) && ctx.str(own_root).len() > 0 { ctx.str(own_root) } else { parent_root.clone() }
+    let run = ctx.get(value, "run")
+    if ctx.is_str(run) {
+        commands.push(Command { run: ctx.str(run), root: root.clone() })
+    }
+    for item in ctx.values(value) {
+        find_commands(ctx, item, root, depth + 1, mut commands)
+    }
+}
+
+/// knip's `getScriptCommands`: Lefthook runs `<runner> <source_dir>/<hook>/<script>`.
+priv fn script_commands(ctx: fknip.plugins.Ctx, config: u32) -> Vec<str> {
+    let source_dir = ctx.str_or(ctx.get(config, "source_dir"), ".lefthook")
+    let commands: Vec<str> = []
+    for hook in ctx.keys(config) {
+        let hook_config = ctx.get(config, hook)
+        if !ctx.is_object_like(hook_config) {
+            continue
+        }
+        for holder in ctx.find_by_key_deep(hook_config, "scripts") {
+            let scripts = ctx.get(holder, "scripts")
+            if !ctx.is_object_like(scripts) {
+                continue
+            }
+            for script in ctx.keys(scripts) {
+                let runner = ctx.get(ctx.get(scripts, script), "runner")
+                if ctx.truthy(runner) {
+                    commands.push("${ctx.string_of(runner)} ${fknip.vfs.join(fknip.vfs.join(source_dir, hook), script)}")
+                }
+            }
+        }
+        for job in ctx.find_by_key_deep(hook_config, "script") {
+            let runner = ctx.get(job, "runner")
+            let script = ctx.get(job, "script")
+            if ctx.truthy(runner) && ctx.is_str(script) {
+                commands.push("${ctx.string_of(runner)} ${fknip.vfs.join(fknip.vfs.join(source_dir, hook), ctx.str(script))}")
+            }
+        }
+    }
+    commands
+}
+
+/// knip: `resolveConfig`. A Lefthook file gives the commands its hooks run; a git hook
+/// file (no extension) is a script that counts when it runs a development dependency.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if ctx.is_production {
+        return
+    }
+    let dev_dependencies = ctx.keys(ctx.get(ctx.manifest, "devDependencies"))
+    if fknip.vfs.extname(ctx.config_file_name) != "" {
+        let commands: Vec<Command> = []
+        find_commands(ctx, config, "", 0, mut commands)
+        for command in commands {
+            let dir = if command.root.len() > 0 { fknip.vfs.to_absolute(command.root, ctx.root_cwd) } else { ctx.cwd.clone() }
+            let scripts: Vec<str> = [command.run.clone()]
+            let found = ctx.inputs_from_scripts(scripts, fknip.plugins.ScriptRun { optional_binaries: true })
+            for input in move found {
+                out.push(fknip.plugins.in_dir(move input, dir))
+            }
+        }
+        let hook_scripts = script_commands(ctx, config)
+        out.append(ctx.inputs_from_scripts(hook_scripts, fknip.plugins.ScriptRun { optional_binaries: true }))
+        // knip adds the Lefthook package itself when the `CI` variable is set: the
+        // recordings fknip is compared with are made with it.
+        if ctx.env_var("CI").len() > 0 {
+            for enabler in ["lefthook", "@arkweid/lefthook", "@evilmartians/lefthook"] {
+                if dev_dependencies.contains(enabler) {
+                    out.dependency(enabler)
+                }
+            }
+        }
+        return
+    }
+    if !ctx.truthy(config) {
+        return
+    }
+    let found = ctx.inputs_from_script(ctx.string_of(config))
+    for input in move found {
+        if dev_dependencies.contains(input.specifier) {
+            out.push(input)
+            return
+        }
+    }
+}

@@ -1,0 +1,20 @@
+namespace fknip.plugins.typescript_content_mapper
+
+/// knip: `isEnabled`: `package.json` has `typescript.contentMapper`.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool {
+    o.manifest.doc.truthy(fknip.plugins.get_dotted(o.manifest.doc, o.manifest.doc.root, "typescript.contentMapper"))
+}
+
+/// knip: `resolveConfig`: the command in `exec`, given as a list of arguments; the files
+/// it runs count in production.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let exec = ctx.get(config, "exec")
+    let words = ctx.strs(exec)
+    if !ctx.is_array(exec) || words.len() != ctx.len(exec) {
+        return
+    }
+    for input in ctx.inputs_from_script(fknip.shell.to_shell_command(words)) {
+        let is_file = input.kind == .Entry || input.kind == .DeferResolveEntry
+        out.push(if is_file { fknip.plugins.in_production(input.clone()) } else { input.clone() })
+    }
+}

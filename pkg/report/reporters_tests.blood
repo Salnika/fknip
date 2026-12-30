@@ -1,0 +1,195 @@
+namespace fknip.report
+
+// Expected texts: what the reporters of knip 6.59.0 write for the same data (the sample of
+// `sample_tests.blood`), taken from Node.
+
+test "reporter symbols: the sample" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("symbols", false, .None)
+        assert sink.out == "Unused files (1)\nsrc/unused.ts\nUnused dependencies (1)\nlodash  package.json:5:6\nUnlisted dependencies (1)\nreact/jsx-runtime  src/a.ts:1:20\nUnused exports (2)\nfoo  function  src/a.ts:3:14\nbar  variable  src/a.ts:7:14\nUnused exported enum members (1)\nA  E  src/e.ts:2:3\nDuplicate exports (1)\nx|y  src/a.ts\n"
+        assert sink.err == "Configuration hints (1)\nleft-pad  Remove from knip.json → ignoreDependencies\nTag hints (1)\nUnused tag in src/a.ts: foo → @internal\n"
+    }
+}
+
+test "reporter symbols max 1: the sample" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("symbols", false, .Some(1))
+        assert sink.out == "Unused files (1)\nsrc/unused.ts\nUnused dependencies (1)\nlodash  package.json:5:6\nUnlisted dependencies (1)\nreact/jsx-runtime  src/a.ts:1:20\nUnused exports (2)\nfoo  function  src/a.ts:3:14\n…1 more items\nUnused exported enum members (1)\nA  E  src/e.ts:2:3\nDuplicate exports (1)\nx|y  src/a.ts\n"
+        assert sink.err == "Configuration hints (1)\nleft-pad  Remove from knip.json → ignoreDependencies\nTag hints (1)\nUnused tag in src/a.ts: foo → @internal\n"
+    }
+}
+
+test "reporter compact: the sample" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("compact", false, .None)
+        assert sink.out == "Unused files (1)\nsrc/unused.ts: src/unused.ts\nUnused dependencies (1)\npackage.json: lodash\nUnlisted dependencies (1)\nsrc/a.ts: react\nUnused exports (1)\nsrc/a.ts: foo, bar\nUnused exported enum members (1)\nsrc/e.ts: A (E)\nDuplicate exports (1)\nsrc/a.ts: x, y\n"
+        assert sink.err == ""
+    }
+}
+
+test "reporter compact max 1: the sample" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("compact", false, .Some(1))
+        assert sink.out == "Unused files (1)\nsrc/unused.ts: src/unused.ts\nUnused dependencies (1)\npackage.json: lodash\nUnlisted dependencies (1)\nsrc/a.ts: react\nUnused exports (1)\nsrc/a.ts: foo, bar\nUnused exported enum members (1)\nsrc/e.ts: A (E)\nDuplicate exports (1)\nsrc/a.ts: x, y\n"
+        assert sink.err == ""
+    }
+}
+
+test "reporter cycles: the sample" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("cycles", false, .None)
+        assert sink.out == ""
+        assert sink.err == ""
+    }
+}
+
+test "reporter disclosure: the sample" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("disclosure", false, .None)
+        assert sink.out == "<details>\n<summary>Unused files (1)</summary>\n\n```\nsrc/unused.ts\n```\n\n</details>\n\n<details>\n<summary>Unused dependencies (1)</summary>\n\n```\nlodash  package.json:5:6\n```\n\n</details>\n\n<details>\n<summary>Unlisted dependencies (1)</summary>\n\n```\nreact  src/a.ts:1:20\n```\n\n</details>\n\n<details>\n<summary>Unused exports (2)</summary>\n\n```\nfoo  function  src/a.ts:3:14\nbar  variable  src/a.ts:7:14\n```\n\n</details>\n\n<details>\n<summary>Unused exported enum members (1)</summary>\n\n```\nA  E  src/e.ts:2:3\n```\n\n</details>\n\n<details>\n<summary>Duplicate exports (1)</summary>\n\n```\nx, y  src/a.ts\n```\n\n</details>\n\n"
+        assert sink.err == ""
+    }
+}
+
+test "reporter codeclimate: the sample" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("codeclimate", false, .None)
+        assert sink.out == "[{\"type\":\"issue\",\"check_name\":\"Unused files\",\"description\":\"Unused file: src/unused.ts\",\"categories\":[\"Bug Risk\"],\"location\":{\"path\":\"src/unused.ts\",\"lines\":{\"begin\":0,\"end\":0}},\"severity\":\"major\",\"fingerprint\":\"84f1f4a96a6d0de7880a1ed7357f9751\"},{\"type\":\"issue\",\"check_name\":\"Unused dependencies\",\"description\":\"Unused dependency: lodash\",\"categories\":[\"Bug Risk\"],\"location\":{\"path\":\"package.json\",\"positions\":{\"begin\":{\"line\":5,\"column\":6},\"end\":{\"line\":5,\"column\":6}}},\"severity\":\"major\",\"fingerprint\":\"755049f9489247bc4c777c2762edca6c\"},{\"type\":\"issue\",\"check_name\":\"Unlisted dependencies\",\"description\":\"Unlisted dependency: react\",\"categories\":[\"Bug Risk\"],\"location\":{\"path\":\"src/a.ts\",\"positions\":{\"begin\":{\"line\":1,\"column\":20},\"end\":{\"line\":1,\"column\":20}}},\"severity\":\"major\",\"fingerprint\":\"b91db2ced9b16bf59257050d3b0b1b60\"},{\"type\":\"issue\",\"check_name\":\"Unused exports\",\"description\":\"Unused export: foo\",\"categories\":[\"Bug Risk\"],\"location\":{\"path\":\"src/a.ts\",\"positions\":{\"begin\":{\"line\":3,\"column\":14},\"end\":{\"line\":3,\"column\":14}}},\"severity\":\"major\",\"fingerprint\":\"b12ad410c062dbe5e68cd8008d9d5494\"},{\"type\":\"issue\",\"check_name\":\"Unused exports\",\"description\":\"Unused export: bar\",\"categories\":[\"Bug Risk\"],\"location\":{\"path\":\"src/a.ts\",\"positions\":{\"begin\":{\"line\":7,\"column\":14},\"end\":{\"line\":7,\"column\":14}}},\"severity\":\"minor\",\"fingerprint\":\"6f9d413016eb0ee1053b4fbcd80cfb20\"},{\"type\":\"issue\",\"check_name\":\"Unused exported enum members\",\"description\":\"Unused exported enum member: A (E)\",\"categories\":[\"Bug Risk\"],\"location\":{\"path\":\"src/e.ts\",\"positions\":{\"begin\":{\"line\":2,\"column\":3},\"end\":{\"line\":2,\"column\":3}}},\"severity\":\"major\",\"fingerprint\":\"4e67b12948da5701d4669aea487c4b63\"},{\"type\":\"issue\",\"check_name\":\"Duplicate exports\",\"description\":\"Duplicate export: x\",\"categories\":[\"Duplication\"],\"location\":{\"path\":\"src/a.ts\",\"positions\":{\"begin\":{\"line\":1,\"column\":1},\"end\":{\"line\":1,\"column\":1}}},\"severity\":\"major\",\"fingerprint\":\"798c8cdfb90b4f491dd1a7cdd739f818\"},{\"type\":\"issue\",\"check_name\":\"Duplicate exports\",\"description\":\"Duplicate export: y\",\"categories\":[\"Duplication\"],\"location\":{\"path\":\"src/a.ts\",\"positions\":{\"begin\":{\"line\":2,\"column\":1},\"end\":{\"line\":2,\"column\":1}}},\"severity\":\"major\",\"fingerprint\":\"a09f6d11ce92f55a00b00b737633c27a\"}]\n"
+        assert sink.err == ""
+    }
+}
+
+test "reporter json: the sample" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("json", false, .None)
+        assert sink.out == "{\"issues\":[{\"file\":\"src/unused.ts\",\"binaries\":[],\"catalog\":[],\"catalogReferences\":[],\"dependencies\":[],\"devDependencies\":[],\"duplicates\":[],\"enumMembers\":[],\"exports\":[],\"files\":[{\"name\":\"src/unused.ts\"}],\"namespaceMembers\":[],\"nsExports\":[],\"nsTypes\":[],\"optionalPeerDependencies\":[],\"subpaths\":[],\"types\":[],\"unlisted\":[],\"unresolved\":[]},{\"file\":\"package.json\",\"binaries\":[],\"catalog\":[],\"catalogReferences\":[],\"dependencies\":[{\"name\":\"lodash\",\"line\":5,\"col\":6,\"pos\":60}],\"devDependencies\":[],\"duplicates\":[],\"enumMembers\":[],\"exports\":[],\"files\":[],\"namespaceMembers\":[],\"nsExports\":[],\"nsTypes\":[],\"optionalPeerDependencies\":[],\"subpaths\":[],\"types\":[],\"unlisted\":[],\"unresolved\":[]},{\"file\":\"src/a.ts\",\"binaries\":[],\"catalog\":[],\"catalogReferences\":[],\"dependencies\":[],\"devDependencies\":[],\"duplicates\":[[{\"name\":\"x\",\"line\":1,\"col\":1,\"pos\":0},{\"name\":\"y\",\"line\":2,\"col\":1,\"pos\":10}]],\"enumMembers\":[],\"exports\":[{\"name\":\"foo\",\"line\":3,\"col\":14,\"pos\":40},{\"name\":\"bar\",\"line\":7,\"col\":14,\"pos\":90}],\"files\":[],\"namespaceMembers\":[],\"nsExports\":[],\"nsTypes\":[],\"optionalPeerDependencies\":[],\"subpaths\":[],\"types\":[],\"unlisted\":[{\"name\":\"react\",\"line\":1,\"col\":20,\"pos\":19}],\"unresolved\":[]},{\"file\":\"src/e.ts\",\"binaries\":[],\"catalog\":[],\"catalogReferences\":[],\"dependencies\":[],\"devDependencies\":[],\"duplicates\":[],\"enumMembers\":[{\"namespace\":\"E\",\"name\":\"A\",\"line\":2,\"col\":3,\"pos\":12}],\"exports\":[],\"files\":[],\"namespaceMembers\":[],\"nsExports\":[],\"nsTypes\":[],\"optionalPeerDependencies\":[],\"subpaths\":[],\"types\":[],\"unlisted\":[],\"unresolved\":[]}],\"suppressed\":[]}\n"
+        assert sink.err == ""
+    }
+}
+
+test "reporter markdown: the sample" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("markdown", false, .None)
+        assert sink.out == "# Knip report\n\n## Unused files (1)\n\n| Name          | Location      | Severity |\n| :------------ | :------------ | :------- |\n| src/unused.ts | src/unused.ts | error    |\n\n## Unused dependencies (1)\n\n| Name   | Location         | Severity |\n| :----- | :--------------- | :------- |\n| lodash | package.json:5:6 | error    |\n\n## Unlisted dependencies (1)\n\n| Name  | Location      | Severity |\n| :---- | :------------ | :------- |\n| react | src/a.ts:1:20 | error    |\n\n## Unused exports (2)\n\n| Name | Location      | Severity |\n| :--- | :------------ | :------- |\n| foo  | src/a.ts:3:14 | error    |\n| bar  | src/a.ts:7:14 | warn     |\n\n## Unused exported enum members (1)\n\n| Name | Location     | Severity |\n| :--- | :----------- | :------- |\n| A    | src/e.ts:2:3 | error    |\n\n## Duplicate exports (1)\n\n| Name | Location | Severity |\n| :--- | :------- | :------- |\n| x\\|y | src/a.ts | error    |\n\n"
+        assert sink.err == ""
+    }
+}
+
+test "reporter sarif: the sample" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("sarif", false, .None)
+        assert sink.out == "{\"$$schema\":\"https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"knip\",\"version\":\"6.59.0\",\"semanticVersion\":\"6.59.0\",\"informationUri\":\"https://knip.dev\",\"rules\":[{\"id\":\"knip/files\",\"name\":\"files\",\"shortDescription\":{\"text\":\"Unused files\"},\"helpUri\":\"https://knip.dev/reference/issue-types\",\"defaultConfiguration\":{\"level\":\"error\"},\"properties\":{\"problem.severity\":\"error\"}},{\"id\":\"knip/dependencies\",\"name\":\"dependencies\",\"shortDescription\":{\"text\":\"Unused dependencies\"},\"helpUri\":\"https://knip.dev/reference/issue-types\",\"defaultConfiguration\":{\"level\":\"error\"},\"properties\":{\"problem.severity\":\"error\"}},{\"id\":\"knip/unlisted\",\"name\":\"unlisted\",\"shortDescription\":{\"text\":\"Unlisted dependencies\"},\"helpUri\":\"https://knip.dev/reference/issue-types\",\"defaultConfiguration\":{\"level\":\"error\"},\"properties\":{\"problem.severity\":\"error\"}},{\"id\":\"knip/exports\",\"name\":\"exports\",\"shortDescription\":{\"text\":\"Unused exports\"},\"helpUri\":\"https://knip.dev/reference/issue-types\",\"defaultConfiguration\":{\"level\":\"error\"},\"properties\":{\"problem.severity\":\"error\"}},{\"id\":\"knip/enumMembers\",\"name\":\"enumMembers\",\"shortDescription\":{\"text\":\"Unused exported enum members\"},\"helpUri\":\"https://knip.dev/reference/issue-types\",\"defaultConfiguration\":{\"level\":\"error\"},\"properties\":{\"problem.severity\":\"error\"}},{\"id\":\"knip/duplicates\",\"name\":\"duplicates\",\"shortDescription\":{\"text\":\"Duplicate exports\"},\"helpUri\":\"https://knip.dev/reference/issue-types\",\"defaultConfiguration\":{\"level\":\"error\"},\"properties\":{\"problem.severity\":\"error\"}}]}},\"results\":[{\"ruleId\":\"knip/files\",\"ruleIndex\":0,\"level\":\"error\",\"message\":{\"text\":\"Unused file: src/unused.ts\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"src/unused.ts\"}}}]},{\"ruleId\":\"knip/dependencies\",\"ruleIndex\":1,\"level\":\"error\",\"message\":{\"text\":\"Unused dependency: lodash\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"package.json\"},\"region\":{\"startLine\":5,\"startColumn\":6,\"endColumn\":12}}}]},{\"ruleId\":\"knip/unlisted\",\"ruleIndex\":2,\"level\":\"error\",\"message\":{\"text\":\"Unlisted dependency: react\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"src/a.ts\"},\"region\":{\"startLine\":1,\"startColumn\":20,\"endColumn\":25}}}]},{\"ruleId\":\"knip/exports\",\"ruleIndex\":3,\"level\":\"error\",\"message\":{\"text\":\"Unused export: foo\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"src/a.ts\"},\"region\":{\"startLine\":3,\"startColumn\":14,\"endColumn\":17}}}]},{\"ruleId\":\"knip/exports\",\"ruleIndex\":3,\"level\":\"warning\",\"message\":{\"text\":\"Unused export: bar\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"src/a.ts\"},\"region\":{\"startLine\":7,\"startColumn\":14,\"endColumn\":17}}}]},{\"ruleId\":\"knip/enumMembers\",\"ruleIndex\":4,\"level\":\"error\",\"message\":{\"text\":\"Unused exported enum member: A (E)\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"src/e.ts\"},\"region\":{\"startLine\":2,\"startColumn\":3,\"endColumn\":4}}}]},{\"ruleId\":\"knip/duplicates\",\"ruleIndex\":5,\"level\":\"error\",\"message\":{\"text\":\"Duplicate export: x, y\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"src/a.ts\"}}}]}]}]}\n"
+        assert sink.err == ""
+    }
+}
+
+test "reporter github-actions: the sample" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("github-actions", false, .None)
+        assert sink.out == "Unused files (1)\n::error file=src/unused.ts,line=1,endLine=1,col=1,endColumn=1,title=✂️ Knip / Unused files::src/unused.ts\nUnused dependencies (1)\n::error file=package.json,line=5,endLine=5,col=6,endColumn=6,title=✂️ Knip / Unused dependencies::lodash in package.json\nUnlisted dependencies (1)\n::error file=src/a.ts,line=1,endLine=1,col=20,endColumn=20,title=✂️ Knip / Unlisted dependencies::react in src/a.ts\nUnused exports (2)\n::error file=src/a.ts,line=3,endLine=3,col=14,endColumn=14,title=✂️ Knip / Unused exports::foo in src/a.ts\n::warning file=src/a.ts,line=7,endLine=7,col=14,endColumn=14,title=✂️ Knip / Unused exports::bar in src/a.ts\nUnused exported enum members (1)\n::error file=src/e.ts,line=2,endLine=2,col=3,endColumn=3,title=✂️ Knip / Unused exported enum members::A in src/e.ts\nDuplicate exports (1)\n::error file=src/a.ts,line=1,endLine=1,col=1,endColumn=1,title=✂️ Knip / Duplicate exports::x|y in src/a.ts\nConfiguration hints (1)\n::notice file=knip.json,line=1,endLine=1,col=1,endColumn=1,title=✂️ Knip / Configuration hints::Remove from knip.json → ignoreDependencies: left-pad\nTag hints (1)\n::notice file=src/a.ts,line=1,endLine=1,col=1,endColumn=1,title=✂️ Knip / Tag hints::Unused tag in src/a.ts: foo → @internal\n"
+        assert sink.err == ""
+    }
+}
+
+test "reporter symbols: the sample in colour" {
+    provide { std.sys.MemFs } {
+        let sink = report_sample("symbols", true, .None)
+        assert sink.out == "\u{1b}[93m\u{1b}[4mUnused files\u{1b}[24m\u{1b}[39m (1)\nsrc/unused.ts\n\u{1b}[93m\u{1b}[4mUnused dependencies\u{1b}[24m\u{1b}[39m (1)\nlodash  package.json:5:6\n\u{1b}[93m\u{1b}[4mUnlisted dependencies\u{1b}[24m\u{1b}[39m (1)\n\u{1b}[90m\u{1b}[39m\u{1b}[97mreact\u{1b}[39m\u{1b}[90m/jsx-runtime\u{1b}[39m  src/a.ts:1:20\n\u{1b}[93m\u{1b}[4mUnused exports\u{1b}[24m\u{1b}[39m (2)\nfoo  function  src/a.ts:3:14\nbar  \u{1b}[90mvariable\u{1b}[39m  \u{1b}[90msrc/a.ts:7:14\u{1b}[39m\n\u{1b}[93m\u{1b}[4mUnused exported enum members\u{1b}[24m\u{1b}[39m (1)\nA  E  src/e.ts:2:3\n\u{1b}[93m\u{1b}[4mDuplicate exports\u{1b}[24m\u{1b}[39m (1)\nx|y  src/a.ts\n"
+        assert sink.err == "\u{1b}[33m\u{1b}[4mConfiguration hints\u{1b}[24m (1)\u{1b}[39m\nleft-pad  \u{1b}[90mRemove from knip.json → \u{1b}[97mignoreDependencies\u{1b}[39m\u{1b}[39m\n\u{1b}[33m\u{1b}[4mTag hints\u{1b}[24m (1)\u{1b}[39m\n\u{1b}[90mUnused tag in src/a.ts:\u{1b}[39m foo → @internal\n"
+    }
+}
+
+test "reporter symbols: nothing to report" {
+    provide { std.sys.MemFs } {
+        let results = Results.new()
+        let options = sample_options()
+        options.is_show_progress = true
+        let sink = Sink {}
+        run_reporter("symbols", mut results, options, Env { process_cwd: "/p" }, mut sink)?
+        assert sink.out == "✂️  Excellent, Knip found no issues.\n"
+        assert sink.err == ""
+    }
+}
+
+test "reporter codeowners: fails without a CODEOWNERS file, groups by owner with one" {
+    provide { std.sys.MemFs } {
+        let missing = report_sample("codeowners", false, .None)
+        assert missing.err.starts_with("FAILED: ENOENT: no such file or directory, open '")
+        std.sys.Fs.make_dir_all("/p/.github")?
+        std.sys.write_text("/p/.github/CODEOWNERS", "*.ts @ts-team\n/src/e.ts @enums\npackage.json @root\n")?
+        let sink = report_sample("codeowners", false, .None)
+        assert sink.out == "Unused files (1)\n@ts-team src/unused.ts: src/unused.ts\n\nUnused dependencies (1)\n@root package.json: lodash\n\nUnlisted dependencies (1)\n@ts-team src/a.ts: react\n\nUnused exports (1)\n@ts-team src/a.ts: foo, bar\n\nUnused exported enum members (1)\n@enums src/e.ts: A (E)\n\nDuplicate exports (1)\n@ts-team src/a.ts: x, y\n"
+    }
+}
+
+test "reporters: registry, unsupported names, output files" {
+    assert is_reporter("symbols") && is_reporter("github-actions") && !is_reporter("./my-reporter.js")
+    let options = sample_options()
+    options.reporter.push("./my-reporter.js")
+    assert selected_reporters(options) == ["./my-reporter.js"]
+    provide { std.sys.MemFs } {
+        let refused = Sink {}
+        let results = sample_results()
+        assert (try run_reporters(mut results, options, Env { process_cwd: "/p" }, mut refused)) is .Err(_)
+    }
+    let none: Vec<str> = []
+    assert (try output_targets(["json", "markdown"], ["out.txt"], "/p")) is .Err(_)
+    assert (try output_targets(["json"], ["sarif=out.txt"], "/p")) is .Err(_)
+    let targets = output_targets(["json", "markdown"], ["markdown=docs/report.md"], "/p")?
+    assert targets.len() == 1 && targets[0].reporter == "markdown" && targets[0].path == "/p/docs/report.md"
+    assert output_targets(["json"], none, "/p")?.len() == 0
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        let results = sample_results()
+        let to_file = sample_options()
+        to_file.reporter.push("compact")
+        to_file.output_file.push("out/report.txt")
+        let sink = Sink {}
+        run_reporters(mut results, to_file, Env { style: Style { on: true }, process_cwd: "/p" }, mut sink)?
+        assert sink.out == ""
+        let written = fknip.vfs.read_text("/p/out/report.txt") ?? ""
+        assert written.starts_with("Unused files (1)\nsrc/unused.ts: src/unused.ts\n")
+    }
+}
+
+test "exit status" {
+    let results = sample_results()
+    let options = sample_options()
+    assert exit_status(results, options, 0) == 1
+    options.max_issues = 100
+    assert exit_status(results, options, 0) == 0
+    assert exit_status(results, options, 2) == 0
+    options.check_suppressions = true
+    assert exit_status(results, options, 2) == 1
+    options.check_suppressions = false
+    options.is_treat_config_hints_as_errors = true
+    assert exit_status(results, options, 0) == 1
+    options.is_disable_config_hints = true
+    assert exit_status(results, options, 0) == 0
+    options.is_treat_tag_hints_as_errors = true
+    assert exit_status(results, options, 0) == 1
+    options.no_exit_code = true
+    assert exit_status(results, options, 0) == 0
+    results.has_config_load_errors = true
+    assert exit_status(results, options, 0) == 2
+    assert stale_suppressions_message(0) == ""
+    assert stale_suppressions_message(1) == "\nSuppressions file is out of date: 1 suppression no longer applies. Rerun with `--prune-suppressions` to update it."
+}
+
+test "reporters: the selected ones, and the file of each" {
+    let options = fknip.model.Options { cwd: "/p" }
+    assert selected_reporters(options) == ["symbols"]
+    options.reporter.push("json")
+    options.reporter.push("./mine.js")
+    assert selected_reporters(options) == ["json", "./mine.js"]
+    let targets = output_targets(["json", "./mine.js"], ["./mine.js=out/a.txt"], "/p")?
+    assert target_of(targets, "json") is .None
+    assert (target_of(targets, "./mine.js") ?? "") == "/p/out/a.txt"
+}
+
+test "reporters: a report is written without its colours" {
+    provide { std.sys.MemFs } {
+        write_report("/p/deep/er/report.txt", "\x1b[31mred\x1b[39m\n")?
+        assert std.sys.Fs.read_text("/p/deep/er/report.txt")? == "red\n"
+    }
+}

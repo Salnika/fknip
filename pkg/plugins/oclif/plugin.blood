@@ -1,0 +1,58 @@
+namespace fknip.plugins.oclif
+
+/// knip's `toSourcePath`: the source of a built file in the layout `oclif generate`
+/// makes: `./dist/commands/a.js` is `src/commands/a`.
+priv fn source_path(id: str) -> str {
+    let from: u64 = if id.starts_with("./") { 2 } else { 0 }
+    let rest: view str = id[from..]
+    let out = ""
+    if rest.starts_with("dist/") {
+        out.push("src/")
+        out.push(rest[5..])
+    } else if rest.starts_with("lib/") {
+        out.push("src/")
+        out.push(rest[4..])
+    } else {
+        out.push(rest)
+    }
+    for ext in [".cjs", ".mjs", ".js"] {
+        if out.ends_with(ext) {
+            return "${out[0..out.len() - ext.len()]}"
+        }
+    }
+    out
+}
+
+/// The module of a hook or help class: a text, or the `target` of an object.
+priv fn target_input(ctx: fknip.plugins.Ctx, target: u32, mut out: fknip.plugins.Inputs) {
+    let id = if ctx.is_str(target) { target } else { ctx.get(target, "target") }
+    if ctx.is_str(id) {
+        let path = "${source_path(ctx.str(id))}.{js,mjs,cjs,ts,mts,cts}"
+        out.production_entry(fknip.vfs.join(ctx.config_file_dir, path))
+    }
+}
+
+/// knip: `resolveConfig`: the `oclif` section of `package.json`: the commands, the
+/// plugins, the help class and the hooks.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    out.production_entries(meta().production)
+    let commands = ctx.get(config, "commands")
+    let target = if ctx.is_str(commands) { ctx.str(commands) } else { ctx.str(ctx.get(commands, "target")) }
+    if target.len() > 0 {
+        let strategy = ctx.str(ctx.get(commands, "strategy"))
+        let below = if strategy == "explicit" || strategy == "single" { "" } else { "/**/*" }
+        out.production_entry(fknip.vfs.join(ctx.config_file_dir, "${source_path(target)}$below.{js,mjs,cjs,jsx,ts,tsx,mts,cts}"))
+    }
+    for id in ctx.strs(ctx.get(config, "plugins")) {
+        out.push(fknip.plugins.in_production(fknip.model.to_dependency(id)))
+    }
+    for id in ctx.strs(ctx.get(config, "devPlugins")) {
+        out.dependency(id)
+    }
+    target_input(ctx, ctx.get(config, "helpClass"), mut out)
+    for hook in ctx.values(ctx.get(config, "hooks")) {
+        for item in ctx.one_or_many(hook) {
+            target_input(ctx, item, mut out)
+        }
+    }
+}

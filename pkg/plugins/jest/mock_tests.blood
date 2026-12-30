@@ -1,0 +1,51 @@
+namespace fknip.plugins.jest
+
+/// The per-file analysis with this visitor only.
+priv struct MockVisitor {}
+
+impl fknip.extract.Host for MockVisitor {
+    fn wants(_h: Self, kind: fknip.syntax.Kind) -> bool {
+        visitor_kinds().contains(kind)
+    }
+    fn visit(_h: Self, ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut ctx: fknip.extract.VisitContext) {
+        visit(ast, src, path, n, mut ctx)
+    }
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// What `source` imports, as `<specifier> <modifiers>`, in recorded order.
+priv fn imported(source: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let scratch = fknip.extract.Scratch.new()
+        let facts = fknip.extract.analyze(mut scratch, MockVisitor {}, "/p/a.test.js", source, fknip.extract.Params {}) { _specifier, _from =>
+            fknip.model.Resolved { found: true, path: "/p/x.ts" }
+        }
+        let out: Vec<str> = []
+        for i in facts.imports {
+            out.push("${i.specifier} ${i.modifiers}")
+        }
+        out
+    }
+}
+
+// The expected values are the real knip's for the same text: 32 is SIDE_EFFECTS, 64 OPAQUE.
+
+test "visit: mocked modules are imported at the end of the file, actual ones at once" {
+    assert imported("jest.mock('a'); jest.requireActual(`b`); jest.createMockFromModule('c'); jest.setMock('d', 1); jest['mock']('e'); jest.mock(f); jest.fn('g');") == ["b 64", "c 32", "a 32", "d 32"]
+}
+
+test "visit: a virtual mock cancels the mocks of the same kind, before and after it" {
+    assert imported("jest.mock('a', f, { virtual: true }); jest.unstable_mockModule('a', f); jest.mock('a');") == ["a 32"]
+    assert imported("jest.setMock('d', 1); jest.unstable_unmockModule('d'); jest.unstable_mockModule('d', f, { 'virtual': true });") == ["d 32"]
+    assert imported("jest.mock('e', f, { ['virtual']: true });") == ["e 32"]
+}
+
+test "visit: the jest object may be imported under another name, or be hidden by a local one" {
+    assert imported("import { jest as j } from '@jest/globals'; j.unmock('b');") == ["@jest/globals 0", "b 32"]
+    assert imported("jest.mock('e'); { const jest = 1; jest.mock('e', f, { virtual: true }); jest.requireActual('g'); }") == ["e 32"]
+}

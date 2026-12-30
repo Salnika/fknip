@@ -1,0 +1,173 @@
+namespace fknip.config
+
+/// The sections of a manifest that make one workspace depend on another, in the order
+/// knip reads them.
+priv const GRAPH_SECTIONS: [str; 4] = ["peerDependencies", "devDependencies", "optionalDependencies", "dependencies"]
+
+/// Which workspaces depend on which (knip's `WorkspaceGraph`). A workspace is named by
+/// the position of its package in the list the graph was made from.
+pub struct WorkspaceGraph {
+    /// The packages that are nodes of the graph, in the order they were added.
+    pub nodes: Vec<u64> = []
+    /// Per package: whether it is a node.
+    pub is_node: Vec<bool> = []
+    /// Per package: the packages it depends on, each once, in the order found. A
+    /// dependency need not be a node (an ignored workspace is none).
+    pub edges: Vec<Vec<u64>> = []
+}
+
+/// Builds the graph of the workspaces `available` (names, in the order they become
+/// nodes) from the manifests of `packages`. A dependency counts when its name, or the
+/// package name it is an alias of, is the name of a workspace package.
+pub fn WorkspaceGraph.of(packages: Vec<WorkspacePackage>, by_name: Map<str, u64>, available: Vec<str>, pkg_names: Set<str>) -> WorkspaceGraph {
+    let g = WorkspaceGraph {}
+    for _ in 0..packages.len() {
+        g.is_node.push(false)
+        g.edges.push([])
+    }
+    // The package a package name leads to: the last one when two share a name.
+    let by_pkg_name: Map<str, u64> = Map.new()
+    for i in 0..packages.len() {
+        by_pkg_name.insert(packages[i].pkg_name.clone(), i)
+    }
+    for name in available {
+        let .Some(at) = by_name.lookup(name) else { continue }
+        let p = packages[at]
+        g.nodes.push(at)
+        g.is_node[at] = true
+        let targets: Vec<u64> = []
+        for section in GRAPH_SECTIONS {
+            let deps = p.manifest.get(section)
+            for i in 0..p.manifest.doc.len(deps) {
+                let dependency = p.manifest.doc.key(deps, i)
+                let target = for a in p.aliases {
+                    if a.alias == dependency {
+                        break by_pkg_name.lookup(a.pkg_name)
+                    }
+                } else {
+                    by_pkg_name.lookup_bytes(dependency)
+                }
+                if target is .Some(t) {
+                    if !targets.contains(t) {
+                        targets.push(t)
+                    }
+                }
+            }
+        }
+        g.edges[at] = targets
+    }
+    g
+}
+
+/// The longest cycle through `start` that a breadth-first walk of the graph finds, as the
+/// nodes on it starting with `start`; empty when `start` is on no cycle. Nodes in
+/// `visited` are not walked into.
+priv fn find_cycle(g: WorkspaceGraph, start: u64, visited: Vec<bool>) -> Vec<u64> {
+    let queue: Vec<Vec<u64>> = [[start]]
+    let head: u64 = 0
+    let seen: Vec<bool> = Vec.filled(g.edges.len(), false)
+    let best: Vec<u64> = []
+    while head < queue.len() {
+        let path = queue[head].clone()
+        head += 1
+        let id = path[path.len() - 1]
+        if !g.is_node[id] {
+            continue
+        }
+        for to in g.edges[id] {
+            if to == start {
+                seen[to] = true
+                if path.len() > best.len() {
+                    best = path.clone()
+                }
+                continue
+            }
+            if visited[to] || seen[to] {
+                continue
+            }
+            seen[to] = true
+            let next = path.clone()
+            next.push(to)
+            queue.push(next)
+        }
+    }
+    best
+}
+
+/// Orders the workspaces `included` (nodes of the graph) so that a workspace comes after
+/// the ones it depends on (knip's `graphSequencer`, flattened): round after round, the
+/// workspaces whose dependencies are all placed; when none is free, the workspaces of the
+/// cycles found, in the order the cycles are found.
+pub fn WorkspaceGraph.sequence(g: WorkspaceGraph, included: Vec<u64>) -> Vec<u64> {
+    let size = g.edges.len()
+    let active: Vec<bool> = Vec.filled(size, false)
+    for n in included {
+        active[n] = true
+    }
+    let visited: Vec<bool> = Vec.filled(size, false)
+    let out_degree: Vec<u64> = Vec.filled(size, 0)
+    let reverse: Vec<Vec<u64>> = []
+    for _ in 0..size {
+        reverse.push([])
+    }
+    for from in g.nodes {
+        for to in g.edges[from] {
+            if active[from] && active[to] {
+                out_degree[from] += 1
+                reverse[to].push(from)
+            }
+        }
+        if !active[from] {
+            visited[from] = true
+        }
+    }
+    let order: Vec<u64> = []
+    let left = included.len()
+    while left > 0 {
+        let chunk: Vec<u64> = []
+        for n in included {
+            if active[n] && out_degree[n] == 0 {
+                chunk.push(n)
+            }
+        }
+        if chunk.len() == 0 {
+            for n in included {
+                if !active[n] {
+                    continue
+                }
+                let cycle = find_cycle(g, n, visited)
+                for member in cycle {
+                    if active[member] {
+                        chunk.push(member)
+                    }
+                    remove_node(member, mut active, mut visited, mut out_degree, reverse)
+                }
+            }
+            // Every workspace left depends on another one left, so a cycle exists.
+            if chunk.len() == 0 {
+                break
+            }
+        } else {
+            for n in chunk {
+                remove_node(n, mut active, mut visited, mut out_degree, reverse)
+            }
+        }
+        left -= std.num.min(left, chunk.len())
+        for n in chunk {
+            order.push(n)
+        }
+    }
+    order
+}
+
+/// Takes a placed workspace out of the round: the ones that depend on it have one
+/// dependency less to wait for.
+priv fn remove_node(node: u64, mut active: Vec<bool>, mut visited: Vec<bool>, mut out_degree: Vec<u64>, reverse: Vec<Vec<u64>>) {
+    for from in reverse[node] {
+        if out_degree[from] > 0 {
+            out_degree[from] -= 1
+        }
+    }
+    visited[node] = true
+    active[node] = false
+}

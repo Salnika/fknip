@@ -1,0 +1,77 @@
+namespace fknip.eval
+
+// Texts ordered the way people expect: `localeCompare` and `Intl.Collator`.
+
+/// `a.localeCompare(b, locale, options)` as a number value.
+priv fn compare_words(mut ev: Evaluator, a: str, b: str, locale: u32, options: u32) -> u32 {
+    let left = a.clone()
+    let right = b.clone()
+    let plain = is_ascii(a) && is_ascii(b)
+    if !plain && ev.doc.kind(locale) == .Str && !ev.doc.as_str(locale).starts_with("en") {
+        doubt_why(mut ev, "the order of words in another language")
+    }
+    if ev.doc.kind(options) == .Object {
+        for i in 0..ev.doc.len(options) {
+            let name = owned_key(ev, options, i)
+            let value = ev.doc.value(options, i)
+            if name == "numeric" {
+                if is_truthy(ev, value) {
+                    left = with_number_lengths(left)
+                    right = with_number_lengths(right)
+                }
+            } else if name == "sensitivity" && plain {
+                let how = ev.doc.as_str(value)
+                if how == "base" || how == "accent" {
+                    left = fknip.text.to_lower_case(left)
+                    right = fknip.text.to_lower_case(right)
+                }
+            } else if !(name == "usage" || value == 0) {
+                doubt_why(mut ev, "the option \"$name\" of localeCompare")
+            }
+        }
+    }
+    let order = fknip.text.compare(left, right)
+    num(mut ev, if order == .Less { 0.0 - 1.0 } else if order == .Greater { 1.0 } else { 0.0 })
+}
+
+/// `s` with the length of each number written before it, so that comparing digit by digit
+/// compares the numbers: `a9` becomes `a019` and `a10` becomes `a0210`.
+priv fn with_number_lengths(s: str) -> str {
+    let b: [u8] = s
+    let out: str = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let from = i
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+            i += 1
+        }
+        if i > from {
+            let first = from
+            while first + 1 < i && b[first] == '0' {
+                first += 1
+            }
+            let n = i - first
+            if n < 10 {
+                out.push("0")
+            }
+            out.push("$n")
+            out.push(s[first..i])
+        }
+        let word = i
+        while i < b.len() && !(b[i] >= '0' && b[i] <= '9') {
+            i += 1
+        }
+        out.push(s[word..i])
+    }
+    out
+}
+
+priv fn is_ascii(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c >= 128 {
+            return false
+        }
+    }
+    true
+}

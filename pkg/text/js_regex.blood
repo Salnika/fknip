@@ -1,0 +1,328 @@
+namespace fknip.text
+
+// JavaScript regular expressions, run by the backtracking engine of the `regex` package.
+// `js_regex_translate.blood` turns the JavaScript pattern into the dialect of that engine.
+
+/// Why a pattern was not compiled.
+@derive(Copy, Eq)
+pub enum RegexErrorKind {
+    /// `new RegExp(source, flags)` throws a SyntaxError for it. knip then takes the text
+    /// literally (see `toRegexOrString`), and so should the caller.
+    Syntax,
+    /// JavaScript accepts it and the engine cannot run it: see `JsRegex.compile`.
+    Unsupported,
+}
+
+/// A pattern that was not compiled.
+pub struct RegexError {
+    pub kind: RegexErrorKind
+    /// What is wrong, for a message to a person.
+    pub message: str
+}
+
+/// A piece of the text that was searched: byte offsets, `end` not included.
+@derive(Copy, Eq)
+pub struct Match {
+    pub start: u64
+    pub end: u64
+}
+
+/// A compiled JavaScript regular expression.
+///
+/// The matcher works on UTF-8 text and on whole characters. Where that shows:
+/// - Without the `u` flag JavaScript matches UTF-16 code units, so `.` takes half of a
+///   character outside the Basic Multilingual Plane; here it takes the character.
+/// - With `i` and without `u`, `ſ` and the Kelvin sign match `s` and `k` here; in
+///   JavaScript only with `u`.
+/// - `\p{..}` uses the Unicode 16 tables of the engine.
+/// - A search that takes too many steps gives up and reports no match.
+pub struct JsRegex {
+    priv matcher: regex.PcreMatcher
+    priv names: Vec<str>
+    priv name_groups: Vec<u32>
+    /// The pattern and the flags it was compiled from.
+    pub source: str
+    pub flags: str
+    /// The number of capture groups, group 0 (the whole match) not counted.
+    pub group_count: u32
+    /// The flags `g` and `y`. `find` and `test` honour `y`; `g` is for the caller
+    /// (`replace` looks at it).
+    pub global: bool
+    pub sticky: bool
+    /// False when the pattern has a capture group inside a repeated part that a round of
+    /// the repetition can skip, as in `(?:(a)|b)+`. JavaScript then forgets what the group
+    /// took in an earlier round and this engine does not, so `captures` may report a group
+    /// that JavaScript leaves undefined. Whether and where the pattern matches is not
+    /// affected.
+    pub exact_captures: bool
+}
+
+/// Compiles `new RegExp(source, flags)`.
+///
+/// Fails with kind `.Syntax` exactly when JavaScript throws. Fails with `.Unsupported`
+/// for what JavaScript accepts and the engine cannot do: the `v` flag, a reference to a
+/// group that may not have matched (`(a)?\1`), a reference inside a lookbehind, a
+/// lookbehind without a bound on its length, two groups of one name, a repetition count
+/// above 65535, a pattern too large for the engine.
+pub fn JsRegex.compile(source: str, flags: str) -> JsRegex fails { RegexError } {
+    let seen: u32 = 0
+    let fb: [u8] = flags
+    for k in 0..fb.len() {
+        let c = fb[k]
+        let known = c == 'd' || c == 'g' || c == 'i' || c == 'm' || c == 's' || c == 'u' || c == 'v' || c == 'y'
+        let bit: u32 = 1 << ((c & 0x1F).to_u32())
+        if !known || (seen & bit) != 0 {
+            fail RegexError { kind: .Syntax, message: "Invalid flags supplied to RegExp constructor '${flags}'" }
+        }
+        seen = seen | bit
+    }
+    if has_flag(seen, 'u') && has_flag(seen, 'v') {
+        fail RegexError { kind: .Syntax, message: "Invalid flags supplied to RegExp constructor '${flags}'" }
+    }
+    if has_flag(seen, 'v') {
+        fail RegexError { kind: .Unsupported, message: "the v flag" }
+    }
+    let t = translate(source, has_flag(seen, 'u'), has_flag(seen, 'm'), has_flag(seen, 's'), has_flag(seen, 'y'))?
+    let options = regex.PcreOptions { case_insensitive: has_flag(seen, 'i') }
+    let matcher = match try regex.compile_pcre_with(t.pattern, options) {
+        .Ok(m) => m,
+        .Err(e) => fail RegexError { kind: .Unsupported, message: e.why.clone() },
+    }
+    JsRegex {
+        matcher: matcher,
+        names: t.names,
+        name_groups: t.name_groups,
+        source: owned_text(source),
+        flags: owned_text(flags),
+        group_count: t.groups,
+        global: has_flag(seen, 'g'),
+        sticky: has_flag(seen, 'y'),
+        exact_captures: t.exact_captures,
+    }
+}
+
+/// A copy of `s` that owns its bytes, also when `s` is a slice of another text (`.clone()`
+/// of a slice is the same slice again).
+priv fn owned_text(s: str) -> str {
+    let copy = ""
+    copy.push(s)
+    copy
+}
+
+/// True when the flag letter `c` is in the set `seen` that `compile` gathers.
+priv fn has_flag(seen: u32, c: u8) -> bool {
+    (seen & (1 << ((c & 0x1F).to_u32()))) != 0
+}
+
+/// `re.test(s)` for an expression whose `lastIndex` is 0.
+pub fn JsRegex.test(re: JsRegex, s: str) -> bool {
+    let b: [u8] = s
+    re.matcher.find_at(b, 0) is .Some(_)
+}
+
+/// The first match that starts at byte offset `from` or later; with the `y` flag, the
+/// match that starts exactly at `from`. What is before `from` is still seen by `^`, `\b`
+/// and lookbehinds.
+pub fn JsRegex.find(re: JsRegex, s: str, from: u64) -> Option<Match> {
+    let b: [u8] = s
+    if from > b.len() {
+        return .None
+    }
+    if re.matcher.find_at(b, from) is .Some(span) {
+        return .Some(Match { start: span.lo, end: span.hi })
+    }
+    .None
+}
+
+/// Like `find`, with the groups: element 0 is the whole match, element `n` is group `n`,
+/// `.None` for a group that took no part (JavaScript's `undefined`).
+pub fn JsRegex.captures(re: JsRegex, s: str, from: u64) -> Option<Vec<Option<Match>>> {
+    let b: [u8] = s
+    if from > b.len() {
+        return .None
+    }
+    let .Some(spans) = re.matcher.captures_at(b, from) else {
+        return .None
+    }
+    let out: Vec<Option<Match>> = []
+    for k in 0..re.group_count.to_u64() + 1 {
+        if k < spans.len() && spans[k] is .Some(span) {
+            out.push(.Some(Match { start: span.lo, end: span.hi }))
+        } else {
+            out.push(.None)
+        }
+    }
+    .Some(out)
+}
+
+/// The number of the group called `name`, as `match.groups[name]` finds it.
+pub fn JsRegex.group_index(re: JsRegex, name: str) -> Option<u32> {
+    for k in 0..re.names.len() {
+        if re.names[k] == name {
+            return .Some(re.name_groups[k])
+        }
+    }
+    .None
+}
+
+/// `s.replace(re, replacement)`: every match is replaced when the expression has the `g`
+/// flag, the first one otherwise. `replacement` is a JavaScript replacement pattern.
+pub fn JsRegex.replace(re: JsRegex, s: str, replacement: str) -> str {
+    replace_matches(re, s, replacement, re.global)
+}
+
+/// `s.replaceAll(re, replacement)`, or `s.replace` with the `g` flag set: every match is
+/// replaced. In `replacement`, `$$` is a dollar sign, `$&` the match, `` $` `` and `$'`
+/// the text before and after it, `$1`..`$99` a group and `$<name>` a named group; a group
+/// that took no part is the empty text.
+pub fn JsRegex.replace_all(re: JsRegex, s: str, replacement: str) -> str {
+    replace_matches(re, s, replacement, true)
+}
+
+/// Replaces the first match or all of them.
+priv fn replace_matches(re: JsRegex, s: str, replacement: str, all: bool) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.text.Builder.with_capacity(n + 16)
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at <= n {
+        let .Some(spans) = re.matcher.captures_at(b, at) else {
+            break
+        }
+        let .Some(whole) = spans[0] else {
+            break
+        }
+        push_slice(mut out, s, copied, whole.lo)
+        push_replacement(mut out, re, s, spans, replacement)
+        copied = whole.hi
+        if !all {
+            break
+        }
+        at = whole.hi
+        if whole.hi == whole.lo {
+            // After an empty match the search goes on one character further.
+            if at >= n {
+                break
+            }
+            at += std.text.scalar_len(b[at])
+        }
+    }
+    push_slice(mut out, s, copied, n)
+    std.text.Builder.finish(move out)
+}
+
+/// Appends `replacement` with its `$` patterns filled in for one match.
+priv fn push_replacement(mut out: std.text.Builder, re: JsRegex, s: str, spans: [Option<regex.Span>], replacement: str) {
+    let r: [u8] = replacement
+    let n = r.len()
+    let whole = spans[0] ?? regex.Span { lo: 0, hi: 0 }
+    let i: u64 = 0
+    while i < n {
+        let dollar = std.bytes.find_byte(r, i, n, '$')
+        push_slice(mut out, replacement, i, dollar)
+        if dollar + 1 >= n {
+            push_slice(mut out, replacement, dollar, n)
+            break
+        }
+        let c = r[dollar + 1]
+        i = dollar + 2
+        if c == '$' {
+            out.push_str("$$")
+        } else if c == '&' {
+            push_slice(mut out, s, whole.lo, whole.hi)
+        } else if c == '`' {
+            push_slice(mut out, s, 0, whole.lo)
+        } else if c == '\'' {
+            push_slice(mut out, s, whole.hi, s.len())
+        } else if c >= '0' && c <= '9' {
+            // Two digits when they name a group, else one.
+            let group = (c - '0').to_u64()
+            if i < n && r[i] >= '0' && r[i] <= '9' {
+                let two = group * 10 + (r[i] - '0').to_u64()
+                if two >= 1 && two <= re.group_count.to_u64() {
+                    group = two
+                    i += 1
+                }
+            }
+            if group >= 1 && group <= re.group_count.to_u64() {
+                push_group(mut out, s, spans, group)
+            } else {
+                push_slice(mut out, replacement, dollar, i)
+            }
+        } else if c == '<' && re.names.len() > 0 {
+            let end = std.bytes.find_byte(r, i, n, '>')
+            if end == n {
+                out.push_str("$$<")
+            } else {
+                let name: view str = replacement[i..end]
+                if re.group_index(name) is .Some(group) {
+                    push_group(mut out, s, spans, group.to_u64())
+                }
+                i = end + 1
+            }
+        } else {
+            out.push_str("$$")
+            i = dollar + 1
+        }
+    }
+}
+
+/// Appends what group `group` took, nothing when it took no part.
+priv fn push_group(mut out: std.text.Builder, s: str, spans: [Option<regex.Span>], group: u64) {
+    if group < spans.len() && spans[group] is .Some(span) {
+        push_slice(mut out, s, span.lo, span.hi)
+    }
+}
+
+/// Appends `s[from..to]`.
+priv fn push_slice(mut out: std.text.Builder, s: str, from: u64, to: u64) {
+    out.push_str_range(s, from, to - from)
+}
+
+/// A search took more steps than the engine allows: whether the text matches is not known.
+pub struct RegexGaveUp {}
+
+/// `find` that fails when the search gives up, where `find` reports no match.
+pub fn JsRegex.find_or_give_up(re: JsRegex, s: str, from: u64) -> Option<Match> fails { RegexGaveUp } {
+    let b: [u8] = s
+    if from > b.len() {
+        return .None
+    }
+    let found = try re.matcher.try_find_at(b, from)
+    match found {
+        .Ok(span) => {
+            if span is .Some(at) {
+                return .Some(Match { start: at.lo, end: at.hi })
+            }
+            .None
+        },
+        .Err(_) => fail RegexGaveUp {},
+    }
+}
+
+/// `captures` that fails when the search gives up, where `captures` reports no match.
+pub fn JsRegex.captures_or_give_up(re: JsRegex, s: str, from: u64) -> Option<Vec<Option<Match>>> fails { RegexGaveUp } {
+    let b: [u8] = s
+    if from > b.len() {
+        return .None
+    }
+    let found = try re.matcher.try_captures_at(b, from)
+    match found {
+        .Ok(groups) => {
+            let .Some(spans) = groups else {
+                return .None
+            }
+            let out: Vec<Option<Match>> = []
+            for k in 0..re.group_count.to_u64() + 1 {
+                if k < spans.len() && spans[k] is .Some(span) {
+                    out.push(.Some(Match { start: span.lo, end: span.hi }))
+                } else {
+                    out.push(.None)
+                }
+            }
+            .Some(out)
+        },
+        .Err(_) => fail RegexGaveUp {},
+    }
+}

@@ -1,0 +1,143 @@
+namespace fknip.model
+
+/// What a plugin, a script or a manifest contributes to the analysis (knip: InputType).
+@derive(Copy, Eq)
+pub enum InputKind {
+    /// A program that is run: maps to the package that provides it.
+    Binary,
+    /// A reference to a pnpm/yarn catalog entry.
+    Catalog,
+    /// A glob of entry files.
+    Entry,
+    /// A glob of project files.
+    Project,
+    /// A configuration file of a plugin, to be loaded by that plugin.
+    Config,
+    /// A package that is referenced.
+    Dependency,
+    /// A module specifier to resolve later: a package or a file.
+    DeferResolve,
+    /// A specifier to resolve later that is an entry file when it is a file.
+    DeferResolveEntry,
+    /// A path alias contributed by a tool's configuration.
+    Alias,
+    /// Something to leave out of the report.
+    Ignore,
+}
+
+/// The name knip has for the kind (`type` in its `Input`).
+pub fn InputKind.name(k: InputKind) -> str {
+    match k {
+        .Binary => "binary",
+        .Catalog => "catalog",
+        .Entry => "entry",
+        .Project => "project",
+        .Config => "config",
+        .Dependency => "dependency",
+        .DeferResolve => "deferResolve",
+        .DeferResolveEntry => "deferResolveEntry",
+        .Alias => "alias",
+        .Ignore => "ignore",
+    }
+}
+
+/// A three-way switch for options that knip leaves undefined, sets or clears.
+@derive(Copy, Eq)
+pub enum Tri {
+    Unset,
+    Yes,
+    No,
+}
+
+/// One contribution (knip: Input and its variants). `specifier` is a glob, a path, a
+/// package name or a binary name, depending on `kind`.
+pub struct Input {
+    pub kind: InputKind
+    pub specifier: str
+    /// Counts in production mode too.
+    pub production: bool = false
+    /// No issue when it cannot be found.
+    pub optional: bool = false
+    pub is_type_only: bool = false
+    /// Also credit the workspace that owns the configuration file.
+    pub also_reference_owner: bool = false
+    /// Directory the specifier is relative to; empty means the workspace directory.
+    pub dir: str = ""
+    /// The file the input was found in; empty when unknown.
+    pub containing_file_path: str = ""
+    /// Exports of the entry may be reported when the user asks for entry exports.
+    pub allow_include_exports: bool = false
+    pub skip_exports_analysis: Tri = Tri.Unset
+    /// Listed in `entry`/`production` of a plugin, not derived from a config file or script.
+    pub is_listed: bool = false
+    /// Entry patterns of the same group are globbed together; empty is the default group.
+    pub group: str = ""
+    /// `Config`: name of the plugin that loads the file.
+    pub plugin_name: str = ""
+    /// `Catalog`: name of the catalog.
+    pub catalog_name: str = ""
+    /// `Alias`: the path prefixes the alias stands for.
+    pub prefixes: Vec<str> = []
+    /// `Ignore`: the kind of issue to leave out.
+    pub issue_type: Option<IssueType> = Option.None
+}
+
+pub fn to_binary(specifier: str) -> Input {
+    Input { kind: .Binary, specifier: specifier.clone() }
+}
+
+pub fn to_catalog(specifier: str, catalog_name: str) -> Input {
+    Input { kind: .Catalog, specifier: specifier.clone(), catalog_name: catalog_name.clone() }
+}
+
+pub fn to_entry(specifier: str) -> Input {
+    Input { kind: .Entry, specifier: specifier.clone() }
+}
+
+pub fn to_production_entry(specifier: str) -> Input {
+    Input { kind: .Entry, specifier: specifier.clone(), production: true }
+}
+
+pub fn to_project(specifier: str) -> Input {
+    Input { kind: .Project, specifier: specifier.clone() }
+}
+
+pub fn to_config(plugin_name: str, specifier: str) -> Input {
+    Input { kind: .Config, specifier: specifier.clone(), plugin_name: plugin_name.clone() }
+}
+
+pub fn to_dependency(specifier: str) -> Input {
+    Input { kind: .Dependency, specifier: specifier.clone() }
+}
+
+/// knip: toModule.
+pub fn to_module(specifier: str) -> Input {
+    Input { kind: .DeferResolve, specifier: specifier.clone() }
+}
+
+/// knip: toEntryPath.
+pub fn to_entry_path(specifier: str) -> Input {
+    Input { kind: .DeferResolveEntry, specifier: specifier.clone() }
+}
+
+pub fn to_alias(specifier: str, prefixes: [str]) -> Input {
+    let owned: Vec<str> = []
+    for p in prefixes {
+        owned.push(p.clone())
+    }
+    Input { kind: .Alias, specifier: specifier.clone(), prefixes: owned }
+}
+
+pub fn to_ignore(specifier: str, issue_type: IssueType) -> Input {
+    Input { kind: .Ignore, specifier: specifier.clone(), issue_type: .Some(issue_type) }
+}
+
+/// knip: isEntry (an entry that is not a production entry).
+pub fn Input.is_entry(i: Input) -> bool {
+    i.kind == .Entry && !i.production
+}
+
+/// knip: isProductionEntry.
+pub fn Input.is_production_entry(i: Input) -> bool {
+    i.kind == .Entry && i.production
+}

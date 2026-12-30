@@ -1,0 +1,257 @@
+namespace fknip.eval
+
+// `JSON.parse` and `JSON.stringify`.
+
+priv fn json_call(mut ev: Evaluator, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = arg(args, 0)
+    if key == S_PARSE {
+        if is_unknown(ev, first) {
+            return first
+        }
+        let source = text_arg(mut ev, first)
+        let parsed = try fknip.data.parse_json_into(mut ev.doc, source)
+        match parsed {
+            .Ok(v) => {
+                check_memory(mut ev)?
+                let reviver = arg(args, 1)
+                if ev.is_script && is_callable(ev, reviver) {
+                    let holder = new_object(mut ev)
+                    ev.doc.set(holder, "", v)
+                    return revive(mut ev, holder, ev.empty_str, v, reviver)?
+                }
+                return v
+            },
+            .Err(e) => {
+                let message: str = ""
+                message.push(e.message)
+                message.push(" (JSON.parse)")
+                throw_error(mut ev, S_SYNTAX_ERROR, message)?
+                return 0
+            },
+        }
+    }
+    if key == S_STRINGIFY {
+        let indent: str = ""
+        let space = arg(args, 2)
+        if ev.doc.kind(space) == .Num {
+            let n = index_of_num(std.f64.trunc(ev.doc.as_num(space))) ?? 0
+            for _ in 0..(if n > 10 { 10 } else { n }) {
+                indent.push(" ")
+            }
+        } else if ev.doc.kind(space) == .Str {
+            let b: [u8] = ev.doc.as_str(space)
+            let take = if b.len() > 10 { 10 } else { b.len() }
+            indent.push(ev.doc.as_str(space)[0..take])
+        }
+        let out = std.bytes.Bytes.new()
+        let stack: Vec<u32> = []
+        let state = Stringify { unknown: 0, replacer: 0, allow: 0 }
+        let replacer = arg(args, 1)
+        if is_callable(ev, replacer) {
+            state.replacer = replacer
+        } else if ev.doc.kind(replacer) == .Array {
+            state.allow = replacer
+        }
+        let value = prepare(mut ev, first, ev.empty_str, 0, mut state)?
+        if !is_json_value(ev, value) {
+            if state.unknown != 0 {
+                return state.unknown
+            }
+            return 0
+        }
+        write_value(mut ev, value, indent, 0, mut out, mut stack, mut state)?
+        if state.unknown != 0 {
+            return state.unknown
+        }
+        let text = out.into_str() ?? ""
+        return ev.doc.add_str(text)
+    }
+    NO_METHOD
+}
+
+/// What one `JSON.stringify` call carries along.
+priv struct Stringify {
+    /// The first unknown value met: it makes the whole text unknown.
+    unknown: u32
+    /// The replacer function, or 0.
+    replacer: u32
+    /// The array of property names to keep, or 0.
+    allow: u32
+}
+
+/// The value that is written for `v`, the property `key` of `holder`: after `toJSON` and
+/// the replacer function.
+priv fn prepare(mut ev: Evaluator, v: u32, key: u32, holder: u32, mut state: Stringify) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let out = v
+    let k = ev.doc.kind(out)
+    if k == .Object && (ev.doc.has(out, "toJSON") || ev.doc.is_marked(out)) {
+        let f = get_member(mut ev, out, S_TO_JSON)?
+        if ev.doc.kind(f) == .Func && func_rec(ev, f).kind != F_METHOD {
+            out = call_value(mut ev, f, out, [key])?
+        }
+    }
+    if state.replacer != 0 {
+        out = call_value(mut ev, state.replacer, holder, [key, out])?
+    }
+    if is_unknown(ev, out) && state.unknown == 0 {
+        state.unknown = out
+    }
+    out
+}
+
+/// False for what `JSON.stringify` leaves out: `undefined`, functions, symbols.
+priv fn is_json_value(ev: Evaluator, v: u32) -> bool {
+    let k = ev.doc.kind(v)
+    if k == .Undefined || k == .Func {
+        return false
+    }
+    if k == .Opaque {
+        let tag = ev.doc.tag(v)
+        return tag != TAG_SYMBOL && tag != TAG_NONE && !(tag == TAG_NAMESPACE && ns_is_function(ev.doc.tag_b(v)))
+    }
+    true
+}
+
+priv fn write_value(mut ev: Evaluator, v: u32, indent: str, level: u64, mut out: std.bytes.Bytes, mut stack: Vec<u32>, mut state: Stringify) needs { std.sys.Fs } fails { Signal } {
+    match ev.doc.kind(v) {
+        .Null => out.push_str("null"),
+        .Bool => out.push_str(if v == fknip.data.TRUE { "true" } else { "false" }),
+        .Num => {
+            let x = ev.doc.as_num(v)
+            if x.is_finite() {
+                fknip.data.write_js_number(mut out, x)
+            } else {
+                out.push_str("null")
+            }
+        },
+        .Str => fknip.data.write_json_string(mut out, ev.doc.as_str(v)),
+        .Array => {
+            enter_container(mut ev, v, mut stack)?
+            let n = ev.doc.len(v)
+            out.push_str("[")
+            for i in 0..n {
+                if i > 0 {
+                    out.push_str(",")
+                }
+                new_line(mut out, indent, level + 1)
+                let index = num_u(mut ev, i)
+                let name = to_str(mut ev, index)
+                let item = prepare(mut ev, ev.doc.item(v, i), name, v, mut state)?
+                if is_json_value(ev, item) {
+                    write_value(mut ev, item, indent, level + 1, mut out, mut stack, mut state)?
+                } else {
+                    out.push_str("null")
+                }
+            }
+            if n > 0 {
+                new_line(mut out, indent, level)
+            }
+            out.push_str("]")
+            stack.truncate(stack.len() - 1)
+        },
+        .Object => {
+            enter_container(mut ev, v, mut stack)?
+            out.push_str("{")
+            let names: Vec<u32> = []
+            own_keys(mut ev, v, mut names)
+            let written: u64 = 0
+            for name in names {
+                if state.allow != 0 && !allowed(ev, state.allow, name) {
+                    continue
+                }
+                let key = to_key(mut ev, name)
+                let raw = get_member(mut ev, v, key)?
+                let item = prepare(mut ev, raw, name, v, mut state)?
+                if !is_json_value(ev, item) {
+                    continue
+                }
+                if written > 0 {
+                    out.push_str(",")
+                }
+                written += 1
+                new_line(mut out, indent, level + 1)
+                fknip.data.write_json_string(mut out, ev.doc.as_str(name))
+                out.push_str(if indent.len() > 0 { ": " } else { ":" })
+                write_value(mut ev, item, indent, level + 1, mut out, mut stack, mut state)?
+            }
+            if written > 0 {
+                new_line(mut out, indent, level)
+            }
+            out.push_str("}")
+            stack.truncate(stack.len() - 1)
+        },
+        .Opaque => {
+            let tag = ev.doc.tag(v)
+            if tag == TAG_URL {
+                fknip.data.write_json_string(mut out, ev.doc.as_str(ev.doc.tag_a(v)))
+            } else if tag == TAG_BIGINT {
+                throw_error(mut ev, S_TYPE_ERROR, "Do not know how to serialize a BigInt")?
+            } else if tag == TAG_DATE && ev.is_script && moment_of(ev, v) is .Some(_) {
+                fknip.data.write_json_string(mut out, ev.doc.as_str(ev.doc.tag_a(v)))
+            } else if tag == TAG_DATE || tag == TAG_PROMISE || tag == TAG_BYTES {
+                if state.unknown == 0 {
+                    state.unknown = opaque_why(mut ev, "JSON text of a value that is not known")
+                }
+            } else {
+                // Maps, sets, regular expressions, errors and the built-in objects have no
+                // properties of their own.
+                out.push_str("{}")
+            }
+        },
+        _ => out.push_str("null"),
+    }
+}
+
+/// Notes that the writer is inside container `v`; throws for a value that holds itself.
+priv fn enter_container(mut ev: Evaluator, v: u32, mut stack: Vec<u32>) fails { Signal } {
+    if stack.contains(v) {
+        throw_error(mut ev, S_TYPE_ERROR, "Converting circular structure to JSON")?
+    }
+    if stack.len() > 400 {
+        abort(mut ev, "nesting too deep")?
+    }
+    charge(mut ev, 1 + ev.doc.len(v) / 8)?
+    stack.push(v)
+}
+
+priv fn allowed(ev: Evaluator, list: u32, name: u32) -> bool {
+    for i in 0..ev.doc.len(list) {
+        let item = ev.doc.item(list, i)
+        if ev.doc.kind(item) == .Str && ev.doc.as_str(item) == ev.doc.as_str(name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn new_line(mut out: std.bytes.Bytes, indent: str, level: u64) {
+    if indent.len() == 0 {
+        return
+    }
+    out.push_str("\n")
+    for _ in 0..level {
+        out.push_str(indent)
+    }
+}
+
+/// What `reviver` makes of `v`, the property `name` of `holder`, after it did the same with
+/// what `v` holds.
+priv fn revive(mut ev: Evaluator, holder: u32, name: u32, v: u32, reviver: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    enter(mut ev)?
+    if is_object_like(ev, v) {
+        let names: Vec<u32> = []
+        own_keys(mut ev, v, mut names)
+        for inner in names {
+            let key = to_key(mut ev, inner)
+            let old = get_member(mut ev, v, key)?
+            let new = revive(mut ev, v, inner, old, reviver)?
+            if new == 0 {
+                delete_member(mut ev, v, key)
+            } else {
+                set_member(mut ev, v, key, new)?
+            }
+        }
+    }
+    ev.depth -= 1
+    call_value(mut ev, reviver, holder, [name, v])?
+}

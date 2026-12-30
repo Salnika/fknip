@@ -1,0 +1,46 @@
+namespace fknip.extract
+
+/// The packages whose presence turns the Less compiler on.
+priv const LESS_DEPENDENCIES: [str; 1] = ["less"]
+
+/// The Less compiler (knip's `compilers/less.ts`): the `@import`s of a `.less` file as
+/// JavaScript imports. A relative import without extension names a `.less` file.
+pub fn compile_less(text: str) -> str {
+    let out = ""
+    if !std.text.contains(text, "@import") {
+        return out
+    }
+    let .Some(re) = compiled(LESS_IMPORT) else {
+        return out
+    }
+    let count: u64 = 0
+    let at: u64 = 0
+    while re.captures(text, at) is .Some(caps) {
+        let .Some(whole) = caps[0] else {
+            break
+        }
+        at = after_match(whole)
+        let spec = own(if group_matched(caps, 1) { group_text(text, caps, 1) } else { group_text(text, caps, 2) })
+        if spec.len() == 0 || spec.starts_with("//") || spec.starts_with("http://") || spec.starts_with("https://") {
+            continue
+        }
+        let bare = is_scoped_package(spec)
+        if is_tilde_package(spec) {
+            spec = own(spec[1..])
+            bare = true
+        }
+        if bare {
+            push_style_import(mut out, mut count, spec)
+            continue
+        }
+        let relative = ensure_relative(spec)
+        let dir = fknip.vfs.dirname(relative)
+        let name = fknip.vfs.basename(relative)
+        if name.ends_with(".less") || name.ends_with(".css") {
+            push_style_import(mut out, mut count, "$dir/$name")
+        } else {
+            push_style_import(mut out, mut count, "$dir/$name.less")
+        }
+    }
+    out
+}

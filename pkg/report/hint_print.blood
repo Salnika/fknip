@@ -1,0 +1,286 @@
+namespace fknip.report
+
+priv const SEP: str = " → "
+priv const UNCONFIGURED_MIN_FILES: u64 = 20
+
+/// The part of a hint type before its first dash: the configuration key it is about
+/// (`entry-empty` is about `entry`).
+priv fn hint_key(kind: fknip.model.HintType) -> str {
+    let name = hint_type_name(kind)
+    if (try name.find("-")) is .Ok(at) {
+        let head = ""
+        head.push(name[0..at])
+        return head
+    }
+    name
+}
+
+/// Where in the configuration a hint points: `file → knip → workspace → key`, each part
+/// only when it applies. `file_path` is the configuration file as the message shows it.
+priv fn hint_location(style: Style, hint: fknip.model.ConfigurationHint, file_path: str, with_workspace_name: bool, key: str) -> str {
+    let out = ""
+    if file_path != "" {
+        out.push(file_path)
+        if fknip.vfs.basename(file_path) == "package.json" {
+            out.push(SEP)
+            out.push("knip")
+        }
+    }
+    let workspace = if hint.config_key != "" {
+        hint.config_key.clone()
+    } else if with_workspace_name && hint.workspace_name != fknip.model.ROOT_WORKSPACE_NAME {
+        hint.workspace_name.clone()
+    } else {
+        ""
+    }
+    if workspace != "" {
+        if out.len() > 0 {
+            out.push(SEP)
+        }
+        out.push(if workspace == fknip.model.ROOT_WORKSPACE_NAME { "(root)" } else { workspace })
+    }
+    if key != "" {
+        if out.len() > 0 {
+            out.push(SEP)
+        }
+        out.push(style.white_bright(key))
+    }
+    out
+}
+
+/// The sentence knip prints for a configuration hint (knip: `hintPrinters`).
+/// `file_path` is the configuration file the hint is shown for (relative to the run's
+/// directory); `config_file_path` is the run's configuration file, empty when there is none.
+pub fn hint_message(style: Style, hint: fknip.model.ConfigurationHint, file_path: str, config_file_path: str) -> str {
+    let key = hint_key(hint.kind)
+    match hint.kind {
+        .Ignore | .IgnoreFiles | .IgnoreBinaries | .IgnoreDependencies | .IgnoreUnresolved | .CyclesAllow | .Workspaces | .IgnoreWorkspaces => {
+            let reason = match hint.reason {
+                .None => "",
+                .NoIssues => if hint.kind == fknip.model.HintType.IgnoreFiles { " (files are used)" } else { " (no issues)" },
+                .Gitignored => " (gitignored)",
+                .NoMatches => " (no matches)",
+            }
+            "Remove from ${hint_location(style, hint, file_path, true, key)}${reason}"
+        },
+        .EntryEmpty | .ProjectEmpty => "Refine ${hint_location(style, hint, file_path, true, key)} pattern (no matches)",
+        .EntryRedundant | .ProjectRedundant => "Remove redundant pattern from ${hint_location(style, hint, file_path, true, key)}",
+        .EntryTopLevel | .ProjectTopLevel => {
+            let quoted = style.white_bright("\"workspaces\"")
+            "Remove unused ${hint_location(style, hint, file_path, true, key)}, or move to ${quoted}"
+        },
+        .TopLevelUnconfigured => {
+            let entry = style.white_bright("entry")
+            let project = style.white_bright("project")
+            if config_file_path != "" {
+                "Add ${entry} and/or refine ${project} files in ${hint_location(style, hint, file_path, true, "")} (${hint.size} unused files)"
+            } else {
+                "Create ${style.white_bright("knip.json")} configuration file, and add ${entry} and/or refine ${project} files (${hint.size} unused files)"
+            }
+        },
+        .WorkspaceUnconfigured => {
+            let entry = style.white_bright("entry")
+            let project = style.white_bright("project")
+            let workspaces_key = "workspaces[\"${hint.workspace_name}\"]"
+            if config_file_path != "" {
+                "Add ${entry} and/or refine ${project} files in ${hint_location(style, hint, file_path, false, workspaces_key)} (${hint.size} unused files)"
+            } else {
+                "Create ${style.white_bright("knip.json")} configuration file with ${style.white_bright(workspaces_key)} object (${hint.size} unused files)"
+            }
+        },
+        .PackageEntry => {
+            if file_path != "" { "Package entry file not found in ${file_path}" } else { "Package entry file not found" }
+        },
+        .ProjectExtensionUnregistered => "Extension in ${hint_location(style, hint, file_path, true, "project")} not registered as a compiler",
+        .ProjectExtensionExcluded => "Compiled extension excluded by ${hint_location(style, hint, file_path, true, "project")} (imports not followed)",
+    }
+}
+
+/// The order hints are listed in: groups of types, as knip's `hintTypesOrder`.
+priv const HINT_ORDER: [fknip.model.HintType; 19] = [
+    fknip.model.HintType.TopLevelUnconfigured,
+    fknip.model.HintType.WorkspaceUnconfigured,
+    fknip.model.HintType.EntryTopLevel,
+    fknip.model.HintType.ProjectTopLevel,
+    fknip.model.HintType.Workspaces,
+    fknip.model.HintType.Ignore,
+    fknip.model.HintType.IgnoreFiles,
+    fknip.model.HintType.IgnoreWorkspaces,
+    fknip.model.HintType.IgnoreDependencies,
+    fknip.model.HintType.IgnoreBinaries,
+    fknip.model.HintType.IgnoreUnresolved,
+    fknip.model.HintType.CyclesAllow,
+    fknip.model.HintType.EntryEmpty,
+    fknip.model.HintType.ProjectEmpty,
+    fknip.model.HintType.EntryRedundant,
+    fknip.model.HintType.ProjectRedundant,
+    fknip.model.HintType.ProjectExtensionUnregistered,
+    fknip.model.HintType.ProjectExtensionExcluded,
+    fknip.model.HintType.PackageEntry,
+]
+
+/// One line of the hints table: what the hint is about and what to do.
+pub struct HintRow {
+    pub identifier: str
+    pub message: str
+}
+
+/// knip's `byPathDepth`: fewer segments first, then the shorter path.
+priv fn compare_path_depth(a: str, b: str) -> Ordering {
+    let da = segment_count(a)
+    let db = segment_count(b)
+    if da != db {
+        return da.cmp(db)
+    }
+    a.len().cmp(b.len())
+}
+
+/// knip's `finalizeConfigurationHints`: the rows of the hints table.
+///
+/// When many files are unused (more than 20, and more than a fifth of the files looked
+/// at), hints that say the project or a workspace lacks configuration are added to
+/// `results.configuration_hints`. Hints are listed by type in knip's order, ten at most per
+/// type. As in knip, the `file_path` of each listed hint is replaced by the path shown
+/// (relative to `cwd`), and the workspace directories are left sorted.
+pub fn finalize_configuration_hints(mut results: Results, cwd: str, config_file_path: str, style: Style) -> Vec<HintRow> {
+    let files = results.counters.of(fknip.model.IssueType.Files)
+    let processed = results.counters.processed
+    // files / processed > 0.2
+    if files > UNCONFIGURED_MIN_FILES && processed > 0 && files * 5 > processed {
+        let order: Vec<u32> = []
+        for i in 0..results.included_workspace_dirs.len() {
+            order.push(i.to_u32())
+        }
+        order.sort_by { a, b =>
+            let o = compare_path_depth(results.included_workspace_dirs[a.to_u64()], results.included_workspace_dirs[b.to_u64()])
+            if o == Ordering.Equal { a.cmp(b) } else { o }
+        }
+        order.reverse()
+        let dirs: Vec<str> = []
+        for i in order {
+            dirs.push(results.included_workspace_dirs[i.to_u64()].clone())
+        }
+        results.included_workspace_dirs = dirs.clone()
+        let sizes: Vec<u64> = Vec.filled(dirs.len(), 0)
+        for f in results.issues.of(fknip.model.IssueType.Files).files {
+            for issue in f.issues {
+                for w in 0..dirs.len() {
+                    if issue.file_path.starts_with(dirs[w]) {
+                        sizes[w] += 1
+                        break
+                    }
+                }
+            }
+        }
+        if dirs.len() == 1 {
+            results.configuration_hints.push(fknip.model.ConfigurationHint {
+                kind: fknip.model.HintType.TopLevelUnconfigured,
+                identifier: ".",
+                size: sizes[0],
+            })
+        } else {
+            let by_size: Vec<u32> = []
+            for w in 0..dirs.len() {
+                by_size.push(w.to_u32())
+            }
+            by_size.sort_by { a, b =>
+                let o = sizes[b.to_u64()].cmp(sizes[a.to_u64()])
+                if o == Ordering.Equal { a.cmp(b) } else { o }
+            }
+            for w in by_size {
+                let size = sizes[w.to_u64()]
+                if size <= 1 {
+                    continue
+                }
+                let identifier = fknip.vfs.to_relative(dirs[w.to_u64()], cwd)
+                results.configuration_hints.push(fknip.model.ConfigurationHint {
+                    kind: fknip.model.HintType.WorkspaceUnconfigured,
+                    workspace_name: identifier.clone(),
+                    identifier,
+                    size,
+                })
+            }
+        }
+    }
+    let rows: Vec<HintRow> = []
+    for kind in HINT_ORDER {
+        let total: u64 = 0
+        for i in 0..results.configuration_hints.len() {
+            if results.configuration_hints[i].kind != kind {
+                continue
+            }
+            total += 1
+            if total > 10 {
+                continue
+            }
+            let shown_for = if results.configuration_hints[i].file_path != "" {
+                results.configuration_hints[i].file_path.clone()
+            } else if config_file_path != "" {
+                config_file_path.clone()
+            } else {
+                cwd.clone()
+            }
+            let file_path = fknip.vfs.relative(cwd, shown_for)
+            results.configuration_hints[i].file_path = file_path.clone()
+            let hint = results.configuration_hints[i]
+            rows.push(HintRow { identifier: hint_identifier_cell(style, hint), message: hint_message(style, hint, file_path, config_file_path) })
+        }
+        if total > 10 {
+            rows.push(HintRow { identifier: "...${total - 10} more similar hints", message: "" })
+        }
+    }
+    rows
+}
+
+/// What the first column of the hints table shows for a hint.
+priv fn hint_identifier_cell(style: Style, hint: fknip.model.ConfigurationHint) -> str {
+    if hint.is_regex {
+        return hint.identifier.replace("\\/", "/")
+    }
+    if hint.identifier == "." {
+        return ". ${style.gray("(root)")}"
+    }
+    hint.identifier.clone()
+}
+
+/// knip's `printConfigurationHints`: the hints as a titled table on standard error.
+pub fn print_configuration_hints(mut results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) {
+    let rows = finalize_configuration_hints(mut results, options.cwd, options.config_file_path, env.style)
+    if rows.len() == 0 {
+        return
+    }
+    let count = results.configuration_hints.len()
+    let title = if options.is_treat_config_hints_as_errors {
+        colored_title(env.style, "Configuration hints", count)
+    } else {
+        dimmed_title(env.style, "Configuration hints", count)
+    }
+    sink.warn(title)
+    let table = Table.new(env.columns)
+    table.truncate("identifier", TruncateMode.Start)
+    table.truncate("description", TruncateMode.None)
+    for row in rows {
+        table.row()
+        table.cell("identifier", row.identifier)
+        table.cell("description", env.style.gray(row.message))
+    }
+    sink.warn(table.to_text())
+}
+
+/// knip's `printTagHints`: one line per unused tag on standard error.
+pub fn print_tag_hints(results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) {
+    if results.tag_hints.len() == 0 {
+        return
+    }
+    let count = results.tag_hints.len()
+    let title = if options.is_treat_tag_hints_as_errors {
+        colored_title(env.style, "Tag hints", count)
+    } else {
+        dimmed_title(env.style, "Tag hints", count)
+    }
+    sink.warn(title)
+    for hint in results.tag_hints {
+        let message = env.style.gray("Unused tag in ${fknip.vfs.to_relative(hint.file_path, options.cwd)}:")
+        sink.warn("${message} ${hint.identifier} → ${hint.tag_name}")
+    }
+}

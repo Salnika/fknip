@@ -1,0 +1,265 @@
+namespace fknip.graph
+
+/// The members of an enum or namespace that are unused, and the used ones a tag hides.
+priv struct MemberIssues {
+    kind: fknip.model.IssueType
+    /// Positions in the `members` of the export.
+    unused: Vec<u64> = []
+    ignored: Vec<u64> = []
+}
+
+priv fn is_type_kind(kind: fknip.model.SymbolType) -> bool {
+    kind == fknip.model.SymbolType.Enum || kind == fknip.model.SymbolType.Type || kind == fknip.model.SymbolType.Interface
+}
+
+/// knip's `isReferencedInUsedExport`: is the export only mentioned by other exports of
+/// its file (`referenced_in`), one of which is used? `top` is true for the first call:
+/// knip starts a fresh set of visited names for each name at that level.
+priv fn used_through_export(g: ModuleGraph, entries: FileSet, node: Node, e: fknip.model.Export, include_entry: bool, ignore_used: fknip.config.IgnoreExports, mut visited: Set<str>, top: bool, depth: u32) -> bool {
+    if e.referenced_in.len() == 0 || depth > 2000 {
+        return false
+    }
+    for containing in e.referenced_in {
+        let .Some(i) = node.export_at(containing) else {
+            continue
+        }
+        let inner: view fknip.model.Export = node.facts.exports[i]
+        if is_type_kind(inner.kind) && !ignore_used.covers(inner.kind) {
+            continue
+        }
+        if inner.has_refs_in_file || inner.is_registered {
+            return true
+        }
+        if is_referenced(g, entries, node.file, containing, ReferenceScope { traverse_entries: include_entry }).is_referenced {
+            return true
+        }
+        if inner.referenced_in.len() > 0 {
+            if top {
+                let fresh: Set<str> = Set.new()
+                let _ = fresh.insert(containing.clone())
+                if used_through_export(g, entries, node, inner, include_entry, ignore_used, mut fresh, false, depth + 1) {
+                    return true
+                }
+            } else if visited.insert(containing.clone()) {
+                if used_through_export(g, entries, node, inner, include_entry, ignore_used, mut visited, false, depth + 1) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// knip's `getMemberIssues`: which members of the used enum or namespace `e` are
+/// unused. `.None` when members are not looked at: the kind is not reported, the export
+/// is consumed whole, or only the export itself is referred to.
+priv fn member_issues(g: ModuleGraph, entries: FileSet, options: fknip.model.Options, workspace: fknip.config.Workspace, node: Node, e: fknip.model.Export) -> Option<MemberIssues> {
+    let is_enum = e.kind == fknip.model.SymbolType.Enum
+    let is_enum_members = options.includes(fknip.model.IssueType.EnumMembers) && is_enum
+    let is_ns_members = options.includes(fknip.model.IssueType.NamespaceMembers) && e.members.len() > 0 && !is_enum
+    if !is_enum_members && !is_ns_members {
+        return .None
+    }
+    if e.members.len() == 0 {
+        return .None
+    }
+    if is_enumerated(g, node.file, e.identifier) {
+        return .None
+    }
+    let by: view ImportedBy = node.imported_by
+    if !options.includes(fknip.model.IssueType.NsTypes) && by.refs.contains(e.identifier) {
+        return .None
+    }
+    // knip: `hasStrictlyEnumReferences`.
+    if is_enum_members && by.refs.contains(e.identifier) && !by.has_member_ref(e.identifier) {
+        return .None
+    }
+    let found = MemberIssues { kind: if is_enum_members { fknip.model.IssueType.EnumMembers } else { fknip.model.IssueType.NamespaceMembers } }
+    for m in 0..e.members.len() {
+        let member: view fknip.model.ExportMember = e.members[m]
+        let skip = false
+        for p in workspace.ignore_members {
+            if p.matches(member.identifier) {
+                skip = true
+                break
+            }
+        }
+        if skip || is_ignored_in_mode(options, member.tags) || member.has_refs_in_file {
+            continue
+        }
+        let scope = ReferenceScope { traverse_entries: true, treat_star_at_entry_as_referenced: true }
+        let referenced = is_referenced(g, entries, node.file, "${e.identifier}.${member.identifier}", scope).is_referenced
+        let ignored = is_ignored_by_tags(options, member.tags)
+        if !referenced {
+            if !ignored {
+                found.unused.push(m)
+            }
+        } else if ignored {
+            found.ignored.push(m)
+        }
+    }
+    .Some(found)
+}
+
+/// knip's `addMemberTagHints`: a hint for each excluded tag on a member that is used.
+priv fn add_member_tag_hints(mut collector: fknip.report.Collector, options: fknip.model.Options, path: str, e: fknip.model.Export, members: [u64]) {
+    for m in members {
+        let member: view fknip.model.ExportMember = e.members[m]
+        for tag in member.tags {
+            if has_tag(options.tags_exclude, tag) {
+                collector.add_tag_hint(fknip.model.TagHint { file_path: path.clone(), identifier: "${e.identifier}.${member.identifier}", tag_name: tag.clone() })
+            }
+        }
+    }
+}
+
+priv fn add_member_issues(mut collector: fknip.report.Collector, workspace: fknip.config.Workspace, path: str, e: fknip.model.Export, found: MemberIssues) {
+    for m in found.unused {
+        let member: view fknip.model.ExportMember = e.members[m]
+        let issue = fknip.model.Issue {
+            kind: found.kind,
+            file_path: path.clone(),
+            workspace: workspace.name.clone(),
+            symbol: member.identifier.clone(),
+            parent_symbol: e.identifier.clone(),
+            at: member.at,
+        }
+        if member.fix is .Some(fix) {
+            issue.fixes.push(fix)
+        }
+        let _ = collector.add_issue(move issue)
+    }
+}
+
+/// The unused exports, types, enum members and namespace members of every file of the
+/// graph (knip: the first loop of `analyzeGraph`). `entries` are the entry files.
+priv fn export_issues(g: ModuleGraph, files: FileTable, entries: FileSet, subpaths: SubpathReferences, options: fknip.model.Options, chief: fknip.config.Chief, mut collector: fknip.report.Collector) {
+    for n in 0..g.nodes.len() {
+        let node: view Node = g.nodes[n]
+        if node.facts.exports.len() == 0 {
+            continue
+        }
+        let path: str = files.path(node.file).to_owned()
+        let .Some(wi) = chief.find_workspace_by_file_path(path) else {
+            continue
+        }
+        let workspace: view fknip.config.Workspace = chief.workspaces[wi]
+        let include_entry = workspace.config.is_include_entry_exports
+        let ignore_used: view fknip.config.IgnoreExports = workspace.config.ignore_exports_used_in_file
+        let is_entry = entries.has(node.file)
+        if !include_entry && is_entry {
+            continue
+        }
+        let scope = ReferenceScope { traverse_entries: include_entry }
+
+        for x in 0..node.facts.exports.len() {
+            let e: view fknip.model.Export = node.facts.exports[x]
+            if is_always_ignored(e.tags) {
+                continue
+            }
+            let is_internal_prod = options.is_production && has_tag(e.tags, fknip.model.INTERNAL_TAG)
+            let is_ignored = is_ignored_by_tags(options, e.tags) || is_internal_prod
+
+            if node.has_imported_by {
+                let reference = is_referenced(g, entries, node.file, e.identifier, scope)
+                if is_ignored {
+                    let visited: Set<str> = Set.new()
+                    if reference.is_referenced || used_through_export(g, entries, node, e, include_entry, ignore_used, mut visited, true, 0) {
+                        let found: Option<MemberIssues> = if reference.is_referenced { member_issues(g, entries, options, workspace, node, e) } else { .None }
+                        let unused_members: u64 = 0
+                        if found is .Some(f) {
+                            add_member_tag_hints(mut collector, options, path, e, f.ignored)
+                            unused_members = f.unused.len()
+                        }
+                        if unused_members == 0 {
+                            for tag in e.tags {
+                                if has_tag(options.tags_exclude, tag) || (is_internal_prod && tag == fknip.model.INTERNAL_TAG) {
+                                    collector.add_tag_hint(fknip.model.TagHint { file_path: path.clone(), identifier: e.identifier.clone(), tag_name: tag.clone() })
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                if reference.entry_file is .Some(entry) {
+                    if !include_entry {
+                        continue
+                    }
+                    // An export that an entry file re-exports under a tagged name is left alone.
+                    if !reference.is_referenced {
+                        let is_tagged = false
+                        if g.at(entry) is .Some(at) {
+                            let entry_node: view Node = g.nodes[at]
+                            for id in reference.entry_ids {
+                                if entry_node.export_at(id) is .Some(i) {
+                                    if is_ignored_in_mode(options, entry_node.facts.exports[i].tags) || has_any_tag(entry_node.facts.exports[i].tags, options.tags_exclude) {
+                                        is_tagged = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if is_tagged {
+                            continue
+                        }
+                    }
+                }
+
+                if reference.is_referenced {
+                    if member_issues(g, entries, options, workspace, node, e) is .Some(found) {
+                        add_member_issues(mut collector, workspace, path, e, found)
+                        add_member_tag_hints(mut collector, options, path, e, found.ignored)
+                    }
+                    continue
+                }
+            }
+
+            let ns = has_strictly_ns_references(g, node.file, e.identifier)
+            let is_type = is_type_kind(e.kind)
+            if is_ignored || e.has_refs_in_file || e.is_registered {
+                continue
+            }
+            if is_entry {
+                let through_declaration = false
+                if subpaths.sources_of(node.file) is .Some(sources) {
+                    for source in sources {
+                        if is_referenced(g, entries, source, e.identifier, ReferenceScope { traverse_entries: true }).is_referenced {
+                            through_declaration = true
+                            break
+                        }
+                    }
+                }
+                if through_declaration {
+                    continue
+                }
+            }
+            let visited: Set<str> = Set.new()
+            if used_through_export(g, entries, node, e, include_entry, ignore_used, mut visited, true, 0) {
+                continue
+            }
+            if ns.strictly {
+                let ns_types = options.includes(fknip.model.IssueType.NsTypes)
+                let ns_exports = options.includes(fknip.model.IssueType.NsExports)
+                if (!ns_types && is_type) || !(ns_exports || is_type) {
+                    continue
+                }
+            }
+            let kind = if ns.strictly {
+                if is_type { fknip.model.IssueType.NsTypes } else { fknip.model.IssueType.NsExports }
+            } else {
+                if is_type { fknip.model.IssueType.Types } else { fknip.model.IssueType.Exports }
+            }
+            let _ = collector.add_issue(fknip.model.Issue {
+                kind,
+                file_path: path.clone(),
+                workspace: workspace.name.clone(),
+                symbol: e.identifier.clone(),
+                symbol_type: .Some(e.kind),
+                parent_symbol: ns.ns_name.clone(),
+                at: e.at,
+                fixes: e.fixes.clone(),
+            })
+        }
+    }
+}

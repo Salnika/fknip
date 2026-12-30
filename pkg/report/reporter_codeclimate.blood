@@ -1,0 +1,75 @@
+namespace fknip.report
+
+priv fn climate_severity(severity: fknip.model.Severity) -> str {
+    match severity {
+        .Error => "major",
+        .Warn => "minor",
+        .Off => "info",
+    }
+}
+
+/// The hexadecimal MD5 of `path` followed by `message`: the fingerprint of an entry.
+priv fn fingerprint(path: str, message: str) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str(path)
+    data.push_str(message)
+    let digest = std.crypto.md5(data.view_of())
+    let hex: [u8; 16] = b"0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for byte in digest {
+        out.push_byte(hex[(byte >> 4).to_u64()])
+        out.push_byte(hex[(byte & 15).to_u64()])
+    }
+    out.into_str() ?? ""
+}
+
+priv fn climate_entry(mut out: std.bytes.Bytes, check_name: str, description: str, category: str, path: str, at: fknip.model.Pos, severity: fknip.model.Severity, fingerprint_of: str) {
+    out.push_str("{\"type\":\"issue\",\"check_name\":")
+    fknip.data.write_json_string(mut out, check_name)
+    out.push_str(",\"description\":")
+    fknip.data.write_json_string(mut out, description)
+    out.push_str(",\"categories\":[\"${category}\"],\"location\":{\"path\":")
+    fknip.data.write_json_string(mut out, path)
+    if at.is_set() {
+        out.push_str(",\"positions\":{\"begin\":{\"line\":${at.line},\"column\":${at.col}},\"end\":{\"line\":${at.line},\"column\":${at.col}}}}")
+    } else {
+        out.push_str(",\"lines\":{\"begin\":0,\"end\":0}}")
+    }
+    out.push_str(",\"severity\":\"${climate_severity(severity)}\",\"fingerprint\":\"${fingerprint(path, fingerprint_of)}\"}")
+}
+
+/// The Code Climate reporter (knip: `reporters/codeclimate.ts`): a JSON array with one
+/// entry per issue (one per name for a group of duplicate exports), for GitLab's code
+/// quality widget.
+pub fn report_codeclimate(results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let first = true
+    for kind in included_kinds(options) {
+        let title = kind.title()
+        for f in results.issues.of(kind).files {
+            for issue in f.issues {
+                let path = fknip.vfs.to_relative(issue.file_path, options.cwd)
+                if kind == fknip.model.IssueType.Duplicates && issue.symbols.len() > 0 {
+                    let parent = if issue.parent_symbol != "" { " (${issue.parent_symbol})" } else { "" }
+                    for symbol in issue.symbols {
+                        if !first {
+                            out.push_byte(',')
+                        }
+                        first = false
+                        let description = "${issue_prefix(issue.kind)}: ${symbol.symbol}${parent}"
+                        climate_entry(mut out, title, description, "Duplication", path, symbol.at, issue.severity, symbol.symbol)
+                    }
+                    continue
+                }
+                if !first {
+                    out.push_byte(',')
+                }
+                first = false
+                climate_entry(mut out, title, issue_description(issue), "Bug Risk", path, issue.at, issue.severity, issue.symbol)
+            }
+        }
+    }
+    out.push_byte(']')
+    sink.write(out.into_str() ?? "")
+}

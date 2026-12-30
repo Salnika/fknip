@@ -1,0 +1,211 @@
+namespace fknip.plugins.marko
+
+// knip's Marko compiler (`plugins/marko/compiler.ts`). It does not parse a template: it
+// removes what is not a script and keeps the rest, which the JavaScript parser recovers
+// the imports from. The regular expressions are the definition of what goes and stays.
+
+/// Comments of markup and of scripts.
+priv const COMMENT: str = r"<!--[\s\S]*?-->|\/\*[\s\S]*?\*\/|^[ \t]*\/\/.*$"
+/// A `<style>` element: attributes, then body.
+priv const STYLE_ELEMENT: str = r#"<style(?![\w-])((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/style>"#
+/// `style.less { ... }` in the concise syntax: language, then body.
+priv const STYLE_BLOCK: str = r"^[ \t]*style(?:\.([\w.-]+))?[^\n{]*\{([\s\S]*?)^[ \t]*\}"
+/// The language in `<style.less>`.
+priv const STYLE_EXTENSION: str = r"\.([\w-]+)"
+/// The name of a tag, as an element or at the start of a line of the concise syntax.
+priv const TAG_NAME: [str; 2] = [r"<([a-z][\w.-]*)(?=[\s/|>])", r"^[ \t]*([a-z][\w.-]*)(?=[ \t/|]|--|$)"]
+/// An import of a tag by its name: `import Button from "<button>"`.
+priv const TAG_IMPORT: str = r#"^[ \t]*(?:(?:server|client|static|\$)[ \t]+)?import[ \t\r\n]+(?:type[ \t\r\n]+)?(?:[$\w]+(?:[ \t\r\n]*,[ \t\r\n]*(?:\*[ \t\r\n]+as[ \t\r\n]+[$\w]+|\{[^}]*\}))?|\*[ \t\r\n]+as[ \t\r\n]+[$\w]+|\{[^}]*\})[ \t\r\n]+from[ \t\r\n]*(["'])<[^"'\r\n]+>\1(?:[ \t\r\n]+with[ \t\r\n]*\{(?:[^}"']+|"[^"]*"|'[^']*')*\})?[ \t]*;?[ \t]*(?:\r?\n|$)"#
+/// A line of markup.
+priv const MARKUP_LINE: str = r"^[ \t]*<.*$"
+/// The word before a statement that runs on one side only, or `$`.
+priv const SIDE_PREFIX: str = r"^([ \t]*)(?:server|client|\$)[ \t]+"
+/// `static` before a statement.
+priv const STATIC_PREFIX: str = r"^([ \t]*)static[ \t]+(?=(?:import|export|const|let|var|function|class|interface|type|enum|namespace|async[ \t]+function)\b)"
+/// `static` before a block.
+priv const STATIC_BLOCK: str = r"^([ \t]*)static[ \t]+(?=\{)"
+/// A class, up to the brace in the column of its first line.
+priv const CLASS_BODY: str = r"^([ \t]*)class\b[^{]*\{[\s\S]*?^\1\}"
+/// A static block of a class.
+priv const CLASS_STATIC_BLOCK: str = r"^([ \t]*)static(?=[ \t]*\{)"
+priv const CLASS_STATIC_PLACEHOLDER: str = "__MARKO_CLASS_STATIC_BLOCK__"
+/// The class of a component, which has no name.
+priv const NAMELESS_CLASS: str = r"^([ \t]*)class[ \t]*\{"
+/// `export` before a declaration: what a template exports is not for other files.
+priv const EXPORT_PREFIX: str = r"^([ \t]*)export[ \t]+(?:default[ \t]+)?(?=(?:(?:declare|abstract|async)[ \t]+)*(?:interface|type[ \t]+[$\w]+|const|let|var|function|class|enum|namespace)\b)"
+/// `export { a, b }` of local names.
+priv const EXPORT_LIST: str = r"^[ \t]*export[ \t]+(?:type[ \t]+)?\{[^}]*\}(?![ \t\r\n]*from\b)[ \t]*;?[ \t]*(?=\r?$)"
+
+/// Compiles one of the expressions above. `None` does not happen: the tests compile all.
+priv fn expression(source: str, flags: str) -> Option<fknip.text.JsRegex> {
+    if (try fknip.text.JsRegex.compile(source, flags)) is .Ok(re) {
+        return .Some(re)
+    }
+    .None
+}
+
+/// `text` with every match of `source` replaced. `word` is a text each match contains:
+/// without it there is nothing to compile an expression for.
+priv fn replaced(text: str, word: str, source: str, replacement: str) -> str {
+    if !text.contains(word) {
+        return text.clone()
+    }
+    let .Some(re) = expression(source, "gm") else {
+        return text.clone()
+    }
+    re.replace_all(text, replacement)
+}
+
+/// The text of a group; empty when it took no part.
+priv fn group(text: str, groups: [Option<fknip.text.Match>], i: u64) -> str {
+    if groups[i] is .Some(m) { "${text[m.start..m.end]}" } else { "" }
+}
+
+/// The texts of the groups of each match of `source` in `text`.
+priv fn matches_of(text: str, source: str, flags: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let .Some(re) = expression(source, flags) else {
+        return out
+    }
+    let at: u64 = 0
+    while re.captures(text, at) is .Some(groups) {
+        let .Some(whole) = groups[0] else {
+            break
+        }
+        let texts: Vec<str> = []
+        for i in 0..groups.len() {
+            texts.push(group(text, groups, i))
+        }
+        out.push(texts)
+        // No expression used here matches the empty text.
+        at = if whole.end > at { whole.end } else { at + 1 }
+    }
+    out
+}
+
+/// The imports of a style sheet written in `lang`; Sass when it is not known.
+priv fn compile_style(body: str, lang: str) -> str {
+    match lang {
+        "less" => fknip.extract.compile_less(body),
+        "styl" | "stylus" => fknip.extract.compile_stylus(body),
+        _ => fknip.extract.compile_scss(body),
+    }
+}
+
+/// The imports of the style sheets in a template, one text for each that has any.
+priv fn style_imports(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !text.contains("style") && !text.contains("STYLE") {
+        return out
+    }
+    for style in matches_of(text, STYLE_ELEMENT, "gi") {
+        let lang = fknip.extract.style_lang(style[1])
+        if lang.len() == 0 {
+            for extension in matches_of(style[1], STYLE_EXTENSION, "") {
+                lang = extension[1].clone()
+                break
+            }
+        }
+        out.push(compile_style(style[2], lang))
+    }
+    for style in matches_of(text, STYLE_BLOCK, "gm") {
+        let parts = style[1].split(".")
+        out.push(compile_style(style[2], parts[parts.len() - 1]))
+    }
+    out.retain { s => s.len() > 0 }
+    out
+}
+
+/// What is left of a template when its markup and styles are gone and its statements are
+/// written as JavaScript.
+priv fn scripts_of(text: str) -> str {
+    let s = text.clone()
+    if expression(STYLE_ELEMENT, "gi") is .Some(re) {
+        s = re.replace_all(s, "")
+    }
+    s = replaced(s, "style", STYLE_BLOCK, "")
+    s = replaced(s, "import", TAG_IMPORT, "")
+    s = replaced(s, "<", MARKUP_LINE, "")
+    if expression(SIDE_PREFIX, "gm") is .Some(re) {
+        s = re.replace_all(s, "$$1")
+    }
+    s = replaced(s, "static", STATIC_PREFIX, "$$1")
+    s = replaced(s, "export", EXPORT_PREFIX, "$$1")
+    s = replaced(s, "export", EXPORT_LIST, "")
+    if s.contains("static") {
+        // The static blocks of a class keep their word.
+        s = with_class_blocks_kept(s)
+        s = replaced(s, "static", STATIC_BLOCK, "$$1")
+        s = s.replace(CLASS_STATIC_PLACEHOLDER, "static")
+    }
+    replaced(s, "class", NAMELESS_CLASS, "$$1class MarkoComponent {")
+}
+
+/// `text` with the word `static` of the static blocks of its classes replaced by a
+/// placeholder.
+priv fn with_class_blocks_kept(text: str) -> str {
+    let .Some(class_body) = expression(CLASS_BODY, "gm") else {
+        return text.clone()
+    }
+    let out = ""
+    let copied: u64 = 0
+    while class_body.find(text, copied) is .Some(m) {
+        out.push(text[copied..m.start])
+        out.push(replaced("${text[m.start..m.end]}", "static", CLASS_STATIC_BLOCK, "$$1$CLASS_STATIC_PLACEHOLDER"))
+        copied = m.end
+    }
+    out.push(text[copied..])
+    out
+}
+
+/// The packages the tags of a template may come from. `taglibs`: see `tag_packages`.
+priv fn tag_dependencies(text: str, taglibs: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = taglibs.split("\n")
+    for name in lines[0].split(" ") {
+        if name.len() > 0 {
+            out.push(name.clone())
+        }
+    }
+    if lines.len() == 1 {
+        return out
+    }
+    let packages: Map<str, u64> = Map.new()
+    for i in 1..lines.len() {
+        let words = lines[i].split(" ")
+        packages.insert(words[0].clone(), i)
+    }
+    for source in TAG_NAME {
+        for tag in matches_of(text, source, "gm") {
+            let .Some(line) = packages.lookup(tag[1]) else {
+                continue
+            }
+            let words = lines[line].split(" ")
+            for i in 1..words.len() {
+                if !out.contains(words[i]) {
+                    out.push(words[i].clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A template as JavaScript that has its imports.
+priv fn compile_template(text: str, taglibs: str) -> str {
+    let source = text.clone()
+    if expression(COMMENT, "gm") is .Some(re) {
+        source = re.replace_all(text, "")
+    }
+    let out = "import \"marko\";"
+    for name in tag_dependencies(source, taglibs) {
+        out.push("\nimport \"$name\";")
+    }
+    for imports in style_imports(source) {
+        out.push("\n")
+        out.push(imports)
+    }
+    out.push("\n")
+    out.push(scripts_of(source))
+    out
+}

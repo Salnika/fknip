@@ -1,0 +1,503 @@
+namespace fknip.glob
+
+// The glob walk, with the semantics of globster's `GlobWalker.globSync`: patterns are
+// grouped by their static base directory, each base is reached by looking names up (not
+// by walking), and below a base only the directories some pattern can match under are
+// listed. Symbolic links are never followed (knip always asks for that); a link is only
+// accepted as the directory a walk starts in.
+
+/// The options of a walk.
+pub struct WalkOptions {
+    /// The absolute directory the patterns are relative to.
+    pub cwd: str
+    /// Also match names that start with a dot.
+    pub dot: bool = false
+    /// Return absolute paths instead of paths relative to `cwd`.
+    pub absolute: bool = false
+    /// Match directories instead of files; relative results end with a slash.
+    pub only_directories: bool = false
+    /// Entries left out by name, in every directory.
+    pub exclude: Exclude = .None
+}
+
+/// Runs glob walks. It keeps the compiled patterns between walks; directory listings are
+/// kept by the `fknip.vfs.Tree` the caller passes in, each directory being listed once.
+pub struct Walker {
+    priv cache: PatternCache
+}
+
+/// A walker with nothing compiled yet.
+pub fn Walker.new() -> Walker {
+    Walker { cache: PatternCache {} }
+}
+
+/// A directory a group of patterns starts in.
+priv struct Start {
+    dir: str
+    rel: str
+}
+
+/// The patterns that share one static base directory.
+priv struct Group {
+    base: str
+    patterns: Vec<str> = []
+    /// The directories (as patterns) a match can lie under; in insertion order.
+    parents: Vec<str> = []
+    /// False when the parents could not be worked out: every directory is walked.
+    parents_known: bool = true
+}
+
+/// A group ready to walk.
+priv struct Plan {
+    base: str
+    has_dot_pattern: bool
+    starts: Vec<Start>
+    matcher: EntryMatcher
+    descend_always: bool
+    descend_never: bool
+    descend: EntryMatcher
+}
+
+/// One thing a directory yielded: a matching path, or the name of a directory to walk.
+priv struct Yield {
+    is_dir: bool
+    text: str
+}
+
+/// Adds a result, unless it is there already.
+priv fn add_found(mut st: WalkState, move path: str) {
+    if st.dedupe {
+        if st.seen.contains_str(path) {
+            return
+        }
+        st.seen.insert(path.clone())
+    }
+    st.found.push(path)
+}
+
+/// What a walk carries around.
+priv struct WalkState {
+    cwd: str
+    dot: bool
+    absolute: bool
+    only_directories: bool
+    exclude: Exclude
+    use_gitignore: bool
+    has_ignore: bool
+    ignore: EntryMatcher
+    found: Vec<str> = []
+    /// The paths in `found`, kept only when a path can turn up twice (several groups or
+    /// several starts): the first one stays.
+    seen: Set<str> = Set.new()
+    dedupe: bool = false
+    /// Scratch space for relative paths.
+    buf: Vec<u8> = []
+    /// What a directory yielded, in the order of its entries: matches, and directories
+    /// waiting to be walked. A stack shared by all levels.
+    pending: Vec<Yield> = []
+    roots: Map<str, Vec<Start>> = Map.new()
+}
+
+priv fn child(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+priv fn relative_child(dir: str, name: str) -> str {
+    if dir.len() == 0 { "$name" } else { "$dir/$name" }
+}
+
+/// globster's `relative`: `to` as seen from the directory `from`, `.` when they are the same.
+priv fn relative_to(from: str, to: str) -> str {
+    let r = fknip.vfs.relative(from, to)
+    if r.len() == 0 { "." } else { r }
+}
+
+/// True when `list` holds `text`.
+priv fn has_text(list: [str], text: str) -> bool {
+    for item in list {
+        if item == text {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_parent(mut parents: Vec<str>, move text: str) {
+    if !has_text(parents, text) {
+        parents.push(text)
+    }
+}
+
+/// Brings a pattern to the form the walk works with: normalized, relative to `cwd`,
+/// without a trailing slash, and with a leading `!` escaped.
+priv fn normalize_pattern(pattern: str, cwd: str) -> str {
+    let p = fknip.vfs.normalize(pattern)
+    let pb: [u8] = p
+    if pb.len() > 0 && pb[0] != '\\' && fknip.vfs.is_absolute(p) {
+        let escaped = escape(cwd)
+        if escaped != cwd && same_or_ancestor(escaped, p) {
+            let rest: str = p[escaped.len()..].clone()
+            p = "$cwd$rest"
+        }
+        p = relative_to(cwd, p)
+    } else if p == ".." || p.starts_with("../") {
+        p = relative_to(cwd, fknip.vfs.join(cwd, p))
+    }
+    if p.ends_with("/") {
+        p = p[0..p.len() - 1].clone()
+    }
+    if p.len() == 0 {
+        p = "."
+    }
+    let b: [u8] = p
+    if b[0] == '!' && !(b.len() > 1 && b[1] == '(') {
+        return "\\$p"
+    }
+    p
+}
+
+/// Adds to `parents` the directories a match of `part` can lie under, where `part` is a
+/// piece of a pattern that holds slashes inside braces or parentheses. False when that
+/// cannot be told (a group followed by `+`).
+priv fn add_group_parents(mut parents: Vec<str>, prefix: str, part: str) -> bool {
+    let partial: str = ""
+    let closing: str = ""
+    let closed_group = false
+    let parsed = parse(part, Options {}, false)
+    for token in parsed.tokens {
+        if closed_group && token.kind == .Plus {
+            return false
+        }
+        closed_group = token.kind == .Paren && token.value == ")"
+        if token.kind == .Slash {
+            add_parent(mut parents, relative_child(prefix, "$partial$closing"))
+            add_parent(mut parents, relative_child(prefix, escape(partial)))
+        } else if token.kind == .Paren || token.kind == .Brace {
+            if token.value == "(" {
+                closing = ")$closing"
+            } else if token.value == "{" {
+                closing = ",}$closing"
+            } else {
+                let cut: u64 = if token.value == "}" { 2 } else { 1 }
+                closing = if closing.len() >= cut { closing[cut..].clone() } else { "" }
+            }
+        }
+        partial.push(token.value)
+        if token.kind == .Globstar {
+            add_parent(mut parents, relative_child(prefix, "$partial$closing"))
+        }
+    }
+    true
+}
+
+/// True for a base that only climbs: `..`, `../..`, and so on.
+priv fn only_climbs(base: str) -> bool {
+    for part in base.split("/") {
+        if part != ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// True when the entry `name` of `dir` is left out by the exclude rule or the ignore rules.
+priv fn is_filtered(mut g: Gitignore, st: WalkState, node: u32, name: str, is_dir: bool) -> bool {
+    if st.exclude.excludes(name) {
+        return true
+    }
+    st.use_gitignore && g.node_ignores(node, name, is_dir)
+}
+
+/// The gitignore node of `dir`, whose listing is `entries`.
+priv fn node_for(mut g: Gitignore, st: WalkState, dir: str, entries: [fknip.vfs.Entry]) -> u32 needs { std.sys.Fs } {
+    if !st.use_gitignore {
+        return 0
+    }
+    let has = false
+    if fknip.vfs.find_entry(entries, ".gitignore") is .Some(i) {
+        has = entries[i].kind == .File
+    }
+    g.dir(dir, .Some(has))
+}
+
+/// The directories the base `base` stands for: `cwd` itself for an empty base, otherwise
+/// the entry called like the last segment in each start of the parent base.
+priv fn roots_of(w: Walker, mut tree: fknip.vfs.Tree, mut g: Gitignore, mut st: WalkState, base: str, common_root: str) -> Vec<Start> needs { std.sys.Fs } {
+    let starts: Vec<Start> = []
+    if st.roots.get_view(base) is .Some(known) {
+        for s in known {
+            starts.push(Start { dir: s.dir.clone(), rel: s.rel.clone() })
+        }
+        return starts
+    }
+    if base.len() == 0 || only_climbs(base) {
+        let path: str = if base.len() == 0 { st.cwd.clone() } else { fknip.vfs.join(st.cwd, base) }
+        if !(st.use_gitignore && g.is_ignored(path, true)) {
+            starts.push(Start { dir: path, rel: base.clone() })
+        }
+    } else {
+        let bb: [u8] = base
+        let slash = bb.len()
+        while slash > 0 && bb[slash - 1] != '/' {
+            slash -= 1
+        }
+        let name: str = base[slash..].clone()
+        let parent_base: str = if slash == 0 { "" } else { base[0..slash - 1].clone() }
+        let parents = roots_of(w, mut tree, mut g, mut st, parent_base, common_root)
+        for parent in parents {
+            if st.has_ignore {
+                let slot = entry_slot(st.ignore, parent.rel)
+                if entry_matches(st.ignore, w.cache, slot, parent.rel, name, mut st.buf) {
+                    continue
+                }
+            }
+            let kind = fknip.vfs.EntryKind.Other
+            let visible = false
+            {
+                let entries = tree.list(parent.dir)
+                if fknip.vfs.find_entry(entries, name) is .Some(i) {
+                    kind = entries[i].kind
+                    let node = node_for(mut g, st, parent.dir, entries)
+                    visible = !is_filtered(mut g, st, node, name, kind == .Dir)
+                }
+            }
+            if !visible {
+                continue
+            }
+            let dir = child(parent.dir, name)
+            let rel = relative_child(parent.rel, name)
+            if kind == .Dir {
+                starts.push(Start { dir, rel })
+            } else if kind == .Symlink {
+                let starting = common_root == base || common_root.starts_with("$base/")
+                if starting && !(st.use_gitignore && g.is_ignored(dir, true)) {
+                    starts.push(Start { dir, rel })
+                }
+            }
+        }
+    }
+    let kept: Vec<Start> = []
+    for s in starts {
+        kept.push(Start { dir: s.dir.clone(), rel: s.rel.clone() })
+    }
+    st.roots.insert(base.clone(), kept)
+    starts
+}
+
+/// Walks the directory `dir` (`rel_dir` relative to `cwd`) for the group `plan`.
+priv fn visit(w: Walker, mut tree: fknip.vfs.Tree, mut g: Gitignore, mut st: WalkState, plan: Plan, dir: str, rel_dir: str, above_cwd: bool) needs { std.sys.Fs } {
+    let first = st.pending.len()
+    {
+        let entries = tree.list(dir)
+        let node = node_for(mut g, st, dir, entries)
+        let match_slot = entry_slot(plan.matcher, rel_dir)
+        let descend_slot = entry_slot(plan.descend, rel_dir)
+        let ignore_slot = entry_slot(st.ignore, rel_dir)
+        for e in entries {
+            let name: view str = e.name
+            let is_dir = e.kind == .Dir
+            if is_filtered(mut g, st, node, name, is_dir) {
+                continue
+            }
+            if st.has_ignore && entry_matches(st.ignore, w.cache, ignore_slot, rel_dir, name, mut st.buf) {
+                continue
+            }
+            let wanted = if st.only_directories { is_dir } else { e.kind == .File }
+            if wanted && entry_matches(plan.matcher, w.cache, match_slot, rel_dir, name, mut st.buf) {
+                let path: str = if st.absolute {
+                    child(dir, name)
+                } else if above_cwd {
+                    relative_to(st.cwd, child(dir, name))
+                } else {
+                    relative_child(rel_dir, name)
+                }
+                if st.only_directories && path != "." {
+                    path.push("/")
+                }
+                st.pending.push(Yield { is_dir: false, text: path })
+            }
+            if is_dir && !plan.descend_never {
+                if plan.descend_always || entry_matches(plan.descend, w.cache, descend_slot, rel_dir, name, mut st.buf) {
+                    st.pending.push(Yield { is_dir: true, text: name.to_owned() })
+                }
+            }
+        }
+    }
+    let last = st.pending.len()
+    // In entry order: a match is a result, a directory is walked there and then, so its
+    // results come before those of the entries after it.
+    for k in first..last {
+        let name: str = std.mem.take(mut st.pending[k].text)
+        if !st.pending[k].is_dir {
+            add_found(mut st, move name)
+            continue
+        }
+        let child_dir = child(dir, name)
+        let child_rel = relative_child(rel_dir, name)
+        visit(w, mut tree, mut g, mut st, plan, child_dir, child_rel, above_cwd)
+    }
+    st.pending.truncate(first)
+}
+
+/// The files (or, with `only_directories`, the directories) below `options.cwd` that
+/// match `patterns`, each once, in globster's order (which knip passes on unchanged):
+///
+/// - Patterns are grouped by their static base directory (`src` for `src/**/*.ts`, empty
+///   for `**/*.ts`); the groups come in the order in which their first pattern stands in
+///   `patterns`, and all the results of a group come before those of the next. The order
+///   of the patterns inside a group plays no part.
+/// - A group's directory is walked depth first. The entries of a directory are taken in
+///   byte order of their names (what Node's `readdir` gives: libuv sorts with `strcmp`),
+///   files and directories mixed: a matching entry is a result where it stands, and a
+///   directory is walked where it stands, before the entries after it. So
+///   `vite/component/file.ts` comes before `vite.config.ts` (`vite` sorts before
+///   `vite.config.ts`), which is not the order of the whole paths.
+/// - A path that turns up again (in a later group) stays where it came first.
+/// - With `only_directories`, a `.` pattern gives its directory before the group's walk.
+///
+/// A pattern that starts with `!` (but not `!(`) takes matches away, whatever its place in
+/// the list. Patterns may be absolute or climb with `..`. A pattern that ends with a slash
+/// only counts with `only_directories`. Entries named by `options.exclude` are skipped.
+pub fn Walker.glob(mut w: Walker, mut tree: fknip.vfs.Tree, patterns: [str], options: WalkOptions) -> Vec<str> needs { std.sys.Fs } {
+    let g = unused_gitignore()
+    walk(mut w, mut tree, mut g, false, patterns, options)
+}
+
+/// Like `glob`, and entries that `gitignore` ignores are skipped too (its own exclude
+/// rule included). Ignored directories are not listed.
+pub fn Walker.glob_ignoring(mut w: Walker, mut tree: fknip.vfs.Tree, mut gitignore: Gitignore, patterns: [str], options: WalkOptions) -> Vec<str> needs { std.sys.Fs } {
+    walk(mut w, mut tree, mut gitignore, true, patterns, options)
+}
+
+priv fn walk(mut w: Walker, mut tree: fknip.vfs.Tree, mut g: Gitignore, use_gitignore: bool, patterns: [str], options: WalkOptions) -> Vec<str> needs { std.sys.Fs } {
+    let cwd = fknip.vfs.normalize(options.cwd)
+    let dot = options.dot
+    let excluded: Vec<str> = []
+    let groups: Vec<Group> = []
+    let common_root: str = ""
+    let has_common_root = false
+    for input in patterns {
+        let ib: [u8] = input
+        if ib.len() == 0 {
+            continue
+        }
+        if ib[0] == '!' && !(ib.len() > 1 && ib[1] == '(') {
+            let rest: str = input[1..].clone()
+            excluded.push(normalize_pattern(rest, cwd))
+            continue
+        }
+        if !options.only_directories && ib[ib.len() - 1] == '/' {
+            continue
+        }
+        let p = normalize_pattern(input, cwd)
+        let sc = scan_tokens(p)
+        let count = sc.parts.len()
+        let i: u64 = 0
+        while i + 1 < count && i < sc.tokens.len() && !sc.tokens[i].is_glob && !sc.tokens[i].backslashes {
+            i += 1
+        }
+        if options.only_directories && i > 0 && i == count - 1 && sc.parts[i] == "**" && sc.parts[i - 1] != ".." {
+            i -= 1
+        }
+        let base: str = ""
+        for k in 0..i {
+            if k > 0 {
+                base.push("/")
+            }
+            base.push(sc.parts[k])
+        }
+        if !has_common_root {
+            has_common_root = true
+            common_root = base.clone()
+        }
+        while common_root.len() > 0 && base != common_root && !base.starts_with("$common_root/") {
+            let cb: [u8] = common_root
+            let slash = cb.len()
+            while slash > 0 && cb[slash - 1] != '/' {
+                slash -= 1
+            }
+            common_root = if slash == 0 { "" } else { common_root[0..slash - 1].clone() }
+        }
+        let at = groups.len()
+        for k in 0..groups.len() {
+            if groups[k].base == base {
+                at = k
+                break
+            }
+        }
+        if at == groups.len() {
+            groups.push(Group { base: base.clone() })
+        }
+        groups[at].patterns.push(p.clone())
+        if !groups[at].parents_known {
+            continue
+        }
+        let prefix = base.clone()
+        while i < count {
+            let part: str = sc.parts[i].clone()
+            if std.bytes.find_byte(part, 0, part.len(), '/') != part.len() {
+                if !add_group_parents(mut groups[at].parents, prefix, part) {
+                    groups[at].parents_known = false
+                    break
+                }
+                if i < sc.tokens.len() && sc.tokens[i].is_extglob {
+                    add_parent(mut groups[at].parents, relative_child(prefix, "**"))
+                }
+            }
+            prefix = relative_child(prefix, part)
+            if i + 1 < count || part == "**" {
+                add_parent(mut groups[at].parents, prefix.clone())
+            }
+            if part == "**" && dot {
+                break
+            }
+            i += 1
+        }
+    }
+    if groups.len() == 0 {
+        return []
+    }
+    let st = WalkState {
+        cwd,
+        dot,
+        absolute: options.absolute,
+        only_directories: options.only_directories,
+        exclude: options.exclude,
+        use_gitignore,
+        has_ignore: excluded.len() > 0,
+        ignore: build_entry_matcher(mut w.cache, excluded, dot, ""),
+    }
+    let plans: Vec<Plan> = []
+    for group in groups {
+        let starts = roots_of(w, mut tree, mut g, mut st, group.base, common_root)
+        if starts.len() == 0 {
+            continue
+        }
+        let always = !group.parents_known || (dot && has_text(group.parents, relative_child(group.base, "**")))
+        let never = !always && group.parents.len() == 0
+        let descend = if always || never { EntryMatcher {} } else { build_entry_matcher(mut w.cache, group.parents, dot, group.base) }
+        plans.push(Plan {
+            base: group.base.clone(),
+            has_dot_pattern: has_text(group.patterns, "."),
+            starts,
+            matcher: build_entry_matcher(mut w.cache, group.patterns, dot, group.base),
+            descend_always: always,
+            descend_never: never,
+            descend,
+        })
+    }
+    st.dedupe = plans.len() > 1 || (plans.len() == 1 && plans[0].starts.len() > 1)
+    for plan in plans {
+        let above_cwd = plan.base == ".." || plan.base.starts_with("../")
+        for start in plan.starts {
+            if st.only_directories && plan.has_dot_pattern {
+                let dot_ignored = st.has_ignore && entry_matches(st.ignore, w.cache, entry_slot(st.ignore, ""), "", ".", mut st.buf)
+                if !dot_ignored && fknip.vfs.is_dir(start.dir) {
+                    add_found(mut st, if st.absolute { start.dir.clone() } else { "." })
+                }
+            }
+            visit(w, mut tree, mut g, mut st, plan, start.dir, start.rel, above_cwd)
+        }
+    }
+    std.mem.take(mut st.found)
+}

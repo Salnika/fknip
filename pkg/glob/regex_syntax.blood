@@ -1,0 +1,948 @@
+namespace fknip.glob
+
+// A reader for the regular expressions `regex_source` writes. picomatch hands that text to
+// JavaScript's `new RegExp(source)` (no `u` flag), and whatever the glob held between its
+// own special characters travels into it untouched, so this reads JavaScript's syntax with
+// its legacy ("Annex B") rules and says, like V8, when the text is no valid expression.
+//
+// The result is a flat tree. The pieces picomatch always writes the same way (`[^/]*?`,
+// the globstar group, the dot guards) are recognised by their text and become one node
+// each, which is what lets the matcher treat a glob as a glob and not as a regex.
+
+/// No upper bound on a repetition.
+priv const RE_INF: u32 = 0xFFFFFFFF
+
+/// What a node of the tree is.
+@derive(Copy, Eq)
+priv enum ReKind {
+    /// Matches the empty string.
+    Empty
+    /// One UTF-16 code unit: `a` is its value.
+    Unit
+    /// `.`: any unit but a line terminator.
+    Any
+    /// A character class: `a` is its index in `ReTree.classes`.
+    Class
+    /// `^`
+    Bol
+    /// `$`
+    Eol
+    /// `\b`
+    WordEdge
+    /// `\B`
+    NotWordEdge
+    /// `( )`, `(?: )`, `(?<name> )`: `a` is the body, `b` the capture number or 0.
+    Group
+    /// `(?= )`, `(?! )`, `(?<= )`, `(?<! )`: `a` is the body, `b` is 1 when negated,
+    /// `c` is 1 when it looks behind.
+    Look
+    /// `\1`: `a` is the capture number.
+    Backref
+    /// Alternatives: `b` nodes listed in `ReTree.kids` from index `a`.
+    Alt
+    /// A sequence: `b` nodes listed in `ReTree.kids` from index `a`.
+    Concat
+    /// A repeated node: `a` is the body, `b` the least and `c` the greatest count.
+    Repeat
+    /// `[^/]*?`: picomatch's `*`.
+    StarNotSlash
+    /// `(?:(?:(?!(?:^|\/)\.).)*?)`: picomatch's `**` without `dot`.
+    Globstar
+    /// `(?:(?:(?!(?:^|\/)\.{1,2}(?:\/|$)).)*?)`: picomatch's `**` with `dot`.
+    GlobstarDots
+    /// `(?!\.)`
+    NotDot
+    /// `(?=.)`
+    OneChar
+    /// `(?!(?:^|\/)\.{1,2}(?:\/|$))`
+    NoDots
+    /// `(?!\.{1,2}(?:\/|$))`
+    NoDotsSlash
+    /// `(?!\.{0,1}(?:\/|$))`
+    NoDotSlash
+}
+
+@derive(Copy)
+priv struct ReNode {
+    kind: ReKind
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+    lazy: bool = false
+}
+
+/// A character class: `count` ranges of code units, stored as (low, high) pairs in
+/// `ReTree.ranges` from index `first`.
+@derive(Copy)
+priv struct ReClass {
+    negated: bool
+    first: u32
+    count: u32
+}
+
+/// A parsed regular expression.
+priv struct ReTree {
+    nodes: Vec<ReNode> = []
+    kids: Vec<u32> = []
+    classes: Vec<ReClass> = []
+    ranges: Vec<u32> = []
+    root: u32 = 0
+    /// False when JavaScript would refuse the text.
+    valid: bool = true
+    /// The number of capturing groups.
+    groups: u32 = 0
+    /// True when a back reference is used, so captures have to be recorded.
+    backrefs: bool = false
+}
+
+priv struct ReParser {
+    pos: u64 = 0
+    ok: bool = true
+    /// Capturing groups in the whole text, counted before parsing.
+    total_groups: u32 = 0
+    named: bool = false
+    names: Vec<str> = []
+    name_groups: Vec<u32> = []
+    next_group: u32 = 0
+    /// The capturing groups that are open where the parser stands.
+    open_groups: Vec<u32> = []
+    /// The second half of a character outside the BMP, still to be read as a unit.
+    pending_low: u32 = 0
+    tree: ReTree = ReTree {}
+}
+
+priv fn re_add(mut t: ReTree, node: ReNode) -> u32 {
+    let id = t.nodes.len().to_u32()
+    t.nodes.push(node)
+    id
+}
+
+/// One node for a list: the node itself when there is one, `Empty` when there is none.
+priv fn re_list(mut t: ReTree, kind: ReKind, items: Vec<u32>) -> u32 {
+    if items.len() == 0 {
+        return re_add(mut t, ReNode { kind: .Empty })
+    }
+    if items.len() == 1 {
+        return items[0]
+    }
+    let first = t.kids.len().to_u32()
+    for id in items {
+        t.kids.push(id)
+    }
+    re_add(mut t, ReNode { kind, a: first, b: items.len().to_u32() })
+}
+
+priv fn re_class(mut t: ReTree, negated: bool, items: Vec<u32>) -> u32 {
+    let first = t.ranges.len().to_u32()
+    for v in items {
+        t.ranges.push(v)
+    }
+    let id = t.classes.len().to_u32()
+    t.classes.push(ReClass { negated, first, count: (items.len() / 2).to_u32() })
+    re_add(mut t, ReNode { kind: .Class, a: id })
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_octal(c: u8) -> bool {
+    c >= '0' && c <= '7'
+}
+
+priv fn hex_value(c: u8) -> u32 {
+    if c >= '0' && c <= '9' {
+        return (c - '0').to_u32()
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a').to_u32() + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A').to_u32() + 10
+    }
+    0xFF
+}
+
+/// The value of `count` hexadecimal digits at `at`, or `RE_INF` when they are not there.
+priv fn hex_run(src: [u8], at: u64, count: u64) -> u32 {
+    if at + count > src.len() {
+        return RE_INF
+    }
+    let v: u32 = 0
+    for i in 0..count {
+        let d = hex_value(src[at + i])
+        if d == 0xFF {
+            return RE_INF
+        }
+        v = v * 16 + d
+    }
+    v
+}
+
+/// The code point of the UTF-8 sequence at `at` (which must start one).
+priv fn code_point_at(src: [u8], at: u64) -> u32 {
+    let c = src[at].to_u32()
+    if c < 0x80 {
+        return c
+    }
+    if c < 0xE0 {
+        if at + 1 >= src.len() {
+            return c
+        }
+        return ((c & 0x1F) << 6) | (src[at + 1].to_u32() & 0x3F)
+    }
+    if c < 0xF0 {
+        if at + 2 >= src.len() {
+            return c
+        }
+        return ((c & 0x0F) << 12) | ((src[at + 1].to_u32() & 0x3F) << 6) | (src[at + 2].to_u32() & 0x3F)
+    }
+    if at + 3 >= src.len() {
+        return c
+    }
+    ((c & 0x07) << 18) | ((src[at + 1].to_u32() & 0x3F) << 12) | ((src[at + 2].to_u32() & 0x3F) << 6) | (src[at + 3].to_u32() & 0x3F)
+}
+
+/// Reads the character at the parser's position as one code unit and steps over it. For a
+/// character outside the BMP this is its first half; the second is left in `pending_low`.
+priv fn read_unit(mut p: ReParser, src: [u8]) -> u32 {
+    let cp = code_point_at(src, p.pos)
+    p.pos += utf8_len(src[p.pos])
+    if p.pos > src.len() {
+        p.pos = src.len()
+    }
+    if cp >= 0x10000 {
+        let v = cp - 0x10000
+        p.pending_low = 0xDC00 + (v & 0x3FF)
+        return 0xD800 + (v >> 10)
+    }
+    cp
+}
+
+priv fn push_range(mut items: Vec<u32>, lo: u32, hi: u32) {
+    items.push(lo)
+    items.push(hi)
+}
+
+/// Adds the ranges of `\d`, `\w`, `\s` (letter `d`, `w`, `s`) or of their complements
+/// (`D`, `W`, `S`).
+priv fn push_class_escape(mut items: Vec<u32>, letter: u8) {
+    if letter == 'd' {
+        push_range(mut items, 0x30, 0x39)
+    } else if letter == 'D' {
+        push_range(mut items, 0, 0x2F)
+        push_range(mut items, 0x3A, 0xFFFF)
+    } else if letter == 'w' {
+        push_range(mut items, 0x30, 0x39)
+        push_range(mut items, 0x41, 0x5A)
+        push_range(mut items, 0x5F, 0x5F)
+        push_range(mut items, 0x61, 0x7A)
+    } else if letter == 'W' {
+        push_range(mut items, 0, 0x2F)
+        push_range(mut items, 0x3A, 0x40)
+        push_range(mut items, 0x5B, 0x5E)
+        push_range(mut items, 0x60, 0x60)
+        push_range(mut items, 0x7B, 0xFFFF)
+    } else if letter == 's' {
+        push_range(mut items, 0x09, 0x0D)
+        push_range(mut items, 0x20, 0x20)
+        push_range(mut items, 0xA0, 0xA0)
+        push_range(mut items, 0x1680, 0x1680)
+        push_range(mut items, 0x2000, 0x200A)
+        push_range(mut items, 0x2028, 0x2029)
+        push_range(mut items, 0x202F, 0x202F)
+        push_range(mut items, 0x205F, 0x205F)
+        push_range(mut items, 0x3000, 0x3000)
+        push_range(mut items, 0xFEFF, 0xFEFF)
+    } else {
+        push_range(mut items, 0, 0x08)
+        push_range(mut items, 0x0E, 0x1F)
+        push_range(mut items, 0x21, 0x9F)
+        push_range(mut items, 0xA1, 0x167F)
+        push_range(mut items, 0x1681, 0x1FFF)
+        push_range(mut items, 0x200B, 0x2027)
+        push_range(mut items, 0x202A, 0x202E)
+        push_range(mut items, 0x2030, 0x205E)
+        push_range(mut items, 0x2060, 0x2FFF)
+        push_range(mut items, 0x3001, 0xFEFE)
+        push_range(mut items, 0xFF00, 0xFFFF)
+    }
+}
+
+priv fn is_class_escape_letter(c: u8) -> bool {
+    c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' || c == 'S'
+}
+
+/// A legacy octal escape: up to three octal digits from `at`, the value below 256.
+priv fn octal_escape(mut p: ReParser, src: [u8], at: u64) -> u32 {
+    let v: u32 = (src[at] - '0').to_u32()
+    let i = at + 1
+    if i < src.len() && is_octal(src[i]) {
+        v = v * 8 + (src[i] - '0').to_u32()
+        i += 1
+        if v < 32 && i < src.len() && is_octal(src[i]) {
+            v = v * 8 + (src[i] - '0').to_u32()
+            i += 1
+        }
+    }
+    p.pos = i
+    v
+}
+
+/// Reads a character escape: the parser stands on the backslash and something follows it.
+priv fn char_escape(mut p: ReParser, src: [u8], in_class: bool) -> u32 {
+    let e = src[p.pos + 1]
+    if e == 'f' {
+        p.pos += 2
+        return 0x0C
+    }
+    if e == 'n' {
+        p.pos += 2
+        return 0x0A
+    }
+    if e == 'r' {
+        p.pos += 2
+        return 0x0D
+    }
+    if e == 't' {
+        p.pos += 2
+        return 0x09
+    }
+    if e == 'v' {
+        p.pos += 2
+        return 0x0B
+    }
+    if e == 'c' {
+        if p.pos + 2 < src.len() {
+            let l = src[p.pos + 2]
+            let letter = (l >= 'a' && l <= 'z') || (l >= 'A' && l <= 'Z')
+            if letter || (in_class && (is_digit(l) || l == '_')) {
+                p.pos += 3
+                return (l & 0x1F).to_u32()
+            }
+        }
+        // `\c` without a control letter: the backslash is an ordinary character and `c`
+        // is read again as the next one.
+        p.pos += 1
+        return 0x5C
+    }
+    if e == '0' && !(p.pos + 2 < src.len() && is_digit(src[p.pos + 2])) {
+        p.pos += 2
+        return 0
+    }
+    if is_octal(e) {
+        return octal_escape(mut p, src, p.pos + 1)
+    }
+    if e == 'x' {
+        let v = hex_run(src, p.pos + 2, 2)
+        if v != RE_INF {
+            p.pos += 4
+            return v
+        }
+        p.pos += 2
+        return 0x78
+    }
+    if e == 'u' {
+        let v = hex_run(src, p.pos + 2, 4)
+        if v != RE_INF {
+            p.pos += 6
+            return v
+        }
+        p.pos += 2
+        return 0x75
+    }
+    p.pos += 1
+    read_unit(mut p, src)
+}
+
+@derive(Copy)
+priv struct Quantifier {
+    ok: bool
+    min: u32
+    max: u32
+    end: u64
+}
+
+/// Reads `{n}`, `{n,}` or `{n,m}` at `at` (which holds `{`); `ok` is false for anything
+/// else, and then the brace is an ordinary character.
+priv fn braced_quantifier(src: [u8], at: u64) -> Quantifier {
+    let none = Quantifier { ok: false, min: 0, max: 0, end: at }
+    let i = at + 1
+    if i >= src.len() || !is_digit(src[i]) {
+        return none
+    }
+    let min: u64 = 0
+    while i < src.len() && is_digit(src[i]) {
+        if min < 0x7FFFFFFF {
+            min = min * 10 + (src[i] - '0').to_u64()
+        }
+        i += 1
+    }
+    if min > 0x7FFFFFFF {
+        min = 0x7FFFFFFF
+    }
+    if i >= src.len() {
+        return none
+    }
+    let max: u64 = min
+    let unbounded = false
+    if src[i] == '}' {
+        i += 1
+    } else if src[i] == ',' {
+        i += 1
+        if i < src.len() && src[i] == '}' {
+            unbounded = true
+            i += 1
+        } else {
+            max = 0
+            while i < src.len() && is_digit(src[i]) {
+                if max < 0x7FFFFFFF {
+                    max = max * 10 + (src[i] - '0').to_u64()
+                }
+                i += 1
+            }
+            if max > 0x7FFFFFFF {
+                max = 0x7FFFFFFF
+            }
+            if i >= src.len() || src[i] != '}' {
+                return none
+            }
+            i += 1
+        }
+    } else {
+        return none
+    }
+    Quantifier { ok: true, min: min.to_u32(), max: if unbounded || max >= 0x7FFFFFFF { RE_INF } else { max.to_u32() }, end: i }
+}
+
+/// Counts the capturing groups of the whole text and collects the names of the named
+/// ones, the way V8 scans ahead: escapes and classes are skipped, nothing is validated.
+priv fn scan_groups(mut p: ReParser, src: [u8]) {
+    let i: u64 = 0
+    let count: u32 = 0
+    while i < src.len() {
+        let c = src[i]
+        i += 1
+        if c == '\\' {
+            i += 1
+        } else if c == '[' {
+            while i < src.len() {
+                let d = src[i]
+                i += 1
+                if d == '\\' {
+                    i += 1
+                } else if d == ']' {
+                    break
+                }
+            }
+        } else if c == '(' {
+            if i < src.len() && src[i] == '?' {
+                if !(i + 1 < src.len() && src[i + 1] == '<') {
+                    continue
+                }
+                if i + 2 < src.len() && (src[i + 2] == '=' || src[i + 2] == '!') {
+                    continue
+                }
+                p.named = true
+                let from = i + 2
+                let to = from
+                while to < src.len() && src[to] != '>' {
+                    to += 1
+                }
+                if from <= src.len() {
+                    let end = if to > src.len() { src.len() } else { to }
+                    p.names.push(std.text.from_utf8_lossy(src[from..end]))
+                    p.name_groups.push(count + 1)
+                }
+            }
+            count += 1
+        }
+    }
+    p.total_groups = count
+}
+
+priv fn is_name_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80
+}
+
+/// Reads a group name up to its `>`. The parser stands on the first character of the name.
+priv fn group_name(mut p: ReParser, src: [u8]) -> str {
+    let from = p.pos
+    if p.pos >= src.len() || !is_name_start(src[p.pos]) {
+        p.ok = false
+        return ""
+    }
+    while p.pos < src.len() && (is_name_start(src[p.pos]) || is_digit(src[p.pos])) {
+        p.pos += 1
+    }
+    if p.pos >= src.len() || src[p.pos] != '>' {
+        p.ok = false
+        return ""
+    }
+    let name = std.text.from_utf8_lossy(src[from..p.pos])
+    p.pos += 1
+    name
+}
+
+priv fn starts_at(src: [u8], at: u64, text: str) -> bool {
+    let t: [u8] = text
+    at + t.len() <= src.len() && std.bytes.eq(src[at..at + t.len()], t)
+}
+
+/// True when a quantifier starts at `at`.
+priv fn quantifier_at(src: [u8], at: u64) -> bool {
+    if at >= src.len() {
+        return false
+    }
+    let c = src[at]
+    c == '*' || c == '+' || c == '?' || (c == '{' && braced_quantifier(src, at).ok)
+}
+
+/// Parses the alternatives up to the end of the text or an unmatched `)`.
+priv fn re_disjunction(mut p: ReParser, src: [u8]) -> u32 {
+    let alts: Vec<u32> = []
+    alts.push(re_alternative(mut p, src))
+    while p.ok && p.pending_low == 0 && p.pos < src.len() && src[p.pos] == '|' {
+        p.pos += 1
+        alts.push(re_alternative(mut p, src))
+    }
+    re_list(mut p.tree, .Alt, alts)
+}
+
+priv fn re_alternative(mut p: ReParser, src: [u8]) -> u32 {
+    let terms: Vec<u32> = []
+    while p.ok {
+        if p.pending_low == 0 {
+            if p.pos >= src.len() {
+                break
+            }
+            let c = src[p.pos]
+            if c == '|' || c == ')' {
+                break
+            }
+        }
+        terms.push(re_term(mut p, src))
+    }
+    re_list(mut p.tree, .Concat, terms)
+}
+
+/// Wraps `atom` in the quantifier that follows it, when one does.
+priv fn re_quantified(mut p: ReParser, src: [u8], atom: u32) -> u32 {
+    if p.pos >= src.len() {
+        return atom
+    }
+    let c = src[p.pos]
+    let min: u32 = 0
+    let max: u32 = RE_INF
+    if c == '*' {
+        p.pos += 1
+    } else if c == '+' {
+        min = 1
+        p.pos += 1
+    } else if c == '?' {
+        max = 1
+        p.pos += 1
+    } else if c == '{' {
+        let q = braced_quantifier(src, p.pos)
+        if !q.ok {
+            return atom
+        }
+        if q.min > q.max {
+            p.ok = false
+            return atom
+        }
+        min = q.min
+        max = q.max
+        p.pos = q.end
+    } else {
+        return atom
+    }
+    let lazy = false
+    if p.pos < src.len() && src[p.pos] == '?' {
+        lazy = true
+        p.pos += 1
+    }
+    re_add(mut p.tree, ReNode { kind: .Repeat, a: atom, b: min, c: max, lazy })
+}
+
+/// The node for one of the fragments picomatch always writes the same way, when one
+/// starts at the parser's position.
+priv fn re_fragment(mut p: ReParser, src: [u8]) -> Option<u32> {
+    let c = src[p.pos]
+    if c == '[' {
+        if starts_at(src, p.pos, STAR) {
+            p.pos += STAR.len()
+            if quantifier_at(src, p.pos) {
+                // `[^/]*??`: nothing to repeat.
+                p.ok = false
+            }
+            return .Some(re_add(mut p.tree, ReNode { kind: .StarNotSlash }))
+        }
+        return .None
+    }
+    if c != '(' {
+        return .None
+    }
+    let kind: ReKind = .Empty
+    let len: u64 = 0
+    if starts_at(src, p.pos, GLOBSTAR_NO_DOT) {
+        kind = .Globstar
+        len = GLOBSTAR_NO_DOT.len()
+    } else if starts_at(src, p.pos, GLOBSTAR_DOT) {
+        kind = .GlobstarDots
+        len = GLOBSTAR_DOT.len()
+    } else if starts_at(src, p.pos, NO_DOT) {
+        kind = .NotDot
+        len = NO_DOT.len()
+    } else if starts_at(src, p.pos, ONE_CHAR) {
+        kind = .OneChar
+        len = ONE_CHAR.len()
+    } else if starts_at(src, p.pos, NO_DOTS) {
+        kind = .NoDots
+        len = NO_DOTS.len()
+    } else if starts_at(src, p.pos, NO_DOTS_SLASH) {
+        kind = .NoDotsSlash
+        len = NO_DOTS_SLASH.len()
+    } else if starts_at(src, p.pos, NO_DOT_SLASH) {
+        kind = .NoDotSlash
+        len = NO_DOT_SLASH.len()
+    } else {
+        return .None
+    }
+    p.pos += len
+    let atom = re_add(mut p.tree, ReNode { kind })
+    .Some(re_quantified(mut p, src, atom))
+}
+
+priv fn re_term(mut p: ReParser, src: [u8]) -> u32 {
+    if p.pending_low != 0 {
+        let lo = p.pending_low
+        p.pending_low = 0
+        let atom = re_add(mut p.tree, ReNode { kind: .Unit, a: lo })
+        return re_quantified(mut p, src, atom)
+    }
+    let c = src[p.pos]
+    if c == '(' || c == '[' {
+        if re_fragment(mut p, src) is .Some(id) {
+            return id
+        }
+    }
+    if c == '^' {
+        p.pos += 1
+        return re_add(mut p.tree, ReNode { kind: .Bol })
+    }
+    if c == '$' {
+        p.pos += 1
+        return re_add(mut p.tree, ReNode { kind: .Eol })
+    }
+    if c == '*' || c == '+' || c == '?' {
+        p.ok = false
+        return 0
+    }
+    if c == '{' && braced_quantifier(src, p.pos).ok {
+        p.ok = false
+        return 0
+    }
+    if c == '(' {
+        return re_group(mut p, src)
+    }
+    if c == '[' {
+        let atom = re_class_term(mut p, src)
+        if !p.ok {
+            return 0
+        }
+        return re_quantified(mut p, src, atom)
+    }
+    if c == '.' {
+        p.pos += 1
+        let atom = re_add(mut p.tree, ReNode { kind: .Any })
+        return re_quantified(mut p, src, atom)
+    }
+    if c == '\\' {
+        return re_escape(mut p, src)
+    }
+    let unit = read_unit(mut p, src)
+    let atom = re_add(mut p.tree, ReNode { kind: .Unit, a: unit })
+    if p.pending_low != 0 {
+        // The quantifier, if any, belongs to the second half.
+        return atom
+    }
+    re_quantified(mut p, src, atom)
+}
+
+priv fn re_group(mut p: ReParser, src: [u8]) -> u32 {
+    // The parser stands on `(`.
+    p.pos += 1
+    let capture: u32 = 0
+    let look = false
+    let negated = false
+    let behind = false
+    if p.pos < src.len() && src[p.pos] == '?' {
+        let n: u8 = if p.pos + 1 < src.len() { src[p.pos + 1] } else { 0 }
+        if n == ':' {
+            p.pos += 2
+        } else if n == '=' || n == '!' {
+            look = true
+            negated = n == '!'
+            p.pos += 2
+        } else if n == '<' {
+            let m: u8 = if p.pos + 2 < src.len() { src[p.pos + 2] } else { 0 }
+            if m == '=' || m == '!' {
+                look = true
+                behind = true
+                negated = m == '!'
+                p.pos += 3
+            } else {
+                p.pos += 2
+                let name = group_name(mut p, src)
+                if !p.ok {
+                    return 0
+                }
+                // The same name twice is refused.
+                let seen: u64 = 0
+                for n2 in p.names {
+                    if n2 == name {
+                        seen += 1
+                    }
+                }
+                if seen > 1 {
+                    p.ok = false
+                    return 0
+                }
+                p.next_group += 1
+                capture = p.next_group
+            }
+        } else {
+            p.ok = false
+            return 0
+        }
+    } else {
+        p.next_group += 1
+        capture = p.next_group
+    }
+    if capture != 0 {
+        p.open_groups.push(capture)
+    }
+    let body = re_disjunction(mut p, src)
+    if capture != 0 {
+        p.open_groups.truncate(p.open_groups.len() - 1)
+    }
+    if !p.ok {
+        return 0
+    }
+    if p.pos >= src.len() || src[p.pos] != ')' {
+        p.ok = false
+        return 0
+    }
+    p.pos += 1
+    if look {
+        let node = re_add(mut p.tree, ReNode { kind: .Look, a: body, b: if negated { 1 } else { 0 }, c: if behind { 1 } else { 0 } })
+        if behind {
+            return node
+        }
+        return re_quantified(mut p, src, node)
+    }
+    let node = re_add(mut p.tree, ReNode { kind: .Group, a: body, b: capture })
+    re_quantified(mut p, src, node)
+}
+
+priv fn re_escape(mut p: ReParser, src: [u8]) -> u32 {
+    // The parser stands on `\`.
+    if p.pos + 1 >= src.len() {
+        p.ok = false
+        return 0
+    }
+    let e = src[p.pos + 1]
+    if e == 'b' || e == 'B' {
+        p.pos += 2
+        return re_add(mut p.tree, ReNode { kind: if e == 'b' { .WordEdge } else { .NotWordEdge } })
+    }
+    if is_class_escape_letter(e) {
+        p.pos += 2
+        let items: Vec<u32> = []
+        push_class_escape(mut items, e)
+        let atom = re_class(mut p.tree, false, items)
+        return re_quantified(mut p, src, atom)
+    }
+    if e >= '1' && e <= '9' {
+        // A back reference when that many groups exist, else an octal escape or the digit.
+        let i = p.pos + 1
+        let value: u64 = 0
+        while i < src.len() && is_digit(src[i]) {
+            if value < 100000 {
+                value = value * 10 + (src[i] - '0').to_u64()
+            }
+            i += 1
+        }
+        if value <= p.total_groups.to_u64() {
+            p.pos = i
+            let n = value.to_u32()
+            let inside = false
+            for g in p.open_groups {
+                if g == n {
+                    inside = true
+                }
+            }
+            if inside {
+                let atom = re_add(mut p.tree, ReNode { kind: .Empty })
+                return re_quantified(mut p, src, atom)
+            }
+            p.tree.backrefs = true
+            let atom = re_add(mut p.tree, ReNode { kind: .Backref, a: n })
+            return re_quantified(mut p, src, atom)
+        }
+        if e == '8' || e == '9' {
+            p.pos += 2
+            let atom = re_add(mut p.tree, ReNode { kind: .Unit, a: e.to_u32() })
+            return re_quantified(mut p, src, atom)
+        }
+    }
+    if e == 'k' && p.named {
+        p.pos += 2
+        if p.pos >= src.len() || src[p.pos] != '<' {
+            p.ok = false
+            return 0
+        }
+        p.pos += 1
+        let name = group_name(mut p, src)
+        if !p.ok {
+            return 0
+        }
+        let n: u32 = 0
+        for i in 0..p.names.len() {
+            if p.names[i] == name {
+                n = p.name_groups[i]
+            }
+        }
+        if n == 0 {
+            p.ok = false
+            return 0
+        }
+        p.tree.backrefs = true
+        let atom = re_add(mut p.tree, ReNode { kind: .Backref, a: n })
+        return re_quantified(mut p, src, atom)
+    }
+    let unit = char_escape(mut p, src, false)
+    let atom = re_add(mut p.tree, ReNode { kind: .Unit, a: unit })
+    if p.pending_low != 0 {
+        return atom
+    }
+    re_quantified(mut p, src, atom)
+}
+
+/// One member of a class: a code unit, or a set (`\d`, `\w`, `\s` and their complements)
+/// whose ranges were added to the class already.
+@derive(Copy)
+priv struct ClassAtom {
+    unit: u32
+    is_set: bool
+}
+
+priv fn class_atom(mut p: ReParser, src: [u8], mut items: Vec<u32>) -> ClassAtom {
+    if p.pending_low != 0 {
+        let lo = p.pending_low
+        p.pending_low = 0
+        return ClassAtom { unit: lo, is_set: false }
+    }
+    if src[p.pos] != '\\' {
+        return ClassAtom { unit: read_unit(mut p, src), is_set: false }
+    }
+    if p.pos + 1 >= src.len() {
+        p.ok = false
+        return ClassAtom { unit: 0, is_set: false }
+    }
+    let e = src[p.pos + 1]
+    if is_class_escape_letter(e) {
+        p.pos += 2
+        push_class_escape(mut items, e)
+        return ClassAtom { unit: 0, is_set: true }
+    }
+    if e == 'b' {
+        p.pos += 2
+        return ClassAtom { unit: 0x08, is_set: false }
+    }
+    ClassAtom { unit: char_escape(mut p, src, true), is_set: false }
+}
+
+priv fn re_class_term(mut p: ReParser, src: [u8]) -> u32 {
+    // The parser stands on `[`.
+    p.pos += 1
+    let negated = false
+    if p.pos < src.len() && src[p.pos] == '^' {
+        negated = true
+        p.pos += 1
+    }
+    let items: Vec<u32> = []
+    while p.ok {
+        if p.pending_low == 0 && (p.pos >= src.len() || src[p.pos] == ']') {
+            break
+        }
+        let a = class_atom(mut p, src, mut items)
+        if !p.ok {
+            return 0
+        }
+        if p.pending_low == 0 && p.pos < src.len() && src[p.pos] == '-' {
+            p.pos += 1
+            if p.pos >= src.len() {
+                break
+            }
+            if src[p.pos] == ']' {
+                if !a.is_set {
+                    push_range(mut items, a.unit, a.unit)
+                }
+                push_range(mut items, 0x2D, 0x2D)
+                break
+            }
+            let b = class_atom(mut p, src, mut items)
+            if !p.ok {
+                return 0
+            }
+            if a.is_set || b.is_set {
+                if !a.is_set {
+                    push_range(mut items, a.unit, a.unit)
+                }
+                push_range(mut items, 0x2D, 0x2D)
+                if !b.is_set {
+                    push_range(mut items, b.unit, b.unit)
+                }
+                continue
+            }
+            if a.unit > b.unit {
+                p.ok = false
+                return 0
+            }
+            push_range(mut items, a.unit, b.unit)
+        } else if !a.is_set {
+            push_range(mut items, a.unit, a.unit)
+        }
+    }
+    if p.pos >= src.len() || src[p.pos] != ']' {
+        p.ok = false
+        return 0
+    }
+    p.pos += 1
+    re_class(mut p.tree, negated, items)
+}
+
+/// Parses `source` as JavaScript would without the `u` flag. `valid` is false in the
+/// result when `new RegExp(source)` throws.
+priv fn re_parse(source: str) -> ReTree {
+    let src: [u8] = source
+    let p = ReParser {}
+    scan_groups(mut p, src)
+    let root = re_disjunction(mut p, src)
+    if p.ok && p.pos < src.len() {
+        // An unmatched `)`.
+        p.ok = false
+    }
+    let tree = p.tree
+    tree.root = root
+    tree.valid = p.ok
+    tree.groups = p.total_groups
+    tree
+}
+
+/// True when `new RegExp(source)` accepts the text.
+priv fn regex_is_valid(source: str) -> bool {
+    re_parse(source).valid
+}

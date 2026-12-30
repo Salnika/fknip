@@ -1,0 +1,28 @@
+namespace fknip.plugins.wxt
+
+/// knip: `resolveConfig`: the entry points and `app.config.ts` in the directories the
+/// configuration names, and WXT's modules.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let root = fknip.vfs.to_absolute(ctx.str_or(ctx.get(config, "root"), "."), ctx.cwd)
+    let src_dir = fknip.vfs.to_absolute(ctx.str_or(ctx.get(config, "srcDir"), "."), root)
+    let entrypoints_dir = fknip.vfs.to_absolute(ctx.str_or(ctx.get(config, "entrypointsDir"), "entrypoints"), src_dir)
+    out.production_entry(fknip.vfs.join(entrypoints_dir, "{*,*/index}.*"))
+    out.production_entry(fknip.vfs.join(src_dir, "app.config.ts"))
+    out.push(fknip.plugins.vite.root_alias(root, ctx.str_or(ctx.get(config, "publicDir"), "public")))
+    for id in ctx.items(ctx.get(config, "modules")) {
+        if ctx.is_str(id) {
+            out.dependency(ctx.str(id))
+        }
+    }
+}
+
+/// knip: `registerCompilers` (`registerHtmlEntryCompiler`): an HTML file that is an
+/// entry point is read for the scripts and style sheets it loads.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    setup.register_entry(".html", 0)
+}
+
+/// The HTML entry compiler.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_html(source)
+}

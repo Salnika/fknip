@@ -1,0 +1,45 @@
+namespace fknip.plugins.electron_builder
+
+/// knip: `args.args`: without what matches `/^--?c(onfig)?\./`.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        if !(arg.starts_with("-c.") || arg.starts_with("--c.") || arg.starts_with("-config.") || arg.starts_with("--config.")) {
+            out.push(arg.clone())
+        }
+    }
+    out
+}
+
+/// The options that name a module to run at a stage of the build.
+priv const HOOKS: [str; 11] = ["beforePack", "afterExtract", "afterPack", "afterSign", "artifactBuildStarted", "artifactBuildCompleted", "afterAllArtifactBuild", "msiProjectCreated", "appxManifestCreated", "onNodeModuleFile", "beforeBuild"]
+
+/// knip: `resolveConfig`: the hook modules and the signing modules. A configuration
+/// function is called with what electron-builder gives it.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let value = config
+    if ctx.is_func(value) {
+        let package_key = ctx.add_str("build")
+        let file_name = ctx.add_str("electron-builder")
+        let project_dir = ctx.add_str(ctx.cwd)
+        // knip gives a promise of the manifest; `await` answers the same for the value.
+        let metadata = ctx.add_object(["value"], [ctx.manifest])
+        let request = ctx.add_object(["packageKey", "configFilename", "projectDir", "packageMetadata"], [package_key, file_name, project_dir, metadata])
+        value = ctx.ev.try_call(value, 0, [request]) catch {
+            fknip.eval.LoadError { message } => fail fknip.plugins.LoadFailure { message }
+        }
+    }
+    let modules: Vec<u32> = []
+    for hook in HOOKS {
+        modules.push(ctx.get(value, hook))
+    }
+    for target in ["mac", "mas", "masDev"] {
+        modules.push(ctx.get_path(value, [target.clone(), "sign"]))
+    }
+    modules.push(ctx.get_path(value, ["win", "signtoolOptions", "sign"]))
+    for module in modules {
+        if ctx.is_str(module) {
+            out.push(fknip.plugins.in_dir(fknip.model.to_module(ctx.str(module)), ctx.cwd))
+        }
+    }
+}

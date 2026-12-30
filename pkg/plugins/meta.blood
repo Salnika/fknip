@@ -1,0 +1,39 @@
+namespace fknip.plugins
+
+/// What a plugin declares about itself (the plain fields of knip's `Plugin` object).
+/// Every plugin folder has a generated `meta.blood` whose `meta()` returns one.
+pub struct Meta {
+    /// The name of the tool as its documentation spells it (`ESLint`).
+    pub title: str
+    /// Package names: the plugin is on in a workspace that lists one of them.
+    pub enablers: Vec<str> = []
+    /// JavaScript regular expression sources: the plugin is on in a workspace that
+    /// lists a package one of them matches.
+    pub enabler_patterns: Vec<str> = []
+    /// The plugin only runs in the root workspace.
+    pub is_root_only: bool = false
+    /// Patterns of the tool's configuration files, relative to the workspace. They are
+    /// loaded and given to `resolve_config` and `resolve_from_ast`.
+    pub config: Vec<str> = []
+    /// Patterns of entry files.
+    pub entry: Vec<str> = []
+    /// Patterns of entry files that also count in production mode.
+    pub production: Vec<str> = []
+    /// Patterns of project files.
+    pub project: Vec<str> = []
+    /// Where the tool's configuration is in `package.json` (`eslintConfig`, `a.b`);
+    /// empty means the key named like the plugin. Not read when the plugin has a
+    /// `package_json_path` function.
+    pub package_json_path: str = ""
+    /// A configuration file that fails to load is not an error (knip:
+    /// `isLoadConfigOptional`).
+    pub is_load_config_optional: bool = false
+    /// Packages a loaded configuration names without the file spelling them are not
+    /// the project's (knip: `isFilterTransitiveDependencies`).
+    pub is_filter_transitive_dependencies: bool = false
+    /// How the tool's binaries read their command line; `.None` when knip has no `args`
+    /// for the plugin.
+    pub args: Option<fknip.shell.ArgsSpec> = Option.None
+    /// The binaries `args` applies to; empty means the one named like the plugin.
+    pub binaries: Vec<str> = []
+}

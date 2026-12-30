@@ -1,0 +1,155 @@
+namespace fknip.plugins.tsdown
+
+/// A file that is built: its exports are the package's.
+priv fn built(id: str) -> fknip.model.Input {
+    fknip.model.Input { production: true, allow_include_exports: true, ..fknip.model.to_entry(id) }
+}
+
+/// knip: `isLoadConfig`: only a JSON configuration is loaded, a module is read from its
+/// syntax tree.
+pub fn is_load_config(ctx: fknip.plugins.Ctx) -> bool {
+    ctx.config_file_name.ends_with(".json")
+}
+
+/// knip's `normalizeEntry`: a path, a list of entries, or an object of paths by name.
+priv fn entry_paths(ctx: fknip.plugins.Ctx, entry: u32, depth: u32, mut out: Vec<str>) {
+    if ctx.is_str(entry) {
+        if ctx.truthy(entry) {
+            out.push(ctx.str(entry))
+        }
+    } else if ctx.is_array(entry) {
+        if depth < 64 {
+            for item in ctx.items(entry) {
+                entry_paths(ctx, item, depth + 1, mut out)
+            }
+        }
+    } else {
+        for value in ctx.values(entry) {
+            for item in ctx.one_or_many(value) {
+                if ctx.is_str(item) {
+                    out.push(ctx.str(item))
+                }
+            }
+        }
+    }
+}
+
+/// knip's `getInputsFromCommands`.
+priv fn add_commands(mut ctx: fknip.plugins.Ctx, commands: [str], mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let found = ctx.inputs_from_scripts(commands, fknip.plugins.ScriptRun {})
+    for input in move found {
+        out.push(if input.dir.len() > 0 { input } else { fknip.plugins.in_dir(move input, ctx.cwd) })
+    }
+}
+
+/// knip's `resolveOptions`: the inputs of one build.
+priv fn add_options(mut ctx: fknip.plugins.Ctx, options: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    entry_paths(ctx, ctx.get(options, "entry"), 0, mut paths)
+    for id in paths {
+        out.push(built(id))
+    }
+    for id in ctx.one_or_many(ctx.get_path(options, ["deps", "neverBundle"])) {
+        if ctx.is_str(id) {
+            out.optional_dependency(ctx.str(id))
+        }
+    }
+    let command = ctx.get(options, "onSuccess")
+    if ctx.is_str(command) {
+        add_commands(mut ctx, [ctx.str(command)], mut out)
+    }
+}
+
+/// knip: `resolveConfig`, for a configuration written in JSON.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let value = config
+    if ctx.is_func(value) {
+        let inline_options = ctx.add_object([], [])
+        value = ctx.call(value, [inline_options])
+    }
+    for options in ctx.one_or_many(value) {
+        add_options(mut ctx, options, mut out)
+    }
+}
+
+/// knip: `resolveFromAST`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for id in fknip.plugins.collect_property_values(file, "entry") {
+        out.push(built(id))
+    }
+    for id in fknip.plugins.collect_property_values(file, "neverBundle") {
+        out.optional_dependency(id)
+    }
+    add_commands(mut ctx, fknip.plugins.collect_property_values(file, "onSuccess"), mut out)
+}
+
+/// knip: `args.args`: `create` and `migrate` build nothing; the mode after `--sourcemap`
+/// and the path after `--watch` are not files to build.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if args.len() > 0 && (args[0] == "create" || args[0] == "migrate") {
+        return out
+    }
+    for i in 0..args.len() {
+        let previous = if i > 0 { args[i - 1].clone() } else { "" }
+        if previous == "--sourcemap" && (args[i] == "inline" || args[i] == "hidden") {
+            continue
+        }
+        if previous != "--watch" || args[i].starts_with("-") {
+            out.push(args[i].clone())
+        }
+    }
+    out
+}
+
+/// The texts of the options in the object that option `name` holds (`--deps.external x`
+/// is `{ deps: { external: "x" } }`), only the one called `key` unless `key` is empty.
+priv fn nested_texts(parsed: fknip.shell.ParsedArgs, name: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..parsed.entries.len() {
+        let holder = parsed.entries[i]
+        if holder.parent != 0 || holder.name != name || holder.list || holder.values.len() == 0 || holder.values[0].kind != .Object {
+            continue
+        }
+        for option in parsed.entries {
+            if option.parent.to_u64() != i + 1 || (key.len() > 0 && option.name != key) {
+                continue
+            }
+            for v in option.values {
+                if v.kind == .Text {
+                    out.push(v.text.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// knip: `args.resolveInputs`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for v in parsed.positionals {
+        out.push(built(v.text))
+    }
+    for id in fknip.plugins.arg_texts(parsed, "entry") {
+        if id.len() > 0 {
+            out.push(built(id))
+        }
+    }
+    for id in nested_texts(parsed, "entry", "") {
+        out.push(built(id))
+    }
+    let external = nested_texts(parsed, "deps", "neverBundle")
+    external.append_cloned(nested_texts(parsed, "deps", "never-bundle"))
+    external.append_cloned(fknip.plugins.arg_texts(parsed, "external"))
+    if parsed.truthy("publint") {
+        external.push("publint")
+    }
+    if parsed.truthy("attw") {
+        external.push("@arethetypeswrong/core")
+    }
+    for id in external {
+        out.push(fknip.model.Input { optional: true, ..fknip.model.to_dependency(id) })
+    }
+    out
+}

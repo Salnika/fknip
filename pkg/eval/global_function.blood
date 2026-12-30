@@ -1,0 +1,240 @@
+namespace fknip.eval
+
+// The global functions, `Promise` and `Symbol`.
+
+/// Calls global function `key`. `this_val` is the file a `require` made by
+/// `createRequire` resolves from.
+priv fn global_call(mut ev: Evaluator, key: u32, this_val: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = arg(args, 0)
+    match key {
+        S_REQUIRE => require_module(mut ev, this_val, args)?,
+        S_PARSE_INT => parse_int(mut ev, args),
+        S_PARSE_FLOAT => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            parse_float(mut ev, first)
+        },
+        S_IS_NA_N => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            boolean(to_number(mut ev, first).is_nan())
+        },
+        S_IS_FINITE => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            boolean(to_number(mut ev, first).is_finite())
+        },
+        S_STRUCTURED_CLONE => {
+            let seen: Map<u32, u32> = Map.new()
+            let copy = deep_clone(mut ev, first, mut seen, 0)
+            check_memory(mut ev)?
+            copy
+        },
+        S_ENCODE_URI_COMPONENT => uri_encode(mut ev, first, false),
+        S_ENCODE_URI => uri_encode(mut ev, first, true),
+        S_DECODE_URI_COMPONENT => uri_decode(mut ev, first)?,
+        S_DECODE_URI => uri_decode(mut ev, first)?,
+        // The callbacks run when the program waits, and when it is done.
+        S_SET_TIMEOUT => timer(mut ev, args, 2, delay_of(ev, args)),
+        S_SET_INTERVAL => {
+            doubt_why(mut ev, "setInterval")
+            let made = timer(mut ev, args, 2, delay_of(ev, args))
+            repeat_timer(mut ev, made, delay_of(ev, args))
+            made
+        },
+        S_SET_IMMEDIATE => timer(mut ev, args, 1, 0.0),
+        S_CLEAR_TIMEOUT => {
+            cancel_timer(mut ev, first)
+            0
+        },
+        S_CLEAR_INTERVAL => {
+            cancel_timer(mut ev, first)
+            0
+        },
+        S_QUEUE_MICROTASK => {
+            timer(mut ev, args, 1, 0.0)
+            0
+        },
+        S_DEFINE_NUXT_CONFIG => first,
+        S_DEFINE_NITRO_CONFIG => first,
+        _ => NO_METHOD,
+    }
+}
+
+/// A copy of `v` that shares no array or object with it.
+priv fn deep_clone(mut ev: Evaluator, v: u32, mut seen: Map<u32, u32>, level: u32) -> u32 {
+    let k = ev.doc.kind(v)
+    let is_collection = k == .Opaque && (ev.doc.tag(v) == TAG_MAP || ev.doc.tag(v) == TAG_SET)
+    if k == .Func {
+        doubt_why(mut ev, "structuredClone of a function")
+    }
+    if (k != .Array && k != .Object && !is_collection) || level > 200 {
+        return v
+    }
+    if seen.lookup(v) is .Some(copy) {
+        return copy
+    }
+    if is_collection {
+        let items = deep_clone(mut ev, ev.doc.tag_a(v), mut seen, level + 1)
+        let copy = ev.doc.add_tagged(ev.doc.tag(v), items, 0)
+        seen.insert(v, copy)
+        return copy
+    }
+    if k == .Array {
+        let copy = new_array(mut ev, [])
+        seen.insert(v, copy)
+        for i in 0..ev.doc.len(v) {
+            let item = deep_clone(mut ev, ev.doc.item(v, i), mut seen, level + 1)
+            ev.doc.append(copy, item)
+        }
+        return copy
+    }
+    let copy = new_object(mut ev)
+    seen.insert(v, copy)
+    for i in 0..ev.doc.len(v) {
+        let name = owned_key(ev, v, i)
+        let item = deep_clone(mut ev, ev.doc.value(v, i), mut seen, level + 1)
+        ev.doc.set(copy, name, item)
+    }
+    copy
+}
+
+/// The name of entry `i` of object `obj`, copied.
+priv fn owned_key(ev: Evaluator, obj: u32, i: u64) -> str {
+    let out: str = ""
+    out.push(ev.doc.key(obj, i))
+    out
+}
+
+/// `encodeURIComponent(v)`; `whole` for `encodeURI`, which keeps the characters that
+/// structure a URL.
+priv fn uri_encode(mut ev: Evaluator, v: u32, whole: bool) -> u32 {
+    if is_unknown(ev, v) {
+        return v
+    }
+    let s = text_arg(mut ev, v)
+    let b: [u8] = s
+    let out: str = ""
+    for i in 0..b.len() {
+        let c = b[i]
+        let plain = std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')'
+        let structural = c == ';' || c == '/' || c == '?' || c == ':' || c == '@' || c == '&' || c == '=' || c == '+' || c == '$' || c == ',' || c == '#'
+        if plain || (whole && structural) {
+            out.push_byte(c)
+        } else {
+            push_percent(mut out, c)
+        }
+    }
+    text(mut ev, out)
+}
+
+/// `decodeURIComponent(v)`.
+priv fn uri_decode(mut ev: Evaluator, v: u32) -> u32 fails { Signal } {
+    if is_unknown(ev, v) {
+        return v
+    }
+    let s = text_arg(mut ev, v)
+    let .Some(decoded) = percent_decode(s, true) else {
+        throw_error(mut ev, S_URI_ERROR, "URI malformed")?
+        return 0
+    }
+    text(mut ev, decoded)
+}
+
+/// The static methods of `Promise`. A promise is its value here, so `all` is a copy of
+/// the array and `resolve` is its argument.
+priv fn promise_static(mut ev: Evaluator, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = arg(args, 0)
+    match key {
+        S_RESOLVE => first,
+        S_REJECT => rejected(mut ev, first, ev.uncertain == 0),
+        S_ALL => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            let items: Vec<u32> = []
+            spread_into(mut ev, first, mut items)?
+            for item in items {
+                handle_promise(mut ev, item)
+            }
+            for i in 0..items.len() {
+                items[i] = settled(mut ev, items[i])?
+                if is_rejected(ev, items[i]) {
+                    handle_promise(mut ev, items[i])
+                    return rejected(mut ev, ev.doc.tag_a(items[i]), ev.doc.tag_b(items[i]) == PROMISE_REJECTED)
+                }
+                items[i] = await_value(mut ev, items[i])?
+            }
+            new_array(mut ev, items)
+        },
+        S_ALL_SETTLED => {
+            if is_unknown(ev, first) {
+                return first
+            }
+            let items: Vec<u32> = []
+            spread_into(mut ev, first, mut items)?
+            let out: Vec<u32> = []
+            for item in items {
+                handle_promise(mut ev, item)
+            }
+            for given in items {
+                let item = settled(mut ev, given)?
+                handle_promise(mut ev, item)
+                ev.doc.begin_object()
+                if is_rejected(ev, item) {
+                    ev.doc.entry_str("status", "rejected")
+                    ev.doc.entry("reason", ev.doc.tag_a(item))
+                } else {
+                    ev.doc.entry_str("status", "fulfilled")
+                    ev.doc.entry("value", item)
+                }
+                out.push(ev.doc.end_object())
+            }
+            new_array(mut ev, out)
+        },
+        S_RACE => {
+            doubt_why(mut ev, "Promise.race")
+            first_item(mut ev, first)?
+        },
+        S_ANY => first_item(mut ev, first)?,
+        _ => NO_METHOD,
+    }
+}
+
+priv fn first_item(mut ev: Evaluator, list: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if is_unknown(ev, list) {
+        return list
+    }
+    let items: Vec<u32> = []
+    spread_into(mut ev, list, mut items)?
+    for item in items {
+        handle_promise(mut ev, item)
+    }
+    if items.len() > 0 { items[0] } else { ev.doc.add_tagged(TAG_PROMISE, 0, 0) }
+}
+
+/// `Symbol(description)` and `Symbol.for(key)`: a symbol value holds its description.
+priv fn symbol_static(mut ev: Evaluator, key: u32, args: [u32]) -> u32 {
+    if key != S_FOR {
+        return NO_METHOD
+    }
+    let first = arg(args, 0)
+    let description = if ev.doc.is_undefined(first) { ev.empty_str } else { to_str(mut ev, first) }
+    if ev.doc.kind(description) != .Str {
+        return description
+    }
+    // One symbol per key.
+    if ev.symbol_registry == 0 {
+        ev.symbol_registry = new_object(mut ev)
+    }
+    let key = owned(ev, description)
+    if ev.doc.has(ev.symbol_registry, key) {
+        return ev.doc.get(ev.symbol_registry, key)
+    }
+    let made = ev.doc.add_tagged(TAG_SYMBOL, description, 0)
+    ev.doc.set(ev.symbol_registry, key, made)
+    made
+}

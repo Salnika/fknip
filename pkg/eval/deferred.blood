@@ -1,0 +1,336 @@
+namespace fknip.eval
+
+// Packages are evaluated when something they export is first read. A configuration file
+// imports plugins that import compilers that import parsers, and what knip looks at rarely
+// depends on them: loading everything, as Node does, would be nearly all of the work.
+//
+// - An `import` of an ES module is done when one of its names is read (`import_read`).
+// - `const x = require('y')` at the top of a CommonJS module is done when `x` is read: the
+//   variable is marked `LINK_DEFERRED` until then (`defer_requires`, `run_deferred`).
+// - A name that an ES module of a package only passes on from another file is read from
+//   that file, without evaluating the first one (`passed_on_export`).
+//
+// Only files in `node_modules` are treated this way, and a specifier that leads nowhere
+// still fails where it is written.
+
+/// How many files a name may be passed on through.
+priv const MAX_PASSED_ON: u32 = 16
+
+/// A declaration of a CommonJS module that waits: `const x = require('y')`.
+@derive(Copy)
+priv struct Deferred {
+    module: u32
+    scope: u32
+    /// Node of the declarator (`x = require('y')`).
+    declarator: u32
+    done: bool
+}
+
+/// Where the value of an export is: name `name` of module `module`.
+@derive(Copy)
+priv struct ExportPlace {
+    module: u32
+    name: u32
+}
+
+/// True when specifier `spec`, asked by the current module, names a script of a package,
+/// which can wait until it is needed.
+priv fn can_wait(mut ev: Evaluator, spec: str, import_first: bool) -> bool needs { std.sys.Fs } {
+    if builtin_namespace(spec) != NS_NONE || spec.starts_with("@rushstack/") {
+        return false
+    }
+    let path = resolve_specifier(mut ev, spec, import_first)
+    path.len() > 0 && fknip.vfs.is_in_node_modules(path) && is_script_extension(fknip.vfs.extname(path))
+}
+
+/// The string node `s` of the call `require(s)`, when expression `n` is such a call, a
+/// member of one (`require('x').y`) or one wrapped by a compiler
+/// (`__importDefault(require('x'))`); 0 for anything else.
+priv fn required_source(mut ev: Evaluator, n: u32) -> u32 {
+    let e = unwrap(ev, n)
+    let k = kind_at(ev, e)
+    if k == .MemberExpression {
+        if (nd(ev, e).flags & fknip.syntax.FLAG_COMPUTED) != 0 {
+            return 0
+        }
+        return required_source(mut ev, kid(ev, e, .Object))
+    }
+    if k != .CallExpression {
+        return 0
+    }
+    let args = run(ev, e, .Arguments)
+    if args.len == 0 {
+        return 0
+    }
+    let first = unwrap(ev, at(ev, args, 0))
+    let callee = unwrap(ev, kid(ev, e, .Callee))
+    if kind_at(ev, callee) == .MemberExpression {
+        // `tslib_1.__importStar(require('x'))`
+        callee = kid(ev, callee, .Property)
+    }
+    if kind_at(ev, callee) != .Identifier {
+        return 0
+    }
+    let name = node_sym(mut ev, callee)
+    if name == S_REQUIRE {
+        let is_text = first != 0 && kind_at(ev, first) == .Literal && nd(ev, first).op == fknip.syntax.LIT_STRING
+        return if args.len == 1 && is_text { first } else { 0 }
+    }
+    let wrapper: view str = ev.sym_names[name]
+    if wrapper == "__toESM" || wrapper.starts_with("__import") || wrapper.starts_with("_interopRequire") {
+        return required_source(mut ev, first)
+    }
+    0
+}
+
+/// True when pattern `id` of a declaration is a plain name or `{ a, b: c }`.
+priv fn is_simple_pattern(ev: Evaluator, id: u32) -> bool {
+    if kind_at(ev, id) == .Identifier {
+        return true
+    }
+    if kind_at(ev, id) != .ObjectPattern {
+        return false
+    }
+    let props = run(ev, id, .Properties)
+    for i in 0..props.len {
+        let p = at(ev, props, i)
+        if kind_at(ev, p) == .RestElement || (nd(ev, p).flags & fknip.syntax.FLAG_COMPUTED) != 0 || kind_at(ev, kid(ev, p, .Value)) != .Identifier {
+            return false
+        }
+    }
+    true
+}
+
+/// Declares the names of declaration `s`, a statement at the top of the current CommonJS
+/// module, without running it, when all it does is load packages. False when it has to
+/// run now.
+priv fn defer_requires(mut ev: Evaluator, s: u32) -> bool needs { std.sys.Fs } {
+    let decls = run(ev, s, .Declarations)
+    let names: Vec<u32> = []
+    for i in 0..decls.len {
+        let d = at(ev, decls, i)
+        let init = kid(ev, d, .Init)
+        let id = kid(ev, d, .Id)
+        if init == 0 || !is_simple_pattern(ev, id) {
+            return false
+        }
+        let source = required_source(mut ev, init)
+        if source == 0 {
+            return false
+        }
+        let spec: str = ev.modules[ev.cur].ast.string_value(ev.modules[ev.cur].src, source).to_owned()
+        if !can_wait(mut ev, spec, false) {
+            return false
+        }
+        pattern_names(mut ev, id, mut names)
+    }
+    for name in names {
+        if find_in(ev, ev.scope, name) != 0 {
+            return false
+        }
+    }
+    for i in 0..decls.len {
+        let d = at(ev, decls, i)
+        let index = ev.deferred.len().to_u32()
+        ev.deferred.push(Deferred { module: ev.cur, scope: ev.scope, declarator: d, done: false })
+        let own: Vec<u32> = []
+        pattern_names(mut ev, kid(ev, d, .Id), mut own)
+        for name in own {
+            let head = ev.scopes[ev.scope].head
+            ev.vars.push(Var { sym: name, value: 0, next: head, link: LINK_DEFERRED | index })
+            ev.scopes[ev.scope].head = ev.vars.len().to_u32()
+        }
+    }
+    true
+}
+
+/// Runs waiting declaration `index`: its variables get their values.
+priv fn run_deferred(mut ev: Evaluator, index: u32) needs { std.sys.Fs } fails { Signal } {
+    let d = ev.deferred[index]
+    if d.done {
+        return
+    }
+    ev.deferred[index].done = true
+    let saved_cur = ev.cur
+    let saved_scope = ev.scope
+    let saved_short = ev.short
+    ev.cur = d.module
+    ev.scope = d.scope
+    let id = kid(ev, d.declarator, .Id)
+    let names: Vec<u32> = []
+    pattern_names(mut ev, id, mut names)
+    let unknown = opaque_why(mut ev, "a package that failed to load")
+    for name in names {
+        let v = find_in(ev, d.scope, name)
+        if v != 0 {
+            ev.vars[v - 1].link = 0
+            ev.vars[v - 1].value = unknown
+        }
+    }
+    let r = try eval(mut ev, kid(ev, d.declarator, .Init))
+    match r {
+        .Ok(value) => {
+            if kind_at(ev, id) == .Identifier {
+                name_function(mut ev, value, node_sym(mut ev, id))
+            }
+            bind(mut ev, id, value, BIND_ASSIGN)?
+        },
+        .Err(signal) => {
+            fail signal
+        },
+    }
+    ev.cur = saved_cur
+    ev.scope = saved_scope
+    ev.short = saved_short
+}
+
+/// Where the value of export `name` of module `m` is written, when `m` is a file of a
+/// package that was not evaluated and only passes the name on: `export { a } from './b'`,
+/// `import { a } from './b'` with `export { a }`, `export * from './b'`. `.None` when `m`
+/// itself has to be evaluated.
+priv fn passed_on_export(mut ev: Evaluator, m: u32, name: u32) -> Option<ExportPlace> needs { std.sys.Fs } {
+    let saved = ev.cur
+    let place = find_export(mut ev, m, name, 0)
+    ev.cur = saved
+    if place is .Some(p) && p.module == m {
+        return .None
+    }
+    place
+}
+
+/// `passed_on_export` for a file reached through `level` others; the answer is `m` itself
+/// for a name `m` defines, and `.None` when that cannot be told from its text.
+priv fn find_export(mut ev: Evaluator, m: u32, name: u32, level: u32) -> Option<ExportPlace> needs { std.sys.Fs } {
+    let state = ev.modules[m].state
+    if state != M_NEW {
+        return if state == M_UNKNOWN || (ev.modules[m].esm && ev.doc.has(exports_of(ev, m), ev.sym_names[name])) { .Some(ExportPlace { module: m, name }) } else { .None }
+    }
+    if level > MAX_PASSED_ON || !ev.modules[m].esm || !ev.modules[m].in_node_modules {
+        return .None
+    }
+    ev.cur = m
+    let body = run(ev, ev.modules[m].ast.root, .Body)
+    let own = own_export_names(mut ev, body)
+    if own.contains(name) {
+        for i in 0..body.len {
+            let s = at(ev, body, i)
+            if kind_at(ev, s) != .ExportNamedDeclaration || kid(ev, s, .Declaration) != 0 {
+                continue
+            }
+            let specifiers = run(ev, s, .Specifiers)
+            for j in 0..specifiers.len {
+                let item = at(ev, specifiers, j)
+                if node_sym(mut ev, kid(ev, item, .Exported)) != name {
+                    continue
+                }
+                let local = node_sym(mut ev, kid(ev, item, .Local))
+                let source = kid(ev, s, .Source)
+                if source == 0 {
+                    if imported_local(mut ev, body, local) is .Some(origin) {
+                        source = origin.module
+                        local = origin.name
+                    }
+                }
+                if source == 0 || local == S_STAR {
+                    return .Some(ExportPlace { module: m, name })
+                }
+                return follow_export(mut ev, m, source, local, level)
+            }
+        }
+        return .Some(ExportPlace { module: m, name })
+    }
+    if name == S_DEFAULT {
+        return .None
+    }
+    for i in 0..body.len {
+        let s = at(ev, body, i)
+        if kind_at(ev, s) == .ExportAllDeclaration && kid(ev, s, .Exported) == 0 {
+            if follow_export(mut ev, m, kid(ev, s, .Source), name, level) is .Some(place) {
+                return .Some(place)
+            }
+            ev.cur = m
+        }
+    }
+    .None
+}
+
+/// Looks for export `name` in the file that string node `source` of module `m` names.
+priv fn follow_export(mut ev: Evaluator, m: u32, source: u32, name: u32, level: u32) -> Option<ExportPlace> needs { std.sys.Fs } {
+    ev.cur = m
+    let spec: str = ev.modules[m].ast.string_value(ev.modules[m].src, source).to_owned()
+    if !can_wait(mut ev, spec, true) {
+        return .None
+    }
+    let path = resolve_specifier(mut ev, spec, true)
+    let target = module_for(mut ev, path, m, true)
+    if target == NO_MODULE {
+        return .None
+    }
+    find_export(mut ev, target, name, level + 1)
+}
+
+/// The import that gives the current module its top-level name `local`: the string node of
+/// its source (as `module`) and the name imported.
+priv fn imported_local(mut ev: Evaluator, body: Run, local: u32) -> Option<ExportPlace> {
+    for i in 0..body.len {
+        let s = at(ev, body, i)
+        if kind_at(ev, s) != .ImportDeclaration {
+            continue
+        }
+        let specifiers = run(ev, s, .Specifiers)
+        for j in 0..specifiers.len {
+            let item = at(ev, specifiers, j)
+            if node_sym(mut ev, kid(ev, item, .Local)) != local {
+                continue
+            }
+            let kind = kind_at(ev, item)
+            let name = if kind == .ImportDefaultSpecifier {
+                S_DEFAULT
+            } else if kind == .ImportNamespaceSpecifier {
+                S_STAR
+            } else {
+                node_sym(mut ev, kid(ev, item, .Imported))
+            }
+            return .Some(ExportPlace { module: kid(ev, s, .Source), name })
+        }
+    }
+    .None
+}
+
+/// Reads name `name` of import record `rec`, whose module was not evaluated yet, from the
+/// file that defines it. `.None` when the module itself has to be evaluated.
+priv fn read_passed_on(mut ev: Evaluator, rec: u32, name: u32) -> Option<u32> needs { std.sys.Fs } fails { Signal } {
+    let key = "$rec:$name"
+    let place = ExportPlace { module: NO_MODULE, name }
+    let r = ev.imports[rec]
+    let saved = ev.cur
+    ev.cur = r.from
+    let spec: str = ev.modules[r.from].ast.string_value(ev.modules[r.from].src, r.source).to_owned()
+    if ev.passed_on.lookup(key) is .Some(known) {
+        place = known
+    } else {
+        if can_wait(mut ev, spec, true) {
+            let path = resolve_specifier(mut ev, spec, true)
+            let m = module_for(mut ev, path, r.from, true)
+            if m != NO_MODULE {
+                place = passed_on_export(mut ev, m, name) ?? place
+            }
+        }
+        ev.passed_on.insert(key, place)
+    }
+    if place.module == NO_MODULE {
+        ev.cur = saved
+        return .None
+    }
+    if ev.modules[place.module].state == M_NEW {
+        run_dependency(mut ev, place.module, spec)?
+    }
+    ev.cur = saved
+    if ev.modules[place.module].state == M_UNKNOWN {
+        // Known by the names the configuration file uses, not by those inside the package.
+        let why = intern(mut ev, "import:$spec")
+        ev.unknown_modules.insert(why, place.module)
+        return .Some(opaque(mut ev, name, why))
+    }
+    .Some(import_get(mut ev, exports_of(ev, place.module), place.name)?)
+}

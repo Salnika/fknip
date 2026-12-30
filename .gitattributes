@@ -1,0 +1,11 @@
+* text=auto eol=lf
+
+# Written by the scripts of tools/generate.
+pkg/plugins/registry.blood linguist-generated
+pkg/plugins/*/meta.blood linguist-generated
+pkg/config/plugin_names.blood linguist-generated
+pkg/eval/names.blood linguist-generated
+pkg/syntax/kinds.blood linguist-generated
+pkg/text/collate_table.blood linguist-generated
+pkg/vfs/path_oracle_tests.blood linguist-generated
+pkg/glob/testdata/** linguist-generated

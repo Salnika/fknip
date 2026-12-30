@@ -1,0 +1,75 @@
+namespace fknip.plugins
+
+/// The string literals of a file: of a JSON file its string values, of a JavaScript or
+/// TypeScript file its string literal nodes (knip: `collectStringLiterals`).
+priv fn collect_string_literals(path: str, text: str, mut literals: Set<str>) {
+    let ext = fknip.vfs.extname(path)
+    if ext == ".json" || ext == ".jsonc" || ext == ".json5" {
+        if (try fknip.data.parse_jsonc(text)) is .Ok(doc) {
+            json_strings(doc, doc.root, mut literals)
+        }
+        return
+    }
+    let ast = fknip.syntax.Ast.new()
+    fknip.syntax.parse(text, fknip.syntax.Lang.of_path(path), mut ast)
+    for n in 1..ast.nodes.len() {
+        let id = n.to_u32()
+        if ast.is_string(id) {
+            let _ = literals.insert(ast.string_value(text, id).to_owned())
+        }
+    }
+}
+
+priv fn json_strings(doc: fknip.data.Doc, v: u32, mut literals: Set<str>) {
+    if doc.is_str(v) {
+        let _ = literals.insert(doc.as_str(v).to_owned())
+    } else if doc.is_array(v) {
+        for item in doc.items(v) {
+            json_strings(doc, item, mut literals)
+        }
+    } else if doc.is_object(v) {
+        for i in 0..doc.len(v) {
+            json_strings(doc, doc.value(v, i), mut literals)
+        }
+    }
+}
+
+/// knip's `filterTransitiveDependencies`: a package or module input whose package name
+/// is not spelled in the configuration file `config_file_path`, nor in a file it names
+/// by a relative path, comes from a shared configuration: it is marked `optional`.
+pub fn filter_transitive_dependencies(mut inputs: Vec<fknip.model.Input>, config_file_path: str) needs { std.sys.Fs } {
+    let literals: Set<str> = Set.new()
+    let visited: Set<str> = Set.new()
+    let queue: Vec<str> = [config_file_path.clone()]
+    while queue.len() > 0 {
+        let path = queue.pop() ?? ""
+        if !visited.insert(path.clone()) {
+            continue
+        }
+        let text = fknip.vfs.read_text(path) ?? ""
+        if text.len() == 0 {
+            continue
+        }
+        let found: Set<str> = Set.new()
+        collect_string_literals(path, text, mut found)
+        // Depth first in the order of the file, as knip's recursion visits.
+        let next: Vec<str> = []
+        for literal in found.items_view() {
+            let _ = literals.insert(literal.clone())
+            if fknip.vfs.is_internal(literal) {
+                next.push(fknip.vfs.join(fknip.vfs.dirname(path), literal))
+            }
+        }
+        while next.len() > 0 {
+            queue.push(next.pop() ?? "")
+        }
+    }
+    for input in mut inputs {
+        if !input.optional && (input.kind == .DeferResolve || input.kind == .Dependency) {
+            let name = fknip.resolve.package_name_of(input.specifier)
+            if name.len() > 0 && !literals.contains(name) {
+                input.optional = true
+            }
+        }
+    }
+}

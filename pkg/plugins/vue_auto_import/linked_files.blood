@@ -1,0 +1,85 @@
+namespace fknip.plugins.vue_auto_import
+
+// The `src` of the blocks of a component: `<script src="./a.js">`, `<style src="./a.css">`.
+
+/// knip's `srcBlockMatcher`: a `<script>` or `<style>` block, or a comment to pass over.
+priv const SOURCE_BLOCK: str = "<!--[\\s\\S]*?-->|<(script|style)(?=[\\s/>])((?:[^>\"']|\"[^\"]*\"|'[^']*')*?)(?:/>|>[\\s\\S]*?</\\1\\s*>)"
+
+/// knip's `attributeMatcher`.
+priv const ATTRIBUTE: str = "([^\\s=/>]+)(?:\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'>]+)))?"
+
+@inline
+priv fn after_match(m: fknip.text.Match) -> u64 {
+    if m.end > m.start { m.end } else { m.end + 1 }
+}
+
+/// The value of the first `src` attribute (knip: `getSrc`); empty without one.
+priv fn source_attribute(attributes: str) -> str {
+    let .Ok(re) = try fknip.text.JsRegex.compile(ATTRIBUTE, "") else {
+        return ""
+    }
+    let at: u64 = 0
+    while re.captures(attributes, at) is .Some(caps) {
+        let .Some(whole) = caps[0] else {
+            break
+        }
+        if caps[1] is .Some(name) {
+            if attributes[name.start..name.end] == "src" {
+                for k in 2u64..5u64 {
+                    if caps[k] is .Some(value) {
+                        return attributes[value.start..value.end].clone()
+                    }
+                }
+                return ""
+            }
+        }
+        at = after_match(whole)
+    }
+    ""
+}
+
+/// `JSON.stringify(s)`.
+priv fn json_string(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    fknip.data.write_json_string(mut out, s)
+    (try out.to_str()).ok() ?? ""
+}
+
+/// The imports that stand for the files the blocks of a component name (knip:
+/// `getSrcImports`), a line each. The component exports what its script file exports.
+pub fn linked_file_imports(source: str) -> str {
+    let out = ""
+    if !std.text.contains(source, "src") {
+        return out
+    }
+    let .Ok(re) = try fknip.text.JsRegex.compile(SOURCE_BLOCK, "") else {
+        return out
+    }
+    let at: u64 = 0
+    while re.captures(source, at) is .Some(caps) {
+        let .Some(whole) = caps[0] else {
+            break
+        }
+        at = after_match(whole)
+        let .Some(tag) = caps[1] else {
+            continue
+        }
+        let .Some(attributes) = caps[2] else {
+            continue
+        }
+        let file = source_attribute(source[attributes.start..attributes.end])
+        if file.len() == 0 {
+            continue
+        }
+        let specifier = json_string(file)
+        if out.len() > 0 {
+            out.push("\n")
+        }
+        if source[tag.start..tag.end] == "script" {
+            out.push("import _sfc_main from $specifier;\nexport * from $specifier;\nexport default _sfc_main;")
+        } else {
+            out.push("import $specifier;")
+        }
+    }
+    out
+}

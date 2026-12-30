@@ -1,0 +1,6 @@
+namespace fknip.plugins.osls
+
+/// knip: `resolveConfig`: that of the Serverless Framework, which osls is a fork of.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    fknip.plugins.serverless_framework.resolve_config(mut ctx, config, mut out)
+}

@@ -1,0 +1,61 @@
+namespace fknip.plugins.relay
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("relay ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a package script uses, with `manifest` as its package.json. The expected values
+/// below are the real knip's for the same script.
+priv fn script_uses(script: str, manifest: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(manifest)?, "")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "resolve_config: each project has its directory" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"babel-plugin-relay":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/relay.config.json", r#"{"projects":{"a":{"artifactDirectory":"./gen/a"},"b":{},"c":{"artifactDirectory":null}}}"#)?
+        assert found([])? == [
+            "relay entry:gen/a/** production",
+            "relay entry:**/__generated__/* production",
+            "relay entry:**/__generated__/* production",
+            "relay entry:/p/relay.config.json",
+        ]
+    }
+}
+
+test "resolve_config: a configuration without projects" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"babel-plugin-relay":"1"},"relay":{"artifactDirectory":"gen"}}"#)?
+        assert found([])? == [
+            "relay entry:gen/** production",
+        ]
+    }
+}
+
+test "command line: the first argument is the configuration" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("relay-compiler relay.config.js", manifest)? == [
+            "binary:relay-compiler",
+            "config:relay.config.js plugin=relay",
+        ]
+        assert script_uses("relay-compiler", manifest)? == ["binary:relay-compiler"]
+        assert script_uses("relay-compiler --watch conf.json x.json", manifest)? == [
+            "binary:relay-compiler",
+            "config:x.json plugin=relay",
+        ]
+    }
+}

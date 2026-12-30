@@ -1,0 +1,71 @@
+namespace fknip.plugins.module_mocks
+
+// knip's `createMockVisitor` (`_test-runner/mock-visitor.ts`), for the test runners whose
+// mock function takes an `import()` and a factory:
+// `vi.mock(import("./a"), () => ({ load: vi.fn() }))`.
+
+/// The node kinds the visitor looks at.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    [.Program, .CallExpression]
+}
+
+/// Whether `factory` is `() => ({...})` without a spread: a mock that lists everything
+/// the module exports, so nothing of the real module is used.
+priv fn is_full_mock(ast: fknip.syntax.Ast, factory: u32) -> bool {
+    if ast.kind(factory) != .ArrowFunctionExpression || ast.has_flag(factory, fknip.syntax.FLAG_ASYNC) || ast.list_len(factory, .Params) > 0 {
+        return false
+    }
+    let body = ast.child(factory, .Body)
+    if ast.kind(body) != .ParenthesizedExpression {
+        return false
+    }
+    let object = ast.child(body, .Expression)
+    if ast.kind(object) != .ObjectExpression {
+        return false
+    }
+    for property in ast.list(object, .Properties) {
+        if ast.kind(property) == .SpreadElement {
+            return false
+        }
+    }
+    true
+}
+
+/// knip: the visitor's handlers: a full mock of a module is an import of it for its side
+/// effects only, instead of one that uses all its exports.
+///
+/// `module` exports the objects named in `objects` (`vi`), `methods` are their methods
+/// that mock a module; `key` is the note the local names of the objects are kept under
+/// for the file, one per test runner.
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, key: str, module: str, objects: [str], methods: [str], mut vc: fknip.extract.VisitContext) {
+    if ast.kind(n) == .Program {
+        for name in fknip.plugins.named_import_locals(ast, src, module, objects) {
+            fknip.plugins.note(mut vc, key, name)
+        }
+        return
+    }
+    let callee = ast.child(n, .Callee)
+    if ast.kind(callee) != .MemberExpression || ast.has_flag(callee, fknip.syntax.FLAG_COMPUTED) {
+        return
+    }
+    let object = ast.child(callee, .Object)
+    let property = ast.child(callee, .Property)
+    if ast.kind(object) != .Identifier || ast.kind(property) != .Identifier || !fknip.plugins.is_one_of(ast.name(src, property), methods) {
+        return
+    }
+    if !fknip.plugins.noted(vc, key, ast.name(src, object)) {
+        return
+    }
+    let file = fknip.plugins.ConfigSource { ast, src, path }
+    let argument = fknip.plugins.argument(file, n, 0)
+    if ast.kind(argument) != .ImportExpression || !is_full_mock(ast, fknip.plugins.argument(file, n, 1)) {
+        return
+    }
+    let source = ast.child(argument, .Source)
+    let .Some(specifier) = fknip.plugins.string_value(file, source) else {
+        return
+    }
+    vc.unless_shadowed(ast.name(src, object), ast.start(object))
+    vc.mark_import_expression_handled(ast.start(argument))
+    vc.add_import(specifier, ast.start(source), fknip.model.IMPORT_SIDE_EFFECTS)
+}

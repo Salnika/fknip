@@ -1,0 +1,6 @@
+namespace fknip.plugins.astro_og_canvas
+
+/// knip: `resolve`: the peer dependency the library loads by itself.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    out.push(fknip.model.Input { production: true, optional: true, ..fknip.model.to_dependency("canvaskit-wasm") })
+}

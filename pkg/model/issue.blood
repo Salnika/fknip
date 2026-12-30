@@ -1,0 +1,251 @@
+namespace fknip.model
+
+/// The kinds of problem fknip reports. The order is knip's (`Issues` in types/issues.ts):
+/// reporters list the kinds in this order.
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum IssueType {
+    Files,
+    Subpaths,
+    Dependencies,
+    DevDependencies,
+    OptionalPeerDependencies,
+    Unlisted,
+    Binaries,
+    Unresolved,
+    Exports,
+    Types,
+    NsExports,
+    NsTypes,
+    Duplicates,
+    EnumMembers,
+    NamespaceMembers,
+    Catalog,
+    CatalogReferences,
+    Cycles,
+}
+
+pub const ISSUE_TYPE_COUNT: u64 = 18
+
+/// The key knip uses for the kind in configuration, `--include`/`--exclude` and JSON output.
+pub const ISSUE_TYPE_KEYS: [str; 18] = [
+    "files",
+    "subpaths",
+    "dependencies",
+    "devDependencies",
+    "optionalPeerDependencies",
+    "unlisted",
+    "binaries",
+    "unresolved",
+    "exports",
+    "types",
+    "nsExports",
+    "nsTypes",
+    "duplicates",
+    "enumMembers",
+    "namespaceMembers",
+    "catalog",
+    "catalogReferences",
+    "cycles",
+]
+
+/// The heading knip prints for the kind (`ISSUE_TYPE_TITLE` in constants.ts).
+pub const ISSUE_TYPE_TITLES: [str; 18] = [
+    "Unused files",
+    "Unused subpaths",
+    "Unused dependencies",
+    "Unused devDependencies",
+    "Referenced optional peerDependencies",
+    "Unlisted dependencies",
+    "Unlisted binaries",
+    "Unresolved imports",
+    "Unused exports",
+    "Unused exported types",
+    "Exports in used namespace",
+    "Exported types in used namespace",
+    "Duplicate exports",
+    "Unused exported enum members",
+    "Unused exported namespace members",
+    "Unused catalog entries",
+    "Unresolved catalog references",
+    "Circular dependencies",
+]
+
+pub fn IssueType.key(t: IssueType) -> str {
+    ISSUE_TYPE_KEYS[std.arena.Ordinal.index(t)]
+}
+
+pub fn IssueType.title(t: IssueType) -> str {
+    ISSUE_TYPE_TITLES[std.arena.Ordinal.index(t)]
+}
+
+/// The kind whose key is `key`, e.g. "devDependencies".
+pub fn IssueType.of_key(key: str) -> Option<IssueType> {
+    for i in 0..ISSUE_TYPE_COUNT {
+        if ISSUE_TYPE_KEYS[i] == key {
+            return .Some(std.arena.Ordinal.of<IssueType>(i))
+        }
+    }
+    .None
+}
+
+/// What kind of thing an exported name is (knip: SYMBOL_TYPE).
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum SymbolType {
+    Unknown,
+    Class,
+    Enum,
+    Function,
+    Interface,
+    Member,
+    Namespace,
+    Type,
+    Variable,
+}
+
+pub const SYMBOL_TYPE_NAMES: [str; 9] = ["unknown", "class", "enum", "function", "interface", "member", "namespace", "type", "variable"]
+
+pub fn SymbolType.name(t: SymbolType) -> str {
+    SYMBOL_TYPE_NAMES[std.arena.Ordinal.index(t)]
+}
+
+/// How loud a kind of issue is (knip: `rules`).
+@derive(Copy, Eq)
+pub enum Severity {
+    Error,
+    Warn,
+    Off,
+}
+
+/// A place in a source file, counted the way knip counts: `pos` and `col` in UTF-16 code
+/// units, `line` and `col` starting at 1. `line == 0` means "no position".
+@derive(Copy, Eq)
+pub struct Pos {
+    pub pos: u32 = 0
+    pub line: u32 = 0
+    pub col: u32 = 0
+}
+
+pub fn Pos.is_set(p: Pos) -> bool {
+    p.line != 0
+}
+
+/// The value of `Pos.pos` for a place that has a line and a column but no offset: knip
+/// reports catalog entries that way (it finds them line by line).
+pub const NO_POS: u32 = 0xffff_ffff
+
+/// True when the place has an offset (`pos`) besides its line and column.
+pub fn Pos.has_offset(p: Pos) -> bool {
+    p.line != 0 && p.pos != NO_POS
+}
+
+// --- Fix.flags (knip: FIX_FLAGS)
+pub const FIX_NONE: u32 = 0
+/// Also remove the comma that follows.
+pub const FIX_OBJECT_BINDING: u32 = 1
+/// Remove the whole declaration when nothing is left in it.
+pub const FIX_EMPTY_DECLARATION: u32 = 2
+/// Remove the line break that follows.
+pub const FIX_WITH_NEWLINE: u32 = 4
+
+/// A span of source text `--fix` removes to fix an issue. `start` and `end` are UTF-16
+/// offsets, like knip's (the fixer converts them when it edits the file).
+@derive(Copy, Eq)
+pub struct Fix {
+    pub start: u32
+    pub end: u32
+    pub flags: u32 = 0
+}
+
+/// One name inside an issue that lists several: a duplicate export group, a cycle.
+pub struct IssueSymbol {
+    pub symbol: str
+    /// Cycles: how the next file is imported ("import", "require", ...). Empty otherwise.
+    pub kind: str = ""
+    /// Cycles: the import specifier. Empty otherwise.
+    pub specifier: str = ""
+    pub at: Pos = Pos {}
+}
+
+/// One reported problem.
+pub struct Issue {
+    pub kind: IssueType
+    /// Absolute path of the file the issue belongs to.
+    pub file_path: str
+    /// Name of the workspace that owns the file ("." is the root workspace).
+    pub workspace: str
+    /// What is unused, unlisted or unresolved: an export name, a package name, a path...
+    pub symbol: str
+    /// The members of a duplicate group or a cycle; empty for the other kinds.
+    pub symbols: Vec<IssueSymbol> = []
+    /// Set for export issues.
+    pub symbol_type: Option<SymbolType> = Option.None
+    /// The enum or namespace a member belongs to, or the namespace an export is used through.
+    pub parent_symbol: str = ""
+    /// The import specifier, for unlisted dependencies.
+    pub specifier: str = ""
+    pub severity: Severity = Severity.Error
+    pub at: Pos = Pos {}
+    pub fixes: Vec<Fix> = []
+    /// False for a dependency `--fix` must leave in `package.json` (knip: `isFixable`).
+    pub is_fixable: bool = true
+    pub is_fixed: bool = false
+}
+
+/// What a configuration hint is about (knip: ConfigurationHintType). The wording of each
+/// hint is in the report layer.
+@derive(Copy, Eq)
+pub enum HintType {
+    Ignore,
+    IgnoreFiles,
+    IgnoreBinaries,
+    IgnoreDependencies,
+    IgnoreUnresolved,
+    CyclesAllow,
+    Workspaces,
+    IgnoreWorkspaces,
+    EntryRedundant,
+    ProjectRedundant,
+    EntryTopLevel,
+    ProjectTopLevel,
+    EntryEmpty,
+    ProjectEmpty,
+    ProjectExtensionUnregistered,
+    ProjectExtensionExcluded,
+    PackageEntry,
+    TopLevelUnconfigured,
+    WorkspaceUnconfigured,
+}
+
+/// Why an `ignore` pattern is reported as unused.
+@derive(Copy, Eq)
+pub enum IgnoreReason {
+    None,
+    NoIssues,
+    Gitignored,
+    NoMatches,
+}
+
+/// A remark about the configuration: something in it is unused, redundant or missing.
+pub struct ConfigurationHint {
+    pub kind: HintType
+    /// The pattern, name or path the hint is about (a regular expression is kept as its source text).
+    pub identifier: str
+    /// The identifier is the source of a regular expression (`ignoreDependencies: [/^@org/]`).
+    pub is_regex: bool = false
+    /// The flags of that regular expression, as JavaScript prints them (`"gi"`).
+    pub regex_flags: str = ""
+    pub file_path: str = ""
+    pub workspace_name: str = ""
+    pub config_key: str = ""
+    pub reason: IgnoreReason = IgnoreReason.None
+    pub size: u64 = 0
+}
+
+/// A JSDoc tag that hides an export which is in fact used (knip: TagHint).
+pub struct TagHint {
+    pub file_path: str
+    pub identifier: str
+    pub tag_name: str
+}

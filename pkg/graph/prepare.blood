@@ -1,0 +1,165 @@
+namespace fknip.graph
+
+/// knip's `createManifest(...).scripts` values: the texts of the package scripts, in
+/// the order of the manifest.
+priv fn manifest_scripts(manifest: fknip.model.Manifest) -> Vec<str> {
+    let out: Vec<str> = []
+    let scripts = manifest.doc.get(manifest.doc.root, "scripts")
+    if manifest.doc.is_object(scripts) {
+        for i in 0..manifest.doc.len(scripts) {
+            let value = manifest.doc.value(scripts, i)
+            if manifest.doc.is_str(value) {
+                out.push(manifest.doc.as_str(value).to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// The first step (knip: what `run` does before `build`, and the start of `build`):
+/// the catalogs learn the workspaces, the collector its filters and ignore patterns,
+/// the deputy the manifests. `plugins` says how the binaries of plugins read their
+/// arguments, for the scripts of the workspaces that are left out of the run.
+pub fn Analysis.prepare<P: fknip.shell.PluginArgs>(mut a: Analysis, chief: fknip.config.Chief, plugins: P) needs { std.sys.Fs, std.tasks.Tasks } {
+    // The searches for entry and project files are to come: their directories are read now.
+    let search_dirs: Vec<str> = []
+    let search_patterns: Vec<Vec<str>> = []
+    for w in chief.workspaces {
+        search_dirs.push(w.dir.clone())
+        let patterns = w.config.project.clone()
+        for pattern in w.config.entry {
+            patterns.push(pattern.clone())
+        }
+        search_patterns.push(patterns)
+    }
+    a.glob.list_ahead(search_dirs, search_patterns)
+
+    // The tables by name and by directory.
+    let table = fknip.resolve.WorkspaceTable.new()
+    for i in 0..chief.workspaces.len() {
+        let w: view fknip.config.Workspace = chief.workspaces[i]
+        a.chief_index.insert(w.name.clone(), i.to_u32())
+        a.table_index.insert(w.name.clone(), i.to_u32())
+        let entry = fknip.resolve.WorkspaceEntry { name: w.name.clone(), dir: w.dir.clone(), pkg_name: w.pkg_name.clone(), included: true }
+        if w.package is .Some(p) {
+            entry.manifest = chief.packages[p].manifest.doc.clone()
+            entry.has_manifest = true
+            a.manifests.add(w.dir, chief.packages[p].manifest.clone())
+        } else {
+            a.manifests.add_missing(w.dir)
+        }
+        for alias in w.aliases {
+            entry.alias_names.push(alias.alias.clone())
+            entry.alias_targets.push(alias.pkg_name.clone())
+        }
+        table.add(move entry)
+        a.pending_inputs.push([])
+    }
+    for name in chief.available {
+        if a.chief_index.contains_str(name) {
+            continue
+        }
+        let dir = fknip.vfs.join(chief.cwd, name)
+        a.manifests.add_missing(dir)
+        table.add(fknip.resolve.WorkspaceEntry { name: name.clone(), dir, included: false })
+    }
+    for alias in chief.alias_names.items_view() {
+        table.add_alias_name(alias)
+    }
+    a.setup = fknip.resolve.ModuleSetup.new(move table, [], "", [])
+
+    // run.ts: the catalogs, and the scripts of the workspaces outside the run.
+    for name in chief.available {
+        let .Some(p) = chief.package_of(name) else {
+            continue
+        }
+        a.counselor.add_workspace(chief.packages[p])
+        if a.chief_index.contains_str(name) {
+            continue
+        }
+        let pkg: view fknip.config.WorkspacePackage = chief.packages[p]
+        let options = fknip.shell.ScriptOptions { cwd: pkg.dir.clone(), root_cwd: a.options.cwd.clone(), containing_file_path: pkg.manifest_path.clone() }
+        let inputs = fknip.shell.inputs_from_scripts(plugins, manifest_scripts(pkg.manifest), options, pkg.manifest, a.manifests, mut a.modules.resolver, mut a.script_analyzer)
+        for input in inputs {
+            if input.kind == .Catalog {
+                a.counselor.add_reference(input.catalog_name, input.specifier)
+            }
+        }
+    }
+
+    if chief.selected is .Some(names) {
+        a.collector.set_workspace_filter(fknip.report.WorkspaceFilter.create(chief.cwd, names, chief.available))
+        a.collector.set_selected_workspaces(names)
+    }
+    let rules: Vec<fknip.report.IgnoreIssuesRule> = []
+    for entry in chief.ignore_issues() {
+        rules.push(fknip.report.IgnoreIssuesRule { pattern: entry.pattern.clone(), kinds: entry.types.clone() })
+    }
+    a.collector.set_ignore_issues(rules)
+
+    // build.ts, before the workspaces.
+    let queries: Vec<InstalledQuery> = []
+    let query_ends: Vec<u64> = []
+    for w in chief.workspaces {
+        if w.package is .Some(p) {
+            for name in a.deputy.packages_to_read(chief.packages[p].manifest) {
+                queries.push(InstalledQuery { dir: w.dir.clone(), name: name.clone() })
+            }
+        }
+        query_ends.push(queries.len())
+    }
+    let installed = read_installed_packages(queries)
+    for i in 0..chief.workspaces.len() {
+        let w: view fknip.config.Workspace = chief.workspaces[i]
+        let .Some(p) = w.package else {
+            continue
+        }
+        let pkg: view fknip.config.WorkspacePackage = chief.packages[p]
+        let first = if i == 0 { 0 } else { query_ends[i - 1] }
+        a.deputy.add_workspace(w.name, w.dir, w.manifest_path, pkg.manifest_text, pkg.manifest, chief.ignores(w.name), installed[first..query_ends[i]])
+    }
+    if !a.deputy.has_manifest(fknip.model.ROOT_WORKSPACE_NAME) {
+        a.deputy.set_root_ignores(chief.ignores(fknip.model.ROOT_WORKSPACE_NAME))
+    }
+    a.deputy.set_workspace_pkg_names(chief.available_pkg_names.items_view())
+
+    let ignore: Vec<fknip.report.IgnorePattern> = []
+    for id in chief.config.ignore {
+        ignore.push(fknip.report.IgnorePattern { pattern: id.clone(), id: id.clone() })
+    }
+    a.collector.add_ignore_patterns(ignore)
+    let ignore_files: Vec<fknip.report.IgnorePattern> = []
+    for id in chief.config.ignore_files {
+        ignore_files.push(fknip.report.IgnorePattern { pattern: id.clone(), id: id.clone() })
+    }
+    a.collector.add_ignore_files_patterns(ignore_files)
+
+    if a.options.config_file_path.len() > 0 {
+        a.principal.add_entry(mut a.files, a.options.config_file_path, .Skip)
+    }
+
+    for specifier in a.options.preprocessor_inputs {
+        let containing: str = if a.options.config_file_path.len() > 0 { a.options.config_file_path.clone() } else { fknip.vfs.join(a.options.cwd, "package.json") }
+        let is_local = fknip.vfs.is_internal(specifier)
+        let input = if is_local { fknip.model.to_entry_path(specifier) } else { fknip.model.to_dependency(specifier) }
+        input.containing_file_path = containing
+        if !is_local {
+            input.optional = true
+        }
+        let owner: u64 = 0
+        let has_owner = false
+        if is_local {
+            if chief.find_workspace_by_file_path(specifier) is .Some(w) {
+                owner = w
+                has_owner = true
+            }
+        }
+        if !has_owner {
+            let .Some(root) = a.workspace_index(fknip.model.ROOT_WORKSPACE_NAME) else {
+                continue
+            }
+            owner = root
+        }
+        a.pending_inputs[owner].push(input)
+    }
+}

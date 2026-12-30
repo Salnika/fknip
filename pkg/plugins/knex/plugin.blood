@@ -1,0 +1,62 @@
+namespace fknip.plugins.knex
+
+/// knip's `clientToPackages`: the driver packages knex loads for a `client` name.
+pub fn driver_packages(client: str) -> Vec<str> {
+    let name = fknip.text.to_lower_case(client)
+    match name {
+        "pg" | "postgres" | "postgresql" | "cockroachdb" | "redshift" => ["pg"],
+        "mysql" => ["mysql", "mysql2"],
+        "mysql2" | "sqlite3" | "better-sqlite3" | "tedious" | "oracledb" => [name],
+        "mssql" => ["tedious"],
+        "oracle" => ["oracledb"],
+        _ => [],
+    }
+}
+
+/// knip's `processKnexConfig`: the driver, the migrations and the seeds of one
+/// configuration object. knip expects the client to be a name: the file fails to load when
+/// it is a class of the project.
+priv fn knex_inputs(ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) fails { fknip.plugins.LoadFailure } {
+    let client = ctx.get(config, "client")
+    if ctx.is_func(client) || (ctx.truthy(client) && (ctx.is_object_like(client) || ctx.ev.doc.is_num(client) || ctx.is_true(client))) {
+        fail fknip.plugins.LoadFailure { message: "client.toLowerCase is not a function" }
+    }
+    for name in driver_packages(ctx.str(client)) {
+        out.push(fknip.model.Input { production: true, optional: true, ..fknip.model.to_dependency(name) })
+    }
+    for section in [ctx.get(config, "migrations"), ctx.get(config, "seeds")] {
+        let configured = ctx.get(section, "loadExtensions")
+        let extensions: Vec<str> = if ctx.is_nullish(configured) { [".js", ".cjs", ".ts"] } else { ctx.strs(configured) }
+        let directories = ctx.get(section, "directory")
+        if !ctx.truthy(directories) {
+            continue
+        }
+        for directory in ctx.strs(directories) {
+            for extension in extensions {
+                out.push(fknip.plugins.in_dir(fknip.model.to_entry("$directory/*$extension"), ctx.config_file_dir))
+            }
+        }
+    }
+}
+
+/// knip: `resolveConfig`: a knexfile holds one configuration (it has a `client`) or one
+/// per environment.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) fails { fknip.plugins.LoadFailure } {
+    if ctx.truthy(ctx.get(config, "client")) {
+        knex_inputs(ctx, config, mut out)?
+        return
+    }
+    for item in ctx.values(config) {
+        knex_inputs(ctx, item, mut out)?
+    }
+}
+
+/// knip: `args.resolveInputs`: the file of `--knexfile`, relative to `--cwd`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    if !parsed.truthy("knexfile") {
+        return []
+    }
+    let file = fknip.plugins.join_strs(parsed.texts("knexfile"), ",")
+    let dir = if parsed.truthy("cwd") { fknip.vfs.to_absolute(fknip.plugins.join_strs(parsed.texts("cwd"), ","), cwd) } else { cwd.clone() }
+    [fknip.plugins.in_dir(fknip.model.to_config("knex", file), dir)]
+}

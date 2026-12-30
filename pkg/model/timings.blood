@@ -1,0 +1,47 @@
+namespace fknip.model
+
+/// How long each turn of one part of a run took, in nanoseconds.
+pub struct Timing {
+    pub name: str
+    pub turns: Vec<u64> = []
+}
+
+/// What `--performance` measures. In a normal run `on` is false: nothing is kept and
+/// nobody reads the clock.
+pub struct Timings {
+    pub on: bool = false
+    /// One entry per part of the run, in the order the parts were first measured.
+    pub parts: Vec<Timing> = []
+}
+
+/// The time a turn starts at, to hand to `stop`; 0 when nothing is measured.
+pub fn Timings.start(t: Timings) -> u64 {
+    if t.on { std.perf.now_ns() } else { 0 }
+}
+
+/// Ends the turn of the part `name` that began at `start`.
+pub fn Timings.stop(mut t: Timings, name: str, start: u64) {
+    if t.on {
+        t.add(name, std.perf.now_ns() - start)
+    }
+}
+
+/// Adds a turn of the part `name` that took `ns` nanoseconds.
+pub fn Timings.add(mut t: Timings, name: str, ns: u64) {
+    for i in 0..t.parts.len() {
+        if t.parts[i].name == name {
+            t.parts[i].turns.push(ns)
+            return
+        }
+    }
+    t.parts.push(Timing { name: name.clone(), turns: [ns] })
+}
+
+/// Adds everything `other` measured: what a worker thread or another layer kept.
+pub fn Timings.take_over(mut t: Timings, other: Timings) {
+    for part in other.parts {
+        for ns in part.turns {
+            t.add(part.name, ns)
+        }
+    }
+}

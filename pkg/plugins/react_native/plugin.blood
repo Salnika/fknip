@@ -1,0 +1,21 @@
+namespace fknip.plugins.react_native
+
+/// knip: `resolveConfig`: the packages the configuration links, and those of the platforms.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for name in ctx.keys(ctx.get(config, "dependencies")) {
+        out.dependency(name)
+    }
+    for platform in ctx.values(ctx.get(config, "platforms")) {
+        let name = ctx.str(ctx.get(platform, "npmPackageName"))
+        if name.len() > 0 {
+            out.push(fknip.plugins.in_production(fknip.model.to_dependency(name)))
+        }
+    }
+}
+
+/// knip: `resolve`: the packages of the command line tool, which React Native asks for.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    for name in ["@react-native-community/cli", "@react-native-community/cli-platform-android", "@react-native-community/cli-platform-ios"] {
+        out.optional_dependency(name)
+    }
+}

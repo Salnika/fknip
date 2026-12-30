@@ -1,0 +1,32 @@
+namespace fknip.plugins.zx
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_inputs: the script, unless an option replaces it" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0","zx":"1.0.0"},"gitHooks":{"h0":"zx a.mjs b.mjs","h1":"zx --install false c.mjs","h2":"zx -i d.mjs","h3":"zx --eval 'x' e.mjs","h4":"zx --version","h5":"zx https://x.y/z.mjs"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:zx",
+            "yorkie deferResolve:a.mjs",
+            "yorkie binary:zx",
+            "yorkie deferResolve:c.mjs",
+            "yorkie binary:zx",
+            "yorkie deferResolve:d.mjs",
+            "yorkie binary:zx",
+            "yorkie binary:zx",
+            "yorkie binary:zx",
+            "yorkie deferResolve:https://x.y/z.mjs",
+        ]
+    }
+}

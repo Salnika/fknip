@@ -1,0 +1,31 @@
+namespace fknip.config
+
+/// The problems of the configuration written as JSON in `text`, one per line.
+priv fn problems(text: str) -> str {
+    let doc = fknip.data.parse_json(text) catch {
+        _ => return "not JSON"
+    }
+    std.text.join(configuration_problems(doc, doc.root), "\n")
+}
+
+test "validate: a configuration knip accepts" {
+    assert problems("{}") == ""
+    assert problems("{\"$$schema\":\"x\",\"entry\":\"a.ts\",\"project\":[\"**/*.ts\"],\"ignore\":[],\"ignoreDependencies\":[\"a\"],\"ignoreExportsUsedInFile\":{\"interface\":true},\"rules\":{\"files\":\"warn\"},\"include\":[\"files\"],\"tags\":[\"-internal\"],\"eslint\":false,\"vitest\":{\"config\":\"v.ts\",\"entry\":[\"t.ts\"]},\"jest\":[\"jest.config.js\"],\"workspaces\":{\"packages/*\":{\"entry\":\"i.ts\",\"paths\":{\"@/*\":[\"./src/*\"]},\"typescript\":\"tsconfig.json\"}},\"compilers\":{\"css\":true},\"ignoreIssues\":{\"a.ts\":[\"exports\"]},\"cycles\":{\"dynamicImports\":true}}") == ""
+}
+
+test "validate: knip's messages (values from knip 6.59.0)" {
+    assert problems("{\"typo\":1}") == "Invalid input (unrecognized_keys: typo)"
+    assert problems("{\"ignoreGlobalBinaries\":\"yes\"}") == "Invalid input (location: ignoreGlobalBinaries, expected: boolean)"
+    assert problems("{\"workspaces\":{\"app\":{\"paths\":{\"@app\":[1]}}}}") == "Invalid input (location: workspaces.app.paths.@app.0, expected: string)"
+    assert problems("{\"entri\":[\"a.js\"],\"projekt\":1}") == "Invalid input (unrecognized_keys: entri, projekt)"
+    assert problems("{\"entry\":5}") == "Invalid input (location: entry, expected: array)"
+    assert problems("{\"entry\":[\"a\",5]}") == "Invalid input (location: entry.1, expected: string)"
+    assert problems("{\"ignoreExportsUsedInFile\":{\"klass\":true}}") == "Invalid input (location: ignoreExportsUsedInFile, unrecognized_keys: klass)"
+    assert problems("{\"rules\":{\"files\":\"fatal\"}}") == "Invalid input (location: rules.files)"
+    assert problems("{\"eslint\":5}") == "Invalid input (location: eslint, expected: array)"
+    assert problems("{\"eslint\":{\"konfig\":\"x\"}}") == ""
+    assert problems("{\"workspaces\":{\"packages/a\":{\"entri\":[]}}}") == "Invalid input (location: workspaces.packages/a, unrecognized_keys: entri)"
+    assert problems("{\"ignoreIssues\":{\"a.js\":[\"nope\"]}}") == "Invalid input (location: ignoreIssues.a.js.0)"
+    assert problems("{\"cycles\":{\"allow\":\"x\",\"more\":1}}") == "Invalid input (location: cycles.allow, expected: array)\nInvalid input (location: cycles, unrecognized_keys: more)"
+    assert problems("{\"compilers\":{\"css\":5}}") == ""
+}

@@ -1,0 +1,1010 @@
+namespace fknip.shell
+
+// Searches for the end of nested shell syntax: closing brackets, braces and parentheses,
+// brace expansions, quoted strings and whole substitutions.
+
+/// Steps over the rest of a single-quoted string.
+priv fn skip_sq(mut lx: Lx, src: [u8]) {
+    while lx.pos < lx.end && src[lx.pos] != '\'' {
+        lx.pos += 1
+    }
+    if lx.pos < lx.end {
+        lx.pos += 1
+    }
+}
+
+/// Steps over the rest of an ANSI-C quoted string (the lexer stands after `$'`).
+priv fn skip_ansi_c(mut t: Script, mut lx: Lx, src: [u8]) {
+    let quote_pos = lx.pos - 1
+    let mark = t.work.txt.len()
+    let r = decode_ansi_c(src, lx.pos, lx.end, mut t.work.txt)
+    t.work.txt.truncate(mark)
+    lx.pos = r.end
+    if !r.closed {
+        lex_fault(mut t, lx, quote_pos, "unterminated ANSI-C quote")
+    }
+}
+
+/// The end of the ANSI-C quoted string whose content starts at `start`.
+priv fn ansi_c_end(mut t: Script, src: [u8], start: u64, limit: u64) -> u64 {
+    let mark = t.work.txt.len()
+    let r = decode_ansi_c(src, start, limit, mut t.work.txt)
+    t.work.txt.truncate(mark)
+    r.end
+}
+
+/// Steps over the rest of a double-quoted string, substitutions included.
+priv fn skip_dq(mut t: Script, mut lx: Lx, src: [u8]) {
+    let len = lx.end
+    lx.unbalanced = false
+    if lx.depth < MAX_NESTING {
+        while lx.pos < len {
+            let ch = src[lx.pos]
+            if ch == '"' {
+                lx.pos += 1
+                return
+            }
+            if ch == '\\' {
+                lx.pos = if lx.pos + 2 < len { lx.pos + 2 } else { len }
+                continue
+            }
+            if ch == '`' {
+                break
+            }
+            if ch == '$' {
+                let nx = at(src, lx.pos + 1)
+                if nx == '(' || nx == '{' || nx == '$' {
+                    break
+                }
+            }
+            lx.pos += 1
+        }
+    }
+    let _ = extract_balanced(mut t, mut lx, src, true, true)
+}
+
+@inline
+priv fn window_key(window: u32, pos: u64) -> u64 {
+    (window.to_u64() << 32) | pos
+}
+
+/// The `]` that closes a subscript whose content starts at `start`, or -1. Remembers per
+/// window of the source where searches failed, as unbash does: a search that is answered
+/// from memory reports no errors.
+priv fn find_closing_bracket(mut t: Script, mut lx: Lx, src: [u8], start: u64, end: u64) -> i64 {
+    let limit = if end < lx.end { end } else { lx.end }
+    let w = lx.bracket_window
+    if w == 0 || t.work.windows[w.to_u64() - 1].limit != limit {
+        let last: i64 = -1
+        let i = if limit < src.len() { limit } else { src.len() }
+        while i > 0 {
+            i -= 1
+            if src[i] == ']' {
+                last = i.to_i64()
+                break
+            }
+        }
+        t.work.windows.push(BracketWindow { limit, depth: lx.depth, last })
+        w = t.work.windows.len().to_u32()
+        lx.bracket_window = w
+    }
+    let win = t.work.windows[w.to_u64() - 1]
+    if start.to_i64() > win.last {
+        return -1
+    }
+    if win.depth != lx.depth {
+        t.work.windows.push(BracketWindow { limit, depth: lx.depth, last: win.last })
+        w = t.work.windows.len().to_u32()
+        lx.bracket_window = w
+    }
+    if t.work.failed.contains(window_key(w, start)) {
+        return -1
+    }
+    find_closing_delimiter(mut t, mut lx, src, start, end, ']', false, true, w, 0)
+}
+
+/// The `]` that closes `$[ ... ]`, or -1.
+priv fn find_closing_arith_bracket(mut t: Script, mut lx: Lx, src: [u8], start: u64, end: u64) -> i64 {
+    let limit = if end < lx.end { end } else { lx.end }
+    let w = lx.arith_window
+    if w == 0 || t.work.windows[w.to_u64() - 1].limit != limit || t.work.windows[w.to_u64() - 1].depth != lx.depth {
+        t.work.windows.push(BracketWindow { limit, depth: lx.depth, last: -1 })
+        w = t.work.windows.len().to_u32()
+        lx.arith_window = w
+    }
+    if t.work.failed.contains(window_key(w, start)) {
+        return -1
+    }
+    find_closing_delimiter(mut t, mut lx, src, start, end, ']', false, false, 0, w)
+}
+
+/// The `}` that closes a parameter expansion whose content starts at `start`, or -1.
+priv fn find_closing_brace(mut t: Script, mut lx: Lx, src: [u8], start: u64, end: u64) -> i64 {
+    find_closing_delimiter(mut t, mut lx, src, start, end, '}', false, true, 0, 0)
+}
+
+/// The `)` that closes a substitution whose body starts at `start`, or -1.
+priv fn find_closing_paren(mut t: Script, mut lx: Lx, src: [u8], start: u64, end: u64) -> i64 {
+    let saved = lx
+    lx.pos = start
+    lx.end = if end < lx.end { end } else { lx.end }
+    let _ = extract_balanced(mut t, mut lx, src, true, false)
+    let close: i64 = if lx.unbalanced { -1 } else { lx.pos.to_i64() - 1 }
+    lx.pos = saved.pos
+    lx.end = saved.end
+    lx.bracket_window = saved.bracket_window
+    lx.arith_window = saved.arith_window
+    lx.unbalanced = saved.unbalanced
+    close
+}
+
+/// The end of the arithmetic expansion that starts at `start` (`$((`...).
+priv fn find_arith_expansion_end(mut t: Script, lx: Lx, src: [u8], start: u64, end: u64) -> u64 {
+    let scanner = lx_fork(t, src, lx, start, end, false)
+    scanner.pos = start + 1
+    let _ = scan_arithmetic_body(mut t, mut scanner, src)
+    lx_close(mut t, scanner)
+    scanner.pos
+}
+
+/// The end of a shell word inside an arithmetic expression that starts at `start`.
+priv fn find_arith_word_end(mut t: Script, lx: Lx, src: [u8], start: u64, end: u64) -> u64 {
+    let s = lx_fork(t, src, lx, start, end, false)
+    s.pos = start
+    let mark = t.work.txt.len()
+    while s.pos < s.end {
+        let ch = src[s.pos]
+        if ch == '$' {
+            read_dollar(mut t, mut s, src, false)
+            continue
+        }
+        if ch == '`' {
+            read_backtick(mut t, mut s, src, false)
+            continue
+        }
+        if ch == '\'' {
+            s.pos += 1
+            skip_sq(mut s, src)
+            continue
+        }
+        if ch == '"' {
+            s.pos += 1
+            skip_dq(mut t, mut s, src)
+            continue
+        }
+        if ch == '\\' {
+            s.pos = after_escape(src, s.pos)
+            continue
+        }
+        if ch == '[' {
+            let close = find_closing_bracket(mut t, mut s, src, s.pos + 1, s.end)
+            if close != -1 {
+                s.pos = close.to_u64() + 1
+                continue
+            }
+        }
+        if (ch == '<' || ch == '>') && at(src, s.pos + 1) == '(' {
+            s.pos += 2
+            let _ = extract_balanced(mut t, mut s, src, true, false)
+            continue
+        }
+        if ARITH_DELIMITER[ch.to_u64()] != 0 {
+            break
+        }
+        s.pos += 1
+    }
+    t.work.txt.truncate(mark)
+    lx_close(mut t, s)
+    s.pos
+}
+
+/// The `)` that balances an extended glob group whose content starts at `start`, or -1.
+/// Parentheses count as written; only quotes and backslashes hide them.
+priv fn find_extglob_end(mut t: Script, mut lx: Lx, src: [u8], start: u64) -> i64 {
+    let len = lx.end
+    let saved_pos = lx.pos
+    let saved_unbalanced = lx.unbalanced
+    let depth: u64 = 1
+    let pos = start
+    while pos < len {
+        let ch = src[pos]
+        if ch == ')' {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        }
+        if ch == '(' {
+            depth += 1
+        }
+        if ch == '\\' {
+            pos += 2
+        } else if ch == '\'' || ch == '"' {
+            lx.pos = pos + 1
+            if ch == '\'' {
+                skip_sq(mut lx, src)
+            } else {
+                skip_dq(mut t, mut lx, src)
+            }
+            pos = lx.pos
+        } else if ch == '`' {
+            pos += 1
+            while pos < len && src[pos] != '`' {
+                pos += if src[pos] == '\\' { 2 } else { 1 }
+            }
+            pos += 1
+        } else if ch == '$' && at(src, pos + 1) == '\'' {
+            pos = ansi_c_end(mut t, src, pos + 2, len)
+        } else {
+            pos += if ch == '$' && at(src, pos + 1) == '$' { 2 } else { 1 }
+        }
+    }
+    lx.pos = saved_pos
+    lx.unbalanced = saved_unbalanced
+    if pos < len { pos.to_i64() } else { -1 }
+}
+
+/// The position of the `closing` delimiter that ends the syntax starting at `start`, or
+/// -1; nested quotes, substitutions and expansions are stepped over. `array` reads an
+/// array assignment body (comments, `[key]=` subscripts, operators are errors); `braces`
+/// lets `${` open a nested scope. `starts_window` and `failed_window` name the bracket
+/// windows that remember a failed search.
+priv fn find_closing_delimiter(mut t: Script, mut lx: Lx, src: [u8], start: u64, end: u64, closing: u8, array: bool, braces: bool, starts_window: u32, failed_window: u32) -> i64 {
+    let saved = lx
+    lx.end = if end < lx.end { end } else { lx.end }
+    let limit = lx.end
+    let closers_mark = t.work.closers.len()
+    let starts_mark = t.work.bracket_starts.len()
+    let marks_mark = t.work.bracket_marks.len()
+    let failed_mark = t.work.failed_starts.len()
+    t.work.closers.push(closing)
+    if starts_window != 0 {
+        t.work.bracket_marks.push(t.work.bracket_starts.len())
+    }
+    if failed_window != 0 {
+        t.work.failed_starts.push(start)
+    }
+    let pos = start
+    let word_start = true
+    let invalid: i64 = -1
+    let found: i64 = -1
+    while pos < limit {
+        let expected = t.work.closers[t.work.closers.len() - 1]
+        if starts_window != 0 && expected == ']' {
+            t.work.bracket_starts.push(pos)
+        }
+        let ch = src[pos]
+        if ch == '\\' {
+            if pos + 1 < limit && src[pos + 1] != '\n' {
+                word_start = false
+            }
+            pos += 2
+            continue
+        }
+        if ch == '#' && array && t.work.closers.len() == closers_mark + 1 && word_start {
+            while pos < limit && src[pos] != '\n' {
+                pos += 1
+            }
+            continue
+        }
+        if ch == '\'' {
+            lx.pos = pos + 1
+            skip_sq(mut lx, src)
+            pos = lx.pos
+            word_start = false
+            continue
+        }
+        if ch == '"' {
+            lx.pos = pos + 1
+            skip_dq(mut t, mut lx, src)
+            pos = lx.pos
+            word_start = false
+            continue
+        }
+        if ch == '`' {
+            pos += 1
+            while pos < limit && src[pos] != '`' {
+                if src[pos] == '\\' {
+                    pos += 1
+                }
+                pos += 1
+            }
+            if pos < limit {
+                pos += 1
+            }
+            word_start = false
+            continue
+        }
+        if (ch == '$' || ch == '<' || ch == '>') && pos + 1 < limit && src[pos + 1] == '(' {
+            lx.pos = pos + 2
+            let _ = extract_balanced(mut t, mut lx, src, true, false)
+            pos = lx.pos
+            word_start = false
+            continue
+        }
+        if ch == '$' && pos + 1 < limit {
+            let after = src[pos + 1]
+            if after == '\'' {
+                pos = ansi_c_end(mut t, src, pos + 2, limit)
+                word_start = false
+                continue
+            }
+            if after == '$' {
+                pos += 2
+                word_start = false
+                continue
+            }
+            if after == '{' && braces {
+                t.work.closers.push('}')
+                if starts_window != 0 {
+                    t.work.bracket_marks.push(t.work.bracket_starts.len())
+                }
+                pos += 2
+                word_start = false
+                continue
+            }
+        }
+        if array && t.work.closers.len() == closers_mark + 1 {
+            if ch == '[' && word_start {
+                t.work.closers.push(']')
+                if starts_window != 0 {
+                    t.work.bracket_marks.push(t.work.bracket_starts.len())
+                }
+            } else if invalid == -1 && (ch == ';' || ch == '&' || ch == '|' || ch == '<' || ch == '>' || (ch == '(' && !(pos > 0 && is_extglob_open(src[pos - 1])))) {
+                invalid = pos.to_i64()
+            }
+        }
+        if expected == ']' && ch == '[' {
+            t.work.closers.push(']')
+            if starts_window != 0 {
+                t.work.bracket_marks.push(t.work.bracket_starts.len())
+            }
+            if failed_window != 0 {
+                t.work.failed_starts.push(pos + 1)
+            }
+        } else if expected == ')' && ch == '(' {
+            t.work.closers.push(')')
+            if starts_window != 0 {
+                t.work.bracket_marks.push(t.work.bracket_starts.len())
+            }
+        } else if ch == expected {
+            if t.work.closers.len() > 0 { t.work.closers.truncate(t.work.closers.len() - 1) }
+            if failed_window != 0 && t.work.failed_starts.len() > failed_mark {
+                if t.work.failed_starts.len() > 0 { t.work.failed_starts.truncate(t.work.failed_starts.len() - 1) }
+            }
+            if starts_window != 0 && t.work.bracket_marks.len() > marks_mark {
+                let m = t.work.bracket_marks[t.work.bracket_marks.len() - 1]
+                if t.work.bracket_marks.len() > 0 { t.work.bracket_marks.truncate(t.work.bracket_marks.len() - 1) }
+                t.work.bracket_starts.truncate(m)
+            }
+            if t.work.closers.len() == closers_mark {
+                found = pos.to_i64()
+                break
+            }
+            word_start = false
+            pos += 1
+            continue
+        }
+        word_start = is_meta(ch)
+        pos += 1
+    }
+    if found == -1 {
+        if starts_window != 0 {
+            for i in starts_mark..t.work.bracket_starts.len() {
+                let p = t.work.bracket_starts[i]
+                let _ = t.work.failed.insert(window_key(starts_window, p))
+            }
+        }
+        if failed_window != 0 {
+            for i in failed_mark..t.work.failed_starts.len() {
+                let p = t.work.failed_starts[i]
+                let _ = t.work.failed.insert(window_key(failed_window, p))
+            }
+        }
+    }
+    t.work.closers.truncate(closers_mark)
+    t.work.bracket_starts.truncate(starts_mark)
+    t.work.bracket_marks.truncate(marks_mark)
+    t.work.failed_starts.truncate(failed_mark)
+    lx.pos = saved.pos
+    lx.end = saved.end
+    lx.bracket_window = saved.bracket_window
+    lx.arith_window = saved.arith_window
+    lx.unbalanced = saved.unbalanced
+    if found != -1 && invalid != -1 {
+        let sym = match src[invalid.to_u64()] {
+            ';' => ";",
+            '&' => "&",
+            '|' => "|",
+            '<' => "<",
+            '>' => ">",
+            _ => "(",
+        }
+        let message = "unexpected '${sym}' in array assignment"
+        fault(mut t, lx.base, invalid.to_u64(), true, move message)
+    }
+    found
+}
+
+/// The end of the brace expansion that opens at `start`, or -1 when the braces do not
+/// expand (no `,` or `..` at their level, or the word ends first). `scan` names the word
+/// scan whose results are shared.
+priv fn scan_brace_expansion(mut t: Script, mut lx: Lx, src: [u8], start: u64, scan: u64) -> i64 {
+    let key = (scan << 32) | start
+    if t.work.brace.lookup(key) is .Some(cached) {
+        return cached
+    }
+    let len = lx.end
+    let saved_pos = lx.pos
+    let saved_unbalanced = lx.unbalanced
+    let fault_mark = t.work.faults.len()
+    let fm = t.work.brace_frames.len()
+    t.work.brace_frames.push(start)
+    t.work.brace_frames.push(0)
+    let pos = start + 1
+    while pos < len {
+        let ch = src[pos]
+        let kind = CHAR_TYPE[ch.to_u64()]
+        if kind == 0 {
+            pos += 1
+            if ch == '}' {
+                let n = t.work.brace_frames.len()
+                let has_sep = t.work.brace_frames[n - 1]
+                let opener = t.work.brace_frames[n - 2]
+                t.work.brace_frames.truncate(n - 2)
+                let _ = t.work.brace.put((scan << 32) | opener, if has_sep != 0 { pos.to_i64() } else { -1 })
+                if t.work.brace_frames.len() == fm {
+                    break
+                }
+            } else if ch == ',' || (ch == '.' && at(src, pos) == '.') {
+                let n = t.work.brace_frames.len()
+                t.work.brace_frames[n - 1] = 1
+            }
+            continue
+        }
+        let nx = if pos + 1 < len { src[pos + 1] } else { 0 }
+        if kind & 1 != 0 {
+            if nx == '(' && (ch == '<' || ch == '>') {
+                lx.pos = pos + 2
+                let _ = extract_balanced(mut t, mut lx, src, true, false)
+                pos = lx.pos
+            } else if ch == '(' && pos > 0 && is_extglob_open(src[pos - 1]) {
+                let close = find_extglob_end(mut t, mut lx, src, pos + 1)
+                if close == -1 {
+                    break
+                }
+                pos = close.to_u64() + 1
+            } else {
+                break
+            }
+        } else if ch == '\\' {
+            pos += 2
+        } else if ch == '\'' {
+            lx.pos = pos + 1
+            skip_sq(mut lx, src)
+            pos = lx.pos
+        } else if ch == '"' {
+            lx.pos = pos + 1
+            skip_dq(mut t, mut lx, src)
+            pos = lx.pos
+        } else if ch == '`' {
+            pos += 1
+            while pos < len && src[pos] != '`' {
+                pos += if src[pos] == '\\' { 2 } else { 1 }
+            }
+            pos += 1
+        } else if ch == '{' {
+            t.work.brace_frames.push(pos)
+            t.work.brace_frames.push(0)
+            pos += 1
+        } else if nx == '\'' {
+            pos = ansi_c_end(mut t, src, pos + 2, len)
+        } else if nx == '{' {
+            let close = find_closing_brace(mut t, mut lx, src, pos + 2, len)
+            if close == -1 {
+                break
+            }
+            pos = close.to_u64() + 1
+        } else if nx == '(' {
+            lx.pos = pos + 2
+            let _ = extract_balanced(mut t, mut lx, src, true, false)
+            pos = lx.pos
+        } else {
+            pos += 1
+        }
+    }
+    lx.pos = saved_pos
+    lx.unbalanced = saved_unbalanced
+    t.work.faults.truncate(fault_mark)
+    let i = fm
+    while i < t.work.brace_frames.len() {
+        let opener = t.work.brace_frames[i]
+        let _ = t.work.brace.put((scan << 32) | opener, -1)
+        i += 2
+    }
+    t.work.brace_frames.truncate(fm)
+    t.work.brace.lookup(key) ?? -1
+}
+
+/// Whether the `case` word ending at `pos` can open a `case WORD in` statement, judged
+/// from the text after it; otherwise the word is an argument.
+priv fn opens_case_statement(src: [u8], pos: u64, end: u64) -> bool {
+    let p = skip_continuations(src, pos, end)
+    if p < end && !is_meta(src[p]) {
+        return false
+    }
+    p = skip_blanks(src, p, end)
+    let subject = p
+    while p < end && CHAR_TYPE[src[p].to_u64()] == 0 {
+        p += 1
+    }
+    if p >= end {
+        return true
+    }
+    let nx = src[p]
+    if nx == ';' || nx == '&' || nx == '|' || nx == ')' {
+        return false
+    }
+    if p == subject {
+        return nx != '\n'
+    }
+    if nx != ' ' && nx != '\t' && nx != '\n' {
+        return true
+    }
+    p = skip_blanks(src, p, end)
+    while p < end && src[p] == '\n' {
+        p = skip_blanks(src, p + 1, end)
+    }
+    if p >= end || src[p] == '#' {
+        return true
+    }
+    let after = skip_continuations(src, p + 2, end)
+    starts_with_at(src, p, "in") && (after >= end || is_meta(src[after]))
+}
+
+/// Steps over a substitution body to its closing `)` and returns where the body ends
+/// (the lexer then stands after the `)`). `lx.unbalanced` is set when the input ends
+/// first. With `quote_only` the scan is the rest of a double-quoted string instead.
+/// `use_grammar` lets the shell grammar settle what the scan cannot.
+priv fn extract_balanced(mut t: Script, mut lx: Lx, src: [u8], use_grammar: bool, quote_only: bool) -> u64 {
+    let quotes_mark = t.work.quotes.len()
+    let scopes_mark = t.work.scopes.len()
+    let parens_mark = t.work.paren_words.len()
+    let opens_mark = t.work.arith_opens.len()
+    let delims_mark = t.work.skip_delims.len()
+    let bytes_mark = t.work.delims.len()
+    let inner = balanced_scan(mut t, mut lx, src, use_grammar, quote_only)
+    t.work.quotes.truncate(quotes_mark)
+    t.work.scopes.truncate(scopes_mark)
+    t.work.paren_words.truncate(parens_mark)
+    t.work.arith_opens.truncate(opens_mark)
+    t.work.skip_delims.truncate(delims_mark)
+    t.work.delims.truncate(bytes_mark)
+    inner
+}
+
+priv fn balanced_scan(mut t: Script, mut lx: Lx, src: [u8], use_grammar: bool, quote_only: bool) -> u64 {
+    let len = lx.end
+    let depth: i64 = if quote_only { 0 } else { 1 }
+    let start = lx.pos
+    lx.unbalanced = false
+    if use_grammar && !quote_only && lx.depth < MAX_NESTING {
+        if t.work.boundaries.lookup(lx.base.to_u64() + start) is .Some(known) {
+            let known_end = known - lx.base.to_u64()
+            if known_end <= len {
+                lx.pos = known_end
+                return known_end - 1
+            }
+        }
+    }
+    let word_start = true
+    while !quote_only && lx.pos < len {
+        let c = src[lx.pos]
+        if c == ')' {
+            let r = lx.pos
+            lx.pos += 1
+            return r
+        } else if c == '(' || c == '\\' || c == '\'' || c == '"' || c == '`' {
+            break
+        } else if c == '$' {
+            let n1 = at(src, lx.pos + 1)
+            if n1 == '\'' || n1 == '$' || n1 == '{' {
+                break
+            }
+            word_start = false
+            lx.pos += 1
+        } else if c == '#' && word_start {
+            break
+        } else if c == 'c' && word_start && lx.pos + 3 < len && src[lx.pos + 1] == 'a' && src[lx.pos + 2] == 's' && src[lx.pos + 3] == 'e' && (lx.pos + 4 >= len || is_meta(at(src, lx.pos + 4))) {
+            break
+        } else {
+            if c == '<' && lx.pos + 1 < len {
+                let n1 = src[lx.pos + 1]
+                if n1 == '<' || n1 == '\\' {
+                    break
+                }
+            }
+            word_start = is_meta(c)
+            lx.pos += 1
+        }
+    }
+    let fault_mark = t.work.faults.len()
+    let qm = t.work.quotes.len()
+    let sm = t.work.scopes.len()
+    let pm = t.work.paren_words.len()
+    let om = t.work.arith_opens.len()
+    let case_depth: i64 = 0
+    let case_parens: i64 = 0
+    let argument_cases: i64 = 0
+    let delims_from = t.work.skip_delims.len()
+    let arith_base: i64 = -1
+    let arith_extent = start >= 2 && at(src, start) == '(' && src[start - 1] == '(' && src[start - 2] == '$'
+    let substitutions: i64 = 0
+    let reported = false
+    let quoted_depth: i64 = if quote_only { 1 } else { 0 }
+    let parameter_depth: i64 = 0
+    if quote_only {
+        t.work.quotes.push(QuoteFrame { close: '"', depth: 0 })
+    }
+    let continued_dollar: i64 = -1
+    let continued_paren: i64 = -1
+    let escaped_end: i64 = -1
+    let last_paren_end: i64 = -1
+    let checked_grammar = false
+    while lx.pos < len && (depth > 0 || t.work.quotes.len() > qm) {
+        let ch = src[lx.pos]
+        let in_quote = false
+        let quote_close: u8 = 0
+        if t.work.quotes.len() > qm {
+            let q = t.work.quotes[t.work.quotes.len() - 1]
+            if q.depth == depth {
+                in_quote = true
+                quote_close = q.close
+            }
+        }
+        if in_quote {
+            let command_open = false
+            if ch == '\\' {
+                lx.pos = if lx.pos + 2 < len { lx.pos + 2 } else { len }
+                continue
+            }
+            if ch == quote_close {
+                if t.work.quotes.len() > 0 { t.work.quotes.truncate(t.work.quotes.len() - 1) }
+                if ch == '"' {
+                    quoted_depth -= 1
+                } else {
+                    parameter_depth -= 1
+                }
+                lx.pos += 1
+                if quote_only && depth == 0 && t.work.quotes.len() == qm {
+                    return 0
+                }
+                continue
+            }
+            if ch == '"' {
+                t.work.quotes.push(QuoteFrame { close: '"', depth })
+                quoted_depth += 1
+            } else if ch == '\'' && quote_close == '}' {
+                lx.pos += 1
+                skip_sq(mut lx, src)
+                continue
+            } else if ch == '`' {
+                lx.pos += 1
+                while lx.pos < len && src[lx.pos] != '`' {
+                    if src[lx.pos] == '\\' {
+                        lx.pos += 1
+                    }
+                    if lx.pos < len {
+                        lx.pos += 1
+                    }
+                }
+                if lx.pos < len {
+                    lx.pos += 1
+                }
+                continue
+            } else if ch == '$' {
+                let nx = at(src, lx.pos + 1)
+                if nx == '\'' && quote_close == '}' {
+                    lx.pos += 2
+                    skip_ansi_c(mut t, mut lx, src)
+                    continue
+                }
+                if nx == '{' {
+                    t.work.quotes.push(QuoteFrame { close: '}', depth })
+                    parameter_depth += 1
+                    lx.pos += 1
+                } else if nx == '(' {
+                    lx.pos += 1
+                    ch = '('
+                    command_open = true
+                } else if nx == '$' {
+                    lx.pos += if at(src, lx.pos + 2) == '(' { 1 } else { 2 }
+                    continue
+                }
+            }
+            if !reported {
+                let deepest = if quoted_depth > parameter_depth { quoted_depth } else { parameter_depth }
+                if lx.depth.to_i64() + deepest > MAX_NESTING.to_i64() {
+                    lex_fault(mut t, lx, lx.pos, "maximum word nesting depth exceeded")
+                    reported = true
+                }
+            }
+            if !command_open {
+                lx.pos += 1
+                while lx.pos < len {
+                    let c = src[lx.pos]
+                    if c == '\\' || c == '"' || c == '$' || c == '`' || c == '}' || c == '\'' {
+                        break
+                    }
+                    lx.pos += 1
+                }
+                continue
+            }
+        }
+        let open_scripts = (t.work.scopes.len() - sm).to_u32()
+        if ch == '#' && last_paren_end != -1 && !arith_extent && arith_base < 0 && use_grammar && !checked_grammar && lx.depth + open_scripts < MAX_NESTING && skip_blanks(src, last_paren_end.to_u64(), len) == lx.pos {
+            checked_grammar = true
+            let scope_start = if open_scripts > 0 { t.work.scopes[t.work.scopes.len() - 1].start } else { start }
+            let found = find_substitution_end(mut t, mut lx, src, scope_start, len, lx.depth + open_scripts + 1)
+            if found != -1 {
+                if open_scripts == 0 {
+                    lx.pos = found.to_u64()
+                    return found.to_u64() - 1
+                }
+                let scope = t.work.scopes[t.work.scopes.len() - 1]
+                lx.pos = found.to_u64() - 1
+                depth = scope.depth + 1
+                case_depth = 0
+                case_parens = 0
+                argument_cases = 0
+                t.work.paren_words.truncate(pm + scope.parens + 1)
+                ch = ')'
+            }
+        }
+        if ch == '(' {
+            let prev: u8 = if lx.pos > start && lx.pos.to_i64() != escaped_end { src[lx.pos - 1] } else { 0 }
+            let command_dollar: i64 = if prev == '$' { lx.pos.to_i64() - 1 } else if lx.pos.to_i64() == continued_paren { continued_dollar } else { -1 }
+            let top_false = t.work.paren_words.len() > pm && t.work.paren_words[t.work.paren_words.len() - 1] == 0
+            let word_paren = command_dollar != -1 || prev == '<' || prev == '>' || prev == '=' || prev == '@' || prev == '?' || prev == '*' || prev == '+' || prev == '!' || (prev == '(' && top_false) || (arith_extent && lx.pos == start)
+            let script = (command_dollar != -1 && at(src, lx.pos + 1) != '(') || ((prev == '<' || prev == '>') && arith_base < 0 && !arith_extent)
+            if script {
+                t.work.scopes.push(ScriptScope {
+                    start: lx.pos + 1,
+                    dollar: command_dollar,
+                    depth,
+                    parens: t.work.paren_words.len() - pm,
+                    case_depth,
+                    case_parens,
+                    argument_cases,
+                    arith_base,
+                    arith_extent,
+                    substitutions,
+                    checked_grammar,
+                    delims_from,
+                })
+                case_depth = 0
+                case_parens = 0
+                argument_cases = 0
+                arith_base = -1
+                arith_extent = false
+                checked_grammar = false
+                delims_from = t.work.skip_delims.len()
+            }
+            t.work.paren_words.push(if word_paren { 0 } else { 1 })
+            word_start = true
+            if !script && arith_base < 0 && lx.pos + 1 < len && src[lx.pos + 1] == '(' {
+                arith_base = depth
+            }
+            if command_dollar != -1 {
+                if script {
+                    substitutions += 1
+                } else {
+                    t.work.arith_opens.push(depth)
+                }
+                let opens = (t.work.arith_opens.len() - om).to_i64()
+                if substitutions + opens + lx.depth.to_i64() + (if quote_only { 0 } else { 1 }) > MAX_NESTING.to_i64() && !reported {
+                    lex_fault(mut t, lx, command_dollar.to_u64(), "maximum command substitution nesting depth exceeded")
+                    reported = true
+                }
+            }
+            continued_dollar = -1
+            continued_paren = -1
+            depth += 1
+            if case_depth > 0 {
+                case_parens += 1
+            }
+            lx.pos += 1
+        } else if ch == ')' {
+            if case_depth > 0 && case_parens == 0 {
+                lx.pos += 1
+                word_start = true
+            } else {
+                if case_depth > 0 {
+                    case_parens -= 1
+                }
+                depth -= 1
+                if depth == 0 && !quote_only {
+                    let r = lx.pos
+                    lx.pos += 1
+                    return r
+                }
+                if depth <= arith_base {
+                    arith_base = -1
+                }
+                while t.work.arith_opens.len() > om && t.work.arith_opens[t.work.arith_opens.len() - 1] >= depth {
+                    if t.work.arith_opens.len() > 0 { t.work.arith_opens.truncate(t.work.arith_opens.len() - 1) }
+                }
+                if t.work.paren_words.len() > pm {
+                    word_start = t.work.paren_words[t.work.paren_words.len() - 1] != 0
+                    if t.work.paren_words.len() > 0 { t.work.paren_words.truncate(t.work.paren_words.len() - 1) }
+                } else {
+                    word_start = true
+                }
+                lx.pos += 1
+                if t.work.scopes.len() > sm {
+                    let scope = t.work.scopes[t.work.scopes.len() - 1]
+                    if scope.depth == depth {
+                        if t.work.scopes.len() > 0 { t.work.scopes.truncate(t.work.scopes.len() - 1) }
+                        case_depth = scope.case_depth
+                        case_parens = scope.case_parens
+                        argument_cases = scope.argument_cases
+                        arith_base = scope.arith_base
+                        arith_extent = scope.arith_extent
+                        substitutions = scope.substitutions
+                        checked_grammar = scope.checked_grammar
+                        t.work.skip_delims.truncate(delims_from)
+                        delims_from = scope.delims_from
+                    }
+                }
+            }
+            last_paren_end = lx.pos.to_i64()
+        } else if ch == '\\' {
+            if lx.pos > start && src[lx.pos - 1] == '$' {
+                let logical = skip_continuations(src, lx.pos, len)
+                if logical > lx.pos && at(src, logical) == '(' && at(src, logical + 1) != '(' {
+                    continued_dollar = lx.pos.to_i64() - 1
+                    continued_paren = logical.to_i64()
+                }
+            }
+            lx.pos += 1
+            if lx.pos < len {
+                if src[lx.pos] != '\n' {
+                    word_start = false
+                }
+                lx.pos += unit_len(src[lx.pos])
+            }
+            escaped_end = lx.pos.to_i64()
+        } else if ch == '$' {
+            lx.pos += 1
+            let nx = at(src, lx.pos)
+            if nx == '\'' {
+                lx.pos += 1
+                skip_ansi_c(mut t, mut lx, src)
+            } else if nx == '$' {
+                lx.pos += 1
+            } else if nx == '{' {
+                let a2 = at(src, lx.pos + 1)
+                if !(a2 == ' ' || a2 == '\t' || a2 == '\n' || a2 == '|') {
+                    t.work.quotes.push(QuoteFrame { close: '}', depth })
+                    parameter_depth += 1
+                    lx.pos += 1
+                }
+            }
+            word_start = false
+        } else if ch == '\'' {
+            lx.pos += 1
+            skip_sq(mut lx, src)
+            word_start = false
+        } else if ch == '"' {
+            t.work.quotes.push(QuoteFrame { close: '"', depth })
+            quoted_depth += 1
+            lx.pos += 1
+            word_start = false
+        } else if ch == '`' {
+            lx.pos += 1
+            while lx.pos < len && src[lx.pos] != '`' {
+                if src[lx.pos] == '\\' {
+                    lx.pos += 1
+                }
+                if lx.pos < len {
+                    lx.pos += 1
+                }
+            }
+            if lx.pos < len {
+                lx.pos += 1
+            }
+            word_start = false
+        } else if ch == '<' && arith_base < 0 {
+            let second = skip_continuations(src, lx.pos + 1, len)
+            if second >= len || src[second] != '<' {
+                lx.pos += 1
+                word_start = true
+                continue
+            }
+            let op = read_here_operator(mut lx, src, second)
+            if op != .LtLtLt {
+                lx.pos = skip_blanks(src, lx.pos, lx.end)
+                read_heredoc_delimiter(mut t, mut lx, src)
+                if lx.here_len > 0 || lx.here_quoted {
+                    t.work.skip_delims.push(PendingHereDoc {
+                        delim_at: lx.here_at,
+                        delim_len: lx.here_len,
+                        strip: op == .LtLtDash,
+                        quoted: lx.here_quoted,
+                        target: 0,
+                    })
+                }
+            }
+            word_start = false
+        } else if ch == '\n' && t.work.skip_delims.len() > delims_from {
+            lx.pos += 1
+            let i = delims_from
+            while i < t.work.skip_delims.len() {
+                let hd = t.work.skip_delims[i]
+                let _ = skip_heredoc_body(t, mut lx, src, hd, true)
+                i += 1
+            }
+            t.work.skip_delims.truncate(delims_from)
+            word_start = true
+        } else if ch == '#' && arith_base < 0 && !arith_extent && word_start {
+            while lx.pos < len && src[lx.pos] != '\n' {
+                lx.pos += 1
+            }
+        } else {
+            let w_start = lx.pos
+            while lx.pos < len {
+                if CHAR_TYPE[src[lx.pos].to_u64()] != 0 {
+                    break
+                }
+                lx.pos += 1
+            }
+            if lx.pos > w_start {
+                if lx.pos - w_start == 4 && word_start && arith_base < 0 && !arith_extent {
+                    if span_is(src, w_start, lx.pos, "case") {
+                        if opens_case_statement(src, lx.pos, len) {
+                            case_depth += 1
+                        } else {
+                            argument_cases += 1
+                        }
+                    } else if span_is(src, w_start, lx.pos, "esac") {
+                        if argument_cases > 0 {
+                            argument_cases -= 1
+                        } else if case_depth > 0 {
+                            case_depth -= 1
+                            if case_depth == 0 {
+                                case_parens = 0
+                            }
+                        }
+                    }
+                }
+                word_start = false
+            } else {
+                word_start = is_meta(src[lx.pos])
+                lx.pos += 1
+            }
+        }
+    }
+    if use_grammar && !quote_only && lx.depth < MAX_NESTING {
+        let found = find_substitution_end(mut t, mut lx, src, start, len, lx.depth + 1)
+        if found != -1 {
+            let limit = lx.base + found.to_u32()
+            let w = fault_mark
+            for r in fault_mark..t.work.faults.len() {
+                let f = t.work.faults[r]
+                if f.pos < limit {
+                    t.work.faults[w] = f
+                    w += 1
+                }
+            }
+            t.work.faults.truncate(w)
+            lx.pos = found.to_u64()
+            return found.to_u64() - 1
+        }
+    }
+    lx.unbalanced = true
+    if quote_only && t.work.scopes.len() > sm {
+        let dollar = t.work.scopes[sm].dollar
+        lex_fault(mut t, lx, if dollar < 0 { 0 } else { dollar.to_u64() }, "unterminated command substitution")
+    }
+    lx.pos
+}

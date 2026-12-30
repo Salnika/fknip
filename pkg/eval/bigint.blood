@@ -1,0 +1,125 @@
+namespace fknip.eval
+
+// BigInt values. The value holds its decimal text, read again for each operation: scripts
+// that use them make a few.
+
+priv fn is_big(ev: Evaluator, v: u32) -> bool {
+    ev.doc.kind(v) == .Opaque && ev.doc.tag(v) == TAG_BIGINT
+}
+
+/// The number in BigInt `v`; `.None` when `v` is something else.
+priv fn big_value(ev: Evaluator, v: u32) -> Option<std.bigint.BigInt> {
+    if !is_big(ev, v) {
+        return .None
+    }
+    let n: Option<std.bigint.BigInt> = try std.bigint.BigInt.parse(ev.doc.as_str(ev.doc.tag_a(v)))
+    n
+}
+
+priv fn add_big(mut ev: Evaluator, n: std.bigint.BigInt) -> u32 {
+    let text = ev.doc.add_str(n.to_str())
+    ev.doc.add_tagged(TAG_BIGINT, text, 0)
+}
+
+/// True when `if (v)` takes the branch. `0n` is the one object-like value that is false.
+priv fn is_truthy(ev: Evaluator, v: u32) -> bool {
+    ev.doc.truthy(v) && !(is_big(ev, v) && ev.doc.as_str(ev.doc.tag_a(v)) == "0")
+}
+
+/// `BigInt(v)`: the text of a whole number.
+priv fn make_big(mut ev: Evaluator, v: u32) -> u32 fails { Signal } {
+    if is_big(ev, v) {
+        return v
+    }
+    let k = ev.doc.kind(v)
+    if k == .Num || k == .Bool {
+        let x = to_number(mut ev, v)
+        if x != std.f64.trunc(x) || !x.is_finite() {
+            let written = owned(ev, to_str(mut ev, v))
+            throw_error(mut ev, S_RANGE_ERROR, "The number $written cannot be converted to a BigInt because it is not an integer")?
+        }
+        if std.f64.abs(x) < 9.0e18 {
+            return add_big(mut ev, std.bigint.BigInt.from_i64(x.to_i64()))
+        }
+    }
+    let s = to_str(mut ev, v)
+    if ev.doc.kind(s) != .Str {
+        return s
+    }
+    if k == .Str {
+        let parsed: Option<std.bigint.BigInt> = try std.bigint.BigInt.parse(ev.doc.as_str(s).trim())
+        if parsed is .Some(n) {
+            return add_big(mut ev, n)
+        }
+    }
+    doubt_why(mut ev, "a BigInt made of an unusual value")
+    ev.doc.add_tagged(TAG_BIGINT, s, 0)
+}
+
+/// `a op b` when one of them is a BigInt; `NO_METHOD` when the ordinary rules apply (a text
+/// is added to it).
+priv fn big_binary(mut ev: Evaluator, op: u8, a: u32, b: u32) -> u32 fails { Signal } {
+    let compares = op == fknip.syntax.OP_LT || op == fknip.syntax.OP_LE || op == fknip.syntax.OP_GT || op == fknip.syntax.OP_GE
+    let ka = ev.doc.kind(a)
+    let kb = ev.doc.kind(b)
+    if op == fknip.syntax.OP_ADD && (ka == .Str || kb == .Str || is_object_like(ev, a) || is_object_like(ev, b)) {
+        return NO_METHOD
+    }
+    if compares && (ka == .Num || kb == .Num) {
+        let x = if ka == .Num { ev.doc.as_num(a) } else { big_number(ev, a) }
+        let y = if kb == .Num { ev.doc.as_num(b) } else { big_number(ev, b) }
+        return boolean(if op == fknip.syntax.OP_LT { x < y } else if op == fknip.syntax.OP_LE { x <= y } else if op == fknip.syntax.OP_GT { x > y } else { x >= y })
+    }
+    if !compares && !(is_big(ev, a) && is_big(ev, b)) {
+        throw_error(mut ev, S_TYPE_ERROR, "Cannot mix BigInt and other types, use explicit conversions")?
+    }
+    if big_value(ev, a) is .Some(x) {
+        if big_value(ev, b) is .Some(y) {
+            if compares {
+                return boolean(if op == fknip.syntax.OP_LT { x < y } else if op == fknip.syntax.OP_LE { x <= y } else if op == fknip.syntax.OP_GT { x > y } else { x >= y })
+            }
+            if y.is_zero() && (op == fknip.syntax.OP_DIV || op == fknip.syntax.OP_MOD) {
+                throw_error(mut ev, S_RANGE_ERROR, "Division by zero")?
+            }
+            if big_result(op, x, y) is .Some(r) {
+                return add_big(mut ev, r)
+            }
+        }
+    }
+    doubt_why(mut ev, "an unusual operation on BigInt")
+    NO_METHOD
+}
+
+/// `x op y`, where `y` is not zero for a division; `.None` for an operation it does not
+/// know and for a power that would be huge.
+priv fn big_result(op: u8, x: std.bigint.BigInt, y: std.bigint.BigInt) -> Option<std.bigint.BigInt> {
+    if op == fknip.syntax.OP_ADD {
+        return .Some(x.add(y))
+    }
+    if op == fknip.syntax.OP_SUB {
+        return .Some(x.sub(y))
+    }
+    if op == fknip.syntax.OP_MUL {
+        return .Some(x.mul(y))
+    }
+    if op == fknip.syntax.OP_DIV {
+        let q: Option<std.bigint.BigInt> = try x.div(y)
+        return q
+    }
+    if op == fknip.syntax.OP_MOD {
+        let r: Option<std.bigint.BigInt> = try x.rem(y)
+        return r
+    }
+    if op == fknip.syntax.OP_EXP && !y.is_neg() && y.bit_len() <= 12 && x.bit_len() <= 1024 {
+        return .Some(x.pow(y.to_u64_wrapping().to_u32()))
+    }
+    .None
+}
+
+/// `Number(v)` of a BigInt; NaN for something else.
+priv fn big_number(ev: Evaluator, v: u32) -> f64 {
+    if !is_big(ev, v) {
+        return std.f64.NAN
+    }
+    text_to_number(ev.doc.as_str(ev.doc.tag_a(v)))
+}

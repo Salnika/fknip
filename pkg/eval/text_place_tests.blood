@@ -1,0 +1,17 @@
+namespace fknip.eval
+
+// What Node answers for the same expressions.
+
+test "text place: a text read one unit at a time, forwards and backwards" {
+    provide { std.sys.MemFs } {
+        write_file("/p/config.mjs", "const s = \"[`styled-components`] 💅 é end of a text over 32 bytes\";\nlet copy = ''; for (let i = 0; i < s.length; i++) copy += s[i];\nlet back = ''; for (let i = s.length - 1; i >= 0; i--) if (s.charCodeAt(i) < 128) back += s.charAt(i);\nconst parts = []; for (let i = 0; i < s.length; i++) parts.push(s[i]);\nconst at = s.indexOf('é');\nexport default [copy === s, copy.length, back, parts.join('') === s, s.charCodeAt(22), s.charCodeAt(23), s.charCodeAt(at), s.codePointAt(22), at, s.lastIndexOf('e'), s.slice(at), s.slice(3, 9), s.slice(at, at + 1), s.slice(-4), s[at + 2], s[2], s[at], s[5], '💅' + '💅']")
+        assert check_case("/p/config.mjs", "") == "[true,54,\"setyb 23 revo txet a fo dne   ]`stnenopmoc-delyts`[\",true,55357,56453,233,128133,25,52,\"é end of a text over 32 bytes\",\"tyled-\",\"é\",\"ytes\",\"e\",\"s\",\"é\",\"l\",\"💅💅\"]"
+    }
+}
+
+test "text place: more texts than are remembered" {
+    provide { std.sys.MemFs } {
+        write_file("/p/config.mjs", "const texts = Array.from({ length: 7 }, (_, i) => 'é'.repeat(i) + 'a text that is longer than thirty-two bytes ' + i);\nlet out = ''; for (let k = 0; k < 50; k++) for (const t of texts) out += t[k] ?? '';\nexport default [out.length, out.slice(0, 14), out.slice(-6), texts.map(t => t.length)]")
+        assert check_case("/p/config.mjs", "") == "[335,\"aéééééé aééééé\",\"e4 s5 \",[45,46,47,48,49,50,51]]"
+    }
+}

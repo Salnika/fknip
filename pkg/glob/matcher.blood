@@ -1,0 +1,53 @@
+namespace fknip.glob
+
+/// A list of globs with an optional ignore list: what `picomatch(patterns, { ...options,
+/// ignore })` returns. A path matches when one of the patterns matches it and none of the
+/// ignore globs does. Every glob stands alone: a `!negated` entry matches whatever its
+/// glob does not, it does not take matches away from the other entries.
+pub struct Matcher {
+    priv patterns: Vec<Pattern>
+    priv ignore: Vec<Pattern>
+}
+
+/// Compiles a list of globs.
+pub fn Matcher.compile(patterns: [str], options: Options) -> Matcher {
+    let compiled: Vec<Pattern> = []
+    for glob in patterns {
+        compiled.push(Pattern.compile(glob, options))
+    }
+    Matcher { patterns: compiled, ignore: [] }
+}
+
+/// Compiles a list of globs and the globs of the `ignore` option.
+pub fn Matcher.compile_with_ignore(patterns: [str], ignore: [str], options: Options) -> Matcher {
+    let m = Matcher.compile(patterns, options)
+    for glob in ignore {
+        m.ignore.push(Pattern.compile(glob, options))
+    }
+    m
+}
+
+/// True when `path` matches one of the patterns and no ignore glob.
+pub fn Matcher.matches(m: Matcher, path: str) -> bool {
+    let hit = for p in m.patterns {
+        if p.matches(path) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !hit {
+        return false
+    }
+    for p in m.ignore {
+        if p.matches(path) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when the list holds no pattern, so nothing can match.
+pub fn Matcher.is_empty(m: Matcher) -> bool {
+    m.patterns.len() == 0
+}

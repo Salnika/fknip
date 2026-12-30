@@ -1,0 +1,104 @@
+namespace fknip.plugins.webdriver_io
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("webdriver-io ") {
+            out.push(line[13..].clone())
+        }
+    }
+    out
+}
+
+test "webdriver-io: specs, suites, Cucumber and plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@wdio/cli":"1","wdio-lambda-service":"1","@wdio/spec-reporter":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/wdio.conf.js", "exports.config = { specs: ['a/*.js', ['b.js', 'c.js']], suites: { x: ['d.js', ['e.js']], y: 'f.js' }, cucumberOpts: { require: ['steps/*.js'], import: ['i.js'], requireModule: ['ts-node/register', './local.js', '/abs/x', 'file:///y', ['m', {}]] }, framework: 'Mocha', reporters: ['spec', ['junit', {}], '@org/rep', class {}], services: ['lambda', 'known', 'other', '/abs/s.js'], runner: ['browser', {}] }")?
+        fknip.plugins.fixture_put("/p/node_modules/wdio-known-service/package.json", "{}")?
+        assert inputs_found([])? == [
+            "entry:a/*.js dir=/p",
+            "entry:b.js dir=/p",
+            "entry:c.js dir=/p",
+            "entry:d.js dir=/p",
+            "entry:e.js dir=/p",
+            "entry:f.js dir=/p",
+            "entry:steps/*.js dir=/p",
+            "entry:i.js dir=/p",
+            "deferResolve:ts-node/register dir=/p",
+            "deferResolve:./local.js dir=/p",
+            "deferResolve:m dir=/p",
+            "dependency:@wdio/mocha-framework",
+            "dependency:@wdio/browser-runner",
+            "dependency:@wdio/spec-reporter",
+            "dependency:@wdio/junit-reporter",
+            "dependency:@org/rep",
+            "dependency:wdio-lambda-service",
+            "dependency:wdio-known-service",
+            "dependency:@wdio/other-service",
+            "entry:/p/wdio.conf.js",
+        ]
+    }
+}
+
+test "webdriver-io: the local runner is the default" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@wdio/cli":"1","wdio-lambda-service":"1","@wdio/spec-reporter":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/wdio.conf.ts", "export const config = { framework: undefined }")?
+        assert inputs_found([])? == [
+            "dependency:@wdio/local-runner",
+            "entry:/p/wdio.conf.ts",
+        ]
+    }
+}
+
+test "webdriver-io: nothing without the config export" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@wdio/cli":"1","wdio-lambda-service":"1","@wdio/spec-reporter":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/wdio.conf.js", "exports.x = {}")?
+        assert inputs_found([])? == [
+            "entry:/p/wdio.conf.js",
+        ]
+    }
+}
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","@wdio/cli":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "webdriver-io: command lines" {
+    provide { std.sys.MemFs } {
+        assert script_uses("wdio run ./conf/wdio.conf.ts")? == [
+            "binary:wdio",
+            "config:./conf/wdio.conf.ts plugin=webdriver-io",
+        ]
+        assert script_uses("wdio conf/wdio.ts --headless x")? == [
+            "binary:wdio",
+            "config:conf/wdio.ts plugin=webdriver-io",
+        ]
+        assert script_uses("wdio config")? == [
+            "binary:wdio",
+        ]
+        assert script_uses("wdio repl chrome")? == [
+            "binary:wdio",
+        ]
+        assert script_uses("wdio run")? == [
+            "binary:wdio",
+        ]
+        assert script_uses("wdio install service x")? == [
+            "binary:wdio",
+        ]
+        assert script_uses("wdio --cpu-prof a.ts")? == [
+            "binary:wdio",
+            "config:a.ts plugin=webdriver-io",
+        ]
+    }
+}

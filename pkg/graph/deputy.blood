@@ -1,0 +1,625 @@
+namespace fknip.graph
+
+/// How a package is referenced, as far as the deputy cares (knip:
+/// `DependencyReferenceOptions`).
+pub struct DependencyReference {
+    /// The import specifier or input the reference was found as.
+    pub specifier: str
+    /// The reference only counts at development time (a configuration file).
+    pub is_dev_only: bool = false
+    pub is_type_only: bool = false
+    /// Whether the specifier resolved to a file; `Unset` when the caller does not say
+    /// (knip only tells `false` apart).
+    pub is_resolved: fknip.model.Tri = fknip.model.Tri.Unset
+    /// The reference is in the published types of the package.
+    pub is_published_type: bool = false
+    /// A dynamic import inside a try/catch.
+    pub is_caught: bool = false
+    /// The reference does not count in production mode.
+    pub is_development: bool = false
+}
+
+/// One ignore list of a workspace (`ignoreDependencies`, `ignoreBinaries` or
+/// `ignoreUnresolved`) as the deputy keeps it.
+priv struct DeputyIgnores {
+    /// The patterns that apply: those of the configuration, then the ones plugins added.
+    items: Vec<fknip.config.IgnorePattern> = []
+    /// For the patterns of the configuration (the first `keys.len()` of `items`): the
+    /// `workspaces` key each comes from.
+    keys: Vec<Option<str>> = []
+    /// For the same patterns: true until an issue was dropped because of it.
+    unused: Vec<bool> = []
+}
+
+/// The three ignore lists of a workspace (knip: `WorkspaceIgnores`).
+priv struct DeputyIgnoreSet {
+    dependencies: DeputyIgnores = DeputyIgnores {}
+    binaries: DeputyIgnores = DeputyIgnores {}
+    unresolved: DeputyIgnores = DeputyIgnores {}
+}
+
+/// What the deputy keeps of one workspace (knip: an entry of `_manifests`).
+priv struct DeputyManifest {
+    name: str
+    ignores: DeputyIgnoreSet
+    workspace_dir: str
+    manifest_path: str
+    manifest_text: str
+    dependencies: Vec<str>
+    dev_dependencies: Vec<str>
+    peer_dependencies: Vec<str>
+    optional_peer_dependencies: Set<str>
+    required_peer_dependencies: Vec<str>
+    uninstalled_optional_dependencies: Vec<str>
+    all_dependencies: Set<str>
+    /// The `engines` of the manifest as JSON text, for the probe event.
+    engines_json: str
+    /// The keys of `engines` whose value JavaScript takes for true.
+    engines: Set<str>
+    is_private: bool
+    /// knip's `typeReferences`: packages only referenced by types of development code,
+    /// which `--fix` must not remove. `has_type_references` says the set was ever made.
+    type_references: Set<str> = Set.new()
+    has_type_references: bool = false
+    /// What the installed packages say; `.None` when dependencies are not reported.
+    meta: Option<DependencyMeta> = Option.None
+}
+
+/// Keeps the manifests of the workspaces, notes which dependencies and binaries are
+/// referenced, and in the end says which listed dependencies nobody uses (knip:
+/// `DependencyDeputy`).
+///
+/// It filters the lists of `Chief.ignores` itself: an entry ending in `!` only counts in
+/// production mode, equal entries count once.
+pub struct Deputy {
+    priv is_production: bool
+    priv is_strict: bool
+    priv is_report_dependencies: bool
+    priv protect_type_dependencies: bool
+    priv manifests: Vec<DeputyManifest> = []
+    priv index: Map<str, u32> = Map.new()
+    priv workspace_pkg_names: Set<str> = Set.new()
+    /// knip's `referencedDependencies`: per workspace (in first-reference order) the
+    /// packages referenced from it.
+    priv ref_names: Vec<str> = []
+    priv ref_sets: Vec<Set<str>> = []
+    priv ref_index: Map<str, u32> = Map.new()
+    priv root_ignores: Option<DeputyIgnoreSet> = Option.None
+    /// What `all_dependencies` answers for an unknown workspace.
+    priv no_dependencies: Set<str> = Set.new()
+    /// knip's `dependencyCache`: the answers of `dependencies`, in the order first asked.
+    priv cache_names: Vec<str> = []
+    priv cache_sets: Vec<Set<str>> = []
+    priv cache_index: Map<str, u32> = Map.new()
+}
+
+/// Packages that are part of the runtime (knip: `IGNORED_RUNTIME_DEPENDENCIES`).
+priv fn deputy_is_runtime(name: str) -> bool {
+    name == "node" || name == "bun" || name == "deno"
+}
+
+/// Dependencies knip never reports (`IGNORED_DEPENDENCIES`).
+priv fn deputy_is_never_reported(name: str) -> bool {
+    name == "knip" || name == "typescript"
+}
+
+/// knip's `IGNORE_DEFINITELY_TYPED`: packages whose `@types` package stands alone.
+priv fn deputy_is_lone_typed(name: str) -> bool {
+    name == "node" || name == "bun" || name == "jest"
+}
+
+/// A deputy for a run with these options.
+pub fn Deputy.new(options: fknip.model.Options) -> Deputy {
+    Deputy {
+        is_production: options.is_production,
+        is_strict: options.is_strict,
+        is_report_dependencies: options.is_report_dependencies,
+        protect_type_dependencies: options.is_strict && options.is_fix && options.is_fix_dependencies,
+    }
+}
+
+/// knip's `toIgnoreMap` after `filterIsProduction`: the entries of one configured list
+/// that apply to this run. With `by_mode`, a string ending in `!` is dropped outside
+/// production mode and loses the `!` in it; a string seen before is dropped.
+priv fn deputy_ignores_of(items: [fknip.config.IgnoreItem], by_mode: bool, is_production: bool) -> DeputyIgnores {
+    let out = DeputyIgnores {}
+    let seen: Set<str> = Set.new()
+    for item in items {
+        if item.pattern.is_regexp_value {
+            out.items.push(item.pattern.clone())
+            out.keys.push(item.config_key.clone())
+            out.unused.push(true)
+            continue
+        }
+        let id = item.pattern.text.clone()
+        if by_mode {
+            if id.ends_with("!") {
+                if !is_production {
+                    continue
+                }
+                id = "${id[0..id.len() - 1]}"
+            }
+        }
+        if !seen.insert(id.clone()) {
+            continue
+        }
+        out.items.push(fknip.config.IgnorePattern.of(id))
+        out.keys.push(item.config_key.clone())
+        out.unused.push(true)
+    }
+    out
+}
+
+/// knip's `toWorkspaceIgnores`.
+priv fn deputy_ignore_set(ignores: fknip.config.Ignores, is_production: bool) -> DeputyIgnoreSet {
+    DeputyIgnoreSet {
+        dependencies: deputy_ignores_of(ignores.dependencies, true, is_production),
+        binaries: deputy_ignores_of(ignores.binaries, true, is_production),
+        unresolved: deputy_ignores_of(ignores.unresolved, false, is_production),
+    }
+}
+
+/// JavaScript's `Object.keys(manifest[section] ?? {})`.
+priv fn deputy_section_keys(manifest: fknip.model.Manifest, section: str) -> Vec<str> {
+    dep_meta_object_keys(manifest.doc, manifest.get(section))
+}
+
+/// The dependencies of `manifest` whose own manifests the deputy wants to know about; none
+/// when dependencies are not reported.
+pub fn Deputy.packages_to_read(d: Deputy, manifest: fknip.model.Manifest) -> Vec<str> {
+    if !d.is_report_dependencies {
+        return []
+    }
+    let names = deputy_section_keys(manifest, "dependencies")
+    for section in ["peerDependencies", "optionalDependencies", "devDependencies"] {
+        if section == "devDependencies" && d.is_production {
+            continue
+        }
+        for dep in deputy_section_keys(manifest, section) {
+            names.push(dep.clone())
+        }
+    }
+    names
+}
+
+/// Takes in a workspace (knip: `addWorkspace`): its dependency lists, its ignore lists
+/// (as `Chief.ignores` gives them) and, when dependencies are reported, what the
+/// packages installed for it provide. `manifest_text` is the text of the `package.json`
+/// at `manifest_path`, used to place the issues.
+pub fn Deputy.add_workspace(mut d: Deputy, name: str, dir: str, manifest_path: str, manifest_text: str, manifest: fknip.model.Manifest, ignores: fknip.config.Ignores, installed: [InstalledPackage]) {
+    let doc = manifest.doc
+    let dependencies = deputy_section_keys(manifest, "dependencies")
+    let peer_dependencies = deputy_section_keys(manifest, "peerDependencies")
+    let optional_dependencies = deputy_section_keys(manifest, "optionalDependencies")
+    let optional_peer_dependencies: Set<str> = Set.new()
+    let meta_node = manifest.get("peerDependenciesMeta")
+    if doc.truthy(meta_node) {
+        for dep in peer_dependencies {
+            if doc.truthy(doc.get(doc.get(meta_node, dep), "optional")) {
+                let _ = optional_peer_dependencies.insert(dep.clone())
+            }
+        }
+    }
+    let required_peer_dependencies: Vec<str> = []
+    for dep in peer_dependencies {
+        if !optional_peer_dependencies.contains(dep) {
+            required_peer_dependencies.push(dep.clone())
+        }
+    }
+    let dev_dependencies = deputy_section_keys(manifest, "devDependencies")
+    let all_dependencies: Set<str> = Set.new()
+    for dep in dependencies {
+        let _ = all_dependencies.insert(dep.clone())
+    }
+    for dep in dev_dependencies {
+        let _ = all_dependencies.insert(dep.clone())
+    }
+    for dep in peer_dependencies {
+        let _ = all_dependencies.insert(dep.clone())
+    }
+    for dep in optional_dependencies {
+        let _ = all_dependencies.insert(dep.clone())
+    }
+    let uninstalled_optional: Vec<str> = []
+    let meta: Option<DependencyMeta> = .None
+    if d.is_report_dependencies {
+        let found = dependency_meta(d.packages_to_read(manifest), installed)
+        for dep in optional_dependencies {
+            if found.uninstalled.contains(dep) && !uninstalled_optional.contains(dep) {
+                uninstalled_optional.push(dep.clone())
+            }
+        }
+        meta = .Some(found)
+    }
+    let engines_node = manifest.get("engines")
+    let engines: Set<str> = Set.new()
+    let engines_json = "{}"
+    if !doc.is_nullish(engines_node) {
+        engines_json = fknip.data.to_json(doc, engines_node)
+        if doc.is_object(engines_node) {
+            for i in 0..doc.len(engines_node) {
+                if doc.truthy(doc.value(engines_node, i)) {
+                    let _ = engines.insert(doc.key(engines_node, i).to_owned())
+                }
+            }
+        }
+    }
+    let peer_unique: Vec<str> = []
+    for dep in peer_dependencies {
+        if !peer_unique.contains(dep) {
+            peer_unique.push(dep.clone())
+        }
+    }
+    let entry = DeputyManifest {
+        name: name.clone(),
+        ignores: deputy_ignore_set(ignores, d.is_production),
+        workspace_dir: dir.clone(),
+        manifest_path: manifest_path.clone(),
+        manifest_text: manifest_text.clone(),
+        dependencies,
+        dev_dependencies,
+        peer_dependencies: peer_unique,
+        optional_peer_dependencies,
+        required_peer_dependencies,
+        uninstalled_optional_dependencies: uninstalled_optional,
+        all_dependencies,
+        engines_json,
+        engines,
+        is_private: doc.truthy(manifest.get("private")),
+        meta,
+    }
+    if d.index.get_view(name) is .Some(at) {
+        d.manifests[at.to_u64()] = entry
+        return
+    }
+    d.index.insert(name.clone(), d.manifests.len().to_u32())
+    d.manifests.push(entry)
+}
+
+/// The position of the workspace in `manifests`.
+priv fn deputy_slot(d: Deputy, workspace_name: str) -> Option<u64> {
+    match d.index.get_view(workspace_name) {
+        .Some(at) => .Some(at.to_u64()),
+        .None => .None,
+    }
+}
+
+/// True when `add_workspace` was called for the workspace (knip: `getWorkspaceManifest`).
+pub fn Deputy.has_manifest(d: Deputy, workspace_name: str) -> bool {
+    d.index.contains(workspace_name)
+}
+
+/// The ignore lists of the root for a run in which the root is not a workspace of the
+/// run (knip: `setRootIgnores`): they still apply to the issues of every workspace.
+pub fn Deputy.set_root_ignores(mut d: Deputy, ignores: fknip.config.Ignores) {
+    d.root_ignores = .Some(deputy_ignore_set(ignores, d.is_production))
+}
+
+/// The package names of every workspace of the project (knip: `setWorkspacePkgNames`).
+pub fn Deputy.set_workspace_pkg_names(mut d: Deputy, names: [str]) {
+    d.workspace_pkg_names = Set.new()
+    for name in names {
+        let _ = d.workspace_pkg_names.insert(name.clone())
+    }
+}
+
+/// knip's `getProductionDependencies`: `dependencies`, and in strict mode the peer
+/// dependencies that are not optional.
+priv fn deputy_production_dependencies(d: Deputy, slot: u64) -> Vec<str> {
+    let out = d.manifests[slot].dependencies.clone()
+    if d.is_strict {
+        for dep in d.manifests[slot].required_peer_dependencies {
+            out.push(dep.clone())
+        }
+    }
+    out
+}
+
+/// knip's `getDependencies`: the names in `dependencies` and `devDependencies` of the
+/// workspace; empty for a workspace the deputy does not know. Like knip it remembers
+/// the answer per workspace (the `dependencyCache` of the probe's `state` event lists
+/// the workspaces that were asked for, in order), which is why it takes `mut`.
+pub fn Deputy.dependencies(mut d: Deputy, workspace_name: str) -> view Set<str> from { d } {
+    if d.cache_index.get_view(workspace_name) is .Some(at) {
+        return d.cache_sets[at.to_u64()]
+    }
+    let deps: Set<str> = Set.new()
+    if deputy_slot(d, workspace_name) is .Some(slot) {
+        for dep in d.manifests[slot].dependencies {
+            let _ = deps.insert(dep.clone())
+        }
+        for dep in d.manifests[slot].dev_dependencies {
+            let _ = deps.insert(dep.clone())
+        }
+    }
+    let at = d.cache_sets.len()
+    d.cache_index.insert(workspace_name.clone(), at.to_u32())
+    d.cache_names.push(workspace_name.clone())
+    d.cache_sets.push(deps)
+    d.cache_sets[at]
+}
+
+/// Whether `package_name` is in `dependencies` or `devDependencies` of the workspace:
+/// what `dependencies(...).contains(...)` answers, without remembering that the
+/// workspace was asked for. knip always goes through `getDependencies`; use this only
+/// where the `dependencyCache` of the `state` event is known to have the entry already
+/// (every workspace with a manifest gets it at the start of its turn in the build) or
+/// where that part of the event does not matter.
+pub fn Deputy.has_dependency(d: Deputy, workspace_name: str, package_name: str) -> bool {
+    let .Some(slot) = deputy_slot(d, workspace_name) else {
+        return false
+    }
+    d.manifests[slot].dependencies.contains(package_name) || d.manifests[slot].dev_dependencies.contains(package_name)
+}
+
+/// knip's `getAllDependencies`: every name in the four dependency sections of the
+/// workspace; empty for a workspace the deputy does not know.
+pub fn Deputy.all_dependencies(d: Deputy, workspace_name: str) -> view Set<str> from { d } {
+    match deputy_slot(d, workspace_name) {
+        .Some(slot) => d.manifests[slot].all_dependencies,
+        .None => d.no_dependencies,
+    }
+}
+
+/// Notes that the workspace uses the package (knip: `addReferencedDependency`).
+pub fn Deputy.add_referenced_dependency(mut d: Deputy, workspace_name: str, package_name: str) {
+    if d.ref_index.get_view(workspace_name) is .Some(at) {
+        let _ = d.ref_sets[at.to_u64()].insert(package_name.clone())
+        return
+    }
+    d.ref_index.insert(workspace_name.clone(), d.ref_names.len().to_u32())
+    d.ref_names.push(workspace_name.clone())
+    let set: Set<str> = Set.new()
+    let _ = set.insert(package_name.clone())
+    d.ref_sets.push(set)
+}
+
+/// Test and replay hook: `add_referenced_dependency` under a name that says so.
+pub fn Deputy.load_referenced(mut d: Deputy, workspace_name: str, package_name: str) {
+    d.add_referenced_dependency(workspace_name, package_name)
+}
+
+/// True when the workspace was noted to use the package.
+pub fn Deputy.is_referenced(d: Deputy, workspace_name: str, package_name: str) -> bool {
+    match d.ref_index.get_view(workspace_name) {
+        .Some(at) => d.ref_sets[at.to_u64()].contains(package_name),
+        .None => false,
+    }
+}
+
+/// knip's `addReference`: a development-only reference does not count in production
+/// mode; a type-only one is then remembered so that `--fix` keeps the dependency.
+priv fn deputy_add_reference(mut d: Deputy, workspace_name: str, package_name: str, is_development: bool, is_type_only: bool) {
+    if !d.is_production || !is_development {
+        d.add_referenced_dependency(workspace_name, package_name)
+    } else if is_type_only && d.protect_type_dependencies {
+        if deputy_slot(d, workspace_name) is .Some(slot) {
+            d.manifests[slot].has_type_references = true
+            let _ = d.manifests[slot].type_references.insert(package_name.clone())
+        }
+    }
+}
+
+/// knip's `isInDependencies`.
+priv fn deputy_is_in_dependencies(d: Deputy, workspace_name: str, package_name: str, is_dev_only: bool, is_caught_optional_peer: bool) -> bool {
+    let .Some(slot) = deputy_slot(d, workspace_name) else {
+        return false
+    }
+    if d.is_strict && !is_dev_only {
+        if is_caught_optional_peer && d.manifests[slot].optional_peer_dependencies.contains(package_name) {
+            return true
+        }
+        if d.manifests[slot].dependencies.contains(package_name) {
+            return true
+        }
+        return d.manifests[slot].required_peer_dependencies.contains(package_name)
+    }
+    d.manifests[slot].all_dependencies.contains(package_name)
+}
+
+/// The workspaces whose manifest may list a dependency used in `workspace`: itself,
+/// then (unless strict) its ancestors from the root down (knip:
+/// `[name, ...ancestors.toReversed()]`).
+priv fn deputy_workspace_names(d: Deputy, workspace: fknip.config.Workspace) -> Vec<str> {
+    let names: Vec<str> = [workspace.name.clone()]
+    if !d.is_strict {
+        let i = workspace.ancestors.len()
+        while i > 0 {
+            i -= 1
+            names.push(workspace.ancestors[i].clone())
+        }
+    }
+    names
+}
+
+/// JavaScript's `{}[name]` is something for the names every object inherits: knip's
+/// `engines[packageName]` test is true for a package called like one of them.
+priv fn deputy_is_object_member(name: str) -> bool {
+    name == "constructor" || name == "toString" || name == "valueOf" || name == "hasOwnProperty" || name == "isPrototypeOf" || name == "propertyIsEnumerable" || name == "toLocaleString" || name == "__proto__" || name == "__defineGetter__" || name == "__defineSetter__" || name == "__lookupGetter__" || name == "__lookupSetter__"
+}
+
+/// The packages that ask for `package_name` as a peer, among those installed for the
+/// workspace (knip: `getHostDependenciesFor`), by name.
+priv fn deputy_host_names(d: Deputy, workspace_name: str, package_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if deputy_slot(d, workspace_name) is .Some(slot) {
+        if d.manifests[slot].meta is .Some(meta) {
+            if meta.hosts_of(package_name) is .Some(hosts) {
+                for host in hosts {
+                    out.push(host.name.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Notes a reference to the package `package_name` from `workspace` (knip:
+/// `maybeAddReferencedExternalDependency`). True when the reference is accounted for:
+/// a builtin, the workspace's own package, a dependency listed by the workspace or an
+/// ancestor (the `@types` package of it is credited too), an engine, another workspace
+/// of a private package, or a peer of a listed dependency. False when the caller should
+/// report the package as unlisted.
+pub fn Deputy.maybe_add_referenced_external_dependency(mut d: Deputy, workspace: fknip.config.Workspace, package_name: str, reference: DependencyReference) -> bool {
+    if fknip.resolve.is_builtin(reference.specifier) {
+        return true
+    }
+    if deputy_is_runtime(package_name) {
+        return true
+    }
+    if package_name == workspace.pkg_name {
+        return true
+    }
+    let names = deputy_workspace_names(d, workspace)
+    let is_dev_or_type_only = reference.is_dev_only || (reference.is_type_only && !reference.is_published_type)
+    let is_caught_optional_peer = reference.is_caught && match deputy_slot(d, workspace.name) {
+        .Some(slot) => d.manifests[slot].optional_peer_dependencies.contains(package_name),
+        .None => false,
+    }
+    let closest: Option<u64> = .None
+    for i in 0..names.len() {
+        if deputy_is_in_dependencies(d, names[i], package_name, is_dev_or_type_only, is_caught_optional_peer) {
+            closest = .Some(i)
+            break
+        }
+    }
+    let closest_types: Option<u64> = .None
+    let types_package = ""
+    if !fknip.resolve.is_definitely_typed(package_name) {
+        types_package = fknip.resolve.definitely_typed_for(package_name)
+        for i in 0..names.len() {
+            if deputy_is_in_dependencies(d, names[i], types_package, is_dev_or_type_only, false) {
+                closest_types = .Some(i)
+                break
+            }
+        }
+    }
+    if closest_types is .Some(i) {
+        let has_types = match deputy_slot(d, names[i]) {
+            .Some(slot) => match d.manifests[slot].meta {
+                .Some(meta) => meta.types_included.contains(package_name),
+                .None => false,
+            },
+            .None => false,
+        }
+        if !has_types {
+            deputy_add_reference(mut d, names[i], types_package, reference.is_development, reference.is_type_only)
+        }
+    }
+    if closest is .Some(i) {
+        deputy_add_reference(mut d, names[i], package_name, reference.is_development, reference.is_type_only)
+        return true
+    }
+    if closest_types is .Some(_) && reference.is_type_only {
+        return true
+    }
+    let own = deputy_slot(d, workspace.name)
+    if own is .Some(slot) {
+        if d.manifests[slot].engines.contains(package_name) || deputy_is_object_member(package_name) {
+            return true
+        }
+    }
+    if !d.is_strict && d.workspace_pkg_names.contains(package_name) {
+        if own is .Some(slot) && d.manifests[slot].is_private {
+            deputy_add_reference(mut d, workspace.name, package_name, reference.is_development, false)
+            return true
+        }
+    }
+    if !d.is_strict && reference.is_resolved != fknip.model.Tri.No {
+        for name in names {
+            let hosts = deputy_host_names(d, name, package_name)
+            if hosts.len() == 0 {
+                continue
+            }
+            let .Some(slot) = deputy_slot(d, name) else {
+                continue
+            }
+            let listed = false
+            for host in hosts {
+                if d.manifests[slot].all_dependencies.contains(host) {
+                    listed = true
+                    break
+                }
+            }
+            if listed {
+                deputy_add_reference(mut d, name, package_name, reference.is_development, false)
+                return true
+            }
+        }
+    }
+    deputy_add_reference(mut d, workspace.name, package_name, reference.is_development, false)
+    false
+}
+
+/// Notes that `workspace` runs the program `binary_name` (knip:
+/// `maybeAddReferencedBinary`). Answers the dependencies that provide it, each credited
+/// as referenced: those installed for the workspace or an ancestor, else the optional
+/// dependencies that are not installed and are called like the program. `.None` when
+/// nothing provides it (the caller reports an unlisted binary). When dependencies are
+/// not reported the answer is always an empty list.
+pub fn Deputy.maybe_add_referenced_binary(mut d: Deputy, workspace: fknip.config.Workspace, binary_name: str, is_development: bool) -> Option<Vec<str>> {
+    if !d.is_report_dependencies {
+        return .Some([])
+    }
+    let names = deputy_workspace_names(d, workspace)
+    for name in names {
+        let providers: Vec<str> = []
+        if deputy_slot(d, name) is .Some(slot) {
+            if d.manifests[slot].meta is .Some(meta) {
+                if meta.providers_of(binary_name) is .Some(list) {
+                    for p in list {
+                        providers.push(p.clone())
+                    }
+                }
+            }
+        }
+        if providers.len() > 0 {
+            for dependency in providers {
+                deputy_add_reference(mut d, name, dependency, is_development, false)
+            }
+            return .Some(providers)
+        }
+    }
+    let optional: Vec<str> = []
+    for name in names {
+        let .Some(slot) = deputy_slot(d, name) else {
+            continue
+        }
+        let candidates = d.manifests[slot].uninstalled_optional_dependencies.clone()
+        for dependency in candidates {
+            if dep_meta_unscoped(dependency) == binary_name {
+                if !optional.contains(dependency) {
+                    optional.push(dependency.clone())
+                }
+                deputy_add_reference(mut d, name, dependency, is_development, false)
+            }
+        }
+    }
+    if optional.len() > 0 {
+        return .Some(optional)
+    }
+    .None
+}
+
+/// A plugin asks to leave a dependency out of the report for this workspace (knip:
+/// `addIgnoredDependencies`). `identifier` is a name or the source of a regular
+/// expression, as in the configuration.
+pub fn Deputy.add_ignored_dependencies(mut d: Deputy, workspace_name: str, identifier: str) {
+    if deputy_slot(d, workspace_name) is .Some(slot) {
+        d.manifests[slot].ignores.dependencies.items.push(fknip.config.IgnorePattern.of(identifier))
+    }
+}
+
+/// The same for a binary (knip: `addIgnoredBinaries`).
+pub fn Deputy.add_ignored_binaries(mut d: Deputy, workspace_name: str, identifier: str) {
+    if deputy_slot(d, workspace_name) is .Some(slot) {
+        d.manifests[slot].ignores.binaries.items.push(fknip.config.IgnorePattern.of(identifier))
+    }
+}
+
+/// The same for an unresolved import (knip: `addIgnoredUnresolved`).
+pub fn Deputy.add_ignored_unresolved(mut d: Deputy, workspace_name: str, identifier: str) {
+    if deputy_slot(d, workspace_name) is .Some(slot) {
+        d.manifests[slot].ignores.unresolved.items.push(fknip.config.IgnorePattern.of(identifier))
+    }
+}

@@ -1,0 +1,128 @@
+namespace fknip.text
+
+// The table of expectations computed by Node is in `js_regex_oracle_tests.blood`.
+
+/// What `captures` finds in `subject`, the form of the tables in
+/// `js_regex_oracle_tests.blood`: the byte span `lo,hi` of the match and of each group
+/// separated by `;`, `-` for a group that took no part, a single `-` for no match;
+/// `SYNTAX` or `UNSUPPORTED` when the pattern does not compile.
+priv fn regex_spans(source: str, flags: str, subject: str) -> str {
+    let re = match try JsRegex.compile(source, flags) {
+        .Ok(re) => re,
+        .Err(e) => {
+            return if e.kind == .Syntax { "SYNTAX" } else { "UNSUPPORTED" }
+        },
+    }
+    let .Some(groups) = re.captures(subject, 0) else {
+        return "-"
+    }
+    let out = ""
+    for g in 0..groups.len() {
+        if g > 0 {
+            out.push(";")
+        }
+        if groups[g] is .Some(m) {
+            out.push("${m.start},${m.end}")
+        } else {
+            out.push("-")
+        }
+    }
+    out
+}
+
+/// `s.replace(new RegExp(source, flags), replacement)`.
+priv fn regex_replace(source: str, flags: str, s: str, replacement: str) -> str {
+    match try JsRegex.compile(source, flags) {
+        .Ok(re) => re.replace(s, replacement),
+        .Err(_) => "ERROR",
+    }
+}
+
+test "js regex: anchors are not multi-line by default" {
+    assert regex_spans("^abc$", "", "abc") == "0,3"
+    assert regex_spans("^abc$", "", "abc\n") == "-"
+    assert regex_spans("^b", "", "a\nb") == "-"
+    assert regex_spans("^b", "m", "a\nb") == "2,3"
+    assert regex_spans("a$", "m", "a\u{2028}b") == "0,1"
+    assert regex_spans(".+", "", "ab\r\ncd") == "0,2"
+    assert regex_spans(".+", "s", "ab\r\ncd") == "0,6"
+    assert regex_spans("[^]+", "", "a\nb") == "0,3"
+    assert regex_spans("[]", "", "a") == "-"
+}
+
+test "js regex: character sets are JavaScript's" {
+    assert regex_spans("\\d+", "", "x١2") == "3,4"
+    assert regex_spans("\\w+", "", "héllo") == "0,1"
+    assert regex_spans("\\s", "", "a\u{feff}b") == "1,4"
+    assert regex_spans("\\bé", "", "aé") == "1,3"
+    assert regex_spans("\\bb", "", "éb") == "2,3"
+    assert regex_spans("\\W", "i", "s") == "-"
+    assert regex_spans("\\u0041\\x42\\cJ", "", "AB\n") == "0,3"
+    assert regex_spans("\\u{1F600}", "u", "a😀") == "1,5"
+    assert regex_spans("\\u{61}", "", "uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu") == "0,61"
+}
+
+test "js regex: groups, references, lookaround" {
+    assert regex_spans("(a)|(b)", "", "b") == "0,1;-;0,1"
+    assert regex_spans("(?<year>\\d{4})-(?<month>\\d\\d)", "", "on 2026-12-29") == "3,10;3,7;8,10"
+    assert regex_spans("(.)\\1", "", "abccd") == "2,4;2,3"
+    assert regex_spans("\\1(a)", "", "a") == "0,1;0,1"
+    assert regex_spans("(?<=\\$)\\d+", "", "cost $42") == "6,8"
+    assert regex_spans("lodash(?!-es)", "", "lodash-es lodash") == "10,16"
+    assert regex_spans("a+?", "", "aaa") == "0,1"
+    let re = JsRegex.compile("(?<year>\\d{4})-(?<month>\\d\\d)", "")?
+    assert re.group_count == 2
+    assert re.group_index("month") == .Some(2)
+    assert re.group_index("day") == .None
+    assert re.exact_captures
+    assert !JsRegex.compile("(?:(a)|b)+", "")?.exact_captures
+}
+
+test "js regex: flags" {
+    assert regex_spans("ABC", "i", "xabc") == "1,4"
+    assert regex_spans("b", "y", "ab") == "-"
+    assert regex_spans("a", "y", "ab") == "0,1"
+    let sticky = JsRegex.compile("b", "y")?
+    assert sticky.find("ab", 1) == .Some(Match { start: 1, end: 2 })
+    assert sticky.find("ab", 0) == .None
+    assert !sticky.test("ab")
+    let plain = JsRegex.compile("b", "g")?
+    assert plain.global && !plain.sticky
+    assert plain.find("abab", 2) == .Some(Match { start: 3, end: 4 })
+    assert plain.find("abab", 9) == .None
+    assert plain.test("ab")
+}
+
+test "js regex: refused like new RegExp" {
+    assert regex_spans("(", "", "") == "SYNTAX"
+    assert regex_spans("a**", "", "") == "SYNTAX"
+    assert regex_spans("[z-a]", "", "") == "SYNTAX"
+    assert regex_spans("a{2,1}", "", "") == "SYNTAX"
+    assert regex_spans("\\", "", "") == "SYNTAX"
+    assert regex_spans("a", "gg", "") == "SYNTAX"
+    assert regex_spans("a", "x", "") == "SYNTAX"
+    assert regex_spans("\\p{Greek}", "u", "") == "SYNTAX"
+    assert regex_spans("\\a", "u", "") == "SYNTAX"
+    assert regex_spans("{", "u", "") == "SYNTAX"
+    // Fine without the `u` flag.
+    assert regex_spans("\\a{", "", "a{") == "0,2"
+    assert regex_spans("a{,2}", "", "a{,2}") == "0,5"
+    assert regex_spans("]", "", "]") == "0,1"
+    // What the engine cannot do is told apart.
+    assert regex_spans("(a)?\\1", "", "") == "UNSUPPORTED"
+    assert regex_spans("(?<=a+)b", "", "") == "UNSUPPORTED"
+    assert regex_spans("a", "v", "") == "UNSUPPORTED"
+}
+
+test "js regex: replace" {
+    assert regex_replace("-(\\w)", "g", "foo-bar-baz", "[$1]") == "foo[b]ar[b]az"
+    assert regex_replace("-(\\w)", "", "foo-bar-baz", "[$1]") == "foo[b]ar-baz"
+    assert regex_replace("b", "g", "abc", "<$&|$`|$'|$$|$0|$2>") == "a<b|a|c|$|$0|$2>c"
+    assert regex_replace("(?<x>b)", "g", "abc", "$<x>$<x>$<y>!") == "abb!c"
+    assert regex_replace("x*", "g", "aé", "-") == "-a-é-"
+    assert regex_replace("\\\\", "g", "a\\b\\c", "/") == "a/b/c"
+    assert regex_replace("^\\s+|\\s+$", "g", "  a b  ", "") == "a b"
+    let re = JsRegex.compile("a", "")?
+    assert re.replace_all("banana", "o") == "bonono"
+    assert re.replace("banana", "o") == "bonana"
+}

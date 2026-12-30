@@ -1,0 +1,73 @@
+namespace fknip.plugins
+
+/// The hook files knip looks at, as patterns inside the hooks directory.
+priv const HOOK_FILE_NAMES: [str; 4] = ["prepare-commit-msg", "commit-msg", "pre-{applypatch,commit,merge-commit,push,rebase,receive}", "post-{checkout,commit,merge,rewrite}"]
+
+/// What `git rev-parse --git-path hooks` prints in `cwd`, without running git: the
+/// `hooksPath` of the repository's own configuration when it has one, else the `hooks`
+/// folder of the nearest `.git` directory, relative to `cwd`. `default_path` when `cwd`
+/// is not inside a repository. (A `hooksPath` of the user's or the system's git
+/// configuration, and a `.git` file of a worktree or submodule, are not looked at.)
+priv fn git_hooks_dir(default_path: str, cwd: str) -> str needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    let up = ""
+    loop {
+        let git_dir = fknip.vfs.join(dir, ".git")
+        if fknip.vfs.is_dir(git_dir) {
+            let configured = hooks_path_setting(fknip.vfs.read_text(fknip.vfs.join(git_dir, "config")) ?? "")
+            if configured.len() > 0 {
+                return configured
+            }
+            return "$up.git/hooks"
+        }
+        let parent = fknip.vfs.dirname(dir).to_owned()
+        if parent == dir || parent.len() == 0 {
+            return default_path.clone()
+        }
+        dir = parent
+        up.push("../")
+    }
+    default_path.clone()
+}
+
+/// The value of `hooksPath` in the `[core]` section of a git configuration file.
+priv fn hooks_path_setting(config: str) -> str {
+    let in_core = false
+    for raw in config.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            in_core = line.lower().starts_with("[core]")
+            continue
+        }
+        if !in_core {
+            continue
+        }
+        if let_key(line, "hookspath") is .Some(value) {
+            return value
+        }
+    }
+    ""
+}
+
+/// The value of `key = value` when `line` sets `key` (compared without case).
+priv fn let_key(line: str, key: str) -> Option<str> {
+    let .Ok(at) = try line.find("=") else {
+        return .None
+    }
+    if line[0..at].trim().lower() != key {
+        return .None
+    }
+    .Some(line[at + 1..].trim())
+}
+
+/// knip's `getGitHookPaths(defaultPath, followGitConfig, cwd)`: patterns for the hook
+/// files in the hooks directory: `default_path`, or the one git uses in `cwd` when
+/// `follow_git_config`.
+pub fn git_hook_paths(default_path: str, follow_git_config: bool, cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = if follow_git_config { git_hooks_dir(default_path, cwd) } else { default_path.clone() }
+    let out: Vec<str> = []
+    for name in HOOK_FILE_NAMES {
+        out.push(fknip.vfs.join(dir, name))
+    }
+    out
+}

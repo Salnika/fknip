@@ -1,0 +1,29 @@
+namespace fknip.plugins.tailwind
+
+// The expected values are what the compiler of the real knip returns.
+
+test "compile_css: directives and url() in the order they are written" {
+    assert compile_css("@import \"tailwindcss\" layer(base);\n@plugin '@s/p';\n@config \"./c.js\";@reference \"r\"{}") == "import _$$0 from 'tailwindcss';\nimport _$$1 from '@s/p';\nimport _$$2 from './c.js';\nimport _$$3 from 'r';"
+    assert compile_css("@import url(\"q.css\");@import url( r.css ) screen;@import url(//cdn/x);@import url(\"https://e.x/a\");") == "import _$$0 from 'q.css';\nimport _$$1 from 'r.css';"
+    assert compile_css(".a{background:url(./i.png?v#h);b:url(\"a b.png\");c:url(~p/x)}") == "import _$$0 from './i.png';\nimport _$$1 from './a b.png';\nimport _$$2 from '~p/x';"
+    assert compile_css(".a{b:url(/abs.png) url(#f) url(data:x) url($$v) url(\"\") url(@s/p/x.png) url(y.png)}") == "import _$$0 from '@s/p/x.png';\nimport _$$1 from './y.png';"
+}
+
+test "compile_css: strings and comments hide what they hold" {
+    assert compile_css("/* @import \"no\"; */ @import \"yes\";") == "import _$$0 from 'yes';"
+    assert compile_css("a{content:\"@import 'no'; \\\" url(no.png)\"} b{c:url(d.png)}") == "import _$$0 from './d.png';"
+    assert compile_css("a{content:\"open\nx:url(e.png)}") == "import _$$0 from './e.png';"
+    assert compile_css("/* open @import \"no\";") == ""
+}
+
+test "compile_css: what is not a directive" {
+    assert compile_css("@import \"a\"") == ""
+    assert compile_css("@import\"a\";") == ""
+    assert compile_css("@source \"./x\";") == ""
+    assert compile_css("@import \"a' screen;") == "import _$$0 from 'a';"
+    assert compile_css("@plugin \"p\" {") == "import _$$0 from 'p';"
+    assert compile_css("url( )") == ""
+    assert compile_css("url(a b)") == ""
+    assert compile_css("@import url(\"two\nlines\");") == "import _$$0 from 'two\nlines';"
+    assert compile_css(".a{}") == ""
+}

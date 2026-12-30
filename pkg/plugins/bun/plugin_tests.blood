@@ -1,0 +1,80 @@
+namespace fknip.plugins.bun
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: preloads, plugins of the server and of the linter" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{}}"#)?
+        fknip.plugins.fixture_put("/p/bun.lock", "")?
+        fknip.plugins.fixture_put("/p/bunfig.toml", "preload = [\"./a.ts\", \"pre\", \"\"]\n[serve.static]\nplugins = [\"bun-plugin-x\", \"./p.ts\"]\n[test]\npreload = \"./t.ts\"\n[lint]\nplugins = [\"foo\", \"@acme\", \"@acme/bar\", \"@acme/oxlint-plugin\", \"./local.ts\", { name = \"q\", specifier = \"eslint-plugin-q\" }, { name = \"r\", specifier = \"./r.ts\" }]\n")?
+        assert found("bun", [])? == [
+            "bun deferResolve:./a.ts production",
+            "bun deferResolve:pre production",
+            "bun deferResolve:bun-plugin-x production",
+            "bun deferResolve:./p.ts production",
+            "bun deferResolve:./t.ts",
+            "bun dependency:eslint-plugin-foo optional",
+            "bun dependency:@acme/eslint-plugin optional",
+            "bun dependency:@acme optional",
+            "bun dependency:@acme/eslint-plugin-bar optional",
+            "bun dependency:@acme/bar optional",
+            "bun dependency:@acme/eslint-plugin-oxlint-plugin optional",
+            "bun dependency:@acme/oxlint-plugin optional",
+            "bun deferResolve:./local.ts",
+            "bun dependency:eslint-plugin-q optional",
+            "bun deferResolve:./r.ts",
+            "bun entry:/p/bunfig.toml",
+            "bun ignore:bun",
+        ]
+    }
+}
+
+test "resolve_config: one preload" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{}}"#)?
+        fknip.plugins.fixture_put("/p/bun.lockb", "")?
+        fknip.plugins.fixture_put("/p/bunfig.toml", "preload = \"x\"\n")?
+        assert found("bun", [])? == [
+            "bun deferResolve:x production",
+            "bun entry:/p/bunfig.toml",
+            "bun ignore:bun",
+        ]
+    }
+}
+
+test "resolve_inputs: test files, filters, folders and preloads" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0"},"gitHooks":{"h0":"bun test","h1":"bun test ./src src/ foo . a.test.ts ../x/ ./y.ts /abs/z 'b*' ./","h2":"bun test -r ./p.ts --preload q --import=w --coverage --timeout 5 dir"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:bun",
+            "yorkie entry:**/*{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+            "yorkie binary:bun",
+            "yorkie entry:./src/**/*{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+            "yorkie entry:**/*src/*{/**/*,}{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+            "yorkie entry:**/*foo*{/**/*,}{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+            "yorkie entry:**/*{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+            "yorkie entry:**/*a.test.ts",
+            "yorkie entry:../x/**/*{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+            "yorkie entry:./y.ts",
+            "yorkie entry:/abs/z/**/*{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+            "yorkie entry:b*",
+            "yorkie entry:./**/*{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+            "yorkie binary:bun",
+            "yorkie entry:**/*dir*{/**/*,}{.,_}{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+            "yorkie deferResolve:./p.ts",
+            "yorkie deferResolve:q",
+            "yorkie deferResolve:w",
+        ]
+    }
+}

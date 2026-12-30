@@ -1,0 +1,47 @@
+namespace fknip.plugins.commitizen
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("commitizen ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: a file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"commitizen":"1"},"config":{"commitizen":{"path":"./adapter.js"}}}"#)?
+        assert found()? == [
+            "commitizen deferResolve:./adapter.js dir=/p",
+        ]
+    }
+}
+
+test "resolve_config: czrc in three formats" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"commitizen":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.czrc", "// c\n{ \"path\": \"cz-conventional-changelog\" }")?
+        fknip.plugins.fixture_put("/p/.cz.json", r#"{"path":"node_modules/cz-x"}"#)?
+        assert found()? == [
+            "commitizen dependency:node_modules/cz-x",
+            "commitizen entry:/p/.cz.json",
+            "commitizen dependency:cz-conventional-changelog",
+        ]
+    }
+}
+
+test "resolve_config: no path" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"commitizen":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.czrc", "{}")?
+        fknip.plugins.fixture_put("/p/.cz.json", r#"{"path":""}"#)?
+        assert found()? == [
+            "commitizen entry:/p/.cz.json",
+        ]
+    }
+}

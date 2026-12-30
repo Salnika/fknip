@@ -1,0 +1,319 @@
+namespace fknip.shell
+
+/// Byte classes of the lexer: bit 1 marks a shell metacharacter (`| & ; ( ) < >`, blank,
+/// newline), bit 2 a byte that starts quoting or an expansion inside a word (`\ ' " $ \` {`).
+priv const CHAR_TYPE: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 2, 0, 2, 0, 1, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+    2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Identifier bytes: bit 1 may start a name, bit 2 may continue one.
+priv const ID_CHAR: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0,
+    0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 3,
+    0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Bytes that open an extended glob when `(` follows: `? @ * + !`; `=` opens an array value.
+priv const EXTGLOB_PREFIX: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Bytes that end a shell word inside an arithmetic expression.
+priv const ARITH_DELIMITER: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Bytes with a meaning inside a `[...]` glob: `! ^ [ ] : . = - \`.
+priv const BRACKET_SYNTAX: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// The most nested syntax unbash builds structure for (its `MAX_SYNTAX_NESTING`): the budget
+/// is shared by compound commands, substitutions, quotes inside substitutions and arithmetic.
+priv const MAX_NESTING: u32 = 256
+
+/// Byte `i` of `src`, or 0 past its end. unbash reads a NaN there, which like 0 matches
+/// none of the bytes the scanners look for.
+@inline
+priv fn at(src: [u8], i: u64) -> u8 {
+    if i < src.len() { src[i] } else { 0 }
+}
+
+/// Whether `c` separates words: an operator character, a blank or a newline.
+@inline
+priv fn is_meta(c: u8) -> bool {
+    CHAR_TYPE[c.to_u64()] & 1 != 0
+}
+
+/// Whether `c` may start (`bit` 1) or continue (`bit` 2) a variable name.
+@inline
+priv fn is_id(c: u8, bit: u8) -> bool {
+    ID_CHAR[c.to_u64()] & bit != 0
+}
+
+/// Whether `prefix` followed by `(` opens an extended glob (`=(` opens an array value instead).
+@inline
+priv fn is_extglob_open(prefix: u8) -> bool {
+    prefix != '=' && EXTGLOB_PREFIX[prefix.to_u64()] == 1
+}
+
+/// The position after any backslash-newline pairs at `pos`, inside `[pos, end)`.
+priv fn skip_continuations(src: [u8], pos: u64, end: u64) -> u64 {
+    let limit = if end < src.len() { end } else { src.len() }
+    let p = pos
+    while p + 1 < limit && src[p] == '\\' && src[p + 1] == '\n' {
+        p += 2
+    }
+    p
+}
+
+/// The position after blanks, tabs and backslash-newline pairs at `pos`, inside `[pos, end)`.
+priv fn skip_blanks(src: [u8], pos: u64, end: u64) -> u64 {
+    let limit = if end < src.len() { end } else { src.len() }
+    let p = pos
+    while p < limit {
+        let c = src[p]
+        if c == ' ' || c == '\t' {
+            p += 1
+        } else if c == '\\' && p + 1 < limit && src[p + 1] == '\n' {
+            p += 2
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// How many bytes the character unit at a lead byte `c` takes. unbash steps over UTF-16
+/// units; a unit is one whole character except for characters outside the basic plane,
+/// which are two units: their four UTF-8 bytes count as two halves of two bytes.
+@inline
+priv fn unit_len(c: u8) -> u64 {
+    if c < 0x80 {
+        1
+    } else if c < 0xE0 {
+        2
+    } else if c < 0xF0 {
+        3
+    } else {
+        2
+    }
+}
+
+/// The position after the character unit at `pos`, never past `end`.
+@inline
+priv fn skip_unit(src: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end {
+        return pos
+    }
+    let next = pos + unit_len(src[pos])
+    if next > end { end } else { next }
+}
+
+/// The byte length of the JavaScript white space character at `pos` (what `String.trim`
+/// removes), or 0 when the bytes at `pos` are something else.
+priv fn js_space_at(src: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end {
+        return 0
+    }
+    let c = src[pos]
+    if c == ' ' || (c >= 9 && c <= 13) {
+        return 1
+    }
+    if c < 0xC2 {
+        return 0
+    }
+    if c == 0xC2 {
+        return if pos + 1 < end && src[pos + 1] == 0xA0 { 2 } else { 0 }
+    }
+    if pos + 2 >= end {
+        return 0
+    }
+    let d = src[pos + 1]
+    let e = src[pos + 2]
+    if c == 0xE1 {
+        return if d == 0x9A && e == 0x80 { 3 } else { 0 }
+    }
+    if c == 0xE2 {
+        if d == 0x80 && ((e >= 0x80 && e <= 0x8A) || e == 0xA8 || e == 0xA9 || e == 0xAF) {
+            return 3
+        }
+        return if d == 0x81 && e == 0x9F { 3 } else { 0 }
+    }
+    if c == 0xE3 {
+        return if d == 0x80 && e == 0x80 { 3 } else { 0 }
+    }
+    if c == 0xEF {
+        return if d == 0xBB && e == 0xBF { 3 } else { 0 }
+    }
+    0
+}
+
+/// `[from, to)` without leading JavaScript white space: the new start.
+priv fn js_trim_start(src: [u8], from: u64, to: u64) -> u64 {
+    let p = from
+    loop {
+        let n = js_space_at(src, p, to)
+        if n == 0 {
+            break
+        }
+        p += n
+    }
+    p
+}
+
+/// `[from, to)` without trailing JavaScript white space: the new end.
+priv fn js_trim_end(src: [u8], from: u64, to: u64) -> u64 {
+    let p = to
+    while p > from {
+        if p >= from + 1 && js_space_at(src, p - 1, to) == 1 {
+            p -= 1
+        } else if p >= from + 2 && js_space_at(src, p - 2, to) == 2 {
+            p -= 2
+        } else if p >= from + 3 && js_space_at(src, p - 3, to) == 3 {
+            p -= 3
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Whether the bytes `[from, to)` of `src` spell `lit`.
+priv fn span_is(src: [u8], from: u64, to: u64, lit: str) -> bool {
+    let want: [u8] = lit
+    if to < from || to - from != want.len() || to > src.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if src[from + i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `src` continues with `lit` at `pos` (JavaScript's `startsWith(lit, pos)`).
+priv fn starts_with_at(src: [u8], pos: u64, lit: str) -> bool {
+    let want: [u8] = lit
+    if pos + want.len() > src.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if src[pos + i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The first position of byte `c` in `[from, to)`, or `to`.
+priv fn find_byte(src: [u8], from: u64, to: u64, c: u8) -> u64 {
+    let limit = if to < src.len() { to } else { src.len() }
+    if from >= limit {
+        return to
+    }
+    let p = std.bytes.find_byte(src, from, limit, c)
+    if p >= limit { to } else { p }
+}
+
+/// Whether the byte slice `word` spells `lit`.
+priv fn bytes_are(word: [u8], lit: str) -> bool {
+    let want: [u8] = lit
+    if word.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if word[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `[from, to)` holds a glob character: `*`, `?` or `[`.
+priv fn has_glob_chars(src: [u8], from: u64, to: u64) -> bool {
+    let hi = if to < src.len() { to } else { src.len() }
+    let i = from
+    while i < hi {
+        let c = src[i]
+        if c == '*' || c == '?' || c == '[' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether `[from, to)` holds quoting or an expansion: a backslash, a quote, `$`, a
+/// backtick, or `<(` / `>(`.
+priv fn has_embedded_structure(src: [u8], from: u64, to: u64) -> bool {
+    let hi = if to < src.len() { to } else { src.len() }
+    let i = from
+    while i < hi {
+        let c = src[i]
+        if c == '\\' || c == '\'' || c == '"' || c == '$' || c == '`' {
+            return true
+        }
+        if (c == '<' || c == '>') && i + 1 < hi && src[i + 1] == '(' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The position one UTF-16 code unit before `pos`: the start of the character that ends
+/// there, or its middle (two bytes in) for a character JavaScript stores as two units.
+priv fn unit_before(src: [u8], pos: u64) -> u64 {
+    if pos == 0 {
+        return 0
+    }
+    if pos > src.len() {
+        return pos - 1
+    }
+    let i = pos - 1
+    while i > 0 && src[i] >= 0x80 && src[i] < 0xC0 && pos - i < 4 {
+        i -= 1
+    }
+    if src[i] >= 0xF0 && pos - i == 4 {
+        return i + 2
+    }
+    if src[i] >= 0xC0 && pos - i == unit_len(src[i]) {
+        return i
+    }
+    pos - 1
+}

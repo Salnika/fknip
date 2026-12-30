@@ -1,0 +1,16 @@
+namespace fknip.plugins.vue_auto_import
+
+/// What auto imports depend on in a `.vue` file: its scripts, and the tags and
+/// expressions of its template.
+pub struct Component {
+    /// `<script>`, then `<script setup>`; empty without them.
+    pub script: str = ""
+    pub setup_script: str = ""
+    /// The elements used in the template, repeated as often as they occur.
+    pub tags: Vec<str> = []
+    /// The JavaScript of the template: directive values, dynamic arguments and
+    /// interpolations. Vue 3 only: `reads` is what Vue 2 templates give.
+    pub expressions: Vec<str> = []
+    /// The names a Vue 2 template takes from the component.
+    pub reads: Set<str> = Set.new()
+}

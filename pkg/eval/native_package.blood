@@ -1,0 +1,24 @@
+namespace fknip.eval
+
+// Functions of installed packages that fknip computes itself, because evaluating them takes
+// much longer and gives the same value.
+
+/// The value of calling the function `rec` of a package with `args`; `.None` for nearly
+/// every function, which is then evaluated.
+priv fn native_result(mut ev: Evaluator, rec: FuncRec, args: [u32]) -> Option<u32> {
+    if rec.name == S_PARSE && args.len() == 1 && ev.doc.kind(args[0]) == .Str && ev.modules[rec.module].path.ends_with("/node_modules/yaml/dist/public-api.js") {
+        return parsed_yaml(mut ev, args[0])
+    }
+    .None
+}
+
+/// `parse(text)` of the npm package `yaml`, version 2. A text it refuses is left to the
+/// package, for the error it throws.
+priv fn parsed_yaml(mut ev: Evaluator, text: u32) -> Option<u32> {
+    let source: str = ev.doc.as_str(text).to_owned()
+    let read = try fknip.data.parse_yaml_into(mut ev.doc, source)
+    match read {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}

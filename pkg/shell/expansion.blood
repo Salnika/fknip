@@ -1,0 +1,805 @@
+namespace fknip.shell
+
+// Expansions that start with `$` or a backtick. Each reader leaves its results in
+// `lx.result_*`: whether the value is the raw text, whether something expands, and the
+// part node when parts are being built. The text is appended to the text stack when a
+// value or parts are being built.
+
+/// Reads the construct at the `$` the lexer stands on. `in_dq` says it is inside double
+/// quotes.
+priv fn read_dollar(mut t: Script, mut lx: Lx, src: [u8], in_dq: bool) {
+    let dollar_pos = lx.pos
+    lx.pos += 1
+    let len = lx.end
+    let bp = lx.build_parts
+    let bt = bp || lx.build_value
+    lx.result_raw = true
+    lx.result_expands = false
+    lx.result_part = 0
+    if lx.pos >= len {
+        if bt {
+            t.work.txt.push('$')
+        }
+        return
+    }
+    let logical = skip_continuations(src, lx.pos, len)
+    if logical > lx.pos && at(src, logical) == '(' && at(src, logical + 1) != '(' {
+        lx.pos = logical
+    }
+    let ch = src[lx.pos]
+    if ch == '(' {
+        if lx.pos + 1 < len && src[lx.pos + 1] == '(' {
+            let saved_pos = lx.pos
+            let fault_mark = t.work.faults.len()
+            read_arithmetic_expansion(mut t, mut lx, src, dollar_pos)
+            if !lx.not_arithmetic {
+                return
+            }
+            t.work.faults.truncate(fault_mark)
+            lx.pos = saved_pos
+        }
+        read_command_substitution(mut t, mut lx, src, dollar_pos)
+        return
+    }
+    if ch == '{' {
+        let after = if lx.pos + 1 < len { src[lx.pos + 1] } else { 0 }
+        if after == ' ' || after == '\t' || after == '\n' {
+            read_brace_substitution(mut t, mut lx, src, 1)
+            return
+        }
+        if after == '|' {
+            read_brace_substitution(mut t, mut lx, src, 2)
+            return
+        }
+        read_parameter_expansion(mut t, mut lx, src, in_dq)
+        return
+    }
+    if ch == '\'' {
+        lx.pos += 1
+        if bt {
+            let quote_pos = lx.pos - 1
+            let tm = t.work.txt.len()
+            let r = decode_ansi_c(src, lx.pos, lx.end, mut t.work.txt)
+            lx.pos = r.end
+            if !r.closed {
+                lex_fault(mut t, lx, quote_pos, "unterminated ANSI-C quote")
+            }
+            if bp {
+                let n = node_at(mut t, lx, .AnsiCQuoted, dollar_pos, lx.pos)
+                let txt = std.mem.take(mut t.work.txt)
+                set_value(mut t, n, txt[tm..txt.len()])
+                t.work.txt = txt
+                lx.result_part = n
+            }
+        } else {
+            skip_ansi_c(mut t, mut lx, src)
+        }
+        lx.result_raw = false
+        return
+    }
+    if ch == '"' {
+        lx.pos += 1
+        let tm = t.work.txt.len()
+        let km = t.work.ids.len()
+        read_double_quoted(mut t, mut lx, src, in_dq)
+        lx.result_raw = false
+        lx.result_expands = lx.dq_expands
+        if bp {
+            lx.result_part = quoted_node(mut t, lx, .LocaleString, dollar_pos, dollar_pos + 2, km, tm)
+        }
+        return
+    }
+    if ch == '@' || ch == '*' || ch == '#' || ch == '?' || ch == '-' || ch == '$' || ch == '!' || (ch >= '0' && ch <= '9') {
+        lx.pos += 1
+        if bt {
+            t.work.txt.push_bytes(src[lx.pos - 2..lx.pos])
+        }
+        if bp {
+            lx.result_part = node_at(mut t, lx, .SimpleExpansion, dollar_pos, lx.pos)
+        }
+        return
+    }
+    if is_id(ch, 1) {
+        let name_pos = lx.pos - 1
+        while lx.pos < len && is_id(src[lx.pos], 2) {
+            lx.pos += 1
+        }
+        if bt {
+            t.work.txt.push_bytes(src[name_pos..lx.pos])
+        }
+        if bp {
+            lx.result_part = node_at(mut t, lx, .SimpleExpansion, dollar_pos, lx.pos)
+        }
+        return
+    }
+    if ch == '[' {
+        let fault_mark = t.work.faults.len()
+        let close = find_closing_arith_bracket(mut t, mut lx, src, lx.pos + 1, lx.end)
+        if close != -1 {
+            let body_start = lx.pos + 1
+            lx.pos = close.to_u64() + 1
+            if bt {
+                t.work.txt.push_bytes(src[dollar_pos..lx.pos])
+            }
+            if bp {
+                lx.result_part = arith_part(mut t, lx, src, body_start - 2, body_start, close.to_u64())
+            }
+            return
+        }
+        t.work.faults.truncate(fault_mark)
+    }
+    if bt {
+        t.work.txt.push('$')
+    }
+}
+
+/// An `ArithmeticExpansion` part over `[pos, lx.pos)` whose expression is the source
+/// `[body_start, body_end)`.
+priv fn arith_part(mut t: Script, lx: Lx, src: [u8], pos: u64, body_start: u64, body_end: u64) -> u32 {
+    let n = node_at(mut t, lx, .ArithmeticExpansion, pos, lx.pos)
+    let e = arith_expression(mut t, src, lx.base, body_start, body_end, lx.depth, lx.depth + 1)
+    if e != 0 {
+        set_kid(mut t, n, e)
+    }
+    n
+}
+
+/// Steps over an arithmetic body; the lexer stands on the `((`. Returns where the body
+/// ends. Sets `lx.not_arithmetic` when the parentheses turn out to be a command, and
+/// `lx.arith_unterminated` when the input ends first.
+priv fn scan_arithmetic_body(mut t: Script, mut lx: Lx, src: [u8]) -> u64 {
+    lx.not_arithmetic = false
+    lx.arith_unterminated = false
+    lx.pos += 2
+    let depth: u32 = 1
+    let paren_depth: i64 = 0
+    let parent_paren_depth: i64 = 0
+    let om = t.work.arith_opens.len()
+    let reported = false
+    let len = lx.end
+    while lx.pos < len && depth > 0 {
+        let c = src[lx.pos]
+        if c == '\\' {
+            lx.pos = if lx.pos + 1 < len { after_escape(src, lx.pos) } else { lx.pos + 1 }
+        } else if c == '\'' {
+            lx.pos += 1
+            skip_sq(mut lx, src)
+        } else if c == '"' {
+            lx.pos += 1
+            skip_dq(mut t, mut lx, src)
+        } else if c == '`' {
+            lx.pos += 1
+            while lx.pos < len && src[lx.pos] != '`' {
+                if src[lx.pos] == '\\' {
+                    lx.pos += 1
+                }
+                lx.pos += 1
+            }
+            if lx.pos < len {
+                lx.pos += 1
+            }
+        } else if c == '$' && lx.pos + 2 < len && src[lx.pos + 1] == '(' && src[lx.pos + 2] != '(' {
+            let dollar_pos = lx.pos
+            lx.pos += 2
+            let _ = extract_balanced(mut t, mut lx, src, true, false)
+            if lx.unbalanced {
+                lex_fault(mut t, lx, dollar_pos, "unterminated command substitution")
+            }
+        } else if c == '$' && lx.pos + 1 < len && src[lx.pos + 1] == '{' {
+            let close = find_closing_brace(mut t, mut lx, src, lx.pos + 2, len)
+            lx.pos = if close == -1 { len } else { close.to_u64() + 1 }
+        } else if (c == '<' || c == '>') && lx.pos + 1 < len && src[lx.pos + 1] == '(' {
+            lx.pos += 2
+            let _ = extract_balanced(mut t, mut lx, src, true, false)
+        } else if c == '(' {
+            if lx.pos > 0 && src[lx.pos - 1] == '$' && at(src, lx.pos + 1) == '(' {
+                if depth == 1 {
+                    parent_paren_depth = paren_depth
+                } else {
+                    t.work.arith_opens.push(paren_depth)
+                }
+                depth += 1
+                paren_depth = 0
+                if depth + lx.depth > MAX_NESTING && !reported {
+                    lex_fault(mut t, lx, lx.pos - 1, "maximum arithmetic expansion nesting depth exceeded")
+                    reported = true
+                }
+                lx.pos += 2
+            } else {
+                paren_depth += 1
+                if paren_depth + depth.to_i64() - 1 + lx.depth.to_i64() > MAX_NESTING.to_i64() && !reported {
+                    lex_fault(mut t, lx, lx.pos, "maximum arithmetic expression nesting depth exceeded")
+                    reported = true
+                }
+                lx.pos += 1
+            }
+        } else if c == ')' && paren_depth > 0 {
+            paren_depth -= 1
+            lx.pos += 1
+        } else if c == ')' && lx.pos + 1 < len && src[lx.pos + 1] == ')' {
+            depth -= 1
+            if depth == 0 {
+                lx.pos += 2
+                break
+            }
+            if depth == 1 {
+                paren_depth = parent_paren_depth
+            } else {
+                paren_depth = t.work.arith_opens[t.work.arith_opens.len() - 1]
+                if t.work.arith_opens.len() > 0 { t.work.arith_opens.truncate(t.work.arith_opens.len() - 1) }
+            }
+            lx.pos += 2
+        } else if c == ')' && depth == 1 {
+            lx.not_arithmetic = true
+            t.work.arith_opens.truncate(om)
+            return 0
+        } else {
+            lx.pos += 1
+        }
+    }
+    t.work.arith_opens.truncate(om)
+    if depth > 0 {
+        lx.arith_unterminated = true
+        return lx.pos
+    }
+    lx.pos - 2
+}
+
+/// Reads `$(( ... ))`; the lexer stands on the `((`.
+priv fn read_arithmetic_expansion(mut t: Script, mut lx: Lx, src: [u8], dollar_pos: u64) {
+    let body_start = lx.pos + 2
+    let body_end = scan_arithmetic_body(mut t, mut lx, src)
+    if lx.not_arithmetic {
+        return
+    }
+    if lx.arith_unterminated {
+        lex_fault(mut t, lx, dollar_pos, "unterminated arithmetic expansion")
+    }
+    if lx.build_parts || lx.build_value {
+        push_span(mut t.work.txt, src, dollar_pos, lx.pos)
+    }
+    lx.result_raw = true
+    lx.result_expands = false
+    lx.result_part = 0
+    if lx.build_parts {
+        lx.result_part = arith_part(mut t, lx, src, dollar_pos, body_start, body_end)
+    }
+}
+
+/// Reads `$( ... )`; the lexer stands on the `(`.
+priv fn read_command_substitution(mut t: Script, mut lx: Lx, src: [u8], dollar_pos: u64) {
+    let open_pos = lx.pos
+    lx.pos += 1
+    let inner_end = extract_balanced(mut t, mut lx, src, true, false)
+    if lx.unbalanced {
+        lex_fault(mut t, lx, dollar_pos, "unterminated command substitution")
+    }
+    if lx.build_parts || lx.build_value {
+        if open_pos == dollar_pos + 1 {
+            push_span(mut t.work.txt, src, dollar_pos, lx.pos)
+        } else {
+            t.work.txt.push('$')
+            push_span(mut t.work.txt, src, open_pos, lx.pos)
+        }
+    }
+    lx.result_raw = open_pos == dollar_pos + 1
+    lx.result_expands = true
+    lx.result_part = 0
+    if lx.build_parts {
+        lx.result_part = script_part(mut t, lx, src, .CommandExpansion, dollar_pos, open_pos + 1, inner_end, !lx.unbalanced)
+    }
+}
+
+/// Reads `${ command; }` (`skip` 1) or `${| command; }` (`skip` 2); the lexer stands on
+/// the `{`.
+priv fn read_brace_substitution(mut t: Script, mut lx: Lx, src: [u8], skip: u64) {
+    let dollar_pos = lx.pos - 1
+    lx.pos += skip
+    let len = lx.end
+    let depth: u64 = 1
+    let start = lx.pos
+    while lx.pos < len {
+        let c = src[lx.pos]
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                lx.pos += 1
+                break
+            }
+        } else if c == '\'' {
+            lx.pos += 1
+            skip_sq(mut lx, src)
+            continue
+        } else if c == '"' {
+            lx.pos += 1
+            skip_dq(mut t, mut lx, src)
+            continue
+        } else if c == '\\' {
+            lx.pos += 1
+        }
+        lx.pos += 1
+    }
+    lx.result_raw = true
+    lx.result_expands = true
+    lx.result_part = 0
+    if lx.build_parts || lx.build_value {
+        push_span(mut t.work.txt, src, dollar_pos, lx.pos)
+        if lx.build_parts {
+            let raw_end = if lx.pos > start { unit_before(src, lx.pos) } else { start }
+            let hi = if raw_end < src.len() { raw_end } else { src.len() }
+            let from = js_trim_start(src, start, hi)
+            let to = js_trim_end(src, from, hi)
+            lx.result_part = script_part(mut t, lx, src, .CommandExpansion, dollar_pos, from, to, false)
+        }
+    }
+}
+
+/// Reads a backtick command substitution; the lexer stands on the opening backtick.
+/// The value is the command with its backslash escapes removed.
+priv fn read_backtick(mut t: Script, mut lx: Lx, src: [u8], in_dq: bool) {
+    lx.pos += 1
+    let len = lx.end
+    let start = lx.pos
+    lx.result_raw = false
+    lx.result_expands = true
+    lx.result_part = 0
+    if !lx.build_parts && !lx.build_value {
+        while lx.pos < len && src[lx.pos] != '`' {
+            if src[lx.pos] == '\\' && lx.pos + 1 < len {
+                lx.pos += 1
+            }
+            lx.pos += 1
+        }
+        if lx.pos < len {
+            lx.pos += 1
+        } else {
+            lex_fault(mut t, lx, start - 1, "unterminated backtick")
+        }
+        return
+    }
+    let tm = t.work.txt.len()
+    let has_escapes = false
+    while lx.pos < len && src[lx.pos] != '`' {
+        if src[lx.pos] == '\\' {
+            has_escapes = true
+            break
+        }
+        lx.pos += 1
+    }
+    push_span(mut t.work.txt, src, start, lx.pos)
+    if has_escapes {
+        while lx.pos < len && src[lx.pos] != '`' {
+            if src[lx.pos] == '\\' {
+                lx.pos += 1
+                if lx.pos < len {
+                    let c = src[lx.pos]
+                    if !(c == '$' || c == '`' || c == '\\' || (in_dq && c == '"')) {
+                        t.work.txt.push('\\')
+                    }
+                    lx.pos = push_unit(mut t.work.txt, src, lx.pos)
+                }
+            } else {
+                let run_start = lx.pos
+                while lx.pos < len && src[lx.pos] != '`' && src[lx.pos] != '\\' {
+                    lx.pos += 1
+                }
+                t.work.txt.push_bytes(src[run_start..lx.pos])
+            }
+        }
+    }
+    let inner_end = lx.pos
+    if lx.pos < len {
+        lx.pos += 1
+    } else {
+        lex_fault(mut t, lx, start - 1, "unterminated backtick")
+    }
+    if !lx.build_parts {
+        return
+    }
+    if !has_escapes {
+        lx.result_part = script_part(mut t, lx, src, .CommandExpansion, start - 1, start, inner_end, false)
+        return
+    }
+    // The decoded command is no longer a piece of the source: it becomes a source of its own.
+    let n = node_at(mut t, lx, .CommandExpansion, start - 1, lx.pos)
+    if lx.depth <= MAX_NESTING {
+        let txt = std.mem.take(mut t.work.txt)
+        let decoded_base = add_source(mut t, txt[tm..txt.len()])
+        t.work.txt = txt
+        let decoded_end = t.sources[t.sources.len() - 1]
+        let decoded: Vec<u8> = []
+        let arena: [u8] = t.arena
+        decoded.push_bytes(arena[decoded_base.to_u64()..decoded_end.to_u64()])
+        let script = parse_region(mut t, decoded, decoded_base, 0, decoded.len(), lx.depth + 1, false, true)
+        set_kid(mut t, n, script)
+    }
+    lx.result_part = n
+}
+
+/// Reads `${ ... }`; the lexer stands on the `{`.
+priv fn read_parameter_expansion(mut t: Script, mut lx: Lx, src: [u8], in_dq: bool) {
+    let len = lx.end
+    let start = lx.pos
+    lx.pos += 1
+    let depth: u32 = 1
+    let reported = false
+    while lx.pos < len && depth > 0 {
+        let ch = src[lx.pos]
+        if ch == '$' {
+            let nx = if lx.pos + 1 < len { src[lx.pos + 1] } else { 0 }
+            if nx == '{' {
+                depth += 1
+                if lx.depth + depth > MAX_NESTING && !reported {
+                    lex_fault(mut t, lx, lx.pos, "maximum parameter expansion nesting depth exceeded")
+                    reported = true
+                }
+                lx.pos += 2
+                continue
+            }
+            if nx == '$' {
+                lx.pos += 2
+                continue
+            }
+            if nx == '(' {
+                let dollar_pos = lx.pos
+                lx.pos += 2
+                let _ = extract_balanced(mut t, mut lx, src, true, false)
+                if lx.unbalanced {
+                    lex_fault(mut t, lx, dollar_pos, "unterminated command substitution")
+                }
+                continue
+            }
+        } else if ch == '`' {
+            lx.pos += 1
+            while lx.pos < len && src[lx.pos] != '`' {
+                if src[lx.pos] == '\\' {
+                    lx.pos += 1
+                }
+                lx.pos += 1
+            }
+            if lx.pos < len {
+                lx.pos += 1
+            }
+            continue
+        } else if ch == '}' {
+            depth -= 1
+            if depth == 0 {
+                lx.pos += 1
+                break
+            }
+        } else if ch == '\\' {
+            if lx.pos + 1 < len {
+                lx.pos += 1
+            }
+        } else if ch == '\'' {
+            lx.pos += 1
+            if lx.pos > start + 1 && src[lx.pos - 2] == '$' {
+                skip_ansi_c(mut t, mut lx, src)
+            } else {
+                skip_sq(mut lx, src)
+            }
+            continue
+        } else if ch == '"' {
+            lx.pos += 1
+            skip_dq(mut t, mut lx, src)
+            continue
+        }
+        lx.pos += 1
+    }
+    let closed = depth == 0
+    if !closed {
+        lex_fault(mut t, lx, start - 1, "unterminated parameter expansion")
+    }
+    if lx.build_parts || lx.build_value {
+        push_span(mut t.work.txt, src, start - 1, lx.pos)
+    }
+    lx.result_raw = true
+    lx.result_expands = false
+    lx.result_part = 0
+    if lx.build_parts {
+        let inner_end = if closed { lx.pos - 1 } else { lx.pos }
+        let hi = if inner_end < src.len() { inner_end } else { src.len() }
+        lx.result_part = parse_param_inner(mut t, mut lx, src, start + 1, if hi < start + 1 { start + 1 } else { hi }, in_dq)
+    }
+}
+
+/// The end of the parameter name that starts at `i`, no further than `e`: one special
+/// character, a run of digits, or an identifier.
+priv fn scan_param_name(src: [u8], start: u64, e: u64) -> u64 {
+    let i = start
+    if i >= e {
+        return i
+    }
+    let c = src[i]
+    if c == '@' || c == '*' || c == '#' || c == '?' || c == '-' || c == '$' || c == '!' {
+        return i + 1
+    }
+    if c >= '0' && c <= '9' {
+        while i < e && src[i] >= '0' && src[i] <= '9' {
+            i += 1
+        }
+        return i
+    }
+    if is_id(c, 1) {
+        i += 1
+        while i < e && is_id(src[i], 2) {
+            i += 1
+        }
+    }
+    i
+}
+
+/// The end of the nested shell construct that starts at `start` (a backtick string,
+/// `${`, `$(`, `<(`), or `start` when there is none.
+priv fn find_nested_shell_end(mut t: Script, mut lx: Lx, src: [u8], start: u64, end: u64, quoted: bool) -> u64 {
+    let ch = at(src, start)
+    if ch == '`' {
+        let pos = start + 1
+        while pos < end {
+            let c = src[pos]
+            if c == '\\' {
+                pos += 2
+                continue
+            }
+            pos += 1
+            if c == '`' {
+                return pos
+            }
+        }
+        return end
+    }
+    let close: i64 = -1
+    if ch == '$' {
+        let nx = start + 1
+        if nx < end && src[nx] == '{' {
+            close = find_closing_brace(mut t, mut lx, src, nx + 1, end)
+        } else {
+            let open = skip_continuations(src, nx, end)
+            if open >= end || src[open] != '(' {
+                return start
+            }
+            close = find_closing_paren(mut t, mut lx, src, open + 1, end)
+        }
+    } else {
+        let open = start + 1
+        if quoted || (ch != '<' && ch != '>') || open >= end || src[open] != '(' {
+            return start
+        }
+        close = find_closing_paren(mut t, mut lx, src, open + 1, end)
+    }
+    if close == -1 { end } else { close.to_u64() + 1 }
+}
+
+/// The first `target` in `[from, e)` that is outside braces, quotes and (with `nested`)
+/// nested shell constructs, or -1. `ternaries` pairs each `?` with a later `:`.
+priv fn find_unnested(mut t: Script, mut lx: Lx, src: [u8], from: u64, e: u64, target: u8, ternaries: bool, nested: bool) -> i64 {
+    let depth: u64 = 0
+    let ternary: u64 = 0
+    let i = from
+    while i < e {
+        let c = src[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '{' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if c == '}' {
+            if depth > 0 {
+                depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' {
+            i += 1
+            while i < e && src[i] != '\'' {
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if c == '"' {
+            i += 1
+            while i < e {
+                let q = src[i]
+                if q == '"' {
+                    break
+                }
+                if q == '\\' {
+                    i += 2
+                    continue
+                }
+                if nested {
+                    let ne = find_nested_shell_end(mut t, mut lx, src, i, e, true)
+                    if ne > i {
+                        i = ne
+                        continue
+                    }
+                }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if nested {
+            let ne = find_nested_shell_end(mut t, mut lx, src, i, e, false)
+            if ne > i {
+                i = ne
+                continue
+            }
+        }
+        if ternaries && depth == 0 {
+            if c == '?' {
+                ternary += 1
+                i += 1
+                continue
+            }
+            if c == ':' && ternary > 0 {
+                ternary -= 1
+                i += 1
+                continue
+            }
+        }
+        if c == target && depth == 0 {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Adds the operation node of a parameter expansion over `[pos, e)`.
+priv fn operation_node(mut t: Script, lx: Lx, kind: Kind, pos: u64, e: u64, operator_end: u64, op: Op) -> u32 {
+    let n = node_at(mut t, lx, kind, pos, e)
+    t.nodes[n.to_u64()].a = lx.base + operator_end.to_u32()
+    t.nodes[n.to_u64()].op = op
+    n
+}
+
+/// Builds the `ParameterExpansion` node for `${...}` whose inside is `[s, e)`: the
+/// parameter, an optional `!` or `#` prefix, a subscript and one operation.
+priv fn parse_param_inner(mut t: Script, mut lx: Lx, src: [u8], s: u64, e: u64, in_dq: bool) -> u32 {
+    let result = node_at(mut t, lx, .ParameterExpansion, s - 2, lx.pos)
+    t.nodes[result.to_u64()].a = lx.base + s.to_u32()
+    t.nodes[result.to_u64()].b = lx.base + s.to_u32()
+    if e <= s {
+        return result
+    }
+    let ilen = e - s
+    let i = s
+    let bang = false
+    if ilen > 1 && src[s] == '!' {
+        t.nodes[result.to_u64()].op = .Bang
+        bang = true
+        i = s + 1
+    }
+    if ilen > 1 && src[s] == '#' {
+        let name_end = scan_param_name(src, s + 1, e)
+        let parameter_end = name_end
+        let index_end: i64 = -1
+        if parameter_end < e && src[parameter_end] == '[' {
+            index_end = find_closing_bracket(mut t, mut lx, src, parameter_end + 1, e)
+            if index_end != -1 {
+                parameter_end = index_end.to_u64() + 1
+            }
+        }
+        if name_end > s + 1 && parameter_end == e {
+            t.nodes[result.to_u64()].op = .Hash
+            t.nodes[result.to_u64()].a = lx.base + (s + 1).to_u32()
+            t.nodes[result.to_u64()].b = lx.base + name_end.to_u32()
+            if index_end != -1 {
+                let w = sub_field_word(mut t, mut lx, src, name_end + 1, index_end.to_u64(), 2)
+                set_kid(mut t, result, w)
+                set_flag(mut t, result, F_ONE)
+            }
+            return result
+        }
+    }
+    let name_start = i
+    i = scan_param_name(src, i, e)
+    t.nodes[result.to_u64()].a = lx.base + name_start.to_u32()
+    t.nodes[result.to_u64()].b = lx.base + i.to_u32()
+    let index: u32 = 0
+    if i < e && src[i] == '[' {
+        let close = find_closing_bracket(mut t, mut lx, src, i + 1, e)
+        if close != -1 {
+            index = sub_field_word(mut t, mut lx, src, i + 1, close.to_u64(), 2)
+            i = close.to_u64() + 1
+        }
+    }
+    if i >= e {
+        if index != 0 {
+            set_kid(mut t, result, index)
+            set_flag(mut t, result, F_ONE)
+        }
+        return result
+    }
+    let pos = i
+    let op_char = src[i]
+    let next_char = if i + 1 < e { src[i + 1] } else { 0 }
+    let default_char = if op_char == ':' { next_char } else { op_char }
+    let operation: u32 = 0
+    if default_char == '-' || default_char == '=' || default_char == '+' || default_char == '?' {
+        let colon = op_char == ':'
+        let operand_start = i + (if colon { 2 } else { 1 })
+        let op = match default_char {
+            '-' => if colon { Op.ColonDash } else { Op.Dash },
+            '=' => if colon { Op.ColonEq } else { Op.Eq },
+            '+' => if colon { Op.ColonPlus } else { Op.Plus },
+            _ => if colon { Op.ColonQuestion } else { Op.Question },
+        }
+        operation = operation_node(mut t, lx, .Default, pos, e, operand_start, op)
+        let w = sub_field_word(mut t, mut lx, src, operand_start, e, if in_dq { 1 } else { 0 })
+        set_kid(mut t, operation, w)
+    } else if op_char == ':' {
+        i += 1
+        let colon = find_unnested(mut t, mut lx, src, i, e, ':', true, true)
+        operation = operation_node(mut t, lx, .Slice, pos, e, i, .Colon)
+        let offset = sub_field_word(mut t, mut lx, src, i, if colon == -1 { e } else { colon.to_u64() }, 2)
+        if colon == -1 {
+            set_kid(mut t, operation, offset)
+        } else {
+            let length = sub_field_word(mut t, mut lx, src, colon.to_u64() + 1, e, 2)
+            set_kids2(mut t, operation, offset, length)
+            set_flag(mut t, operation, F_TWO)
+        }
+    } else if op_char == '#' || op_char == '%' {
+        let doubled = next_char == op_char
+        let op = if op_char == '#' { if doubled { Op.HashHash } else { Op.Hash } } else if doubled { Op.PercentPercent } else { Op.Percent }
+        let operand_start = i + (if doubled { 2 } else { 1 })
+        operation = operation_node(mut t, lx, .Remove, pos, e, operand_start, op)
+        let w = sub_field_word(mut t, mut lx, src, operand_start, e, 0)
+        set_kid(mut t, operation, w)
+    } else if op_char == '/' {
+        i += 1
+        let op = Op.Slash
+        if next_char == '/' || next_char == '#' || next_char == '%' {
+            op = if next_char == '/' { Op.SlashSlash } else if next_char == '#' { Op.SlashHash } else { Op.SlashPercent }
+            i += 1
+        }
+        let separator_start = i
+        if next_char == '/' {
+            separator_start = skip_continuations(src, i, e)
+            if separator_start < e && src[separator_start] == '/' {
+                separator_start += 1
+            }
+        }
+        let sep = find_unnested(mut t, mut lx, src, separator_start, e, '/', false, false)
+        let pattern_end = if sep == -1 { e } else { sep.to_u64() }
+        operation = operation_node(mut t, lx, .Replace, pos, e, i, op)
+        let pattern = sub_field_word(mut t, mut lx, src, i, pattern_end, 0)
+        let replacement = sub_field_word(mut t, mut lx, src, if sep == -1 { e } else { pattern_end + 1 }, e, 0)
+        set_kids2(mut t, operation, pattern, replacement)
+    } else if op_char == '^' || op_char == ',' {
+        let doubled = next_char == op_char
+        let op = if op_char == '^' { if doubled { Op.CaretCaret } else { Op.Caret } } else if doubled { Op.CommaComma } else { Op.Comma }
+        let operand_start = i + (if doubled { 2 } else { 1 })
+        operation = operation_node(mut t, lx, .CaseModification, pos, e, operand_start, op)
+        if operand_start != e {
+            let w = sub_field_word(mut t, mut lx, src, operand_start, e, 0)
+            set_kid(mut t, operation, w)
+        }
+    } else if bang && index == 0 && i + 1 == e && (op_char == '@' || op_char == '*') {
+        operation = operation_node(mut t, lx, .Names, pos, e, e, if op_char == '@' { Op.At } else { Op.Star })
+    } else if op_char == '@' {
+        operation = operation_node(mut t, lx, .Transform, pos, e, pos + 1, .At)
+        let w = sub_field_word(mut t, mut lx, src, i + 1, e, 0)
+        set_kid(mut t, operation, w)
+    } else {
+        operation = operation_node(mut t, lx, .Unknown, pos, e, e, .None)
+    }
+    if index != 0 {
+        set_kids2(mut t, result, index, operation)
+        set_flag(mut t, result, F_ONE)
+    } else {
+        set_kid(mut t, result, operation)
+    }
+    set_flag(mut t, result, F_TWO)
+    result
+}

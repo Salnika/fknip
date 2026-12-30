@@ -1,0 +1,48 @@
+namespace fknip.plugins.vue_auto_import
+
+/// Adds to `out` the name of every identifier of `source`, property names included
+/// (knip: `collectIdentifiers`). `path` picks the grammar. A source with a syntax error
+/// adds nothing: `item of items` in a `v-for` is one.
+///
+/// `imported_components` receives the names imported from `#components`, in order, each
+/// once.
+pub fn collect_identifiers(mut ast: fknip.syntax.Ast, source: str, path: str, mut out: Set<str>, mut imported_components: Vec<str>) {
+    fknip.syntax.parse(source, fknip.syntax.Lang.of_path(path), mut ast)
+    let a: view fknip.syntax.Ast = ast
+    let stack: Vec<u32> = [a.root]
+    let children: Vec<u32> = []
+    while stack.len() > 0 {
+        let n = stack.pop() ?? 0
+        let kind = a.nodes[n].kind
+        if kind == .Identifier {
+            let name = a.name(source, n)
+            if !out.contains_str(name) {
+                let _ = out.insert(name.to_owned())
+            }
+        } else if kind == .ImportDeclaration && a.string_value(source, a.child(n, .Source)) == "#components" {
+            for spec in a.list(n, .Specifiers) {
+                if a.kind(spec) == .ImportSpecifier {
+                    let name = imported_name(a, source, a.child(spec, .Imported))
+                    if !imported_components.contains(name) {
+                        imported_components.push(name)
+                    }
+                }
+            }
+        }
+        children.clear()
+        a.each_child(n, { c => children.push(c) })
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            stack.push(children[i])
+        }
+    }
+}
+
+/// The name an import or export specifier gives: `a` or `"a"`.
+priv fn imported_name(a: fknip.syntax.Ast, source: str, n: u32) -> str {
+    if a.kind(n) == .Identifier {
+        return a.name(source, n).to_owned()
+    }
+    a.string_value(source, n).to_owned()
+}

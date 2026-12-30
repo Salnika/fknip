@@ -1,0 +1,48 @@
+namespace fknip.extract
+
+/// The packages whose presence turns the Stylus compiler on.
+priv const STYLUS_DEPENDENCIES: [str; 1] = ["stylus"]
+
+/// The Stylus compiler (knip's `compilers/stylus.ts`): the `@import`s and `@require`s
+/// of a `.styl` file as JavaScript imports. A relative import without extension names
+/// `x.styl` or `x/index.styl`; globs are left out.
+pub fn compile_stylus(text: str) -> str {
+    let out = ""
+    if !std.text.contains(text, "@import") && !std.text.contains(text, "@require") {
+        return out
+    }
+    let .Some(re) = compiled(STYLUS_IMPORT) else {
+        return out
+    }
+    let count: u64 = 0
+    let at: u64 = 0
+    while re.captures(text, at) is .Some(caps) {
+        let .Some(whole) = caps[0] else {
+            break
+        }
+        at = after_match(whole)
+        let spec = own(group_text(text, caps, 1))
+        if spec.len() == 0 || std.text.contains(spec, "*") {
+            continue
+        }
+        let bare = is_scoped_package(spec)
+        if is_tilde_package(spec) {
+            spec = own(spec[1..])
+            bare = true
+        }
+        if bare {
+            push_style_import(mut out, mut count, spec)
+            continue
+        }
+        let relative = ensure_relative(spec)
+        let dir = fknip.vfs.dirname(relative)
+        let name = fknip.vfs.basename(relative)
+        if name.ends_with(".styl") || name.ends_with(".stylus") || name.ends_with(".css") {
+            push_style_import(mut out, mut count, "$dir/$name")
+        } else {
+            push_style_import(mut out, mut count, "$dir/$name.styl")
+            push_style_import(mut out, mut count, "$dir/$name/index.styl")
+        }
+    }
+    out
+}

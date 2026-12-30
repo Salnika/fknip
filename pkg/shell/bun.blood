@@ -1,0 +1,257 @@
+namespace fknip.shell
+
+// `bun`, `bunx` and `nub` (knip: `binaries/resolvers/bun.ts`, `bunx.ts`, `nub.ts`).
+
+/// The commands of bun itself: anything else is a package script or a file to run.
+priv const BUN_COMMANDS: [str; 49] = [
+    "add", "audit", "auth", "build", "c", "check", "ci", "cloud", "completions", "config",
+    "create", "dedupe", "deploy", "discord", "exec", "feedback", "fmt", "fuzzilli", "getcompletes", "help",
+    "i", "info", "init", "install", "link", "lint", "list", "login", "logout", "outdated",
+    "patch", "patch-commit", "pm", "prune", "publish", "r", "remove", "repl", "rm", "run",
+    "test", "unlink", "uninstall", "update", "upgrade", "use", "whoami", "why", "x",
+]
+
+priv fn is_bun_command(name: str) -> bool {
+    for command in BUN_COMMANDS {
+        if command == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The file knip's resolver for scripts finds for `specifier` seen from the directory
+/// `dir` (knip: `_resolveSync`); `None` when there is none.
+priv fn resolve_script_file(mut st: Analyzer, specifier: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let options = fknip.resolve.directory_options()
+    match try st.resolver.resolve_from_dir(options, dir, specifier) {
+        .Ok(id) => .Some(st.resolver.paths.text(id).to_owned()),
+        .Err(_) => .None,
+    }
+}
+
+/// The modules `bun --preload x` loads, from the words before the command.
+priv fn bun_preloads(words: [ScriptArg], dir: str) -> Vec<fknip.model.Input> {
+    let parsed = parse_args(arg_values(words), ArgOptions {
+        strings: ["preload"],
+        aliases: [ArgAlias { name: "preload", others: ["r", "require", "import"] }],
+    })
+    let out: Vec<fknip.model.Input> = []
+    for v in parsed.get("preload") {
+        if !value_truthy(v) {
+            continue
+        }
+        let input = fknip.model.to_module(value_specifier(v))
+        input.dir = dir.clone()
+        out.push(input)
+    }
+    out
+}
+
+priv fn bun_arg_options() -> ArgOptions {
+    ArgOptions {
+        strings: ["cwd"],
+        booleans: ["bun", "bytecode", "compile", "development", "hot", "if-present", "minify", "production", "silent", "smol", "sourcemap", "splitting", "watch"],
+        aliases: [ArgAlias { name: "bun", others: ["b"] }],
+        store_positions: true,
+    }
+}
+
+priv fn bun_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, binary_name: str, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let binary = command_binary(binary_name, ctx, "")
+    let parsed = parse_args(arg_values(words), bun_arg_options())
+    let out: Vec<fknip.model.Input> = [binary]
+
+    if positional_is(parsed, 0, "x") {
+        let rest: Vec<ScriptArg> = []
+        for word in words {
+            if word.value != "x" {
+                rest.push(ScriptArg { value: word.value.clone(), text: word.text.clone() })
+            }
+        }
+        Vec.append_move(mut out, bunx_inputs(p, env, mut st, ctx, rest)?)
+        return out
+    }
+
+    let command = positional_name(parsed, 0)
+    let script = positional_name(parsed, 1)
+    let manifest = manifest_of(env, ctx.manifest)
+    if command == "run" && script.len() > 0 && has_script_name(manifest, script) {
+        if expand_script(p, env, mut st, ctx, script, args_after(words, script), ctx.manifest, ScriptTarget {}) is .Some(found) {
+            Vec.append_move(mut out, found)
+        }
+        return out
+    }
+    if command != "build" && command != "test" && command.len() > 0 && has_script_name(manifest, command) {
+        if expand_script(p, env, mut st, ctx, command, args_after(words, command), ctx.manifest, ScriptTarget {}) is .Some(found) {
+            Vec.append_move(mut out, found)
+        }
+        return out
+    }
+    if command == "build" {
+        let dir = match option_path(parsed, "cwd")? {
+            .Some(sub) => fknip.vfs.join(ctx.cwd, sub),
+            .None => ctx.cwd.clone(),
+        }
+        let html = false
+        for i in 1..parsed.positionals.len() {
+            let entry = fknip.model.to_production_entry(parsed.positionals[i].text)
+            entry.dir = dir.clone()
+            entry.allow_include_exports = true
+            out.push(entry)
+        }
+        for i in 1..parsed.positionals.len() {
+            if positional_text(parsed, i)?.ends_with(".html") {
+                html = true
+                break
+            }
+        }
+        if html {
+            let alias = fknip.model.to_alias("/*", ["./*"])
+            alias.dir = dir.clone()
+            out.push(alias)
+        }
+        return out
+    }
+    if command == "test" {
+        let at = parsed.positional_indices[0]
+        let inputs = plugin_or_fallback_inputs(p, env, mut st, ctx, "bun", words[at + 1..])?
+        if inputs.len() > 0 {
+            let _ = try inputs.remove(0)
+        }
+        Vec.append_move(mut inputs, bun_preloads(words[0..at], ""))
+        if option_path(parsed, "cwd")? is .Some(sub) {
+            default_dir(mut inputs, fknip.vfs.join(ctx.cwd, sub))?
+        }
+        Vec.append_move(mut out, move inputs)
+        return out
+    }
+    if command != "run" && is_bun_command(command) {
+        return out
+    }
+
+    let is_run = command == "run"
+    let which: u64 = if is_run { 1 } else { 0 }
+    if !positional_truthy(parsed, which) {
+        return out
+    }
+    let file_path = positional_text(parsed, which)?
+    let sub = option_path(parsed, "cwd")?
+    let dir = match sub {
+        .Some(sub_dir) => fknip.vfs.join(ctx.cwd, sub_dir),
+        .None => "",
+    }
+    let from = if dir.len() > 0 { dir.clone() } else { ctx.cwd.clone() }
+    let target = if fknip.vfs.is_absolute(file_path) { file_path.clone() } else { fknip.vfs.join(from, file_path) }
+    if resolve_script_file(mut st, target, from) is .Some(resolved) {
+        let entry = fknip.model.to_entry_path(resolved)
+        entry.optional = true
+        out.push(entry)
+        Vec.append_move(mut out, bun_preloads(words[0..parsed.positional_indices[which]], dir))
+        return out
+    }
+    if !is_run {
+        let over = if dir.len() > 0 { Forward { cwd: dir.clone() } } else { Forward {} }
+        let rest = if dir.len() > 0 { words } else { words[parsed.positional_indices[0]..] }
+        Vec.append_move(mut out, from_args(p, env, mut st, ctx, rest, over))
+        return out
+    }
+    let input = fknip.model.to_binary(file_path)
+    input.optional = true
+    input.dir = dir
+    out.push(input)
+    out
+}
+
+/// `bunx pkg args`, `bun x`, `nubx` (knip: `resolveX`).
+priv fn bunx_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let parsed = parse_args(arg_values(words), ArgOptions {
+        booleans: ["bun"],
+        aliases: [ArgAlias { name: "package", others: ["p"] }],
+    })
+    let has_specifier = positional_truthy(parsed, 0)
+    let package_specifier = if has_specifier { positional_text(parsed, 0)? } else { "" }
+    let specifier = fknip.resolve.strip_version_from_specifier(package_specifier)
+    let packages: Vec<str> = []
+    if !parsed.truthy("yes") {
+        for id in option_texts(parsed, "package")? {
+            packages.push(fknip.resolve.strip_version_from_specifier(id))
+        }
+    }
+    let command: Vec<fknip.model.Input> = []
+    if option_script(parsed, "shell-mode") is .Some(script) {
+        command = from_args(p, env, mut st, ctx, [script], Forward {})
+    }
+    let out: Vec<fknip.model.Input> = []
+    if specifier.len() > 0 {
+        if !package_specifier.contains("@") && !fknip.vfs.is_internal(specifier) {
+            out.push(optional_binary(specifier))
+        } else {
+            out.push(optional_dependency(specifier))
+        }
+    }
+    for id in packages {
+        out.push(optional_dependency(id))
+    }
+    Vec.append_move(mut out, move command)
+    let forwarded = from_args(p, env, mut st, ctx, args_from_positional(words, parsed, 0), Forward {})
+    for i in 1..forwarded.len() {
+        out.push(forwarded[i].clone())
+    }
+    out
+}
+
+/// The commands of nub itself.
+priv fn is_nub_command(name: str) -> bool {
+    match name {
+        "add" | "approve-builds" | "audit" | "ci" | "create" | "init" | "install" | "link" | "node" | "outdated" | "pm" | "publish" | "remove" | "unlink" | "update" | "why" => true,
+        _ => false,
+    }
+}
+
+priv fn nub_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, binary_name: str, words: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let out: Vec<fknip.model.Input> = [command_binary(binary_name, ctx, "")]
+    let parsed = parse_args(arg_values(words), ArgOptions {
+        strings: ["filter"],
+        booleans: ["recursive"],
+        aliases: [ArgAlias { name: "recursive", others: ["r"] }],
+    })
+    let command = positional_name(parsed, 0)
+    if command == "x" || command == "dlx" || command == "exec" {
+        let rest: Vec<ScriptArg> = []
+        for word in words {
+            if word.value != command {
+                rest.push(ScriptArg { value: word.value.clone(), text: word.text.clone() })
+            }
+        }
+        Vec.append_move(mut out, bunx_inputs(p, env, mut st, ctx, rest)?)
+        return out
+    }
+    if parsed.truthy("recursive") || parsed.truthy("filter") {
+        return out
+    }
+    let manifest = manifest_of(env, ctx.manifest)
+    if command == "run" || command == "watch" {
+        if !positional_truthy(parsed, 1) {
+            return out
+        }
+        if parsed.positionals[1].kind == .Text && has_script_name(manifest, parsed.positionals[1].text) {
+            return out
+        }
+        let script = positional_text(parsed, 1)?
+        let target = if fknip.vfs.is_absolute(script) { script.clone() } else { fknip.vfs.join(ctx.cwd, script) }
+        if resolve_script_file(mut st, target, ctx.cwd) is .Some(resolved) {
+            let entry = fknip.model.to_entry_path(resolved)
+            entry.optional = true
+            out.push(entry)
+        }
+        return out
+    }
+    if command.len() > 0 && (is_nub_command(command) || has_script_name(manifest, command)) {
+        return out
+    }
+    let args: Vec<ScriptArg> = [ScriptArg.of_text("node")]
+    Vec.append_move(mut args, copy_args(words))
+    Vec.append_move(mut out, from_args(p, env, mut st, ctx, args, Forward {}))
+    out
+}

@@ -1,0 +1,104 @@
+namespace fknip.vfs
+
+/// The largest file `read_text_nofollow` reads: far beyond any rule or config file.
+priv const NOFOLLOW_MAX_BYTES: u64 = 1_073_741_824
+
+/// The text of the file at `path`; `.None` when it is missing or cannot be read.
+///
+/// Bytes that are not valid UTF-8 are read lossily (each broken sequence becomes U+FFFD),
+/// as Node's `readFileSync(path, 'utf8')` does.
+///
+/// A leading UTF-8 byte order mark is **kept**, as the character U+FEFF. knip reads its
+/// sources with `readFileSync(path, 'utf8')`, which keeps the mark, and oxc-parser counts
+/// it as one UTF-16 unit. Measured with the real knip 6.59.0 on two files that differ
+/// only in the mark: an unused export on line 1 is reported as
+/// `{"line":1,"col":15,"pos":14}` with the mark and `{"line":1,"col":14,"pos":13}`
+/// without, and one on line 2 at `pos` 70 where the text without the mark has it at 69
+/// (its `col` is the same). Keeping the three bytes makes byte offsets convert to exactly
+/// those positions. U+FEFF is white space in JavaScript, so a lexer skips it. A reader
+/// that must not see the mark (JSON, as knip's `loadJSON`) takes `strip_bom(text)`.
+pub fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else {
+        return .None
+    }
+    .Some(std.Vec.into_str_lossy(move bytes))
+}
+
+/// Like `read_text`, but `.None` when the last segment of `path` is a symbolic link: the
+/// link is not followed, as with Node's `readFileSync(path, { flag: O_NOFOLLOW })`. git
+/// does not read a `.gitignore` that is a link, and neither does knip. Also `.None` for
+/// anything that is not a regular file.
+pub fn read_text_nofollow(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, NOFOLLOW_MAX_BYTES) else {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move bytes))
+}
+
+/// `text` without a leading byte order mark (U+FEFF, the bytes EF BB BF).
+pub fn strip_bom(text: str) -> view str from { text } {
+    if has_bom(text) {
+        return text[3..]
+    }
+    text[0..]
+}
+
+/// True when `text` starts with a byte order mark.
+pub fn has_bom(text: str) -> bool {
+    let b: [u8] = text
+    b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF
+}
+
+/// knip's `tryRealpath`: `path` with every symbolic link resolved (an absolute path), or
+/// `path` itself when it does not exist or cannot be resolved.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(real) = try std.sys.Fs.resolve(path) else {
+        return path.clone()
+    }
+    // `Fs.resolve` also answers for a path whose last segments are missing; realpath(3),
+    // which Node calls, fails there.
+    if std.sys.Fs.exists(real) ?? false {
+        return real
+    }
+    path.clone()
+}
+
+/// True when `path` is a regular file, following symbolic links, like knip's `isFile`
+/// (Node's `statSync(path).isFile()`); false when it is missing or cannot be read.
+/// Not cached: see `Tree.is_file`.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    stat_kind(path) is .Some(.File)
+}
+
+/// True when `path` is a directory, following symbolic links, like knip's `isDirectory`.
+/// Not cached: see `Tree.is_dir`.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    stat_kind(path) is .Some(.Dir)
+}
+
+/// What stands at `path` once symbolic links are followed (Node's `statSync`): never
+/// `Symlink`. `.None` when nothing is there, a link leads nowhere, or it cannot be read.
+pub fn stat_kind(path: str) -> Option<EntryKind> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else {
+        return .None
+    }
+    .Some(entry_kind(st.kind))
+}
+
+/// What stands at `path` itself (Node's `lstatSync`): a symbolic link is `Symlink`.
+/// `.None` when nothing is there or it cannot be read.
+pub fn lstat_kind(path: str) -> Option<EntryKind> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(path) else {
+        return .None
+    }
+    .Some(entry_kind(st.kind))
+}
+
+/// The size of the file at `path` in bytes, links followed; 0 when it is missing. To
+/// decide whether a file is worth reading.
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => stat.len,
+        .Err(_) => 0,
+    }
+}

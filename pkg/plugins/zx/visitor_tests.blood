@@ -1,0 +1,40 @@
+namespace fknip.plugins.zx
+
+/// A host that runs the visitor of this plugin alone.
+priv struct ZxHost {}
+
+impl fknip.extract.Host for ZxHost {
+    fn wants(_h: Self, kind: fknip.syntax.Kind) -> bool {
+        visitor_kinds().contains(kind)
+    }
+    fn visit(_h: Self, ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut ctx: fknip.extract.VisitContext) {
+        visit(ast, src, path, n, mut ctx)
+    }
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// The scripts found in `source`. The expected values below are the real knip's.
+priv fn scripts_of(source: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let scratch = fknip.extract.Scratch.new()
+        let facts = fknip.extract.analyze(mut scratch, ZxHost {}, "/p/a.mjs", source, fknip.extract.Params {}) { _specifier, _from =>
+            fknip.model.Resolved {}
+        }
+        facts.scripts.clone()
+    }
+}
+
+test "visit: templates tagged with a dollar sign, below a zx shebang" {
+    assert scripts_of("#!/usr/bin/env zx\nawait $$`eslint . && tsx $${file} --x`;\n$$`node ./b.mjs`; $$``; $$$$`foo`; x.$$`bar`;") == ["eslint . && tsx $$__knip__ --x", "node ./b.mjs"]
+    assert scripts_of("#!/usr/bin/env zx --quiet\n$$`prettier -w $${[1]}.js`") == ["prettier -w $$__knip__.js"]
+}
+
+test "visit: below another shebang, or none, knip's own Bun shell visitor finds them" {
+    assert scripts_of("#!/usr/bin/env -S npx zx\n$$`eslint`") == ["eslint"]
+    assert scripts_of("$$`eslint`") == ["eslint"]
+}

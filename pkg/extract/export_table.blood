@@ -1,0 +1,114 @@
+namespace fknip.extract
+
+/// The UTF-16 offset (what knip calls `pos`) of byte offset `at`.
+@inline
+priv fn unit_at(w: Walk, s: str, at: u32) -> u32 {
+    w.lines.utf16_offset(s, at)
+}
+
+/// knip's `getFix`: where `--fix` removes an export, when exports are being fixed.
+/// `start` and `end` are byte offsets; `extra` is added to the end after conversion
+/// (knip adds to its UTF-16 offset). The `Fix` holds knip's UTF-16 offsets.
+priv fn export_fix(w: Walk, s: str, start: u32, end: u32, extra: u32, flags: u32) -> Option<fknip.model.Fix> {
+    if !w.fix_exports {
+        return .None
+    }
+    .Some(fknip.model.Fix { start: unit_at(w, s, start), end: unit_at(w, s, end) + extra, flags })
+}
+
+/// knip's `getTypeFix`.
+priv fn type_fix(w: Walk, s: str, start: u32, end: u32, extra: u32) -> Option<fknip.model.Fix> {
+    if !w.fix_types {
+        return .None
+    }
+    .Some(fknip.model.Fix { start: unit_at(w, s, start), end: unit_at(w, s, end) + extra, flags: 0 })
+}
+
+/// The fix of `export` + one space in front of a declaration that starts at byte `start`.
+@inline
+priv fn keyword_fix(w: Walk, s: str, start: u32) -> Option<fknip.model.Fix> {
+    if !w.fix_exports {
+        return .None
+    }
+    let at = unit_at(w, s, start)
+    .Some(fknip.model.Fix { start: at, end: at + 7, flags: 0 })
+}
+
+@inline
+priv fn keyword_type_fix(w: Walk, s: str, start: u32) -> Option<fknip.model.Fix> {
+    if !w.fix_types {
+        return .None
+    }
+    let at = unit_at(w, s, start)
+    .Some(fknip.model.Fix { start: at, end: at + 7, flags: 0 })
+}
+
+/// knip's `addExport`. `pos` is a byte offset, `tags` a tag set or `NONE`; an empty
+/// `binding` means the export's own name.
+priv fn add_export(mut w: Walk, s: str, name: str, kind: fknip.model.SymbolType, pos: u32, move members: Vec<fknip.model.ExportMember>, fix: Option<fknip.model.Fix>, is_re_export: bool, tags: u32, binding: str, is_binding_re_export: bool) {
+    let id = name_id(mut w, name)
+    let at = w.info[id].export
+    if at != NONE {
+        w.facts.exports[at].members.append_move(move members)
+        if fix is .Some(f) {
+            w.facts.exports[at].fixes.push(f)
+        }
+        if tags != NONE {
+            let merged: Vec<str> = std.mem.take(mut w.facts.exports[at].tags)
+            tag_set_add_to(w, s, tags, mut merged)
+            w.facts.exports[at].tags = merged
+        }
+        w.facts.exports[at].is_re_export = is_re_export
+        w.facts.exports[at].is_binding_re_export = is_binding_re_export
+        return
+    }
+    let fixes: Vec<fknip.model.Fix> = []
+    if fix is .Some(f) {
+        fixes.push(f)
+    }
+    w.info[id].export = w.facts.exports.len().to_u32()
+    w.facts.exports.push(fknip.model.Export {
+        identifier: own(name),
+        binding: if binding.len() > 0 { own(binding) } else { own(name) },
+        kind,
+        at: pos_at(w, s, pos),
+        members,
+        tags: tag_set_texts(w, s, tags),
+        fixes,
+        is_re_export,
+        is_binding_re_export,
+    })
+}
+
+/// `add_export` for the common case: no members, not a re-export, binding = name.
+priv fn add_plain_export(mut w: Walk, s: str, name: str, kind: fknip.model.SymbolType, pos: u32, fix: Option<fknip.model.Fix>, tags: u32) {
+    add_export(mut w, s, name, kind, pos, [], fix, false, tags, "", false)
+}
+
+/// The index in `facts.exports` of the export named `name`, or `NONE`.
+priv fn export_index(w: Walk, name: str) -> u32 {
+    let id = name_find(w, name)
+    if id == NONE {
+        return NONE
+    }
+    w.info[id].export
+}
+
+/// Records how an export hands on the import bound to a local name: knip's three-way
+/// `reExportNs` / `reExportAs` / `reExport` choice for `export { local as exported }`.
+priv fn re_export_local(mut w: Walk, import: LocalImport, exported: str) {
+    let uses = uses_of_import(w, import)
+    if uses == NONE {
+        return
+    }
+    if import.is_namespace {
+        use_name(mut w, uses, USE_RE_EXPORT_NS, exported)
+        return
+    }
+    let imported = own(name_text(w, import.imported))
+    if imported != exported {
+        use_re_export_as(mut w, uses, imported, exported)
+    } else {
+        use_name(mut w, uses, USE_RE_EXPORT, imported)
+    }
+}

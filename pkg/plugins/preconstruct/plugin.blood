@@ -1,0 +1,9 @@
+namespace fknip.plugins.preconstruct
+
+/// knip: `resolveConfig`: the entry points of the package, relative to `src`. They are
+/// the package's public files: `--include-entry-exports` covers them.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for id in ctx.strs(ctx.get(config, "entrypoints")) {
+        out.push(fknip.model.Input { allow_include_exports: true, ..fknip.model.to_production_entry(fknip.vfs.join("src", id)) })
+    }
+}

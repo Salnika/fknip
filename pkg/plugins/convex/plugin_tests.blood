@@ -1,0 +1,35 @@
+namespace fknip.plugins.convex
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: another folder of functions" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"convex":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/convex.json", r#"{"functions":"src/convex/"}"#)?
+        assert found("convex", [])? == [
+            "convex entry:src/convex/**/*.@(js|ts) production",
+            "convex entry:/p/convex.json",
+        ]
+    }
+}
+
+test "resolve_config: the default folder" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"convex":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/convex.json", r#"{"functions":4}"#)?
+        assert found("convex", [])? == [
+            "convex entry:convex/**/*.@(js|ts) production",
+            "convex entry:/p/convex.json",
+        ]
+    }
+}

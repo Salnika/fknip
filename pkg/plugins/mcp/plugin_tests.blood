@@ -1,0 +1,31 @@
+namespace fknip.plugins.mcp
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("mcp ") {
+            out.push(line[4..].clone())
+        }
+    }
+    out
+}
+
+test "mcp: commands, arguments, directories and project variables" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p"}"#)?
+        fknip.plugins.fixture_put("/p/.mcp.json", r#"{"mcpServers":{"a":{"command":"node","args":["${CLAUDE_PROJECT_DIR:-.}/s.js",null,1]},"b":{"command":"npx","args":["-y","srv-b@1"]},"c":{"url":"http://x"}},"servers":{"a":{"command":"tool-a","cwd":"${workspaceFolder}/sub"},"d":{"command":"node ${HOME}/x.js ${workspaceFolder}/y.js ${CLAUDE_PROJECT_DIR}"}},"mcp_servers":{"e":{"command":"tool-e","cwd":"/abs"}}}"#)?
+        fknip.plugins.fixture_put("/p/s.js", "")?
+        fknip.plugins.fixture_put("/p/y.js", "")?
+        fknip.plugins.fixture_put("/p/sub/x", "")?
+        assert inputs_found([])? == [
+            "binary:tool-a optional dir=/p/sub",
+            "dependency:srv-b optional dir=/p",
+            "binary:node optional dir=/p",
+            "binary:tool-e optional dir=/abs",
+            "entry:/p/.mcp.json",
+        ]
+    }
+}

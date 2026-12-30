@@ -1,0 +1,99 @@
+namespace fknip.plugins.cypress
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("cypress ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: a literal" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"cypress":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/cypress.config.ts", "import { defineConfig } from 'cypress'\nexport default defineConfig({ reporter: 'mocha-junit-reporter', e2e: { specPattern: ['e2e/*.ts', 'x.js'], supportFile: './support/e2e.ts', setupNodeEvents(on) { on() } }, component: { devServer: {}, reporter: 'dot' } })")?
+        assert found()? == [
+            "cypress deferResolve:mocha-junit-reporter",
+            "cypress entry:e2e/*.ts",
+            "cypress entry:x.js",
+            "cypress entry:**/*.cy.{js,jsx,ts,tsx}",
+            "cypress entry:cypress/support/component.{js,jsx,ts,tsx}",
+            "cypress deferResolveEntry:./support/e2e.ts dir=/p",
+            "cypress entry:/p/cypress.config.ts",
+        ]
+    }
+}
+
+test "resolve_config: component only" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"cypress":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/cypress.config.js", "module.exports = { component: { supportFile: './c.js', specPattern: 'src/**/*.cy.ts' } }")?
+        assert found()? == [
+            "cypress entry:cypress/e2e/**/*.cy.{js,jsx,ts,tsx}",
+            "cypress entry:src/**/*.cy.ts",
+            "cypress deferResolveEntry:./c.js dir=/p",
+            "cypress entry:/p/cypress.config.js",
+        ]
+    }
+}
+
+test "resolve_config: no support files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"cypress":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/cypress.config.js", "module.exports = { e2e: { supportFile: false }, component: {} , reporter: 'junit' }")?
+        assert found()? == [
+            "cypress entry:cypress/e2e/**/*.cy.{js,jsx,ts,tsx}",
+            "cypress entry:**/*.cy.{js,jsx,ts,tsx}",
+            "cypress entry:cypress/support/e2e.{js,jsx,ts,tsx}",
+            "cypress entry:cypress/support/commands.{js,ts}",
+            "cypress entry:cypress/support/component.{js,jsx,ts,tsx}",
+            "cypress entry:cypress/plugins/index.js",
+            "cypress entry:/p/cypress.config.js",
+        ]
+    }
+}
+
+test "resolve_config: both, one support file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"cypress":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/cypress.config.mjs", "const f = () => 'a.js'\nexport default { e2e: { supportFile: f() }, component: { devServer: {} } }")?
+        assert found()? == [
+            "cypress entry:cypress/e2e/**/*.cy.{js,jsx,ts,tsx}",
+            "cypress entry:**/*.cy.{js,jsx,ts,tsx}",
+            "cypress entry:cypress/support/component.{js,jsx,ts,tsx}",
+            "cypress deferResolveEntry:a.js dir=/p",
+            "cypress entry:/p/cypress.config.mjs",
+        ]
+    }
+}
+
+test "resolve_config: several reporters" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"cypress":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/cypress.config.ts", "import { defineConfig } from 'cypress'\nexport default defineConfig({ reporter: 'cypress-multi-reporters', reporterOptions: { configFile: './conf/reporters.json' }, e2e: { reporter: 'cypress-multi-reporters', reporterOptions: { configFile: 'conf/two.js' } } })")?
+        fknip.plugins.fixture_put("/p/conf/reporters.json", r#"{"reporterEnabled":"spec, mocha-junit-reporter, ./own.js ,github-actions"}"#)?
+        fknip.plugins.fixture_put("/p/conf/two.js", "module.exports = { reporterEnabled: 'mocha-junit-reporter,junit' }")?
+        assert found()? == [
+            "cypress entry:/p/cypress.config.ts",
+            "error Error loading cypress.config.ts (Cannot find module 'cypress')",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: a reporters file that is missing" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"cypress":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/cypress.config.js", "module.exports = { reporter: 'cypress-multi-reporters', reporterOptions: { configFile: './none.json' }, e2e: {} }")?
+        assert found()? == [
+            "cypress entry:/p/cypress.config.js",
+            "error Error loading cypress.config.js (ENOENT: no such file or directory, open 'none.json')",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}

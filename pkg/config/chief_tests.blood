@@ -1,0 +1,214 @@
+namespace fknip.config
+
+// The project of these tests was also given to the real knip (through tools/probe): the
+// workspaces, their order, their configuration and the hints below are what it computed.
+
+/// A monorepo at `/p`: two packages and an application, an ignored package, and a
+/// configuration with a glob key, an exact key and keys for directories without a manifest.
+priv fn seed_monorepo() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_file("/p/package.json", "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/*\"]}")?
+    put_file("/p/knip.json", "{\"entry\":[\"main.ts\"],\"ignoreWorkspaces\":[\"packages/skip\",\"nothing\"],\"ignoreDependencies\":[\"lodash\",\"@types/.+\"],\"ignoreBinaries\":[\"tsc\"],\"ignoreIssues\":{\"src/gen/**\":[\"exports\"]},\"workspaces\":{\"packages/*\":{\"entry\":\"src/index.ts\",\"eslint\":false,\"ignoreDependencies\":[\"left-pad\"]},\"packages/a\":{\"project\":[\"src/**/*.ts\"],\"vitest\":{\"config\":\"vitest.config.ts\"},\"ignoreIssues\":{\"gen/**\":[\"types\"]},\"ignoreMembers\":[\"render\",\"on.+\"]},\"tools\":{\"entry\":\"run.js\"},\"gone\":{}}}")?
+    put_file("/p/packages/a/package.json", "{\"name\":\"@s/a\",\"dependencies\":{\"@s/b\":\"workspace:*\",\"bee\":\"workspace:@s/b@*\"}}")?
+    put_file("/p/packages/b/package.json", "{\"name\":\"@s/b\"}")?
+    put_file("/p/packages/skip/package.json", "{\"name\":\"skip\"}")?
+    put_file("/p/apps/web/package.json", "{\"name\":\"web\",\"dependencies\":{\"@s/a\":\"*\"}}")?
+    put_file("/p/tools/run.js", "")?
+}
+
+/// The chief of a run of `flags` in `/p`.
+priv fn chief_for(flags: [str]) -> Chief needs { std.sys.Fs } fails { Error } {
+    let args = parse_args(flags) catch {
+        e => fail Error.configuration(e.message)
+    }
+    let tree = fknip.vfs.Tree.new()
+    let walker = fknip.glob.Walker.new()
+    let project = create_options(args, Host { cwd: "/p" }, mut tree)?
+    Chief.build(project, mut tree, mut walker)?
+}
+
+priv fn workspace_names(chief: Chief) -> str {
+    let names: Vec<str> = []
+    for w in chief.workspaces {
+        names.push(w.name.clone())
+    }
+    std.text.join(names, " ")
+}
+
+/// The name of the workspace at `position` of the run; `-` for none.
+priv fn name_at(chief: Chief, position: Option<u64>) -> str {
+    if position is .Some(i) {
+        return chief.workspaces[i].name.clone()
+    }
+    "-"
+}
+
+test "chief: the workspaces of a monorepo, in knip's order" {
+    provide { std.sys.MemFs } {
+        seed_monorepo()?
+        let chief = chief_for([])?
+        assert workspace_names(chief) == ". apps/web packages/a packages/b"
+        assert chief.available == ["packages/b", "packages/a", "apps/web", "."]
+        assert chief.ignored_workspace_patterns == ["packages/skip", "nothing"]
+        assert chief.selected is .None
+        let a = chief.workspaces[2]
+        assert a.pkg_name == "@s/a" && a.dir == "/p/packages/a" && a.manifest_path == "/p/packages/a/package.json"
+        assert a.ancestors == ["."]
+        assert a.alias("bee") == .Some("@s/b") && a.alias("@s/b") == .None
+        assert a.config_key is .None
+        assert chief.workspaces[3].config_key == .Some("packages/*")
+        assert chief.workspaces[0].config_key is .None
+        assert a.ignore_members.len() == 2 && a.ignore_members[1].matches("onClick") && !a.ignore_members[0].matches("renderer")
+        if a.package is .Some(at) {
+            assert chief.packages[at].manifest_text == "{\"name\":\"@s/a\",\"dependencies\":{\"@s/b\":\"workspace:*\",\"bee\":\"workspace:@s/b@*\"}}"
+            assert chief.packages[at].manifest.name() == "@s/a"
+        }
+        assert a.package is .Some(_)
+        assert chief.warnings.len() == 0
+    }
+}
+
+test "chief: the configuration of each workspace" {
+    provide { std.sys.MemFs } {
+        seed_monorepo()?
+        let chief = chief_for([])?
+        // With a `workspaces` object that has no `.` key the root falls back to the defaults.
+        let root = chief.workspaces[0].config
+        assert root.entry == ["{index,cli,main}.{js,mjs,cjs,jsx,ts,tsx,mts,cts}!", "src/{index,cli,main}.{js,mjs,cjs,jsx,ts,tsx,mts,cts}!"]
+        assert root.project == ["**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts}!"]
+        assert root.ignore_global_binaries && !root.is_include_entry_exports && root.plugins.len() == 0
+        let a = chief.workspaces[2].config
+        assert a.project == ["src/**/*.ts"]
+        assert a.entry == root.entry
+        assert a.plugin("vitest") == .Some(0)
+        assert !a.plugins[0].is_switch && a.plugins[0].config == .Some(["vitest.config.ts"]) && a.plugins[0].entry is .None
+        let b = chief.workspaces[3].config
+        assert b.entry == ["src/index.ts"]
+        assert b.plugin("eslint") == .Some(0) && b.plugins[0].is_switch && !b.plugins[0].enabled
+        assert b.plugin("vitest") is .None
+        // Other extensions widen the default globs.
+        let wide = chief.config_for_workspace("apps/web", [".vue"])
+        assert wide.project == ["**/*.{js,mjs,cjs,jsx,ts,tsx,mts,cts,vue}!"]
+        assert chief.count_workspaces_for_config_key("packages/*") == 1
+        assert chief.count_workspaces_for_config_key("apps/*") == 0
+    }
+}
+
+test "chief: which workspace a file or a package name belongs to" {
+    provide { std.sys.MemFs } {
+        seed_monorepo()?
+        let chief = chief_for([])?
+        assert name_at(chief, chief.find_workspace_by_file_path("/p/packages/a/src/deep/x.ts")) == "packages/a"
+        assert name_at(chief, chief.find_workspace_by_file_path("/p/packages/a/package.json")) == "packages/a"
+        assert name_at(chief, chief.find_workspace_by_file_path("/p/main.ts")) == "."
+        // Not workspaces of the run: the walk goes on to the root.
+        assert name_at(chief, chief.find_workspace_by_file_path("/p/packages/skip/x.ts")) == "."
+        assert name_at(chief, chief.find_workspace_by_file_path("/p/tools/run.js")) == "."
+        assert name_at(chief, chief.find_workspace_by_file_path("/p/packages/ab/x.ts")) == "."
+        assert name_at(chief, chief.find_workspace_by_file_path("/elsewhere/x.ts")) == "-"
+        assert name_at(chief, chief.find_workspace_by_file_path("/p")) == "-"
+        assert name_at(chief, chief.find_workspace_by_package_name("@s/b", "/p/main.ts")) == "packages/b"
+        assert name_at(chief, chief.find_workspace_by_package_name("bee", "/p/packages/a/src/x.ts")) == "packages/b"
+        assert name_at(chief, chief.find_workspace_by_package_name("bee", "/p/apps/web/x.ts")) == "-"
+        assert name_at(chief, chief.find_workspace_by_package_name("lodash", "/p/main.ts")) == "-"
+        assert chief.is_workspace_package_name("@s/b") && !chief.is_workspace_package_name("lodash")
+        assert chief.package_of("packages/b") is .Some(_) && chief.package_of("tools") is .None
+        assert chief.selects_file("/p/packages/b/x.ts") && chief.selects_file("/elsewhere")
+    }
+}
+
+test "chief: ignore lists, ignored workspaces and hints" {
+    provide { std.sys.MemFs } {
+        seed_monorepo()?
+        let chief = chief_for([])?
+        let root = chief.ignores(".")
+        assert root.dependencies.len() == 2 && root.dependencies[0].pattern.text == "lodash" && root.dependencies[0].config_key is .None
+        assert root.dependencies[1].pattern.kind == .Regex && root.dependencies[1].pattern.matches("@types/node")
+        assert root.binaries.len() == 1 && root.binaries[0].pattern.text == "tsc" && root.unresolved.len() == 0
+        let b = chief.ignores("packages/b")
+        assert b.dependencies.len() == 1 && b.dependencies[0].pattern.text == "left-pad" && b.dependencies[0].config_key == .Some("packages/*")
+        assert chief.ignores("packages/a").dependencies.len() == 0
+        let issues = chief.ignore_issues()
+        assert issues.len() == 2
+        assert issues[0].pattern == "src/gen/**" && issues[0].types == [fknip.model.IssueType.Exports]
+        assert issues[1].pattern == "packages/a/gen/**" && issues[1].types == [fknip.model.IssueType.Types]
+        assert chief.ignored_workspaces_for(".") == ["packages/skip", "nothing"]
+        assert chief.ignored_workspaces_for("apps/web").len() == 0
+        assert chief.negated_workspace_patterns(".") == ["!packages/skip", "!nothing", "!packages/b", "!packages/a", "!apps/web"]
+        assert chief.negated_workspace_patterns("packages/a").len() == 0
+        let ignored = chief.ignored_workspace_matcher(".")
+        assert ignored.matches(chief, "/p/packages/skip/src/x.ts")
+        assert !ignored.matches(chief, "/p/packages/a/src/x.ts") && !ignored.matches(chief, "/p/skip.ts")
+        assert !chief.ignored_workspace_matcher("apps/web").matches(chief, "/p/packages/skip/src/x.ts")
+        assert chief.unused_configured_workspaces() == ["tools", "gone"]
+        assert chief.unused_ignored_workspaces == ["nothing"]
+        let hints = chief.top_level_hints()
+        assert hints.len() == 1 && hints[0].kind == .EntryTopLevel && hints[0].identifier == "[main.ts]"
+    }
+}
+
+test "chief: --workspace selects, and pulls in what the selection needs" {
+    provide { std.sys.MemFs } {
+        seed_monorepo()?
+        let chief = chief_for(["--workspace", "@s/a"])?
+        assert chief.selected == .Some(["packages/a"])
+        assert workspace_names(chief) == ". apps/web packages/a packages/b"
+        assert chief.selects_file("/p/packages/a/src/x.ts")
+        assert !chief.selects_file("/p/packages/b/src/x.ts") && !chief.selects_file("/p/main.ts")
+        let by_dir = chief_for(["-W", "./apps/*", "-W", "!apps/web"])?
+        assert by_dir.selected == .Some([])
+        let two = chief_for(["-W", "packages/b", "-W", "."])?
+        assert two.selected == .Some(["packages/b", "."])
+        assert two.selects_file("/p/main.ts") && !two.selects_file("/p/apps/web/x.ts")
+    }
+}
+
+test "chief: selectors that match nothing fail in knip's words" {
+    provide { std.sys.MemFs } {
+        seed_monorepo()?
+        put_file("/p/packages/broken/package.json", "{ nope")?
+        let said: Vec<str> = []
+        for flags in [["-W", "nope"], ["-W", "packages/nope"], ["-W", "./nope/*"]] {
+            match try chief_for(flags) {
+                .Ok(_) => said.push("no failure"),
+                .Err(e) => said.push(e.stderr_text()),
+            }
+        }
+        let warning = "WARNING: Skipping workspace packages/broken: invalid JSON in /p/packages/broken/package.json (Expected property name or '}' in JSON at position 2 (line 1 column 3))\n"
+        assert said[0] == "${warning}ERROR: Workspace package name \"nope\" did not match any workspaces.\n"
+        assert said[1] == "${warning}ERROR: Workspace directory \"packages/nope\" not found.\n"
+        assert said[2] == "${warning}ERROR: Workspace directory pattern \"nope/*\" did not match any workspaces.\n"
+        // Without a selector the broken manifest is only warned about.
+        let chief = chief_for([])?
+        assert chief.warnings.len() == 1
+        assert workspace_names(chief) == ". apps/web packages/a packages/b"
+    }
+}
+
+test "chief: nested workspaces and a root configured under the `.` key" {
+    provide { std.sys.MemFs } {
+        put_file("/q/package.json", "{\"name\":\"root\",\"workspaces\":[\"libs/*\",\"libs/*/*\"]}")?
+        put_file("/q/knip.json", "{\"ignoreBinaries\":[\"top\"],\"workspaces\":{\".\":{\"entry\":\"main.ts\",\"ignoreBinaries\":[\"own\"]},\"libs/*/*\":{\"entry\":\"deep.ts\"}}}")?
+        put_file("/q/libs/x/package.json", "{\"name\":\"x\"}")?
+        put_file("/q/libs/x/y/package.json", "{\"name\":\"y\",\"devDependencies\":{\"x\":\"workspace:*\"}}")?
+        let args = parse_args([]) catch {
+            e => fail Error.configuration(e.message)
+        }
+        let tree = fknip.vfs.Tree.new()
+        let walker = fknip.glob.Walker.new()
+        let project = create_options(args, Host { cwd: "/q" }, mut tree)?
+        let chief = Chief.build(project, mut tree, mut walker)?
+        // knip's order: the nested workspace comes before the one around it.
+        assert workspace_names(chief) == ". libs/x/y libs/x"
+        assert chief.workspaces[1].ancestors == ["libs/x", "."]
+        assert chief.workspaces[1].config.entry == ["deep.ts"] && chief.workspaces[1].config_key == .Some("libs/*/*")
+        assert chief.workspaces[0].config.entry == ["main.ts"] && chief.workspaces[0].config_key == .Some(".")
+        let root = chief.ignores(".")
+        assert root.binaries.len() == 2
+        assert root.binaries[0].pattern.text == "own" && root.binaries[0].config_key == .Some(".")
+        assert root.binaries[1].pattern.text == "top" && root.binaries[1].config_key is .None
+        assert name_at(chief, chief.find_workspace_by_file_path("/q/libs/x/y/src/a.ts")) == "libs/x/y"
+        assert name_at(chief, chief.find_workspace_by_file_path("/q/libs/x/src/a.ts")) == "libs/x"
+        assert chief.negated_workspace_patterns("libs/x") == ["!y"]
+        assert chief.top_level_hints().len() == 0
+    }
+}

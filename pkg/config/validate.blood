@@ -1,0 +1,325 @@
+namespace fknip.config
+
+// Checks the shape of a raw configuration (knip: util/parse-configuration.ts over
+// util/validation.ts). Every problem becomes one message, in the order knip finds them.
+
+/// What a value of the configuration has to be.
+@derive(Copy, Eq)
+priv enum Shape {
+    /// Anything.
+    Any,
+    Text,
+    Boolean,
+    /// An array of strings.
+    Texts,
+    /// An array of arrays of strings.
+    TextGroups,
+    /// A string or an array of strings.
+    Glob,
+    /// A string or a regular expression.
+    Pattern,
+    /// An array of strings and regular expressions.
+    Patterns,
+    /// The key of an issue type.
+    IssueType,
+    /// An array of issue types.
+    IssueTypes,
+    /// `"error"`, `"warn"` or `"off"`.
+    Severity,
+    /// `true`, `false` or an object with a boolean per kind of export.
+    IgnoreExports,
+    /// An object whose values are arrays of strings.
+    TextsRecord,
+    /// An object whose values are arrays of issue types.
+    IssueTypesRecord,
+    /// An object whose keys are issue types and whose values are severities.
+    Rules,
+    /// An object with `allow` and `dynamicImports`.
+    Cycles,
+    /// An object with anything in it.
+    AnyRecord,
+    /// An object with a workspace configuration per key.
+    Workspaces,
+    /// The configuration of one workspace.
+    Workspace,
+    /// The settings of a plugin: a boolean, a glob, or an object with `config`, `entry`, `project`.
+    Plugin,
+}
+
+/// The location of `key` inside `path`, as knip writes it: `workspaces.app.entry`.
+priv fn location(path: str, key: str) -> str {
+    if path.len() == 0 {
+        return "$key"
+    }
+    "$path.$key"
+}
+
+/// Records one problem: `Invalid input (location: .., expected: .., unrecognized_keys: ..)`
+/// with the parts that are not empty.
+priv fn invalid(mut errors: Vec<str>, path: str, expected: str, keys: Option<str>) {
+    let details: Vec<str> = []
+    if path.len() > 0 {
+        details.push("location: $path")
+    }
+    if expected.len() > 0 {
+        details.push("expected: $expected")
+    }
+    if keys is .Some(k) {
+        details.push("unrecognized_keys: $k")
+    }
+    if details.len() == 0 {
+        errors.push("Invalid input")
+    } else {
+        errors.push("Invalid input (${std.text.join(details, ", ")})")
+    }
+}
+
+/// What a key of a workspace configuration (which the root configuration also takes) has
+/// to hold; `.None` for a key that is not one.
+priv fn workspace_field(key: str) -> Option<Shape> {
+    if key == "entry" || key == "project" || key == "ignore" || key == "ignoreFiles" {
+        return .Some(.Glob)
+    }
+    if key == "paths" {
+        return .Some(.TextsRecord)
+    }
+    if key == "ignoreBinaries" || key == "ignoreDependencies" || key == "ignoreMembers" || key == "ignoreUnresolved" {
+        return .Some(.Patterns)
+    }
+    if key == "ignoreGlobalBinaries" || key == "includeEntryExports" || key == "includeSubpathExports" {
+        return .Some(.Boolean)
+    }
+    if key == "ignoreExportsUsedInFile" {
+        return .Some(.IgnoreExports)
+    }
+    if key == "ignoreIssues" {
+        return .Some(.IssueTypesRecord)
+    }
+    .None
+}
+
+/// What a key of the root configuration has to hold.
+priv fn root_field(key: str) -> Option<Shape> {
+    if key == "$$schema" {
+        return .Some(.Text)
+    }
+    if key == "rules" {
+        return .Some(.Rules)
+    }
+    if workspace_field(key) is .Some(shape) {
+        return .Some(shape)
+    }
+    if key == "cycles" {
+        return .Some(.Cycles)
+    }
+    if key == "ignoreWorkspaces" || key == "tags" {
+        return .Some(.Texts)
+    }
+    if key == "compilers" || key == "asyncCompilers" || key == "preprocessorOptions" {
+        return .Some(.AnyRecord)
+    }
+    if key == "treatConfigHintsAsErrors" || key == "treatTagHintsAsErrors" {
+        return .Some(.Boolean)
+    }
+    if key == "preprocessor" {
+        return .Some(.Glob)
+    }
+    if key == "include" || key == "exclude" {
+        return .Some(.IssueTypes)
+    }
+    if key == "workspaces" {
+        return .Some(.Workspaces)
+    }
+    .None
+}
+
+/// The kinds of export `ignoreExportsUsedInFile` can name.
+priv fn is_symbol_field(key: str) -> bool {
+    key == "class" || key == "enum" || key == "function" || key == "interface" || key == "member" || key == "namespace" || key == "type" || key == "variable"
+}
+
+/// The objects with a fixed set of keys.
+@derive(Copy, Eq)
+priv enum Fields {
+    /// The whole configuration.
+    Root,
+    /// The configuration of one workspace.
+    Workspace,
+    /// The settings of a plugin written as an object: other keys are let through.
+    Plugin,
+    /// `ignoreExportsUsedInFile` written as an object.
+    Symbols,
+    /// `cycles`.
+    Cycles,
+}
+
+/// What the value under `key` of such an object has to be; `.None` for a key the object
+/// does not have.
+priv fn field_shape(fields: Fields, key: str) -> Option<Shape> {
+    match fields {
+        .Root => {
+            if root_field(key) is .Some(shape) {
+                return .Some(shape)
+            }
+            if is_plugin_name(key) { .Some(.Plugin) } else { .None }
+        },
+        .Workspace => {
+            if workspace_field(key) is .Some(shape) {
+                return .Some(shape)
+            }
+            if is_plugin_name(key) { .Some(.Plugin) } else { .None }
+        },
+        .Plugin => if key == "config" || key == "entry" || key == "project" { .Some(.Glob) } else { .None },
+        .Symbols => if is_symbol_field(key) { .Some(.Boolean) } else { .None },
+        .Cycles => if key == "allow" { .Some(.TextGroups) } else if key == "dynamicImports" { .Some(.Boolean) } else { .None },
+    }
+}
+
+/// True for a value that is an object in JavaScript's sense and not an array (a regular
+/// expression is one too).
+priv fn is_plain_object(doc: fknip.data.Doc, v: u32) -> bool {
+    doc.is_object(v)
+}
+
+/// Checks an object entry by entry against the keys `fields` allows. Keys it does not
+/// have are reported together; a plugin's settings let them through.
+priv fn check_fields(doc: fknip.data.Doc, v: u32, path: str, mut errors: Vec<str>, fields: Fields) {
+    if !is_plain_object(doc, v) {
+        invalid(mut errors, path, "object", .None)
+        return
+    }
+    let unknown = ""
+    let any_unknown = false
+    for i in 0..doc.len(v) {
+        let key = "${doc.key(v, i)}"
+        if field_shape(fields, key) is .Some(shape) {
+            let item = doc.value(v, i)
+            if !doc.is_undefined(item) {
+                check_shape(doc, item, location(path, key), mut errors, shape)
+            }
+        } else if fields != .Plugin {
+            if any_unknown {
+                unknown.push(", ")
+            }
+            unknown.push(key)
+            any_unknown = true
+        }
+    }
+    if any_unknown {
+        invalid(mut errors, path, "", .Some(unknown))
+    }
+}
+
+/// Checks that `v` is an object and every value in it has shape `each`.
+priv fn check_record(doc: fknip.data.Doc, v: u32, path: str, mut errors: Vec<str>, each: Shape) {
+    // knip's `isRecord` refuses objects made by a class, such as a regular expression.
+    if !doc.is_object(v) || regex_of(doc, v) is .Some(_) {
+        invalid(mut errors, path, "record", .None)
+        return
+    }
+    for i in 0..doc.len(v) {
+        let key = "${doc.key(v, i)}"
+        let item = doc.value(v, i)
+        check_shape(doc, item, location(path, key), mut errors, each)
+    }
+}
+
+/// Checks one value against the shape it has to have. `path` is where the value is.
+priv fn check_shape(doc: fknip.data.Doc, v: u32, path: str, mut errors: Vec<str>, shape: Shape) {
+    match shape {
+        .Any => {},
+        .Text => {
+            if !doc.is_str(v) {
+                invalid(mut errors, path, "string", .None)
+            }
+        },
+        .Boolean => {
+            if !doc.is_bool(v) {
+                invalid(mut errors, path, "boolean", .None)
+            }
+        },
+        .Texts => check_array(doc, v, path, mut errors, .Text),
+        .TextGroups => check_array(doc, v, path, mut errors, .Texts),
+        .Glob => {
+            if !doc.is_str(v) {
+                check_array(doc, v, path, mut errors, .Text)
+            }
+        },
+        .Pattern => {
+            if !doc.is_str(v) && regex_of(doc, v) is .None {
+                invalid(mut errors, path, "", .None)
+            }
+        },
+        .Patterns => check_array(doc, v, path, mut errors, .Pattern),
+        .IssueType => {
+            if !(doc.is_str(v) && is_issue_type(doc.as_str(v))) {
+                invalid(mut errors, path, "", .None)
+            }
+        },
+        .IssueTypes => check_array(doc, v, path, mut errors, .IssueType),
+        .Severity => {
+            let severity = doc.as_str(v)
+            if !(doc.is_str(v) && (severity == "error" || severity == "warn" || severity == "off")) {
+                invalid(mut errors, path, "", .None)
+            }
+        },
+        .IgnoreExports => {
+            if !doc.is_bool(v) {
+                check_fields(doc, v, path, mut errors, .Symbols)
+            }
+        },
+        .TextsRecord => check_record(doc, v, path, mut errors, .Texts),
+        .IssueTypesRecord => check_record(doc, v, path, mut errors, .IssueTypes),
+        .Rules => {
+            if !doc.is_object(v) || regex_of(doc, v) is .Some(_) {
+                invalid(mut errors, path, "record", .None)
+                return
+            }
+            for i in 0..doc.len(v) {
+                let key = "${doc.key(v, i)}"
+                if is_issue_type(key) {
+                    check_shape(doc, doc.value(v, i), location(path, key), mut errors, .Severity)
+                } else {
+                    invalid(mut errors, path, "", .Some(key))
+                }
+            }
+        },
+        .Cycles => check_fields(doc, v, path, mut errors, .Cycles),
+        .AnyRecord => check_record(doc, v, path, mut errors, .Any),
+        .Workspaces => check_record(doc, v, path, mut errors, .Workspace),
+        .Workspace => check_fields(doc, v, path, mut errors, .Workspace),
+        .Plugin => {
+            if doc.is_bool(v) {
+                return
+            }
+            if is_plain_object(doc, v) {
+                check_fields(doc, v, path, mut errors, .Plugin)
+            } else if !doc.is_str(v) {
+                check_array(doc, v, path, mut errors, .Text)
+            }
+        },
+    }
+}
+
+/// Checks that `v` is an array and every item in it has shape `each`.
+priv fn check_array(doc: fknip.data.Doc, v: u32, path: str, mut errors: Vec<str>, each: Shape) {
+    if !doc.is_array(v) {
+        invalid(mut errors, path, "array", .None)
+        return
+    }
+    let i: u64 = 0
+    for item in doc.items(v) {
+        check_shape(doc, item, location(path, "$i"), mut errors, each)
+        i += 1
+    }
+}
+
+/// Checks a raw configuration (knip's `parseConfiguration`): the value `v` of `doc` has to
+/// be an object whose keys are settings knip knows or plugin names, each with a value of
+/// the right shape. Returns one message per problem, in the order knip reports them;
+/// empty when the configuration is valid.
+pub fn configuration_problems(doc: fknip.data.Doc, v: u32) -> Vec<str> {
+    let errors: Vec<str> = []
+    check_fields(doc, v, "", mut errors, .Root)
+    errors
+}

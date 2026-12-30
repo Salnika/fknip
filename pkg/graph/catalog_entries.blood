@@ -1,0 +1,166 @@
+namespace fknip.graph
+
+// What a catalog declares and who refers to it (knip: `util/catalog.ts`).
+
+/// The name of the catalog that `catalog:` without a name refers to.
+pub const DEFAULT_CATALOG: str = "default"
+
+/// A `catalog:` version range found somewhere: the package and the catalog it names.
+pub struct CatalogReference {
+    pub catalog_name: str
+    pub package_name: str
+    /// The key the reference was found under when it is not the package name: an entry of
+    /// pnpm's `overrides` (`foo>bar@1`). Empty when there is none.
+    pub selector: str = ""
+    /// True for a reference from `overrides` (knip: `selector` is set).
+    pub has_selector: bool = false
+}
+
+/// knip's `getGroupedMap`: pnpm accepts a map of packages, or an object with settings that
+/// has this map under `field` (`entries` for a catalog, `rules` for overrides). The value
+/// of that map, or 0 when `map` is not such an object.
+pub fn catalog_grouped_map(doc: fknip.data.Doc, map: u32, field: str) -> u32 {
+    if !doc.is_object(map) {
+        return 0
+    }
+    let group = doc.get(map, field)
+    if doc.is_object(group) { group } else { 0 }
+}
+
+/// The keys of an object or the indices of an array, as JavaScript's `Object.keys`.
+priv fn catalog_keys(doc: fknip.data.Doc, v: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.is_object(v) {
+        for i in 0..doc.len(v) {
+            out.push(doc.key(v, i).to_owned())
+        }
+    } else if doc.is_array(v) {
+        for i in 0..doc.len(v) {
+            out.push("$i")
+        }
+    }
+    out
+}
+
+/// knip's `parseCatalog`: every entry of the container as `catalog:package`, the default
+/// catalog first, each once and in the order of the file.
+pub fn catalog_entries(container: fknip.config.CatalogContainer) -> Set<str> {
+    let entries: Set<str> = Set.new()
+    let doc = container.doc
+    let catalog = container.catalog()
+    let grouped = catalog_grouped_map(doc, catalog, "entries")
+    let packages = if grouped != 0 { grouped } else { catalog }
+    for name in catalog_keys(doc, packages) {
+        let _ = entries.insert("$DEFAULT_CATALOG:$name")
+    }
+    let catalogs = container.catalogs()
+    if doc.is_object(catalogs) || doc.is_array(catalogs) {
+        let names = catalog_keys(doc, catalogs)
+        for i in 0..names.len() {
+            let one = if doc.is_object(catalogs) { doc.value(catalogs, i) } else { doc.item(catalogs, i) }
+            for name in catalog_keys(doc, one) {
+                let _ = entries.insert("${names[i]}:$name")
+            }
+        }
+    }
+    entries
+}
+
+/// knip's `toCatalogReference`: the catalog a version range `catalog:` or `catalog:name`
+/// refers to; `.None` for any other value.
+priv fn catalog_name_of_version(doc: fknip.data.Doc, version: u32) -> Option<str> {
+    if !doc.is_str(version) {
+        return .None
+    }
+    let text = doc.as_str(version)
+    if !text.starts_with("catalog:") {
+        return .None
+    }
+    if text.len() == 8 {
+        return .Some(DEFAULT_CATALOG.clone())
+    }
+    .Some("${text[8..]}")
+}
+
+/// The index of the first character that is not a space, `|` or `@` and is followed by
+/// `>` (knip: `selector.search(/[^ |@]>/)`).
+priv fn catalog_override_delimiter(selector: str) -> Option<u64> {
+    let b: [u8] = selector
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        if b[i + 1] == '>' && b[i] != ' ' && b[i] != '|' && b[i] != '@' && b[i] != '\n' && b[i] != '\r' {
+            // The match starts at the character before `>`; for a character of several
+            // bytes that is where its first byte lies.
+            let at = i
+            while at > 0 && (b[at] & 0xC0) == 0x80 {
+                at -= 1
+            }
+            return .Some(at)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The byte length of the character that starts at byte `at`.
+priv fn catalog_char_len(b: [u8], at: u64) -> u64 {
+    let n: u64 = 1
+    while at + n < b.len() && (b[at + n] & 0xC0) == 0x80 {
+        n += 1
+    }
+    n
+}
+
+/// knip's `getOverrideCatalogReferences`: the `catalog:` references in pnpm's `overrides`
+/// (value `overrides` of `doc`; 0 or a non-object gives none). The key of an entry
+/// selects a package, possibly below a parent (`parent>package@range:peer`).
+pub fn catalog_override_references(doc: fknip.data.Doc, overrides: u32) -> Vec<CatalogReference> {
+    let out: Vec<CatalogReference> = []
+    if !doc.is_object(overrides) {
+        return out
+    }
+    let grouped = catalog_grouped_map(doc, overrides, "rules")
+    let map = if grouped != 0 { grouped } else { overrides }
+    for i in 0..doc.len(map) {
+        let selector = doc.key(map, i)
+        let b: [u8] = selector
+        let rest: str = match catalog_override_delimiter(selector) {
+            .Some(at) => "${selector[at + catalog_char_len(b, at) + 1..]}",
+            .None => "$selector",
+        }
+        let target = rest.trim()
+        for suffix in [":optional", ":peer", ":prod"] {
+            if target.ends_with(suffix) {
+                target = "${target[..target.len() - suffix.len()]}"
+                break
+            }
+        }
+        let package_name = fknip.resolve.package_name_from_specifier(target)
+        if package_name.len() == 0 {
+            continue
+        }
+        if catalog_name_of_version(doc, doc.value(map, i)) is .Some(catalog_name) {
+            out.push(CatalogReference { catalog_name, package_name: "$package_name", selector: "$selector", has_selector: true })
+        }
+    }
+    out
+}
+
+/// knip's `extractCatalogReferences`: the `catalog:` ranges in the dependency sections
+/// and the `resolutions` of a manifest, in that order.
+pub fn catalog_manifest_references(manifest: fknip.model.Manifest) -> Vec<CatalogReference> {
+    let out: Vec<CatalogReference> = []
+    let doc = manifest.doc
+    for section in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "resolutions"] {
+        let deps = doc.get(doc.root, section)
+        if !doc.is_object(deps) {
+            continue
+        }
+        for i in 0..doc.len(deps) {
+            if catalog_name_of_version(doc, doc.value(deps, i)) is .Some(catalog_name) {
+                out.push(CatalogReference { catalog_name, package_name: doc.key(deps, i).to_owned() })
+            }
+        }
+    }
+    out
+}

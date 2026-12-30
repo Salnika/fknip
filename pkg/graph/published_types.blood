@@ -1,0 +1,282 @@
+namespace fknip.graph
+
+// The packages the published declaration files of a workspace import (knip:
+// `typescript/get-published-type-dependencies.ts`). Who installs a package gets its
+// `.d.ts` files, so what these import must be a dependency, not a devDependency.
+
+/// One import of a package in a published declaration file.
+pub struct PublishedTypeDependency {
+    /// The package to credit: the one imported, or the `@types` package that types it.
+    pub package_name: str
+    /// The import specifier, without loaders and query.
+    pub specifier: str
+    /// The declaration file that has the import.
+    pub containing_file_path: str
+    /// Where the specifier is in that file.
+    pub at: fknip.model.Pos
+    /// False when neither the package nor its `@types` package is installed.
+    pub is_resolved: bool
+}
+
+/// What is known of an installed `package.json`.
+priv struct PtdManifest {
+    /// Its `name`; empty when the file cannot be read or has no name.
+    name: str
+    /// It has `types`, `typings` or `typesVersions`.
+    names_types: bool
+}
+
+/// What the analysis keeps from workspace to workspace: the options of the declaration
+/// resolver and what was learnt about installed packages.
+pub struct PublishedTypesCache {
+    priv options: fknip.resolve.Options
+    priv manifests: Map<str, PtdManifest>
+    /// `package.json` path to "the package has type declarations".
+    priv provides_types: Map<str, bool>
+    priv scratch: fknip.extract.Scratch
+}
+
+pub fn PublishedTypesCache.new() -> PublishedTypesCache {
+    PublishedTypesCache {
+        options: fknip.resolve.declaration_options(),
+        manifests: Map.new(),
+        provides_types: Map.new(),
+        scratch: fknip.extract.Scratch.new(),
+    }
+}
+
+/// A declaration specifier with `*` as a glob: the first `*` may span directories
+/// (`dist/*.d.ts` gives `dist/**/*.d.ts`).
+priv fn ptd_glob_pattern(specifier: str) -> str {
+    let at = specifier.find("*") ?? specifier.len()
+    let out: str = "${specifier[..at]}**/*"
+    if at < specifier.len() {
+        let rest: str = "${specifier[at + 1..]}"
+        out.push(rest.replace("*", "**"))
+    }
+    out
+}
+
+priv fn ptd_in_workspace(file_path: str, workspace_dir: str) -> bool {
+    file_path == workspace_dir || (file_path.starts_with(workspace_dir) && file_path[workspace_dir.len()..].starts_with("/"))
+}
+
+/// The declaration file for a resolved file: itself, or the `.d.ts` next to a `.js`
+/// when there is one.
+priv fn ptd_declaration_path(file_path: str) -> Option<str> needs { std.sys.Fs } {
+    if fknip.model.is_dts(file_path) {
+        return .Some(file_path.clone())
+    }
+    let candidate = fknip.resolve.to_declaration_specifier(file_path)
+    if candidate.len() > 0 && fknip.vfs.is_file(candidate) {
+        return .Some(candidate)
+    }
+    .None
+}
+
+/// An ordered set of paths.
+priv struct PtdPaths {
+    list: Vec<str>
+    seen: Set<str>
+}
+
+priv fn ptd_add(mut paths: PtdPaths, path: str) {
+    if paths.seen.insert(path.clone()) {
+        paths.list.push(path.clone())
+    }
+}
+
+/// The declaration files that `specifiers` (relative to the workspace) name: the ones
+/// with `*` through a glob, the others when they exist.
+priv fn ptd_declaration_paths(specifiers: [str], workspace_dir: str, mut globs: GlobState) -> PtdPaths needs { std.sys.Fs } {
+    let paths = PtdPaths { list: [], seen: Set.new() }
+    let patterns: Vec<str> = []
+    for specifier in specifiers {
+        if specifier.contains("*") {
+            patterns.push(ptd_glob_pattern(specifier))
+        } else if fknip.model.is_dts(specifier) {
+            let file_path = fknip.vfs.join(workspace_dir, specifier)
+            if fknip.vfs.is_file(file_path) {
+                ptd_add(mut paths, file_path)
+            }
+        }
+    }
+    if patterns.len() > 0 {
+        for file_path in globs.sync_glob(workspace_dir, patterns, false) {
+            if fknip.model.is_dts(file_path) {
+                ptd_add(mut paths, file_path)
+            }
+        }
+    }
+    paths
+}
+
+/// The declaration files a manifest publishes: the targets of `typesVersions`, the
+/// first of `types`, `typings`, `main` and `index.d.ts` that exists, and the type
+/// targets of `exports`. `publishConfig` overrides the fields it has.
+priv fn ptd_entry_paths(manifest: fknip.model.Manifest, workspace_dir: str, mut globs: GlobState) -> PtdPaths needs { std.sys.Fs } {
+    let doc = manifest.doc
+    let entries = fknip.resolve.published_type_entries(doc, doc.root)
+    let paths = ptd_declaration_paths(entries.versioned, workspace_dir, mut globs)
+    for specifier in entries.candidates {
+        let file_path = fknip.vfs.join(workspace_dir, specifier)
+        if fknip.vfs.is_file(file_path) {
+            ptd_add(mut paths, file_path)
+            break
+        }
+    }
+    let exports = fknip.resolve.published_field(doc, doc.root, "exports")
+    if doc.truthy(exports) {
+        let targets: Vec<str> = []
+        fknip.resolve.published_type_targets(doc, exports, mut targets)
+        let files = ptd_declaration_paths(targets, workspace_dir, mut globs)
+        if files.list.len() > 0 {
+            let published = fknip.resolve.PublishedTypes.of(doc, exports)
+            for file_path in files.list {
+                if published.matches(doc, exports, "./${fknip.vfs.relative(workspace_dir, file_path)}") {
+                    ptd_add(mut paths, file_path)
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// What the cache knows of the `package.json` at `path`, reading it the first time.
+priv fn ptd_manifest(mut cache: PublishedTypesCache, path: str) -> PtdManifest needs { std.sys.Fs } {
+    if cache.manifests.get_view(path) is .Some(known) {
+        return PtdManifest { name: known.name.clone(), names_types: known.names_types }
+    }
+    let found = PtdManifest { name: "", names_types: false }
+    if fknip.vfs.read_text(path) is .Some(text) {
+        if (try fknip.data.parse_json(text)) is .Ok(doc) {
+            let name = doc.get(doc.root, "name")
+            if doc.is_str(name) {
+                found.name = doc.as_str(name).to_owned()
+            }
+            found.names_types = doc.truthy(doc.get(doc.root, "types")) || doc.truthy(doc.get(doc.root, "typings")) || doc.truthy(doc.get(doc.root, "typesVersions"))
+        }
+    }
+    cache.manifests.insert(path.clone(), PtdManifest { name: found.name.clone(), names_types: found.names_types })
+    found
+}
+
+/// True when the installed package of `manifest_path` has declarations: the file the
+/// import resolved to is one or has one beside it, the manifest names some, or there is
+/// an `index.d.ts`. Remembered per package: the first import of a package decides.
+priv fn ptd_provides_types(mut cache: PublishedTypesCache, manifest_path: str, resolved_path: str) -> bool needs { std.sys.Fs } {
+    if cache.provides_types.get_view(manifest_path) is .Some(known) {
+        return known
+    }
+    let has = ptd_declaration_path(resolved_path) is .Some(_)
+    if !has {
+        has = ptd_manifest(mut cache, manifest_path).names_types
+    }
+    if !has {
+        has = fknip.vfs.is_file(fknip.vfs.join(fknip.vfs.dirname(manifest_path).to_owned(), "index.d.ts"))
+    }
+    cache.provides_types.insert(manifest_path.clone(), has)
+    has
+}
+
+/// The answer of the declaration resolver.
+priv struct PtdResolved {
+    found: bool
+    path: str
+    /// The `package.json` of the package the file belongs to; empty when there is none.
+    manifest_path: str
+}
+
+priv fn ptd_resolve(cache: PublishedTypesCache, mut resolver: fknip.resolve.Resolver, specifier: str, containing_file: str) -> PtdResolved needs { std.sys.Fs } {
+    match try resolver.resolve_from_file(cache.options, containing_file, specifier) {
+        .Ok(id) => PtdResolved { found: true, path: resolver.paths.text(id).to_owned(), manifest_path: resolver.answer_manifest() },
+        .Err(_) => PtdResolved { found: false, path: "", manifest_path: "" },
+    }
+}
+
+/// The package to credit for an import of `package_name`, and whether it is installed.
+priv struct PtdExternal {
+    package_name: str
+    is_resolved: bool
+}
+
+priv fn ptd_external(mut cache: PublishedTypesCache, mut resolver: fknip.resolve.Resolver, package_name: str, containing_file: str, declared: Set<str>) -> PtdExternal needs { std.sys.Fs } {
+    let resolved = ptd_resolve(cache, mut resolver, package_name, containing_file)
+    if fknip.resolve.is_definitely_typed(package_name) {
+        return PtdExternal { package_name: package_name.clone(), is_resolved: resolved.found }
+    }
+    if resolved.found && resolved.manifest_path.len() > 0 {
+        let installed = ptd_manifest(mut cache, resolved.manifest_path)
+        if installed.name.len() > 0 && fknip.resolve.is_definitely_typed(installed.name) {
+            return PtdExternal { package_name: installed.name, is_resolved: true }
+        }
+        if ptd_provides_types(mut cache, resolved.manifest_path, resolved.path) {
+            return PtdExternal { package_name: package_name.clone(), is_resolved: true }
+        }
+    }
+    let types_package = fknip.resolve.definitely_typed_for(package_name)
+    if ptd_resolve(cache, mut resolver, types_package, containing_file).found || declared.contains(types_package) {
+        return PtdExternal { package_name: types_package, is_resolved: true }
+    }
+    PtdExternal { package_name: package_name.clone(), is_resolved: resolved.found }
+}
+
+/// The packages the published declaration files of a workspace import, one entry per
+/// import, in the order of the files and of the imports in each (knip: the function
+/// `createPublishedTypeDependencyAnalyzer` returns).
+///
+/// The files are the ones the manifest publishes (`types`, `typings`, `typesVersions`,
+/// `exports`, with `publishConfig`) and the declaration files of the workspace these
+/// import. `workspace_dir` is the directory of the workspace, `pkg_name` the name of its
+/// package (imports of itself are followed, not reported), `manifest` its
+/// `package.json`. The caller leaves out private packages and those with
+/// `publishConfig.directory`.
+pub fn published_type_dependencies(mut cache: PublishedTypesCache, mut resolver: fknip.resolve.Resolver, mut globs: GlobState, workspace_dir: str, pkg_name: str, manifest: fknip.model.Manifest) -> Vec<PublishedTypeDependency> needs { std.sys.Fs } {
+    let dependencies: Vec<PublishedTypeDependency> = []
+    let files = ptd_entry_paths(manifest, workspace_dir, mut globs)
+    let params = fknip.extract.Params { is_report_exports: false, skip_exports_for_file: true, plugins: false }
+    let host = fknip.extract.NoHost {}
+    let at: u64 = 0
+    while at < files.list.len() {
+        let file_path = files.list[at].clone()
+        at += 1
+        let .Some(text) = fknip.vfs.read_text(file_path) else {
+            continue
+        }
+        let facts = fknip.extract.analyze(mut cache.scratch, host, file_path, text, params) { _specifier, _from =>
+            fknip.model.Resolved {}
+        }
+        for path in facts.program_files {
+            if fknip.model.is_dts(path) && ptd_in_workspace(path, workspace_dir) {
+                ptd_add(mut files, path)
+            }
+        }
+        for found in facts.unresolved {
+            let specifier: str = fknip.resolve.sanitize_specifier(found.specifier).to_owned()
+            let package_name: str = if fknip.resolve.starts_like_package_name(specifier) { fknip.resolve.package_name_from_specifier(specifier).to_owned() } else { "" }
+            if package_name.len() == 0 || package_name == pkg_name {
+                if package_name.len() == 0 && !specifier.starts_with(".") {
+                    continue
+                }
+                let resolved = ptd_resolve(cache, mut resolver, specifier, file_path)
+                if resolved.found {
+                    if ptd_declaration_path(resolved.path) is .Some(declaration) {
+                        if ptd_in_workspace(declaration, workspace_dir) {
+                            ptd_add(mut files, declaration)
+                        }
+                    }
+                }
+                continue
+            }
+            let external = ptd_external(mut cache, mut resolver, package_name, file_path, manifest.all_dependencies)
+            dependencies.push(PublishedTypeDependency {
+                package_name: external.package_name,
+                specifier,
+                containing_file_path: file_path.clone(),
+                at: found.at,
+                is_resolved: external.is_resolved,
+            })
+        }
+    }
+    dependencies
+}

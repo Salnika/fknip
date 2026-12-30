@@ -1,0 +1,126 @@
+namespace fknip.report
+
+/// What an analysis hands to the reporters (knip: `Results`, the data part of
+/// `ReporterOptions`). The settings of the run come along in `fknip.model.Options`.
+pub struct Results {
+    pub issues: Issues
+    pub counters: Counters
+    pub tag_hints: Vec<fknip.model.TagHint> = []
+    pub configuration_hints: Vec<fknip.model.ConfigurationHint> = []
+    pub has_config_load_errors: bool = false
+    /// Absolute directory of every workspace that was analysed.
+    pub included_workspace_dirs: Vec<str> = []
+    /// The issues the suppressions file holds back: known debt, not part of the report.
+    pub suppressed_issues: Issues
+    pub suppressed_count: u64 = 0
+}
+
+/// Results without issues.
+pub fn Results.new() -> Results {
+    Results { issues: Issues.new(), counters: Counters.new(), suppressed_issues: Issues.new() }
+}
+
+/// What a reporter needs to know about the process it runs in.
+pub struct Env {
+    /// Whether colours are used.
+    pub style: Style = Style {}
+    /// Width of the terminal on standard output; 0 when it is not a terminal (tables are
+    /// then laid out for 120 columns, as knip does).
+    pub columns: u64 = 0
+    /// The working directory of the process: relative paths in `--reporter-options` are
+    /// resolved against it (knip uses `process.cwd()` there, not the run's directory).
+    pub process_cwd: str = ""
+    /// The version the SARIF report names for the tool.
+    pub version: str = "6.59.0"
+}
+
+/// Where a reporter writes: `out` is what knip passes to `write` (standard output, or the
+/// file named by `--output-file`), `err` what it prints with `console.warn` and
+/// `console.error` (the hints of the default reporter).
+pub struct Sink {
+    pub out: str = ""
+    pub err: str = ""
+}
+
+/// knip's `write(text)`: the text and a line break; nothing at all for an empty text.
+pub fn Sink.write(mut s: Sink, text: str) {
+    if text.len() == 0 {
+        return
+    }
+    s.out.push(text)
+    s.out.push("\n")
+}
+
+/// `console.warn(text)`: the text and a line break on standard error.
+pub fn Sink.warn(mut s: Sink, text: str) {
+    s.err.push(text)
+    s.err.push("\n")
+}
+
+/// Why a reporter, the suppressions or `--fix` could not do their work. `message` is what
+/// is printed for the user; `is_configuration` marks what knip reports as a configuration
+/// error (and follows with a pointer to `--help`).
+pub struct Error {
+    pub message: str
+    pub is_configuration: bool = false
+    /// The reason behind the message, when knip prints one on a `Reason:` line.
+    pub cause: str = ""
+    /// The failure is a file that could not be loaded (knip: `LoaderError`).
+    pub is_loader: bool = false
+}
+
+/// Prints a failure the way knip's command line does (the `catch` of `run-cli.ts`):
+/// `ERROR: message` on standard error, the reason when there is one, and on standard
+/// output a pointer to the documentation. The exit status of such a run is 2.
+pub fn Error.print(e: Error, style: Style, mut sink: Sink) {
+    sink.warn("${style.red("ERROR")}: ${e.message}")
+    if e.cause != "" {
+        sink.warn("Reason: ${e.cause}")
+        if e.is_loader {
+            if e.cause.starts_with("Cannot find module") {
+                sink.write("Module load error? Visit https://knip.dev/reference/known-issues")
+            }
+            sink.write("Configuration file load error? Visit https://knip.dev/reference/known-issues")
+        }
+    }
+    if e.is_configuration {
+        sink.write("\nRun `knip --help` or visit https://knip.dev for help")
+    }
+}
+
+/// The kinds of issue that are part of the report (knip: the true entries of `report`),
+/// in report order.
+pub fn included_kinds(options: fknip.model.Options) -> Vec<fknip.model.IssueType> {
+    let kinds: Vec<fknip.model.IssueType> = []
+    for kind in REPORT_ORDER {
+        if options.includes(kind) {
+            kinds.push(kind)
+        }
+    }
+    kinds
+}
+
+/// The position of one issue in a `KindIssues`: file record and place in it.
+@derive(Copy, Eq)
+pub struct IssueRef {
+    pub file: u32
+    pub at: u32
+}
+
+/// knip's `flattenIssues`: every issue of the kind, file by file.
+pub fn KindIssues.flatten(k: KindIssues) -> Vec<IssueRef> {
+    let refs: Vec<IssueRef> = []
+    for f in 0..k.files.len() {
+        for i in 0..k.files[f].issues.len() {
+            refs.push(IssueRef { file: f.to_u32(), at: i.to_u32() })
+        }
+    }
+    refs
+}
+
+/// The issue at a position `flatten` gave.
+pub fn KindIssues.at(k: KindIssues, r: IssueRef) -> view fknip.model.Issue from { k } {
+    let f = r.file.to_u64()
+    let i = r.at.to_u64()
+    k.files[f].issues[i]
+}

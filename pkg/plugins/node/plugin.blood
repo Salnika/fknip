@@ -1,0 +1,88 @@
+namespace fknip.plugins.node
+
+/// The files `node --test` runs when it is given none
+/// (https://nodejs.org/api/test.html#running-tests-from-the-command-line).
+priv const TEST_PATTERNS: [str; 4] = [
+    "**/*{.,-,_}test.{cjs,mjs,js,cts,mts,ts}",
+    "**/test-*.{cjs,mjs,js,cts,mts,ts}",
+    "**/test.{cjs,mjs,js,cts,mts,ts}",
+    "**/test/**/*.{cjs,mjs,js,cts,mts,ts}",
+]
+
+/// knip: `isEnabled`: always on.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool {
+    true
+}
+
+/// knip's `hasNodeTest`: a script of the manifest `manifest` (a value of `ctx`) runs
+/// `node --test` (or `nub`, `oxnode`).
+priv fn has_node_test(ctx: fknip.plugins.Ctx, manifest: u32, cwd: str) -> bool needs { std.sys.Fs } {
+    let scripts = ctx.get(manifest, "scripts")
+    if !ctx.truthy(scripts) {
+        return false
+    }
+    for script in ctx.values(scripts) {
+        if !ctx.is_str(script) {
+            continue
+        }
+        for command in ctx.script_commands(ctx.str(script), cwd) {
+            if (command.binary == "node" || command.binary == "nub" || command.binary == "oxnode") && command.args.contains("--test") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// knip: `resolve`: `server.js`, and the test files when a script of the workspace or
+/// of the root runs `node --test`.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    out.production_entry("server.js")
+    if has_node_test(ctx, ctx.manifest, ctx.cwd) || has_node_test(ctx, ctx.root_manifest, ctx.root_cwd) {
+        out.entries(TEST_PATTERNS)
+    }
+}
+
+/// knip's `toScripts`: the files `node` runs: the first operand, or all of them with
+/// `--test`; none with `--eval`, `--print` or `--run`.
+pub fn scripts_to_run(parsed: fknip.shell.ParsedArgs) -> Vec<fknip.shell.ArgValue> {
+    let out: Vec<fknip.shell.ArgValue> = []
+    if !fknip.plugins.arg_is_undefined(parsed, "eval") || !fknip.plugins.arg_is_undefined(parsed, "print") || !fknip.plugins.arg_is_undefined(parsed, "run") {
+        return out
+    }
+    let from: u64 = 0
+    let to = parsed.positionals.len()
+    if !parsed.truthy("test") {
+        from = if fknip.plugins.positional_is(parsed, 0, "inspect") { 1 } else { 0 }
+        to = if from + 1 < to { from + 1 } else { to }
+    }
+    for i in from..to {
+        if !parsed.positionals[i].text.starts_with("-") {
+            out.push(parsed.positionals[i].clone())
+        }
+    }
+    out
+}
+
+/// The modules of `--test-reporter` that are not built into Node.js.
+pub fn test_reporters(parsed: fknip.shell.ParsedArgs) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    if parsed.truthy("test-reporter") {
+        for v in parsed.get("test-reporter") {
+            if v.kind == fknip.shell.ArgKind.Text && v.text.len() > 0 && !fknip.plugins.is_one_of(v.text, ["spec", "tap", "dot", "junit", "lcov"]) {
+                out.push(fknip.model.to_module(v.text))
+            }
+        }
+    }
+    out
+}
+
+/// knip: `args.positional`.
+pub fn positionals(parsed: fknip.shell.ParsedArgs) -> Vec<fknip.shell.ArgValue> {
+    scripts_to_run(parsed)
+}
+
+/// knip: `args.resolveInputs`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    test_reporters(parsed)
+}

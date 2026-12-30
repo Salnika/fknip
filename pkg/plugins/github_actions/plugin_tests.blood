@@ -1,0 +1,137 @@
+namespace fknip.plugins.github_actions
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: working directories and parallel steps" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{},"workspaces":["app","lib"]}"#)?
+        fknip.plugins.fixture_put("/p/.github/workflows/ci.yml", "\non: push\ndefaults: { run: { working-directory: app } }\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n        with: { path: repo }\n      - run: node scripts/a.js\n      - run: node b.js\n        working-directory: repo/packages/x\n      - run: node c.js\n        working-directory: ''\n      - parallel:\n          - run: node d.js\n          - uses: x/y@v1\n  b:\n    defaults: { run: { working-directory: ./lib/ } }\n    steps:\n      - run: |\n          node e.js\n          curl https://x\n          npx eslint .\n  c:\n    steps: none\n  d:\n    steps:\n      - uses: actions/checkout@v3\n        with: { path: other, repository: a/b }\n      - run: node f.js\n")?
+        assert found("github-actions", [])? == [
+            "github-actions binary:node optional dir=/app",
+            "github-actions deferResolveEntry:scripts/a.js optional dir=/app",
+            "github-actions binary:node optional dir=/p/packages/x",
+            "github-actions deferResolveEntry:b.js optional dir=/p/packages/x",
+            "github-actions binary:node optional dir=/p",
+            "github-actions deferResolveEntry:../c.js optional dir=/p",
+            "github-actions binary:node optional dir=/app",
+            "github-actions deferResolveEntry:d.js optional dir=/app",
+            "github-actions binary:node optional dir=/p/lib/",
+            "github-actions deferResolveEntry:e.js optional dir=/p/lib/",
+            "github-actions binary:curl optional dir=/p/lib/",
+            "github-actions binary:eslint optional dir=/p/lib/",
+            "github-actions binary:node optional dir=/p/app",
+            "github-actions deferResolveEntry:f.js optional dir=/p/app",
+            "github-actions entry:/p/.github/workflows/ci.yml",
+        ]
+    }
+}
+
+test "resolve_config: scripts seen from the checkout directory" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"tsx":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.github/workflows/ci.yml", "\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n        with: { path: repo }\n      - run: node repo/scripts/a.js\n      - run: node ../b.js && node --test && tsx x/*.ts\n      - run: node /abs/z.js\n")?
+        assert found("github-actions", [])? == [
+            "github-actions binary:node optional dir=/p",
+            "github-actions deferResolveEntry:scripts/a.js optional dir=/p",
+            "github-actions binary:node optional dir=/p",
+            "github-actions deferResolveEntry:../../b.js optional dir=/p",
+            "github-actions binary:node optional dir=/p",
+            "github-actions binary:tsx optional dir=/p",
+            "github-actions entry:x/*.ts dir=/p",
+            "github-actions binary:node optional dir=/p",
+            "github-actions deferResolveEntry:../abs/z.js optional dir=/p",
+            "github-actions entry:/p/.github/workflows/ci.yml",
+        ]
+    }
+}
+
+test "resolve_config: everything is optional in production" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"tsx":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.github/workflows/ci.yml", "\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n        with: { path: repo }\n      - run: node repo/scripts/a.js\n      - run: node ../b.js && node --test && tsx x/*.ts\n      - run: node /abs/z.js\n")?
+        assert found("github-actions", ["--production"])? == [
+            "github-actions binary:node optional dir=/p",
+            "github-actions deferResolveEntry:scripts/a.js optional dir=/p",
+            "github-actions binary:node optional dir=/p",
+            "github-actions deferResolveEntry:../../b.js optional dir=/p",
+            "github-actions binary:node optional dir=/p",
+            "github-actions binary:tsx optional dir=/p",
+            "github-actions entry:x/*.ts optional dir=/p",
+            "github-actions binary:node optional dir=/p",
+            "github-actions deferResolveEntry:../abs/z.js optional dir=/p",
+            "github-actions entry:/p/.github/workflows/ci.yml",
+        ]
+    }
+}
+
+test "resolve_config: names of the action's directory, scripts of JavaScript actions" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{}}"#)?
+        fknip.plugins.fixture_put("/p/.github/workflows/x.yaml", "jobs: {}")?
+        fknip.plugins.fixture_put("/p/.github/actions/foo/action.yml", "runs:\n  using: composite\n  steps:\n    - run: node $${{ github.action_path }}/a.js\n    - run: node $$GITHUB_ACTION_PATH/b.js && node $${GITHUB_ACTION_PATH}/c.js\n    - run: node $${{github.action_path  }}/d.js\n      working-directory: .github/actions\n")?
+        fknip.plugins.fixture_put("/p/.github/actions/bar/action.yaml", "runs:\n  using: node20\n  pre: pre.js\n  main: ../dist/main.js\n  post: 5\n")?
+        assert found("github-actions", [])? == [
+            "github-actions entry:/p/.github/workflows/x.yaml",
+            "github-actions deferResolveEntry:/p/.github/actions/bar/pre.js",
+            "github-actions deferResolveEntry:/p/.github/actions/dist/main.js",
+            "github-actions entry:/p/.github/actions/bar/action.yaml",
+            "github-actions binary:node optional dir=/p",
+            "github-actions deferResolveEntry:./.github/actions/foo/a.js optional dir=/p",
+            "github-actions binary:node optional dir=/p",
+            "github-actions deferResolveEntry:./.github/actions/foo/b.js optional dir=/p",
+            "github-actions binary:node optional dir=/p",
+            "github-actions deferResolveEntry:./.github/actions/foo/c.js optional dir=/p",
+            "github-actions binary:node optional dir=/p/.github/actions",
+            "github-actions deferResolveEntry:./foo/d.js optional dir=/p/.github/actions",
+            "github-actions entry:/p/.github/actions/foo/action.yml",
+        ]
+    }
+}
+
+test "resolve_config: a script that runs in the directory of its action" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{}}"#)?
+        fknip.plugins.fixture_put("/p/.github/workflows/x.yml", "a: 1")?
+        fknip.plugins.fixture_put("/p/.github/actions/foo/action.yml", "runs:\n  steps:\n    - run: node $${{ github.action_path }}/a.js\n      working-directory: .github/actions/foo\n")?
+        assert found("github-actions", [])? == [
+            "github-actions entry:/p/.github/workflows/x.yml",
+            "github-actions binary:node optional dir=/p/.github/actions/foo",
+            "github-actions deferResolveEntry:././a.js optional dir=/p/.github/actions/foo",
+            "github-actions entry:/p/.github/actions/foo/action.yml",
+        ]
+    }
+}
+
+test "resolve_config: a blank step is a load error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{}}"#)?
+        fknip.plugins.fixture_put("/p/.github/workflows/a.yml", "jobs: { a: { steps: [null, { run: node x.js }] }, b: null }\n")?
+        assert found("github-actions", [])? == [
+            "github-actions entry:/p/.github/workflows/a.yml",
+            "error Error loading .github/workflows/a.yml (Cannot read properties of null (reading 'uses'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: a blank step after the checkout is a load error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{}}"#)?
+        fknip.plugins.fixture_put("/p/.github/workflows/ci.yml", "jobs: { a: { steps: [{ uses: actions/checkout@v4, with: { path: x } }, null] } }\n")?
+        assert found("github-actions", [])? == [
+            "github-actions entry:/p/.github/workflows/ci.yml",
+            "error Error loading .github/workflows/ci.yml (Cannot read properties of null (reading 'working-directory'))",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}

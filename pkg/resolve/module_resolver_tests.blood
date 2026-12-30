@@ -1,0 +1,158 @@
+namespace fknip.resolve
+
+priv fn workspace_at(name: str, dir: str, pkg_name: str, manifest: str) -> WorkspaceEntry {
+    let entry = WorkspaceEntry { name: name.clone(), dir: dir.clone(), pkg_name: pkg_name.clone() }
+    match try fknip.data.parse_json(manifest) {
+        .Ok(doc) => {
+            entry.manifest = doc
+            entry.has_manifest = true
+        },
+        .Err(_) => {},
+    }
+    entry
+}
+
+/// The answer as a value of its own.
+priv fn ask(mut m: ModuleResolver, setup: ModuleSetup, name: str, from: str) -> fknip.model.Resolved needs { std.sys.Fs } {
+    let a: view fknip.model.Resolved = m.resolve(setup, name, from)
+    fknip.model.Resolved { found: a.found, path: a.path.clone(), is_external: a.is_external, is_declaration_only: a.is_declaration_only, package_name: a.package_name.clone() }
+}
+
+priv fn jsx_dist_project() needs { std.sys.Fs } {
+    write_file("/p/src/index.tsx", "")
+    write_file("/p/dist/index.jsx", "")
+    write_file("/p/dist/index.js", "")
+    write_file("/p/dist/index.d.ts", "")
+    write_file("/p/bin/index.jsx", "")
+}
+
+priv fn table_with(src_dir: str, out_dir: str) -> WorkspaceTable {
+    let table = WorkspaceTable.new()
+    let entry = WorkspaceEntry { name: ".", dir: "/p" }
+    entry.out_dir_maps.push(OutDirMap { src_dir: src_dir.clone(), out_dir: out_dir.clone() })
+    table.add(move entry)
+    table
+}
+
+test "JSX output paths map back to TSX source files" {
+    provide { std.sys.MemFs } {
+        jsx_dist_project()
+        let table = table_with("/p/src", "/p/dist")
+        let r = Resolver.new()
+        assert to_source_path(mut r, table, "/p/dist/index.jsx", [".ts"]) == ""
+        assert to_source_path(mut r, table, "/p/dist/index.jsx", fknip.model.DEFAULT_EXTENSIONS) == "/p/src/index.tsx"
+        assert to_source_mapped_specifiers(table.entries[0], "/p/dist/index.jsx", ".{js,mjs,cjs,jsx,ts,tsx,mts,cts}") == ["/p/src/index.{js,mjs,cjs,jsx,ts,tsx,mts,cts}"]
+    }
+}
+
+test "in-place source mapping stays inside its source directory" {
+    provide { std.sys.MemFs } {
+        jsx_dist_project()
+        let table = table_with("/p/src", "/p/src")
+        let r = Resolver.new()
+        assert to_source_path(mut r, table, "/p/bin/index.jsx", fknip.model.DEFAULT_EXTENSIONS) == ""
+        assert to_source_path(mut r, table, "/p/src/index.jsx", fknip.model.DEFAULT_EXTENSIONS) == "/p/src/index.tsx"
+    }
+}
+
+test "in-place source mapping does not replace a JavaScript file that exists" {
+    provide { std.sys.MemFs } {
+        jsx_dist_project()
+        let table = table_with("/p/dist", "/p/dist")
+        let r = Resolver.new()
+        assert to_source_path(mut r, table, "/p/dist/index.jsx", fknip.model.DEFAULT_EXTENSIONS) == ""
+        assert to_source_path(mut r, table, "/p/dist/index.d.ts", fknip.model.DEFAULT_EXTENSIONS) == "/p/dist/index.js"
+    }
+}
+
+test "WorkspaceTable finds the workspace of a file and of a package name" {
+    let table = WorkspaceTable.new()
+    table.add(workspace_at(".", "/p", "root", "{}"))
+    table.add(workspace_at("packages/a", "/p/packages/a", "@x/a", "{}"))
+    assert table.find_by_file("/p/packages/a/src/i.ts") == .Some(1)
+    assert table.find_by_file("/p/src/i.ts") == .Some(0)
+    assert table.find_by_file("/elsewhere/i.ts") == .None
+    assert table.find_by_package_name("@x/a", "/p/src/i.ts") == .Some(1)
+    assert table.find_by_package_name("@x/missing", "/p/src/i.ts") == .None
+}
+
+test "ModuleResolver: internal, external, builtin, workspace and path mappings" {
+    provide { std.sys.MemFs } {
+        write_file("/p/package.json", "{\"name\":\"root\"}")
+        write_file("/p/src/index.ts", "")
+        write_file("/p/src/util.ts", "")
+        write_file("/p/src/types.d.ts", "")
+        write_file("/p/aliased/thing.ts", "")
+        write_file("/p/node_modules/ext/package.json", "{\"name\":\"ext\",\"main\":\"index.js\",\"types\":\"index.d.ts\"}")
+        write_file("/p/node_modules/ext/index.js", "")
+        write_file("/p/node_modules/ext/index.d.ts", "")
+        write_file("/p/packages/lib/package.json", "{\"name\":\"@x/lib\",\"exports\":{\".\":\"./dist/index.js\"}}")
+        write_file("/p/packages/lib/src/index.ts", "")
+        let table = WorkspaceTable.new()
+        table.add(workspace_at(".", "/p", "root", "{\"name\":\"root\"}"))
+        let lib = workspace_at("packages/lib", "/p/packages/lib", "@x/lib", "{\"name\":\"@x/lib\",\"exports\":{\".\":\"./dist/index.js\"}}")
+        lib.out_dir_maps.push(OutDirMap { src_dir: "/p/packages/lib/src", out_dir: "/p/packages/lib/dist" })
+        table.add(move lib)
+        let scoped: Vec<ScopedPaths> = []
+        add_scoped_paths(mut scoped, ["~/*"], [["./aliased/*"]], "/p", "/p")
+        let setup = ModuleSetup.new(move table, [], "", scoped)
+        let m = ModuleResolver.new()
+        let from: str = "/p/src/index.ts"
+
+        let util = ask(mut m, setup, "./util", from)
+        assert util.found && util.path == "/p/src/util.ts" && !util.is_external
+
+        let ext = ask(mut m, setup, "ext", from)
+        assert ext.found && ext.is_external && ext.package_name == "ext"
+        assert ext.path == "/p/node_modules/ext/index.js"
+
+        assert !m.resolve(setup, "node:fs", from).found
+        assert !m.resolve(setup, "./missing", from).found
+
+        let alias = ask(mut m, setup, "~/thing", from)
+        assert alias.found && alias.path == "/p/aliased/thing.ts" && !alias.is_external
+
+        let lib_answer = ask(mut m, setup, "@x/lib", from)
+        assert lib_answer.found && lib_answer.path == "/p/packages/lib/src/index.ts" && !lib_answer.is_external
+
+        let again = ask(mut m, setup, "./util", from)
+        assert again.path == util.path
+    }
+}
+
+test "ModuleResolver answers a repeated question from its cache" {
+    provide { std.sys.MemFs } {
+        write_file("/p/src/index.ts", "")
+        write_file("/p/src/util.ts", "")
+        let table = WorkspaceTable.new()
+        table.add(workspace_at(".", "/p", "root", "{}"))
+        let setup = ModuleSetup.new(move table, [], "", [])
+        let m = ModuleResolver.new()
+        assert m.resolve(setup, "./util", "/p/src/index.ts").found
+        assert !m.resolve(setup, "./late", "/p/src/index.ts").found
+        // What was answered stays answered, also when the files change: knip's caches
+        // live as long as the run.
+        std.sys.Fs.remove("/p/src/util.ts") ?? ()
+        write_file("/p/src/late.ts", "")
+        assert m.resolve(setup, "./util", "/p/src/index.ts").found
+        assert !m.resolve(setup, "./late", "/p/src/index.ts").found
+        // Same directory, other file: the same answer.
+        assert m.resolve(setup, "./util", "/p/src/other.ts").found
+        // The answers alone are not all: the listing of the directory is known too.
+        m.clear()
+        assert m.resolve(setup, "./util", "/p/src/index.ts").found
+        m.clear_files()
+        assert !m.resolve(setup, "./util", "/p/src/index.ts").found
+        assert m.resolve(setup, "./late", "/p/src/index.ts").found
+    }
+}
+
+test "augment_workspace derives output directories from the tsconfig" {
+    provide { std.sys.MemFs } {
+        write_file("/p/src/index.ts", "")
+        let entry = WorkspaceEntry { name: ".", dir: "/p" }
+        augment_workspace(mut entry, true, "/p/src", "/p/dist", [])
+        assert entry.out_dir_maps.len() == 1
+        assert entry.out_dir_maps[0].src_dir == "/p/src" && entry.out_dir_maps[0].out_dir == "/p/dist"
+    }
+}

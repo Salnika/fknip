@@ -1,0 +1,146 @@
+namespace fknip.report
+
+priv fn collector_options() -> fknip.model.Options {
+    let options = sample_options()
+    options.rules[std.arena.Ordinal.index(fknip.model.IssueType.Types)] = fknip.model.Severity.Warn
+    options.rules[std.arena.Ordinal.index(fknip.model.IssueType.Duplicates)] = fknip.model.Severity.Off
+    options
+}
+
+priv fn issue_of(kind: fknip.model.IssueType, path: str, symbol: str) -> fknip.model.Issue {
+    fknip.model.Issue { kind, file_path: path.clone(), workspace: ".", symbol: symbol.clone() }
+}
+
+priv fn hint_texts(hints: [fknip.model.ConfigurationHint]) -> str {
+    let out: Vec<str> = []
+    for h in hints {
+        let reason = match h.reason {
+            .None => "",
+            .NoIssues => " no-issues",
+            .Gitignored => " gitignored",
+            .NoMatches => " no-matches",
+        }
+        out.push("${hint_type_name(h.kind)}:${hint_identifier_text(h)}@${h.workspace_name}${reason}")
+    }
+    join_list(out, " | ")
+}
+
+test "collector: issues are keyed, counted once, and take the severity of their rule" {
+    let c = Collector.new(collector_options())
+    assert c.add_issue(issue_of(.Exports, "/p/src/a.ts", "foo"))
+    assert c.add_issue(issue_of(.Exports, "/p/src/a.ts", "foo"))
+    assert c.add_issue(issue_of(.Types, "/p/src/a.ts", "T"))
+    let member = issue_of(.EnumMembers, "/p/src/e.ts", "A")
+    member.parent_symbol = "E"
+    assert c.add_issue(move member)
+    // A rule that is off drops the issue.
+    assert !c.add_issue(issue_of(.Duplicates, "/p/src/a.ts", "x|y"))
+    assert c.counters.of(.Exports) == 1
+    assert c.counters.of(.Types) == 1
+    assert c.counters.of(.Duplicates) == 0
+    assert c.issues.file(.Exports, "src/a.ts").get()?.get("foo").get()?.severity == fknip.model.Severity.Error
+    assert c.issues.file(.Types, "src/a.ts").get()?.get("T").get()?.severity == fknip.model.Severity.Warn
+    assert c.issues.file(.EnumMembers, "src/e.ts").get()?.has("E.A")
+    assert c.remove_issue(.Exports, "src/a.ts", "foo")
+    assert !c.remove_issue(.Exports, "src/a.ts", "foo")
+    assert c.counters.of(.Exports) == 0
+    c.add_file_counts(7, 2)
+    assert c.counters.processed == 7 && c.counters.total == 9
+    c.purge()
+    assert c.counters.of(.Types) == 0 && c.issues.of(.Types).count() == 0
+}
+
+test "collector: unused files, referenced files, the workspace filter" {
+    let c = Collector.new(collector_options())
+    c.add_referenced_file("/p/config.ts")
+    let available: Vec<str> = [".", "packages/a", "packages/b"]
+    c.set_workspace_filter(WorkspaceFilter.create("/p", ["packages/a"], available))
+    c.add_files_issues(["/p/packages/a/unused.ts", "/p/packages/b/unused.ts", "/p/config.ts", "/p/packages/a/other.ts"])
+    assert c.counters.of(.Files) == 2
+    assert c.counters.processed == 2
+    assert c.issues.file(.Files, "packages/a/unused.ts").get()?.has("packages/a/unused.ts")
+    assert c.issues.file(.Files, "packages/b/unused.ts").is_none()
+    assert !c.add_issue(issue_of(.Exports, "/p/packages/b/x.ts", "foo"))
+    assert c.add_issue(issue_of(.Exports, "/p/packages/a/x.ts", "foo"))
+}
+
+test "collector: ignore globs, ignoreIssues, and the hints for globs nobody needed" {
+    let c = Collector.new(collector_options())
+    c.add_ignore_patterns([
+        IgnorePattern { pattern: "generated/**", id: "generated/**" },
+        IgnorePattern { pattern: "!generated/keep.ts", id: "!generated/keep.ts" },
+        IgnorePattern { pattern: "quiet/**", id: "quiet/**" },
+        IgnorePattern { pattern: "nothing/**", id: "nothing/**" },
+        IgnorePattern { pattern: "dist/**", id: "dist/**" },
+    ])
+    c.add_ignore_files_patterns([IgnorePattern { pattern: "scripts/*.ts", id: "scripts/*.ts", workspace_name: "." }])
+    c.set_ignore_issues([IgnoreIssuesRule { pattern: "legacy/**", kinds: [fknip.model.IssueType.Exports] }])
+    assert !c.add_issue(issue_of(.Exports, "/p/generated/api.ts", "foo"))
+    assert c.add_issue(issue_of(.Exports, "/p/generated/keep.ts", "foo"))
+    assert !c.add_issue(issue_of(.Exports, "/p/legacy/a.ts", "foo"))
+    assert c.add_issue(issue_of(.Types, "/p/legacy/a.ts", "T"))
+    assert c.is_ignored("generated/x.ts", .Types)
+    assert !c.is_ignored("src/x.ts", .Types)
+    c.add_files_issues(["/p/scripts/build.ts", "/p/src/unused.ts"])
+    assert c.issues.file(.Files, "scripts/build.ts").is_none()
+    assert c.issues.file(.Files, "src/unused.ts").get()?.has("src/unused.ts")
+    assert c.has_unused_ignore_patterns()
+    c.note_project_files(["/p/quiet/fine.ts", "/p/src/a.ts"])
+    let hints = c.unused_ignore_pattern_hints({ path => path == "/p/dist" })
+    assert hint_texts(hints) == "ignore:quiet/**@ no-issues | ignore:nothing/**@ no-matches | ignore:dist/**@ gitignored"
+}
+
+test "collector: hints are kept once per workspace, type and identifier, and filtered by the selection" {
+    let c = Collector.new(collector_options())
+    c.add_configuration_hint(fknip.model.ConfigurationHint { kind: .IgnoreDependencies, identifier: "left-pad", workspace_name: "packages/a", config_key: "packages/*" })
+    c.add_configuration_hint(fknip.model.ConfigurationHint { kind: .IgnoreDependencies, identifier: "left-pad", workspace_name: "packages/a", config_key: "packages/*" })
+    c.add_configuration_hint(fknip.model.ConfigurationHint { kind: .IgnoreBinaries, identifier: "tsc", workspace_name: "." })
+    c.add_configuration_hint(fknip.model.ConfigurationHint { kind: .IgnoreDependencies, identifier: "^@org\\/", is_regex: true, regex_flags: "i", workspace_name: "." })
+    assert c.configuration_hint_candidates().len() == 3
+    // `packages/*` covers two workspaces and only one proposed the hint: it is not reported.
+    c.settle_hints({ key => if key == "packages/*" { 2 } else { 1 } })
+    assert hint_texts(c.configuration_hints) == "ignoreBinaries:tsc@. | ignoreDependencies:/^@org\\//i@."
+    c.add_configuration_hint(fknip.model.ConfigurationHint { kind: .IgnoreDependencies, identifier: "left-pad", workspace_name: "packages/b", config_key: "packages/*" })
+    c.settle_hints({ key => if key == "packages/*" { 2 } else { 1 } })
+    assert hint_texts(c.configuration_hints) == "ignoreDependencies:left-pad@packages/a | ignoreBinaries:tsc@. | ignoreDependencies:/^@org\\//i@."
+
+    let selected = Collector.new(collector_options())
+    selected.set_selected_workspaces(["packages/a"])
+    selected.add_configuration_hint(fknip.model.ConfigurationHint { kind: .IgnoreBinaries, identifier: "tsc", workspace_name: "." })
+    selected.add_configuration_hint(fknip.model.ConfigurationHint { kind: .IgnoreBinaries, identifier: "tsc", workspace_name: "packages/b" })
+    selected.add_configuration_hint(fknip.model.ConfigurationHint { kind: .IgnoreBinaries, identifier: "tsc", workspace_name: "packages/a" })
+    assert hint_texts(selected.configuration_hint_candidates()) == "ignoreBinaries:tsc@packages/a"
+    selected.add_tag_hint(fknip.model.TagHint { file_path: "/p/a.ts", identifier: "x", tag_name: "@internal" })
+    selected.add_config_load_error()
+    assert selected.tag_hints.len() == 1 && selected.has_config_load_errors
+}
+
+test "hints: the default reporter adds a hint when many files are unused, and shortens long lists" {
+    let results = Results.new()
+    for i in 0..30 {
+        results.issues.put(.Files, "src/f${i}.ts", "src/f${i}.ts", issue_of(.Files, "/p/src/f${i}.ts", "src/f${i}.ts"))
+    }
+    results.counters.set(.Files, 30)
+    results.counters.processed = 40
+    results.counters.total = 40
+    results.included_workspace_dirs.push("/p")
+    for i in 0..13 {
+        results.configuration_hints.push(fknip.model.ConfigurationHint { kind: .IgnoreDependencies, identifier: "dep-${i}", workspace_name: "." })
+    }
+    let options = sample_options()
+    let sink = Sink {}
+    print_configuration_hints(mut results, options, Env { process_cwd: "/p" }, mut sink)
+    assert sink.err.starts_with("Configuration hints (14)\n")
+    assert sink.err.contains("Remove from knip.json → ignoreDependencies")
+    assert sink.err.contains("...3 more similar hints")
+    assert results.configuration_hints.len() == 14
+    // The default reporter leaves the hints out when they are disabled.
+    provide { std.sys.MemFs } {
+        let fresh = sample_results()
+        options.is_disable_config_hints = true
+        options.is_disable_tag_hints = true
+        let quiet = Sink {}
+        run_reporter("symbols", mut fresh, options, Env { process_cwd: "/p" }, mut quiet)?
+        assert quiet.err == ""
+    }
+}

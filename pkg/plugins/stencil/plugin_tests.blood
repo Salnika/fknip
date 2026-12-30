@@ -1,0 +1,53 @@
+namespace fknip.plugins.stencil
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: directories, scripts and styles of the configuration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@stencil/core":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/stencil.config.ts", "import { Config } from '@stencil/core';\nimport { sass } from '@stencil/sass';\nexport const config: Config = { namespace: 'x', srcDir: 'source', globalStyle: 'source/g.scss', globalScript: './source/g.ts', plugins: [sass()], outputTargets: [{ type: 'www', copy: [] }], testing: { setupFilesAfterEnv: ['./s.ts'] } };")?
+        assert found("stencil", [])? == [
+            "stencil entry:source/**/*.tsx production dir=/p",
+            "stencil entry:**/*.spec.{ts,tsx}",
+            "stencil entry:**/*.e2e.{ts,tsx}",
+            "stencil deferResolveEntry:./source/g.ts production",
+            "stencil deferResolveEntry:source/g.scss production",
+            "stencil entry:./s.ts",
+            "stencil entry:/p/stencil.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: values that are not literals are left out" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@stencil/core":"1.0.0"},"scripts":{"a":"stencil build --config conf/stencil.config.ts --docs"}}"#)?
+        fknip.plugins.fixture_put("/p/stencil.config.ts", "const other = { globalStyle: 'q.css' }; export const config = { ...other, globalScript: x }; export default { srcDir: './z/' };")?
+        assert found("stencil", [])? == [
+            "stencil entry:./z//**/*.tsx production dir=/p",
+            "stencil entry:**/*.spec.{ts,tsx}",
+            "stencil entry:**/*.e2e.{ts,tsx}",
+            "stencil deferResolveEntry:q.css production",
+            "stencil entry:/p/stencil.config.ts",
+        ]
+    }
+}
+
+test "resolve_inputs: `--config` names no other input" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0","@stencil/core":"1.0.0"},"gitHooks":{"h0":"stencil build --config conf/stencil.config.ts --docs"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:stencil",
+        ]
+    }
+}

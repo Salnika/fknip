@@ -1,0 +1,164 @@
+namespace fknip.plugins.custom_elements
+
+// knip's `_custom-elements/custom-element-visitor.ts`: a class that a decorator or a
+// `define()` call registers as a custom element is used, whoever imports it. The
+// catalyst, fast, lit and stencil plugins share it.
+
+/// How a library registers the classes of its components.
+pub struct ElementLibrary {
+    /// The plugin's name: keeps what two plugins remember of a file apart.
+    pub key: str
+    /// The class decorator the library exports.
+    pub decorator: str = "customElement"
+    /// The base class whose static `define()` registers a class; empty when the library
+    /// has none.
+    pub base_class: str = ""
+}
+
+/// The node kinds `visit_element_registration` looks at.
+pub fn registration_kinds(library: ElementLibrary) -> Vec<fknip.syntax.Kind> {
+    let kinds: Vec<fknip.syntax.Kind> = [.ImportDeclaration, .ClassDeclaration, .ExportDefaultDeclaration]
+    if library.base_class.len() > 0 {
+        kinds.push(.CallExpression)
+    }
+    kinds
+}
+
+priv fn decorators_key(library: ElementLibrary) -> str {
+    "${library.key}.decorator"
+}
+
+priv fn namespaces_key(library: ElementLibrary) -> str {
+    "${library.key}.namespace"
+}
+
+priv fn bases_key(library: ElementLibrary) -> str {
+    "${library.key}.base"
+}
+
+priv fn classes_key(library: ElementLibrary) -> str {
+    "${library.key}.class"
+}
+
+/// The handlers of knip's visitor for node `n`. `is_registration_module` answers whether
+/// a module specifier is one the library exports its decorator (or base class) from.
+pub fn visit_element_registration(ast: fknip.syntax.Ast, src: str, n: u32, library: ElementLibrary, is_registration_module: (view str) -> bool, mut vc: fknip.extract.VisitContext) {
+    let kind = ast.kind(n)
+    if kind == .ImportDeclaration {
+        if is_registration_module(ast.string_value(src, ast.child(n, .Source))) {
+            note_import(ast, src, n, library, mut vc)
+        }
+    } else if kind == .ClassDeclaration {
+        let id = ast.child(n, .Id)
+        if id == 0 {
+            return
+        }
+        let is_registered = is_decorated(ast, src, n, library, vc)
+        if !is_registered && !extends_base_class(ast, src, n, library, vc) {
+            return
+        }
+        if is_inside_block(ast, n) {
+            return
+        }
+        if is_registered {
+            vc.mark_export_registered(ast.name(src, id))
+        } else {
+            fknip.plugins.note(mut vc, classes_key(library), ast.name(src, id))
+        }
+    } else if kind == .ExportDefaultDeclaration {
+        let declaration = ast.child(n, .Declaration)
+        if ast.kind(declaration) == .ClassDeclaration && is_decorated(ast, src, declaration, library, vc) {
+            vc.mark_export_registered("default")
+        }
+    } else if kind == .CallExpression {
+        let callee = ast.child(n, .Callee)
+        if ast.kind(callee) != .MemberExpression || ast.has_flag(callee, fknip.syntax.FLAG_COMPUTED) {
+            return
+        }
+        let object = ast.child(callee, .Object)
+        let property = ast.child(callee, .Property)
+        if ast.kind(object) == .Identifier && (ast.is_ident(src, property, "define") || ast.is_ident(src, property, "defineAsync")) && fknip.plugins.noted(vc, classes_key(library), ast.name(src, object)) {
+            vc.mark_export_registered(ast.name(src, object))
+        }
+    }
+}
+
+/// Remembers the local names of the decorator, of the base class and of the whole module
+/// that an import declaration brings in.
+priv fn note_import(ast: fknip.syntax.Ast, src: str, n: u32, library: ElementLibrary, mut vc: fknip.extract.VisitContext) {
+    for specifier in ast.list(n, .Specifiers) {
+        let local = ast.name(src, ast.child(specifier, .Local))
+        if ast.kind(specifier) == .ImportNamespaceSpecifier {
+            fknip.plugins.note(mut vc, namespaces_key(library), local)
+        } else if ast.kind(specifier) == .ImportSpecifier {
+            let imported = ast.child(specifier, .Imported)
+            if ast.is_ident(src, imported, library.decorator) {
+                fknip.plugins.note(mut vc, decorators_key(library), local)
+            } else if library.base_class.len() > 0 && ast.is_ident(src, imported, library.base_class) {
+                fknip.plugins.note(mut vc, bases_key(library), local)
+            }
+        }
+    }
+}
+
+/// knip's `isCustomElementDecorated`: `@name`, `@name(...)` or `@namespace.name(...)`.
+priv fn is_decorated(ast: fknip.syntax.Ast, src: str, class_node: u32, library: ElementLibrary, vc: fknip.extract.VisitContext) -> bool {
+    for decorator in ast.list(class_node, .Decorators) {
+        let expression = ast.child(decorator, .Expression)
+        let name_node = if ast.kind(expression) == .CallExpression { ast.child(expression, .Callee) } else { expression }
+        if ast.kind(name_node) == .Identifier {
+            if fknip.plugins.noted(vc, decorators_key(library), ast.name(src, name_node)) {
+                return true
+            }
+        } else if name_node != expression && ast.kind(name_node) == .MemberExpression && !ast.has_flag(name_node, fknip.syntax.FLAG_COMPUTED) {
+            let object = ast.child(name_node, .Object)
+            if ast.kind(object) == .Identifier && ast.is_ident(src, ast.child(name_node, .Property), library.decorator) && fknip.plugins.noted(vc, namespaces_key(library), ast.name(src, object)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// knip's `extendsBaseClass`: `extends Base` or `extends mixin(Base)`.
+priv fn extends_base_class(ast: fknip.syntax.Ast, src: str, class_node: u32, library: ElementLibrary, vc: fknip.extract.VisitContext) -> bool {
+    if library.base_class.len() == 0 {
+        return false
+    }
+    let super_class = ast.child(class_node, .SuperClass)
+    if ast.kind(super_class) == .Identifier {
+        return fknip.plugins.noted(vc, bases_key(library), ast.name(src, super_class))
+    }
+    if ast.kind(super_class) == .CallExpression {
+        for arg in ast.list(super_class, .Arguments) {
+            if ast.kind(arg) == .Identifier && fknip.plugins.noted(vc, bases_key(library), ast.name(src, arg)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether node `n` lies in a block or a function body (knip counts the `BlockStatement`s
+/// it has entered; a visitor here is not told when a node ends, so the way down from the
+/// root is followed instead. Only registered classes ask).
+priv fn is_inside_block(ast: fknip.syntax.Ast, n: u32) -> bool {
+    let start = ast.start(n)
+    let end = ast.end(n)
+    let at = ast.root
+    loop {
+        if ast.kind(at) == .BlockStatement {
+            return true
+        }
+        let next: u32 = 0
+        ast.each_child(at, { child =>
+            if next == 0 && child != n && ast.start(child) <= start && ast.end(child) >= end {
+                next = child
+            }
+        })
+        if next == 0 {
+            return false
+        }
+        at = next
+    }
+}

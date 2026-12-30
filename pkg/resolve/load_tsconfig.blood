@@ -1,0 +1,967 @@
+namespace fknip.resolve
+
+/// The key under which the directory of the file that declares `paths` without
+/// `baseUrl` travels through `extends` (get-tsconfig keeps it in a hidden property).
+priv const IMPLICIT_BASE_URL: str = "\0implicitBaseUrl"
+
+/// The properties of a JSON object being put together: keys in order, values as ids in
+/// the one `Doc` everything of a load is read into.
+priv struct Fields {
+    priv keys: Vec<str>
+    priv values: Vec<u32>
+}
+
+priv fn Fields.of(d: fknip.data.Doc, object: u32) -> Fields {
+    let out = Fields { keys: [], values: [] }
+    if d.is_object(object) {
+        for i in 0..d.len(object) {
+            out.keys.push(d.key(object, i).to_owned())
+            out.values.push(d.value(object, i))
+        }
+    }
+    out
+}
+
+/// The value of `key`; `fknip.data.UNDEFINED` when it is absent.
+priv fn field(f: Fields, key: str) -> u32 {
+    for i in 0..f.keys.len() {
+        if f.keys[i] == key {
+            return f.values[i]
+        }
+    }
+    fknip.data.UNDEFINED
+}
+
+priv fn set_field(mut f: Fields, key: str, value: u32) {
+    for i in 0..f.keys.len() {
+        if f.keys[i] == key {
+            f.values[i] = value
+            return
+        }
+    }
+    f.keys.push(key.clone())
+    f.values.push(value)
+}
+
+priv fn remove_field(mut f: Fields, key: str) {
+    for i in 0..f.keys.len() {
+        if f.keys[i] == key {
+            let _ = f.keys.remove(i) ?? ""
+            let _ = f.values.remove(i) ?? 0
+            return
+        }
+    }
+}
+
+/// `{...base, ...over}`.
+priv fn spread(base: Fields, over: Fields) -> Fields {
+    let out = Fields { keys: base.keys.clone(), values: base.values.clone() }
+    for i in 0..over.keys.len() {
+        set_field(mut out, over.keys[i], over.values[i])
+    }
+    out
+}
+
+/// A tsconfig as get-tsconfig's `parseTsconfig` leaves it: the top-level properties,
+/// and those of `compilerOptions` apart.
+priv struct TsJson {
+    priv top: Fields
+    priv options: Fields
+}
+
+/// The text of a value that must be a string.
+priv fn text_of(d: fknip.data.Doc, value: u32) -> str fails { Failure } {
+    if !d.is_str(value) {
+        fail .BadTsconfig
+    }
+    d.as_str(value).to_owned()
+}
+
+priv fn texts_of(d: fknip.data.Doc, value: u32) -> Vec<str> fails { Failure } {
+    if !d.is_array(value) {
+        fail .BadTsconfig
+    }
+    let out: Vec<str> = []
+    for i in 0..d.len(value) {
+        out.push(text_of(d, d.item(value, i))?)
+    }
+    out
+}
+
+priv fn add_texts(mut d: fknip.data.Doc, items: [str]) -> u32 {
+    d.begin_array()
+    for i in 0..items.len() {
+        d.push_str(items[i])
+    }
+    d.end_array()
+}
+
+/// `./x` for `x`; `.`, `..`, `./x`, `../x` and absolute paths stay.
+priv fn normalize_relative(path: str) -> str {
+    if path == "." || path == ".." || path.starts_with("./") || path.starts_with("../") || path.starts_with("/") {
+        return path.clone()
+    }
+    let out: str = "./"
+    out.push(path)
+    out
+}
+
+/// Node's `path.relative`: empty, not `.`, when both are the same.
+priv fn node_relative(from: str, to: str) -> str {
+    let out = fknip.vfs.relative(from, to)
+    if out == "." { "" } else { out }
+}
+
+priv fn relative_to(dir: str, path: str) -> str {
+    normalize_relative(node_relative(dir, path))
+}
+
+/// A path as written in a tsconfig in `dir`, relative to `dir`.
+priv fn relativize_to_config(dir: str, path: str) -> str {
+    if path.starts_with("/") { relative_to(dir, path) } else { normalize_relative(path) }
+}
+
+priv fn interpolate(path: str, config_dir: str) -> str {
+    let rest: str = "."
+    let tail: view str = path[TEMPLATE.len()..]
+    rest.push(tail)
+    fknip.vfs.resolve(config_dir, rest)
+}
+
+/// Reads a tsconfig the way get-tsconfig does: strict JSON, else JSON with comments and
+/// trailing commas; `null` and the like count as `{}`.
+priv fn read_ts_json(mut d: fknip.data.Doc, path: str) -> u32 needs { std.sys.Fs } fails { Failure } {
+    let .Some(raw) = fknip.vfs.read_text(path) else {
+        fail .NotFound
+    }
+    let text: str = fknip.vfs.strip_bom(raw).to_owned()
+    let root = fknip.data.UNDEFINED
+    match try fknip.data.parse_json_into(mut d, text) {
+        .Ok(value) => {
+            root = value
+        },
+        .Err(_) => {
+            match try fknip.data.parse_jsonc_into(mut d, text) {
+                .Ok(value) => {
+                    root = value
+                },
+                .Err(_) => {},
+            }
+        },
+    }
+    if !d.truthy(root) {
+        d.begin_object()
+        return d.end_object()
+    }
+    if !d.is_object(root) {
+        fail .BadTsconfig
+    }
+    root
+}
+
+priv const EXTENDED_PATH_OPTIONS: [str; 6] = ["baseUrl", "outDir", "declarationDir", "rootDir", "outFile", "tsBuildInfoFile"]
+
+priv fn parse_ts_json(mut r: Resolver, mut d: fknip.data.Doc, path: str, tracker: [str], extended: bool) -> TsJson needs { std.sys.Fs } fails { Failure } {
+    let root = read_ts_json(mut d, path)?
+    let dir: str = fknip.vfs.dirname(path).to_owned()
+    let top = Fields.of(d, root)
+    let options_value = field(top, "compilerOptions")
+    let has_options = d.truthy(options_value)
+    let options = Fields.of(d, options_value)
+    if has_options && d.truthy(field(options, "paths")) && !d.truthy(field(options, "baseUrl")) {
+        set_field(mut options, IMPLICIT_BASE_URL, d.add_str(dir))
+    }
+    let extends = field(top, "extends")
+    if d.truthy(extends) {
+        let list: Vec<str> = if d.is_array(extends) { texts_of(d, extends)? } else { [text_of(d, extends)?] }
+        remove_field(mut top, "extends")
+        let i = list.len()
+        while i > 0 {
+            i -= 1
+            let base = extended_ts_json(mut r, mut d, list[i], dir, tracker)?
+            top = spread(base.top, top)
+            options = spread(base.options, options)
+            has_options = true
+        }
+    }
+    if has_options {
+        let normalized: [str; 4] = ["baseUrl", "rootDir", "outFile", "tsBuildInfoFile"]
+        for i in 0..normalized.len() {
+            let value = field(options, normalized[i])
+            if !d.truthy(value) {
+                continue
+            }
+            let written = text_of(d, value)?
+            if !written.starts_with(TEMPLATE) {
+                set_field(mut options, normalized[i], d.add_str(relative_to(dir, fknip.vfs.resolve(dir, written))))
+            }
+        }
+        let outputs: [str; 2] = ["outDir", "declarationDir"]
+        for i in 0..outputs.len() {
+            let value = field(options, outputs[i])
+            if !d.truthy(value) {
+                continue
+            }
+            if !extended && !d.is_array(field(top, "exclude")) {
+                d.begin_array()
+                for k in 0..outputs.len() {
+                    let other = field(options, outputs[k])
+                    if d.truthy(other) {
+                        d.push(other)
+                    }
+                }
+                set_field(mut top, "exclude", d.end_array())
+            }
+            let written = text_of(d, value)?
+            if !written.starts_with(TEMPLATE) {
+                set_field(mut options, outputs[i], d.add_str(relativize_to_config(dir, written)))
+            }
+        }
+    }
+    let include = field(top, "include")
+    if d.truthy(include) {
+        let _ = texts_of(d, include)?
+    }
+    let files = field(top, "files")
+    if d.truthy(files) {
+        let list = texts_of(d, files)?
+        for i in 0..list.len() {
+            if !list[i].starts_with(TEMPLATE) {
+                list[i] = relativize_to_config(dir, list[i])
+            }
+        }
+        set_field(mut top, "files", add_texts(mut d, list))
+    }
+    TsJson { top, options }
+}
+
+/// `path.relative(from, path.resolve(base, value))`, `./` when they are the same.
+priv fn resolve_and_relativize(from_dir: str, base_dir: str, value: str) -> str {
+    let relative = node_relative(from_dir, fknip.vfs.resolve(base_dir, value))
+    if relative.len() == 0 { "./" } else { relative }
+}
+
+/// A tsconfig named by `extends` in a tsconfig of `from_dir`, with its paths rewritten
+/// to be relative to `from_dir`.
+priv fn extended_ts_json(mut r: Resolver, mut d: fknip.data.Doc, extends_path: str, from_dir: str, tracker: [str]) -> TsJson needs { std.sys.Fs } fails { Failure } {
+    let resolved = knip_extends_path(mut r, extends_path, from_dir)
+    if resolved.len() == 0 {
+        fail .NotFound
+    }
+    let seen: Vec<str> = []
+    for i in 0..tracker.len() {
+        if tracker[i] == resolved {
+            fail .Recursion
+        }
+        seen.push(tracker[i].clone())
+    }
+    seen.push(resolved.clone())
+    let base_dir: str = fknip.vfs.dirname(resolved).to_owned()
+    let config = parse_ts_json(mut r, mut d, resolved, seen, true)?
+    remove_field(mut config.top, "references")
+    for i in 0..EXTENDED_PATH_OPTIONS.len() {
+        let value = field(config.options, EXTENDED_PATH_OPTIONS[i])
+        if !d.truthy(value) {
+            continue
+        }
+        let written = text_of(d, value)?
+        if !written.starts_with(TEMPLATE) {
+            set_field(mut config.options, EXTENDED_PATH_OPTIONS[i], d.add_str(resolve_and_relativize(from_dir, base_dir, written)))
+        }
+    }
+    let lists: [str; 2] = ["rootDirs", "typeRoots"]
+    for i in 0..lists.len() {
+        let value = field(config.options, lists[i])
+        if !d.truthy(value) {
+            continue
+        }
+        let items = texts_of(d, value)?
+        for k in 0..items.len() {
+            if !items[k].starts_with(TEMPLATE) {
+                items[k] = resolve_and_relativize(from_dir, base_dir, items[k])
+            }
+        }
+        set_field(mut config.options, lists[i], add_texts(mut d, items))
+    }
+    let relative_dir = node_relative(from_dir, base_dir)
+    let patterns: [str; 3] = ["files", "include", "exclude"]
+    for i in 0..patterns.len() {
+        let value = field(config.top, patterns[i])
+        if !d.truthy(value) {
+            continue
+        }
+        let items = texts_of(d, value)?
+        for k in 0..items.len() {
+            if items[k].starts_with(TEMPLATE) || relative_dir.len() == 0 || items[k].starts_with("/") {
+                continue
+            }
+            let prefixed: str = relative_dir.clone()
+            prefixed.push("/")
+            let clean: view str = if items[k].starts_with("./") { items[k][2..] } else { items[k] }
+            prefixed.push(clean)
+            items[k] = prefixed
+        }
+        set_field(mut config.top, patterns[i], add_texts(mut d, items))
+    }
+    config
+}
+
+/// The file an `extends` value names, the way get-tsconfig finds it: a path (with
+/// `.json` added when needed), or a file of a package in `node_modules` (through
+/// `exports` with the conditions `require` and `types`, the `tsconfig` field, or
+/// `tsconfig.json`). Empty when there is none.
+priv fn knip_extends_path(mut r: Resolver, requested: str, dir: str) -> str needs { std.sys.Fs } {
+    let file_path: str = requested.clone()
+    if requested == ".." {
+        file_path = "../tsconfig.json"
+    }
+    if requested.starts_with(".") {
+        file_path = fknip.vfs.resolve(dir, file_path)
+    }
+    if file_path.starts_with("/") {
+        let id = r.paths.intern(file_path)
+        if r.paths.kind(id) != KIND_MISSING {
+            return if r.paths.is_file(id) { file_path } else { "" }
+        }
+        if !file_path.ends_with(".json") {
+            file_path.push(".json")
+            if path_exists(mut r, file_path) {
+                return file_path
+            }
+        }
+        return ""
+    }
+    let name_len = package_name_len(requested)
+    let subpath: str = if name_len < requested.len() { copy_range(requested, name_len + 1, requested.len()) } else { "" }
+    let raw = NO_PATH
+    let at = r.paths.intern(dir)
+    while at != NO_PATH {
+        let modules = r.paths.child(at, "node_modules")
+        let candidate = r.paths.join(modules, requested[..name_len])
+        if candidate != NO_PATH && r.paths.kind(candidate) != KIND_MISSING {
+            raw = candidate
+            break
+        }
+        at = r.paths.parent(at)
+    }
+    if raw == NO_PATH || !r.paths.is_dir(raw) {
+        return ""
+    }
+    let package_dir = r.paths.canonical(raw) ?? raw
+    let manifest = r.paths.child(package_dir, "package.json")
+    if r.paths.kind(manifest) != KIND_MISSING {
+        let found = from_package_json(mut r, manifest, subpath, false)
+        if found == NO_PATH {
+            return ""
+        }
+        if found != manifest && r.paths.is_file(found) {
+            return r.paths.text(found).to_owned()
+        }
+    }
+    let full = r.paths.join(package_dir, if subpath.len() > 0 { subpath.clone() } else { "." })
+    let is_json = r.paths.text(full).ends_with(".json")
+    if !is_json {
+        let with_json = r.paths.with_suffix(full, ".json")
+        if r.paths.kind(with_json) != KIND_MISSING {
+            return r.paths.text(with_json).to_owned()
+        }
+    }
+    if r.paths.kind(full) == KIND_MISSING {
+        return ""
+    }
+    if r.paths.is_dir(full) {
+        let inner = r.paths.child(full, "package.json")
+        if r.paths.kind(inner) != KIND_MISSING {
+            let found = from_package_json(mut r, inner, "", true)
+            if found != NO_PATH && found != inner && r.paths.kind(found) != KIND_MISSING {
+                return r.paths.text(found).to_owned()
+            }
+        }
+        let tsconfig = r.paths.child(full, "tsconfig.json")
+        if r.paths.kind(tsconfig) != KIND_MISSING {
+            return r.paths.text(tsconfig).to_owned()
+        }
+    } else if is_json {
+        return r.paths.text(full).to_owned()
+    }
+    ""
+}
+
+/// The tsconfig a `package.json` leads to for `subpath`: through `exports`, else the
+/// subpath itself, else the `tsconfig` field, else `tsconfig.json`. `NO_PATH` when
+/// `exports` does not export it; `manifest` itself when the manifest cannot be read.
+priv fn from_package_json(mut r: Resolver, manifest: u32, subpath: str, ignore_exports: bool) -> u32 needs { std.sys.Fs } {
+    let .Some(text) = fknip.vfs.read_text(r.paths.text(manifest)) else {
+        return manifest
+    }
+    let doc = fknip.data.Doc.new()
+    match try fknip.data.parse_json_into(mut doc, fknip.vfs.strip_bom(text).to_owned()) {
+        .Ok(root) => {
+            doc.root = root
+        },
+        .Err(_) => {
+            return manifest
+        },
+    }
+    if !doc.truthy(doc.root) {
+        return manifest
+    }
+    let resolved: str = if subpath.len() > 0 { subpath.clone() } else { "tsconfig.json" }
+    let exports = doc.get(doc.root, "exports")
+    if !ignore_exports && doc.truthy(exports) {
+        let request: str = "."
+        if subpath.len() > 0 {
+            request.push("/")
+            request.push(subpath)
+        }
+        match try exports_target(doc, exports, request, ["require", "types"], []) {
+            .Ok(target) => {
+                if target.kind != TARGET_FILE {
+                    return NO_PATH
+                }
+                resolved = target.path
+            },
+            .Err(_) => {
+                return NO_PATH
+            },
+        }
+    } else if subpath.len() == 0 && doc.is_str(doc.get(doc.root, "tsconfig")) && doc.as_str(doc.get(doc.root, "tsconfig")).len() > 0 {
+        resolved = doc.as_str(doc.get(doc.root, "tsconfig")).to_owned()
+    }
+    r.paths.join(r.paths.parent(manifest), resolved)
+}
+
+/// `options[key] ??= value`.
+priv fn default_field(mut options: Fields, d: fknip.data.Doc, key: str, value: u32) {
+    if d.is_nullish(field(options, key)) {
+        set_field(mut options, key, value)
+    }
+}
+
+priv fn lower_field(mut options: Fields, mut d: fknip.data.Doc, key: str) -> str fails { Failure } {
+    let value = field(options, key)
+    if !d.truthy(value) {
+        return ""
+    }
+    let lowered = fknip.text.to_lower_case(text_of(d, value)?)
+    set_field(mut options, key, d.add_str(lowered))
+    lowered
+}
+
+priv fn is_one_of(text: str, list: [str]) -> bool {
+    for i in 0..list.len() {
+        if list[i] == text {
+            return true
+        }
+    }
+    false
+}
+
+/// The defaults TypeScript derives from other options (`strict` turns on its family,
+/// `module: nodenext` implies a target and a module resolution, ...), as get-tsconfig
+/// writes them into `compilerOptions`.
+priv fn normalize_compiler_options(mut o: Fields, mut d: fknip.data.Doc) -> () fails { Failure } {
+    let yes = fknip.data.TRUE
+    if d.truthy(field(o, "strict")) {
+        let family: [str; 9] = ["noImplicitAny", "noImplicitThis", "strictNullChecks", "strictFunctionTypes", "strictBindCallApply", "strictPropertyInitialization", "strictBuiltinIteratorReturn", "alwaysStrict", "useUnknownInCatchVariables"]
+        for i in 0..family.len() {
+            if d.is_undefined(field(o, family[i])) {
+                set_field(mut o, family[i], yes)
+            }
+        }
+    }
+    if d.truthy(field(o, "composite")) {
+        default_field(mut o, d, "declaration", yes)
+        default_field(mut o, d, "incremental", yes)
+    }
+    if d.truthy(field(o, "target")) {
+        let target = lower_field(mut o, mut d, "target")?
+        if target == "es2015" {
+            target = "es6"
+            set_field(mut o, "target", d.add_str(target))
+        }
+        if target == "esnext" {
+            default_field(mut o, d, "module", d.add_str("es6"))
+            default_field(mut o, d, "useDefineForClassFields", yes)
+        }
+        if is_one_of(target, ["es6", "es2016", "es2017", "es2018", "es2019", "es2020", "es2021", "es2022", "es2023", "es2024"]) {
+            default_field(mut o, d, "module", d.add_str("es6"))
+        }
+        if is_one_of(target, ["es2022", "es2023", "es2024"]) {
+            default_field(mut o, d, "useDefineForClassFields", yes)
+        }
+    }
+    if d.truthy(field(o, "module")) {
+        let module = lower_field(mut o, mut d, "module")?
+        if module == "es2015" {
+            module = "es6"
+            set_field(mut o, "module", d.add_str(module))
+        }
+        if is_one_of(module, ["es6", "es2020", "es2022", "esnext", "none", "system", "umd", "amd"]) {
+            default_field(mut o, d, "moduleResolution", d.add_str("classic"))
+        }
+        if module == "system" {
+            default_field(mut o, d, "allowSyntheticDefaultImports", yes)
+        }
+        let node = is_one_of(module, ["node16", "node18", "node20", "nodenext"])
+        if node || module == "preserve" {
+            default_field(mut o, d, "esModuleInterop", yes)
+            default_field(mut o, d, "allowSyntheticDefaultImports", yes)
+        }
+        if node {
+            default_field(mut o, d, "moduleDetection", d.add_str("force"))
+        }
+        if module == "node16" || module == "node18" {
+            default_field(mut o, d, "target", d.add_str("es2022"))
+            default_field(mut o, d, "moduleResolution", d.add_str("node16"))
+        }
+        if module == "node20" {
+            default_field(mut o, d, "target", d.add_str("es2023"))
+            default_field(mut o, d, "moduleResolution", d.add_str("node16"))
+            default_field(mut o, d, "resolveJsonModule", yes)
+        }
+        if module == "nodenext" {
+            default_field(mut o, d, "target", d.add_str("esnext"))
+            default_field(mut o, d, "moduleResolution", d.add_str("nodenext"))
+            default_field(mut o, d, "resolveJsonModule", yes)
+        }
+        if node {
+            let target = field(o, "target")
+            if d.is_str(target) && is_one_of(d.as_str(target), ["es3", "es2022", "es2023", "es2024", "esnext"]) {
+                default_field(mut o, d, "useDefineForClassFields", yes)
+            }
+        }
+        if module == "preserve" {
+            default_field(mut o, d, "moduleResolution", d.add_str("bundler"))
+        }
+    }
+    if d.truthy(field(o, "moduleResolution")) {
+        let resolution = lower_field(mut o, mut d, "moduleResolution")?
+        if resolution == "node" {
+            resolution = "node10"
+            set_field(mut o, "moduleResolution", d.add_str(resolution))
+        }
+        if resolution == "node16" || resolution == "nodenext" || resolution == "bundler" {
+            default_field(mut o, d, "resolvePackageJsonExports", yes)
+            default_field(mut o, d, "resolvePackageJsonImports", yes)
+        }
+        if resolution == "bundler" {
+            default_field(mut o, d, "allowSyntheticDefaultImports", yes)
+            default_field(mut o, d, "resolveJsonModule", yes)
+        }
+    }
+    let _ = lower_field(mut o, mut d, "jsx")?
+    let _ = lower_field(mut o, mut d, "moduleDetection")?
+    let _ = lower_field(mut o, mut d, "importsNotUsedAsValues")?
+    let _ = lower_field(mut o, mut d, "newLine")?
+    if d.truthy(field(o, "esModuleInterop")) {
+        default_field(mut o, d, "allowSyntheticDefaultImports", yes)
+    }
+    if d.truthy(field(o, "verbatimModuleSyntax")) {
+        default_field(mut o, d, "isolatedModules", yes)
+        default_field(mut o, d, "preserveConstEnums", yes)
+    }
+    if d.truthy(field(o, "isolatedModules")) {
+        default_field(mut o, d, "preserveConstEnums", yes)
+    }
+    if d.truthy(field(o, "rewriteRelativeImportExtensions")) {
+        default_field(mut o, d, "allowImportingTsExtensions", yes)
+    }
+    let lib = field(o, "lib")
+    if d.truthy(lib) {
+        let items = texts_of(d, lib)?
+        for i in 0..items.len() {
+            items[i] = fknip.text.to_lower_case(items[i])
+        }
+        set_field(mut o, "lib", add_texts(mut d, items))
+    }
+    if d.truthy(field(o, "checkJs")) {
+        default_field(mut o, d, "allowJs", yes)
+    }
+}
+
+/// get-tsconfig's `parseTsconfig`: the tsconfig at `path` with `extends` merged,
+/// `${configDir}` filled in and the implied compiler options written out.
+priv fn parse_tsconfig_file(mut r: Resolver, mut d: fknip.data.Doc, path: str) -> TsJson needs { std.sys.Fs } fails { Failure } {
+    let config = parse_ts_json(mut r, mut d, path, [], false)?
+    let config_dir: str = fknip.vfs.dirname(path).to_owned()
+    let with_dir: [str; 6] = ["outDir", "declarationDir", "outFile", "rootDir", "baseUrl", "tsBuildInfoFile"]
+    for i in 0..with_dir.len() {
+        let value = field(config.options, with_dir[i])
+        if !d.truthy(value) {
+            continue
+        }
+        let written = text_of(d, value)?
+        if written.starts_with(TEMPLATE) {
+            set_field(mut config.options, with_dir[i], d.add_str(relative_to(config_dir, interpolate(written, config_dir))))
+        }
+    }
+    let lists: [str; 2] = ["rootDirs", "typeRoots"]
+    for i in 0..lists.len() {
+        let value = field(config.options, lists[i])
+        if !d.truthy(value) {
+            continue
+        }
+        let items = texts_of(d, value)?
+        for k in 0..items.len() {
+            let full: str = if items[k].starts_with(TEMPLATE) { interpolate(items[k], config_dir) } else { items[k].clone() }
+            items[k] = relativize_to_config(config_dir, full)
+        }
+        set_field(mut config.options, lists[i], add_texts(mut d, items))
+    }
+    let paths = field(config.options, "paths")
+    if d.truthy(paths) {
+        if !d.is_object(paths) {
+            fail .BadTsconfig
+        }
+        d.begin_object()
+        for i in 0..d.len(paths) {
+            let items = texts_of(d, d.value(paths, i))?
+            for k in 0..items.len() {
+                if items[k].starts_with(TEMPLATE) {
+                    items[k] = interpolate(items[k], config_dir)
+                }
+            }
+            let key: str = d.key(paths, i).to_owned()
+            let list = add_texts(mut d, items)
+            d.entry(key, list)
+        }
+        set_field(mut config.options, "paths", d.end_object())
+    }
+    normalize_compiler_options(mut config.options, mut d)?
+    let patterns: [str; 3] = ["files", "include", "exclude"]
+    for i in 0..patterns.len() {
+        let value = field(config.top, patterns[i])
+        if !d.truthy(value) {
+            continue
+        }
+        let items = texts_of(d, value)?
+        for k in 0..items.len() {
+            if items[k].starts_with(TEMPLATE) {
+                items[k] = interpolate(items[k], config_dir)
+            }
+        }
+        set_field(mut config.top, patterns[i], add_texts(mut d, items))
+    }
+    config
+}
+
+/// What knip takes from the tsconfig of a workspace (knip: `loadTSConfig`).
+pub struct LoadedTsconfig {
+    /// False when there is no such file; everything else is then empty.
+    pub is_file: bool = false
+    /// `compilerOptions` after `extends`, with `outDir` and `rootDir` absolute:
+    /// the object `compiler_options` of `doc`. Empty when the file cannot be used.
+    pub doc: fknip.data.Doc = fknip.data.Doc.new()
+    pub compiler_options: u32 = 0
+    /// `outDir` and `rootDir` of `compiler_options`; empty when not set.
+    pub out_dir: str = ""
+    pub root_dir: str = ""
+    /// The `files` of the tsconfig, absolute.
+    pub files: Vec<str> = []
+    /// `include` and `exclude` relative to the tsconfig directory, a directory standing
+    /// for everything in it.
+    pub has_include: bool = false
+    pub include: Vec<str> = []
+    pub has_exclude: bool = false
+    pub exclude: Vec<str> = []
+    /// The patterns to glob in the tsconfig directory for the files of the project:
+    /// `include` (or `**/*`), then `!` + each exclude, `node_modules/**` and the output
+    /// directory. Empty when only `files` count. See `file_names`.
+    pub glob_patterns: Vec<str> = []
+    /// Output and source directories of the referenced projects.
+    pub source_map_pairs: Vec<OutDirMap> = []
+    /// `paths` of this tsconfig and of the projects it references, targets absolute.
+    pub path_keys: Vec<str> = []
+    pub path_values: Vec<Vec<str>> = []
+    /// The tsconfig files of the referenced projects at or below this directory: with
+    /// `--use-tsconfig-files` their file names count too.
+    pub references_below: Vec<str> = []
+}
+
+/// The files of the project, absolute (knip: `fileNames`): `files`, then what the
+/// `glob_patterns` find in `dir`, the directory of the tsconfig. With
+/// `--use-tsconfig-files`, the caller adds the file names of each of `references_below`.
+/// `walker` and `tree` are the caller's, so that directories are listed once per run.
+pub fn LoadedTsconfig.file_names(t: LoadedTsconfig, mut walker: fknip.glob.Walker, mut tree: fknip.vfs.Tree, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = t.files.clone()
+    if t.glob_patterns.len() > 0 {
+        let found = walker.glob(mut tree, t.glob_patterns, fknip.glob.WalkOptions { cwd: dir.clone(), absolute: true })
+        for i in 0..found.len() {
+            if is_ts_relevant(found[i]) {
+                out.push(found[i].clone())
+            }
+        }
+    }
+    out
+}
+
+/// True for the files TypeScript would take from an `include` pattern: `.ts`, `.tsx`,
+/// `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs` and declaration files.
+pub fn is_ts_relevant(file_path: str) -> bool {
+    if fknip.model.is_dts(file_path) {
+        return true
+    }
+    let b: [u8] = file_path
+    let dot = b.len()
+    while dot > 0 && b[dot - 1] != '.' {
+        dot -= 1
+    }
+    if dot == 0 {
+        return false
+    }
+    is_one_of(file_path[dot - 1..], [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"])
+}
+
+priv fn abs_dir(path: str, dir: str) -> str {
+    let out = fknip.vfs.to_absolute(path, dir)
+    while out.ends_with("/") {
+        out = copy_range(out, 0, out.len() - 1)
+    }
+    out
+}
+
+/// The directory `paths` of a tsconfig in `dir` are relative to.
+priv fn paths_base_dir(d: fknip.data.Doc, options: Fields, dir: str) -> str {
+    let base_url = field(options, "baseUrl")
+    if d.is_str(base_url) && d.as_str(base_url).len() > 0 {
+        let written: str = d.as_str(base_url).to_owned()
+        return fknip.vfs.to_absolute(written, dir)
+    }
+    let implicit = field(options, IMPLICIT_BASE_URL)
+    if d.is_str(implicit) {
+        return d.as_str(implicit).to_owned()
+    }
+    dir.clone()
+}
+
+priv fn collect_paths(mut out: LoadedTsconfig, d: fknip.data.Doc, options: Fields, dir: str) -> () fails { Failure } {
+    let paths = field(options, "paths")
+    if !d.truthy(paths) {
+        return
+    }
+    let base = paths_base_dir(d, options, dir)
+    for i in 0..d.len(paths) {
+        let key: view str = d.key(paths, i)
+        let targets = texts_of(d, d.value(paths, i))?
+        let slot = out.path_keys.len()
+        for k in 0..out.path_keys.len() {
+            if out.path_keys[k] == key {
+                slot = k
+                break
+            }
+        }
+        if slot == out.path_keys.len() {
+            out.path_keys.push(key.to_owned())
+            out.path_values.push([])
+            for t in 0..targets.len() {
+                out.path_values[slot].push(fknip.vfs.to_absolute(targets[t], base))
+            }
+            continue
+        }
+        let merged: Vec<str> = []
+        for t in 0..out.path_values[slot].len() {
+            if out.path_values[slot][t].len() > 0 {
+                push_unique(mut merged, out.path_values[slot][t].clone())
+            }
+        }
+        for t in 0..targets.len() {
+            let absolute = fknip.vfs.to_absolute(targets[t], base)
+            if absolute.len() > 0 {
+                push_unique(mut merged, move absolute)
+            }
+        }
+        out.path_values[slot] = merged
+    }
+}
+
+/// The tsconfig file a `references[].path` names: the file, or `tsconfig.json` in it.
+priv fn resolve_reference(mut r: Resolver, path: str, dir: str) -> str needs { std.sys.Fs } {
+    let absolute: str = if path.starts_with("/") { path.clone() } else { fknip.vfs.join(dir, path) }
+    if r.paths.is_file(r.paths.intern(absolute)) {
+        return absolute
+    }
+    let inner = fknip.vfs.join(absolute, "tsconfig.json")
+    if r.paths.is_file(r.paths.intern(inner)) { inner } else { "" }
+}
+
+priv fn reference_paths(d: fknip.data.Doc, references: u32) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = []
+    if !d.truthy(references) {
+        return out
+    }
+    if !d.is_array(references) {
+        fail .BadTsconfig
+    }
+    for i in 0..d.len(references) {
+        out.push(text_of(d, d.get(d.item(references, i), "path"))?)
+    }
+    out
+}
+
+/// Takes `paths`, `outDir` and `rootDir` from the projects a tsconfig references: the
+/// first `outDir` and `rootDir` found fill in for missing ones of the tsconfig itself.
+priv fn walk_references(mut r: Resolver, mut d: fknip.data.Doc, mut out: LoadedTsconfig, references: u32, dir: str, mut visited: Vec<str>) -> () needs { std.sys.Fs } fails { Failure } {
+    let list = reference_paths(d, references)?
+    for i in 0..list.len() {
+        let path = resolve_reference(mut r, list[i], dir)
+        if path.len() == 0 || is_one_of(path, visited) {
+            continue
+        }
+        visited.push(path.clone())
+        let config = parse_tsconfig_file(mut r, mut d, path)?
+        let ref_dir: str = fknip.vfs.dirname(path).to_owned()
+        collect_paths(mut out, d, config.options, ref_dir)?
+        let out_dir_value = field(config.options, "outDir")
+        let root_dir_value = field(config.options, "rootDir")
+        let ref_out: str = if d.truthy(out_dir_value) { abs_dir(text_of(d, out_dir_value)?, ref_dir) } else { "" }
+        let ref_root: str = if d.truthy(root_dir_value) { abs_dir(text_of(d, root_dir_value)?, ref_dir) } else { "" }
+        if ref_out.len() > 0 && ref_root.len() > 0 && ref_out != ref_root {
+            out.source_map_pairs.push(OutDirMap { src_dir: ref_root.clone(), out_dir: ref_out.clone() })
+        }
+        if ref_out.len() > 0 && out.out_dir.len() == 0 {
+            out.out_dir = ref_out.clone()
+        }
+        if ref_root.len() > 0 && out.root_dir.len() == 0 {
+            out.root_dir = ref_root.clone()
+        }
+        if ref_out.len() == 0 || ref_root.len() == 0 {
+            walk_references(mut r, mut d, mut out, field(config.top, "references"), ref_dir, mut visited)?
+        }
+    }
+}
+
+priv fn has_glob_char(p: str) -> bool {
+    has_byte(p, '*') || has_byte(p, '?')
+}
+
+/// True when the last segment of a pattern has a dot in it (and is not `.` or `..`).
+priv fn names_extension(p: str) -> bool {
+    let b: [u8] = p
+    let last = b.len()
+    while last > 0 && b[last - 1] != '/' {
+        last -= 1
+    }
+    let name: view str = p[last..]
+    name != "." && name != ".." && has_byte(name, '.')
+}
+
+/// `include`/`exclude` entries relative to the tsconfig directory; a plain directory
+/// name stands for everything in it.
+priv fn relative_patterns(d: fknip.data.Doc, value: u32, dir: str) -> Vec<str> fails { Failure } {
+    let items = texts_of(d, value)?
+    for i in 0..items.len() {
+        let pattern: str = if items[i].starts_with("/") { fknip.vfs.relative(dir, items[i]) } else { items[i].clone() }
+        if !has_glob_char(items[i]) && !names_extension(items[i]) {
+            pattern = fknip.vfs.join(pattern, "**/*")
+        }
+        items[i] = pattern
+    }
+    items
+}
+
+priv fn load_tsconfig_file(mut r: Resolver, path: str, mut out: LoadedTsconfig) -> () needs { std.sys.Fs } fails { Failure } {
+    let d = fknip.data.Doc.new()
+    let config = parse_tsconfig_file(mut r, mut d, path)?
+    let dir: str = fknip.vfs.dirname(path).to_owned()
+    let out_dir_value = field(config.options, "outDir")
+    if d.truthy(out_dir_value) {
+        out.out_dir = abs_dir(text_of(d, out_dir_value)?, dir)
+    }
+    let root_dir_value = field(config.options, "rootDir")
+    if d.truthy(root_dir_value) {
+        out.root_dir = abs_dir(text_of(d, root_dir_value)?, dir)
+    }
+    collect_paths(mut out, d, config.options, dir)?
+    let references = field(config.top, "references")
+    if d.is_array(references) && d.len(references) > 0 {
+        let visited: Vec<str> = [path.clone()]
+        walk_references(mut r, mut d, mut out, references, dir, mut visited)?
+    }
+    let include = field(config.top, "include")
+    if d.truthy(include) {
+        out.has_include = true
+        out.include = relative_patterns(d, include, dir)?
+    }
+    let exclude = field(config.top, "exclude")
+    if d.truthy(exclude) {
+        out.has_exclude = true
+        out.exclude = relative_patterns(d, exclude, dir)?
+    }
+    let files = field(config.top, "files")
+    let has_files = d.truthy(files)
+    if has_files {
+        let list = texts_of(d, files)?
+        for i in 0..list.len() {
+            out.files.push(fknip.vfs.to_absolute(list[i], dir))
+        }
+    }
+    if out.has_include || !has_files {
+        if out.has_include {
+            out.glob_patterns = out.include.clone()
+        } else {
+            out.glob_patterns.push("**/*")
+        }
+        for i in 0..out.exclude.len() {
+            let negated: str = "!"
+            negated.push(out.exclude[i])
+            out.glob_patterns.push(negated)
+        }
+        out.glob_patterns.push("!node_modules/**")
+        if out.out_dir.len() > 0 {
+            let negated: str = "!"
+            negated.push(fknip.vfs.join(fknip.vfs.relative(dir, out.out_dir), "**"))
+            out.glob_patterns.push(negated)
+        }
+    }
+    if d.truthy(references) {
+        let list = reference_paths(d, references)?
+        let below: str = dir.clone()
+        below.push("/")
+        for i in 0..list.len() {
+            let reference = resolve_reference(mut r, list[i], dir)
+            if reference.starts_with(below) {
+                push_unique(mut out.references_below, move reference)
+            }
+        }
+    }
+    if out.out_dir.len() > 0 {
+        set_field(mut config.options, "outDir", d.add_str(out.out_dir))
+    }
+    if out.root_dir.len() > 0 {
+        set_field(mut config.options, "rootDir", d.add_str(out.root_dir))
+    }
+    d.begin_object()
+    for i in 0..config.options.keys.len() {
+        if config.options.keys[i] != IMPLICIT_BASE_URL {
+            d.entry(config.options.keys[i], config.options.values[i])
+        }
+    }
+    out.compiler_options = d.end_object()
+    d.root = out.compiler_options
+    out.doc = d
+}
+
+/// Loads the tsconfig of a workspace as knip does (`loadTSConfig`), with what `extends`
+/// and `references` bring. A file that cannot be used (bad JSON, a setting of the wrong
+/// type, a missing or circular `extends`) gives `is_file` and nothing else, as in knip.
+///
+/// The files of the project are listed on demand: `LoadedTsconfig.file_names`.
+pub fn load_tsconfig_for_knip(mut r: Resolver, tsconfig_file_path: str) -> LoadedTsconfig needs { std.sys.Fs } {
+    let out = LoadedTsconfig {}
+    if r.paths.is_file(r.paths.intern(tsconfig_file_path)) {
+        out.is_file = true
+        match try load_tsconfig_file(mut r, tsconfig_file_path, mut out) {
+            .Ok(_) => {},
+            .Err(_) => {
+                out = LoadedTsconfig { is_file: true }
+            },
+        }
+    }
+    if out.compiler_options == 0 {
+        out.doc.begin_object()
+        out.compiler_options = out.doc.end_object()
+        out.doc.root = out.compiler_options
+    }
+    out
+}

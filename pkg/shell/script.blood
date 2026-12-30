@@ -1,0 +1,712 @@
+namespace fknip.shell
+
+/// One node of a parsed script.
+///
+/// `start`/`end` are byte offsets into `Script.arena`. `links[kids .. kids + count]` holds
+/// the child ids in the order unbash's `forEachChild` visits them. `op`, `flags`, `a` and `b`
+/// mean different things per `kind`; read them through the `Script` accessors.
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind
+    pub op: Op
+    pub flags: u16
+    pub start: u32
+    pub end: u32
+    pub kids: u32
+    pub count: u32
+    pub a: u32
+    pub b: u32
+}
+
+/// A syntax error unbash reports for a script: where (a byte offset into `Script.arena`)
+/// and what, in unbash's own words. knip ignores these; they are kept for parity checks.
+pub struct SyntaxError {
+    pub pos: u32
+    pub message: str
+}
+
+// `Node.flags` bits. A bit has one meaning per node kind.
+/// The value of the node is its own text (`a`/`b` are unused).
+priv const F_SAME: u16 = 1
+/// The node has a parts list (possibly empty); without it `parts` is absent, as in unbash.
+priv const F_PARTS: u16 = 2
+/// First optional child present: descriptor, index, name, initialize.
+priv const F_ONE: u16 = 4
+/// Second optional child present: target, delimiter, operation, test, else, wordlist, length.
+priv const F_TWO: u16 = 8
+/// Third optional part present: update, closing line of a here-document.
+priv const F_THREE: u16 = 16
+/// Statement in the background, `+=` assignment, quoted delimiter, `until`, prefix operator,
+/// script with a source of its own, `-p` of `time`.
+priv const F_MARK: u16 = 32
+/// Script with a shebang line, `--` of `time`.
+priv const F_MARK2: u16 = 64
+
+/// A parsed shell script: the tree unbash builds, stored flat.
+///
+/// Node 0 is the absent node. `root` is the top `Script` node. Substitutions (`$(...)`,
+/// backticks, `<(...)`) hold their own nested `Script` node in the same arena.
+/// `arena` starts with a copy of the parsed source, so node offsets index it directly;
+/// a few spare bytes, the unquoted values and the sources of backtick substitutions with
+/// escapes follow it.
+/// `failed` is set when the parse gave up (nesting too deep to walk); knip skips such a script.
+@derive(Default)
+pub struct Script {
+    pub nodes: Vec<Node>
+    pub links: Vec<u32>
+    pub arena: str
+    pub errors: Vec<SyntaxError>
+    /// Where each parsed source lies in the arena: start and end, in pairs. The first is
+    /// the script itself.
+    pub sources: Vec<u32>
+    pub root: u32
+    pub failed: bool
+    priv work: Work
+}
+
+/// An empty tree, ready for `parse`.
+pub fn Script.new() -> Script {
+    let s = Script {
+        nodes: [],
+        links: [],
+        arena: "",
+        errors: [],
+        sources: [],
+        root: 0,
+        failed: false,
+        work: new_work(),
+    }
+    s.reset()
+    s
+}
+
+/// Empties the tree and keeps its buffers.
+pub fn Script.reset(mut s: Script) {
+    s.nodes.clear()
+    s.links.clear()
+    std.text.clear(mut s.arena)
+    s.errors.clear()
+    s.sources.clear()
+    s.root = 0
+    s.failed = false
+    s.nodes.push(Node { kind: .None, op: .None, flags: 0, start: 0, end: 0, kids: 0, count: 0, a: 0, b: 0 })
+}
+
+// ---- reading ----
+
+/// The type of node `n`.
+@inline
+pub fn Script.kind(s: Script, n: u32) -> Kind {
+    s.nodes[n.to_u64()].kind
+}
+
+/// Byte offset in `arena` where node `n` starts.
+@inline
+pub fn Script.start(s: Script, n: u32) -> u32 {
+    s.nodes[n.to_u64()].start
+}
+
+/// Byte offset in `arena` just past node `n`.
+@inline
+pub fn Script.end(s: Script, n: u32) -> u32 {
+    s.nodes[n.to_u64()].end
+}
+
+/// Bytes kept free after each source in the arena. unbash steps two units over a
+/// backslash, so a node can end a unit past the end of its source; the gap keeps such
+/// an offset apart from what the arena holds next.
+priv const SOURCE_GAP: u32 = 16
+
+/// The end of the source that holds arena offset `at`; `to` when `at` is not in a source
+/// (it is in a stored value). Text never reaches past it.
+priv fn source_limit(s: Script, at: u32, to: u32) -> u32 {
+    let i = s.sources.len()
+    while i >= 2 {
+        i -= 2
+        let end = s.sources[i + 1]
+        if s.sources[i] <= at {
+            if at < end + SOURCE_GAP && to > end {
+                return end
+            }
+            return to
+        }
+    }
+    to
+}
+
+/// Adds the bytes of a source at the end of the arena and returns where it starts.
+priv fn add_source(mut t: Script, bytes: [u8]) -> u32 {
+    let base = t.arena.len().to_u32()
+    push_arena(mut t, bytes)
+    t.sources.push(base)
+    t.sources.push(t.arena.len().to_u32())
+    t.arena.push("                ")
+    base
+}
+
+/// The bytes `[from, to)` of the arena as text, cut at the end of the source they are
+/// in; empty when the range is not valid (it can start or end inside a character that
+/// JavaScript holds as two units).
+pub fn Script.slice(s: Script, from: u32, to_in: u32) -> view str from { s } {
+    let to = source_limit(s, from, to_in)
+    if to <= from {
+        return ""
+    }
+    std.text.get_view(s.arena, from.to_u64(), to.to_u64()) ?? ""
+}
+
+/// The source spelling of node `n` (unbash's `text`, for every node).
+pub fn Script.text(s: Script, n: u32) -> view str from { s } {
+    let node = s.nodes[n.to_u64()]
+    s.slice(node.start, node.end)
+}
+
+/// The value of a node: the unquoted value of a `Word`, `Literal`, `SingleQuoted`,
+/// `AnsiCQuoted`, `Glob` or `HereDocDelimiter`. For other nodes it is their text.
+pub fn Script.value(s: Script, n: u32) -> view str from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.flags & F_SAME != 0 {
+        return s.slice(node.start, node.end)
+    }
+    match node.kind {
+        .Word | .Literal | .SingleQuoted | .AnsiCQuoted | .Glob | .HereDocDelimiter => s.slice(node.a, node.b),
+        _ => s.slice(node.start, node.end),
+    }
+}
+
+/// The operator of node `n`: pipeline and list operators aside (see `operator_at`), every
+/// node with one operator answers here. `None` when the node has none.
+@inline
+pub fn Script.op(s: Script, n: u32) -> Op {
+    s.nodes[n.to_u64()].op
+}
+
+/// The children of node `n` in the order unbash's `forEachChild` visits them.
+pub fn Script.children(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    let from = node.kids.to_u64()
+    s.links[from..from + node.count.to_u64()]
+}
+
+/// Calls `visit` for each child of `n`, in unbash's `forEachChild` order.
+pub fn Script.for_each_child(s: Script, n: u32, visit: u32 -> ()) {
+    let node = s.nodes[n.to_u64()]
+    let from = node.kids.to_u64()
+    for i in from..from + node.count.to_u64() {
+        visit(s.links[i])
+    }
+}
+
+/// Child `i` of node `n`, or 0 when there is none.
+priv fn child_at(s: Script, n: u32, i: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    if i < node.count {
+        s.links[(node.kids + i).to_u64()]
+    } else {
+        0
+    }
+}
+
+/// The children `[from, to)` of node `n`.
+priv fn child_range(s: Script, n: u32, from: u32, to: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    let lo = if from < node.count { from } else { node.count }
+    let hi = if to < node.count { to } else { node.count }
+    let base = node.kids.to_u64()
+    if hi <= lo {
+        return s.links[base..base]
+    }
+    s.links[base + lo.to_u64()..base + hi.to_u64()]
+}
+
+@inline
+priv fn has_flag(s: Script, n: u32, flag: u16) -> bool {
+    s.nodes[n.to_u64()].flags & flag != 0
+}
+
+/// Whether unbash gives the node a `parts` list: a `Word`, `Glob`, `ArithmeticWord`,
+/// `HereDocBody`, `BraceExpansion` or `ExtendedGlob` with structure, and always for a
+/// `DoubleQuoted` or `LocaleString`.
+pub fn Script.has_parts(s: Script, n: u32) -> bool {
+    let node = s.nodes[n.to_u64()]
+    match node.kind {
+        .DoubleQuoted | .LocaleString => true,
+        _ => node.flags & F_PARTS != 0,
+    }
+}
+
+/// The parts of a word-like node; empty when it has none.
+pub fn Script.parts(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    match node.kind {
+        .Word | .Glob | .ArithmeticWord | .HereDocBody | .BraceExpansion | .ExtendedGlob | .DoubleQuoted | .LocaleString => {
+            s.children(n)
+        }
+        _ => s.links[0..0],
+    }
+}
+
+/// The commands of a `Script`, `CompoundList` or `AndOr`; the commands of a `Pipeline`
+/// (without its `time`/`!` prefixes).
+pub fn Script.commands(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    match node.kind {
+        .Script | .CompoundList | .AndOr => s.children(n),
+        .Pipeline => child_range(s, n, node.a, node.count),
+        _ => s.links[0..0],
+    }
+}
+
+/// The `time` and `!` prefixes of a `Pipeline`.
+pub fn Script.prefixes(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Pipeline {
+        return child_range(s, n, 0, node.a)
+    }
+    s.links[0..0]
+}
+
+/// How many operators a `Pipeline` (`|`, `|&`) or `AndOr` (`&&`, `||`) has.
+pub fn Script.operator_count(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    match node.kind {
+        .Pipeline | .AndOr => node.b,
+        _ => 0,
+    }
+}
+
+/// Operator `i` of a `Pipeline` or `AndOr`: the one between commands `i` and `i + 1`.
+pub fn Script.operator_at(s: Script, n: u32, i: u32) -> Op {
+    let node = s.nodes[n.to_u64()]
+    if i >= s.operator_count(n) {
+        return .None
+    }
+    let code = s.links[(node.kids + node.count + i).to_u64()]
+    std.arena.Ordinal.of<Op>(code.to_u64())
+}
+
+/// The command of a `Statement`; the command a `Redirected` wraps.
+pub fn Script.command(s: Script, n: u32) -> u32 {
+    match s.kind(n) {
+        .Statement | .Redirected => child_at(s, n, 0),
+        _ => 0,
+    }
+}
+
+/// Whether a `Statement` ends with `&`.
+pub fn Script.background(s: Script, n: u32) -> bool {
+    s.kind(n) == .Statement && has_flag(s, n, F_MARK)
+}
+
+/// The name word of a `Command`, `Function`, `Coproc`, `For` or `Select`; 0 when absent.
+pub fn Script.name(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    match node.kind {
+        .Command => if node.flags & F_ONE != 0 { child_at(s, n, node.a) } else { 0 },
+        .Function | .Coproc => if node.flags & F_ONE != 0 { child_at(s, n, 0) } else { 0 },
+        .For | .Select => child_at(s, n, 0),
+        _ => 0,
+    }
+}
+
+/// What precedes the name of a `Command`: assignments and redirects, in source order.
+pub fn Script.prefix(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Command {
+        return child_range(s, n, 0, node.a)
+    }
+    s.links[0..0]
+}
+
+/// What follows the name of a `Command`: words, assignments and redirects, in source order.
+/// unbash's `args` is this list without the redirects.
+pub fn Script.suffix(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Command {
+        return child_range(s, n, node.count - node.b, node.count)
+    }
+    s.links[0..0]
+}
+
+/// The redirects of a `Redirected`.
+pub fn Script.redirects(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Redirected {
+        return child_range(s, n, 1, node.count)
+    }
+    s.links[0..0]
+}
+
+/// The body of a compound node: the last child of a `Function`, `Coproc`, `Subshell`,
+/// `BraceGroup`, `For`, `Select`, `While`, `ArithmeticFor`, `CaseItem` or `HereDoc`.
+pub fn Script.body(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    match node.kind {
+        .Function | .Coproc | .Subshell | .BraceGroup | .For | .Select | .While | .ArithmeticFor | .CaseItem | .HereDoc => {
+            if node.count == 0 { 0 } else { child_at(s, n, node.count - 1) }
+        }
+        _ => 0,
+    }
+}
+
+/// The condition list of an `If`, `Elif` or `While`.
+pub fn Script.clause(s: Script, n: u32) -> u32 {
+    match s.kind(n) {
+        .If | .Elif | .While => child_at(s, n, 0),
+        _ => 0,
+    }
+}
+
+/// The `then` list of an `If` or `Elif`.
+pub fn Script.then_branch(s: Script, n: u32) -> u32 {
+    match s.kind(n) {
+        .If | .Elif => child_at(s, n, 1),
+        _ => 0,
+    }
+}
+
+/// The `Elif` branches of an `If`.
+pub fn Script.elifs(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .If {
+        return child_range(s, n, 2, 2 + node.a)
+    }
+    s.links[0..0]
+}
+
+/// The `else` list of an `If`; 0 when absent.
+pub fn Script.else_branch(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .If && node.flags & F_TWO != 0 {
+        return child_at(s, n, node.count - 1)
+    }
+    0
+}
+
+/// Whether a `For` or `Select` has an `in` list (it may be empty).
+pub fn Script.has_wordlist(s: Script, n: u32) -> bool {
+    let kind = s.kind(n)
+    (kind == .For || kind == .Select) && has_flag(s, n, F_TWO)
+}
+
+/// The words after `in` of a `For` or `Select`.
+pub fn Script.wordlist(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    if (node.kind == .For || node.kind == .Select) && node.count >= 2 {
+        return child_range(s, n, 1, node.count - 1)
+    }
+    s.links[0..0]
+}
+
+/// Whether a `While` node is an `until` loop.
+pub fn Script.is_until(s: Script, n: u32) -> bool {
+    s.kind(n) == .While && has_flag(s, n, F_MARK)
+}
+
+/// The subject word of a `Case`.
+pub fn Script.case_word(s: Script, n: u32) -> u32 {
+    if s.kind(n) == .Case { child_at(s, n, 0) } else { 0 }
+}
+
+/// The items of a `Case`.
+pub fn Script.items(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Case {
+        return child_range(s, n, 1, node.count)
+    }
+    s.links[0..0]
+}
+
+/// The pattern words of a `CaseItem`.
+pub fn Script.patterns(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .CaseItem {
+        return child_range(s, n, 0, node.a)
+    }
+    s.links[0..0]
+}
+
+/// The three header expressions of an `ArithmeticFor`: 0 selects the initializer, 1 the
+/// test, 2 the update. 0 is returned when that expression is empty.
+pub fn Script.for_expression(s: Script, n: u32, which: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    if node.kind != .ArithmeticFor {
+        return 0
+    }
+    let at: u32 = 0
+    if node.flags & F_ONE != 0 {
+        if which == 0 {
+            return child_at(s, n, at)
+        }
+        at += 1
+    }
+    if node.flags & F_TWO != 0 {
+        if which == 1 {
+            return child_at(s, n, at)
+        }
+        at += 1
+    }
+    if node.flags & F_THREE != 0 && which == 2 {
+        return child_at(s, n, at)
+    }
+    0
+}
+
+/// The expression of an `ArithmeticCommand`, `ArithmeticExpansion`, `ArithmeticGroup`,
+/// `TestCommand` or `TestGroup`; 0 when it has none.
+pub fn Script.expression(s: Script, n: u32) -> u32 {
+    match s.kind(n) {
+        .ArithmeticCommand | .ArithmeticExpansion | .ArithmeticGroup | .TestCommand | .TestGroup => child_at(s, n, 0),
+        _ => 0,
+    }
+}
+
+/// The text between `((` and `))` of an `ArithmeticCommand`.
+pub fn Script.arithmetic_body(s: Script, n: u32) -> view str from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .ArithmeticCommand {
+        return s.slice(node.a, node.b)
+    }
+    ""
+}
+
+/// The `Negation` nodes of a `TestNot`.
+pub fn Script.negations(s: Script, n: u32) -> [u32] from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .TestNot {
+        return child_range(s, n, 0, node.a)
+    }
+    s.links[0..0]
+}
+
+/// Where the `time` keyword of a `Time` prefix ends.
+pub fn Script.keyword_end(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Time { node.a } else { 0 }
+}
+
+/// The span of the `-p` flag of a `Time` prefix, when present.
+pub fn Script.time_posix(s: Script, n: u32) -> Option<(u32, u32)> {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Time && node.flags & F_MARK != 0 {
+        return .Some((s.links[node.b.to_u64()], s.links[node.b.to_u64() + 1]))
+    }
+    .None
+}
+
+/// The span of the `--` after a `Time` prefix, when present.
+pub fn Script.time_end_of_options(s: Script, n: u32) -> Option<(u32, u32)> {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Time && node.flags & F_MARK2 != 0 {
+        return .Some((s.links[node.b.to_u64() + 2], s.links[node.b.to_u64() + 3]))
+    }
+    .None
+}
+
+/// The descriptor of a redirect (`2` of `2>`, `{fd}` of `{fd}>`): a `FileDescriptor` or
+/// `FileDescriptorVariable` node, 0 when absent.
+pub fn Script.descriptor(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    match node.kind {
+        .Redirect | .HereString | .HereDoc => if node.flags & F_ONE != 0 { child_at(s, n, 0) } else { 0 },
+        _ => 0,
+    }
+}
+
+/// The target word of a `Redirect` or `HereString`; 0 when missing.
+pub fn Script.target(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    match node.kind {
+        .Redirect | .HereString => {
+            if node.flags & F_TWO != 0 { child_at(s, n, node.count - 1) } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+/// The `HereDocDelimiter` of a `HereDoc`; 0 when missing.
+pub fn Script.delimiter(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .HereDoc && node.flags & F_TWO != 0 && node.count >= 2 {
+        return child_at(s, n, node.count - 2)
+    }
+    0
+}
+
+/// The span of the line that closes a `HereDoc`, when the script has one.
+pub fn Script.closing(s: Script, n: u32) -> Option<(u32, u32)> {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .HereDoc && node.flags & F_THREE != 0 {
+        return .Some((node.a, node.b))
+    }
+    .None
+}
+
+/// Whether a `HereDocDelimiter` was quoted (the body then has no expansions).
+pub fn Script.quoted(s: Script, n: u32) -> bool {
+    s.kind(n) == .HereDocDelimiter && has_flag(s, n, F_MARK)
+}
+
+/// The number a `FileDescriptor` spells; saturates for absurdly long digit runs.
+pub fn Script.descriptor_number(s: Script, n: u32) -> u64 {
+    let node = s.nodes[n.to_u64()]
+    if node.kind != .FileDescriptor {
+        return 0
+    }
+    let bytes: [u8] = s.arena
+    let value: u64 = 0
+    for i in node.start.to_u64()..node.end.to_u64() {
+        let digit = (bytes[i] - '0').to_u64()
+        if value > (18446744073709551615 - digit) / 10 {
+            return 18446744073709551615
+        }
+        value = value * 10 + digit
+    }
+    value
+}
+
+/// The variable name of a `FileDescriptorVariable` (`fd` of `{fd}>`).
+pub fn Script.descriptor_name(s: Script, n: u32) -> view str from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .FileDescriptorVariable && node.end >= node.start + 2 {
+        return s.slice(node.start + 1, node.end - 1)
+    }
+    ""
+}
+
+/// The variable name of an `Assignment`, without index and operator.
+pub fn Script.assignment_name(s: Script, n: u32) -> view str from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Assignment {
+        return s.slice(node.a, node.b)
+    }
+    ""
+}
+
+/// Whether an `Assignment` uses `+=`.
+pub fn Script.append(s: Script, n: u32) -> bool {
+    s.kind(n) == .Assignment && has_flag(s, n, F_MARK)
+}
+
+/// The subscript word of an `Assignment` (`a[i]=`) or `ParameterExpansion` (`${a[i]}`);
+/// 0 when absent.
+pub fn Script.index(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    match node.kind {
+        .Assignment | .ParameterExpansion => if node.flags & F_ONE != 0 { child_at(s, n, 0) } else { 0 },
+        _ => 0,
+    }
+}
+
+/// The value of an `Assignment`: a `Word` or an `ArrayValue`.
+pub fn Script.assigned(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Assignment && node.count > 0 {
+        return child_at(s, n, node.count - 1)
+    }
+    0
+}
+
+/// The element words of an `ArrayValue`.
+pub fn Script.elements(s: Script, n: u32) -> [u32] from { s } {
+    if s.kind(n) == .ArrayValue {
+        return s.children(n)
+    }
+    s.links[0..0]
+}
+
+/// The parameter name of a `ParameterExpansion` (`x` of `${x:-y}`).
+pub fn Script.parameter(s: Script, n: u32) -> view str from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .ParameterExpansion {
+        return s.slice(node.a, node.b)
+    }
+    ""
+}
+
+/// The span of the parameter name of a `ParameterExpansion`.
+pub fn Script.parameter_span(s: Script, n: u32) -> (u32, u32) {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .ParameterExpansion {
+        return (node.a, node.b)
+    }
+    (0, 0)
+}
+
+/// The operation node of a `ParameterExpansion` (`Default`, `Slice`, `Remove`, `Replace`,
+/// `CaseModification`, `Names`, `Transform` or `Unknown`); 0 when absent.
+pub fn Script.operation(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .ParameterExpansion && node.flags & F_TWO != 0 {
+        return child_at(s, n, node.count - 1)
+    }
+    0
+}
+
+/// Where the operator of a parameter operation ends.
+pub fn Script.operator_end(s: Script, n: u32) -> u32 {
+    let node = s.nodes[n.to_u64()]
+    match node.kind {
+        .Default | .Slice | .Remove | .Replace | .CaseModification | .Names | .Transform | .Unknown => node.a,
+        _ => 0,
+    }
+}
+
+/// The spelling of the operator of node `n`. An `Unknown` operation spells its whole text.
+pub fn Script.operator_text(s: Script, n: u32) -> str {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Unknown {
+        return s.slice(node.start, node.end).to_owned()
+    }
+    node.op.text()
+}
+
+/// The pattern of an `ExtendedGlob`, between its parentheses.
+pub fn Script.pattern(s: Script, n: u32) -> view str from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .ExtendedGlob {
+        return s.slice(node.a, node.b)
+    }
+    ""
+}
+
+/// Whether an `ArithmeticUnary` operator stands before its operand.
+pub fn Script.is_prefix(s: Script, n: u32) -> bool {
+    s.kind(n) == .ArithmeticUnary && has_flag(s, n, F_MARK)
+}
+
+/// The nested `Script` of a `CommandExpansion`, `ProcessSubstitution` or
+/// `ArithmeticCommandExpansion`; 0 when it has none.
+pub fn Script.script(s: Script, n: u32) -> u32 {
+    match s.kind(n) {
+        .CommandExpansion | .ProcessSubstitution | .ArithmeticCommandExpansion => child_at(s, n, 0),
+        _ => 0,
+    }
+}
+
+/// Whether a `Script` node has a source of its own: the body of a backtick substitution
+/// with escapes, which unbash parses after removing them. Offsets inside such a script
+/// count from `source_base`.
+pub fn Script.has_own_source(s: Script, n: u32) -> bool {
+    s.kind(n) == .Script && has_flag(s, n, F_MARK)
+}
+
+/// The shebang line of a `Script` node (without the line break), when it starts with one.
+pub fn Script.shebang(s: Script, n: u32) -> Option<view str> from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind == .Script && node.flags & F_MARK2 != 0 {
+        return .Some(s.slice(node.a, node.b))
+    }
+    .None
+}
+
+/// The errors unbash reports for a `Script` node, sorted by position.
+pub fn Script.errors_of(s: Script, n: u32) -> [SyntaxError] from { s } {
+    let node = s.nodes[n.to_u64()]
+    if node.kind != .Script || node.flags & F_THREE == 0 {
+        return s.errors[0..0]
+    }
+    let from = s.links[node.kids.to_u64() + node.count.to_u64()].to_u64()
+    let count = s.links[node.kids.to_u64() + node.count.to_u64() + 1].to_u64()
+    s.errors[from..from + count]
+}

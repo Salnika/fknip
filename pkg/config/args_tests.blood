@@ -1,0 +1,60 @@
+namespace fknip.config
+
+/// The message `parse_args` refuses a command line with; empty when it accepts it.
+priv fn refusal(argv: [str]) -> str {
+    match try parse_args(argv) {
+        .Ok(_) => "",
+        .Err(e) => e.message,
+    }
+}
+
+test "args: flags, values and repeated options" {
+    let a = parse_args(["--production", "--config", "knip.json", "--include", "files", "--include=exports,types", "--max-issues=3"])?
+    assert a.production
+    assert !a.strict
+    assert a.config == .Some("knip.json")
+    assert a.include == ["files", "exports,types"]
+    assert a.max_issues == .Some("3")
+    assert a.given == ["production", "config", "include", "max-issues"]
+    // The last value of a single-value option wins.
+    let b = parse_args(["-c", "a.json", "--config", "b.json"])?
+    assert b.config == .Some("b.json")
+    assert b.given == ["config"]
+}
+
+test "args: short options alone, grouped and with a value attached" {
+    let a = parse_args(["-ps", "-W", "packages/a", "-Wpackages/b", "-fc", "x.json", "-tts.json"])?
+    assert a.production && a.strict && a.fix
+    assert a.workspace == ["packages/a", "packages/b"]
+    assert a.config == .Some("x.json")
+    assert a.ts_config == .Some("ts.json")
+}
+
+test "args: an empty value, a value with an equals sign, a lone dash" {
+    let a = parse_args(["--config=", "--tags=a=b", "--directory", "-"])?
+    assert a.config == .Some("")
+    assert a.tags == ["a=b"]
+    assert a.directory == .Some("-")
+}
+
+test "args: what Node refuses, in Node's words" {
+    assert refusal(["--nope"]).starts_with("Unknown option '--nope'")
+    assert refusal(["-x"]).starts_with("Unknown option '-x'")
+    assert refusal(["--config"]) == "Option '-c, --config <value>' argument missing"
+    assert refusal(["--max-issues"]) == "Option '--max-issues <value>' argument missing"
+    assert refusal(["--production=yes"]) == "Option '-p, --production' does not take an argument"
+    assert refusal(["src"]) == "Unexpected argument 'src'. This command does not take positional arguments"
+    assert refusal(["--", "src"]) == "Unexpected argument 'src'. This command does not take positional arguments"
+    assert refusal(["--config", "-x"]) == "Option '--config' argument is ambiguous.\nDid you forget to specify the option argument for '--config'?\nTo specify an option argument starting with a dash use '--config=-XYZ'."
+    assert refusal(["--production", "--"]) == ""
+}
+
+test "args: the object a configuration function receives" {
+    let a = parse_args(["--workspace", "a", "--production", "-W", "b", "--config", "k.json"])?
+    let doc = fknip.data.Doc.new()
+    let id = a.to_doc(mut doc)
+    assert fknip.data.to_json(doc, id) == "{\"workspace\":[\"a\",\"b\"],\"production\":true,\"config\":\"k.json\"}"
+    assert a.text("config") == .Some("k.json")
+    assert a.text("directory") == .None
+    assert a.list("workspace") == ["a", "b"]
+}

@@ -1,0 +1,123 @@
+namespace fknip.plugins.vue_auto_import
+
+/// The character references with a name that matter in an expression, and the character
+/// each stands for. The other two thousand names of HTML are letters and symbols: inside
+/// a string literal they change nothing, outside one they are no expression.
+priv const NAMED: [(str, str); 6] = [
+    ("amp", "&"), ("lt", "<"), ("gt", ">"), ("quot", "\""), ("apos", "'"), ("nbsp", "\u{A0}"),
+]
+
+/// The names above that HTML also accepts without the semicolon.
+priv fn is_legacy_name(name: str) -> bool {
+    name != "apos"
+}
+
+@inline
+priv fn is_alphanumeric(c: u8) -> bool {
+    (c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')
+}
+
+/// The value of the digit `c` in base 16 or 10; 255 when it is not one.
+@inline
+priv fn digit_value(c: u8, hex: bool) -> u32 {
+    if c >= '0' && c <= '9' {
+        return (c - '0').to_u32()
+    }
+    let l = c | 0x20
+    if hex && l >= 'a' && l <= 'f' {
+        return (l - 'a').to_u32() + 10
+    }
+    255
+}
+
+/// `text` with its HTML character references (`&amp;`, `&#39;`) replaced by what they
+/// stand for, as Vue 3 reads attribute values and interpolations. In an attribute value a
+/// reference without a semicolon stays as it is before a letter, a digit or `=`.
+priv fn decode_references(text: str, is_attribute: bool) -> str {
+    let b: [u8] = text
+    let n = b.len()
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if b[i] != '&' {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        let value = ""
+        if end < n && b[end] == '#' {
+            end += 1
+            let hex = end < n && (b[end] | 0x20) == 'x'
+            if hex {
+                end += 1
+            }
+            let digits = end
+            let code: u32 = 0
+            while end < n && digit_value(b[end], hex) != 255 {
+                code = if code > 0x10FFFF { code } else { code * (if hex { 16u32 } else { 10u32 }) + digit_value(b[end], hex) }
+                end += 1
+            }
+            if end > digits {
+                push_code_point(mut value, code)
+                if end < n && b[end] == ';' {
+                    end += 1
+                }
+            }
+        } else {
+            for pair in NAMED {
+                let name = pair.0
+                let letters: [u8] = name
+                let after = i + 1 + letters.len()
+                let k: u64 = 0
+                while k < letters.len() && i + 1 + k < n && b[i + 1 + k] == letters[k] {
+                    k += 1
+                }
+                if k < letters.len() {
+                    continue
+                }
+                if after < n && b[after] == ';' {
+                    value = pair.1.clone()
+                    end = after + 1
+                } else if is_legacy_name(name) && !(is_attribute && after < n && (b[after] == '=' || is_alphanumeric(b[after]))) {
+                    value = pair.1.clone()
+                    end = after
+                }
+                break
+            }
+        }
+        if value.len() > 0 {
+            out.push(text[copied..i])
+            out.push(value)
+            copied = end
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[copied..])
+    out
+}
+
+/// Appends the UTF-8 form of the code point `c`; the replacement character for what is
+/// not a character.
+priv fn push_code_point(mut out: str, c: u32) {
+    let c = if c == 0 || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) { 0xFFFDu32 } else { c }
+    let bytes: Vec<u8> = []
+    if c < 0x80 {
+        bytes.push(c.to_u8())
+    } else if c < 0x800 {
+        bytes.push((0xC0 | (c >> 6)).to_u8())
+        bytes.push((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x10000 {
+        bytes.push((0xE0 | (c >> 12)).to_u8())
+        bytes.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        bytes.push((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        bytes.push((0xF0 | (c >> 18)).to_u8())
+        bytes.push((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        bytes.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        bytes.push((0x80 | (c & 0x3F)).to_u8())
+    }
+    out.push(std.text.from_utf8_lossy(bytes))
+}

@@ -1,0 +1,46 @@
+namespace fknip.plugins.varlock
+
+/// knip: `args.fromArgs`: the command after `varlock run --`.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    if fknip.plugins.positional_is(parsed, 0, "run") {
+        return .Words(fknip.plugins.copy_strs(parsed.rest))
+    }
+    .Words([])
+}
+
+/// knip: `args.resolveInputs` reads the files that `varlock load --path FILE` names. A
+/// function of the command line cannot read files here: `resolve` does it, for the
+/// commands of the scripts of `package.json`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    []
+}
+
+/// The files or directories a `varlock` command loads: those of `--path`, else, for a
+/// command that chooses an environment, the usual ones (`usual`). Empty for the others.
+priv fn command_load_paths(parsed: fknip.shell.ParsedArgs, usual: [str]) -> Vec<str> {
+    let paths = parsed.texts("path")
+    if paths.len() > 0 {
+        return paths
+    }
+    let environments = parsed.texts("env")
+    if environments.len() > 0 && environments[environments.len() - 1].len() > 0 {
+        return fknip.plugins.copy_strs(usual)
+    }
+    []
+}
+
+/// knip: `resolve`: the plugins of the files in `varlock.loadPath` of `package.json`, or
+/// in the workspace; and those of the files that the scripts load.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let paths = ctx.strs(ctx.get_path(ctx.manifest, ["varlock", "loadPath"]))
+    if paths.len() == 0 {
+        paths.push(".")
+    }
+    scan_env_files(mut ctx, paths, ctx.cwd.clone(), mut out)
+    for i in 0..ctx.config_args.len() {
+        let loaded = command_load_paths(ctx.config_args[i].args, paths)
+        if loaded.len() > 0 {
+            scan_env_files(mut ctx, loaded, ctx.config_args[i].cwd.clone(), mut out)
+        }
+    }
+}

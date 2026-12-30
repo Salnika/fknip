@@ -1,0 +1,106 @@
+namespace fknip.config
+
+/// Which of knip's error classes a failure stands for. It decides what is printed after
+/// the message (see `Error.stdout_text`).
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    /// knip's `ConfigurationError`: a flag, a file name or a selector that makes no sense.
+    Configuration,
+    /// knip's `ConfigurationValidationError`: the configuration has values of the wrong shape.
+    Validation,
+    /// knip's `LoaderError`: a file could not be read or parsed.
+    Loader,
+    /// knip's `CompilerError`: a compiler function of the configuration threw.
+    Compiler,
+}
+
+/// Why the options or the workspaces of a run could not be worked out. knip prints such a
+/// failure and exits with status 2; `stderr_text` and `stdout_text` give the exact lines.
+pub struct Error {
+    pub kind: ErrorKind
+    /// One message per line knip prints after `ERROR: `. Only a validation failure has
+    /// more than one.
+    pub messages: Vec<str>
+    /// The message of the underlying failure (JavaScript's `error.cause`), printed after
+    /// `Reason: `; `.None` when there is none.
+    pub reason: Option<str> = Option.None
+    /// The exit status of the process.
+    pub status: u8 = 2
+    /// What knip warned about before it failed, each without the `WARNING: ` prefix.
+    pub warnings: Vec<str> = []
+}
+
+/// A `ConfigurationError` with the given message.
+pub fn Error.configuration(message: str) -> Error {
+    Error { kind: .Configuration, messages: ["$message"] }
+}
+
+/// A `LoaderError` with the given message and the message of what caused it.
+pub fn Error.loader(message: str, reason: str) -> Error {
+    Error { kind: .Loader, messages: ["$message"], reason: .Some("$reason") }
+}
+
+/// The first message: what a caller shows when it has room for one line.
+pub fn Error.message(e: Error) -> view str from { e } {
+    if e.messages.len() == 0 {
+        return ""
+    }
+    e.messages[0]
+}
+
+/// What knip writes to stderr for the failure, without colour: the warnings that came
+/// before it, `ERROR: ` and each message, then the reason. Every line ends with a line feed.
+pub fn Error.stderr_text(e: Error) -> str {
+    let out = ""
+    for w in e.warnings {
+        out.push(warning_line(w))
+        out.push("\n")
+    }
+    for m in e.messages {
+        out.push("ERROR: ")
+        out.push(m)
+        out.push("\n")
+    }
+    if e.reason is .Some(reason) {
+        out.push("Reason: ")
+        out.push(reason)
+        out.push("\n")
+    }
+    out
+}
+
+/// What knip writes to stdout for the failure: where to find help. Empty for a validation
+/// failure.
+pub fn Error.stdout_text(e: Error) -> str {
+    let out = ""
+    if e.reason is .Some(_) && e.kind == .Loader {
+        out.push("Configuration file load error? Visit https://knip.dev/reference/known-issues\n")
+    }
+    if e.kind == .Configuration {
+        out.push("\nRun `knip --help` or visit https://knip.dev for help\n")
+    }
+    out
+}
+
+/// What knip prints on stderr for something it goes on after (`logWarning`), without
+/// colour and without a line feed.
+pub fn warning_line(message: str) -> str {
+    "WARNING: $message"
+}
+
+/// The first line of an error message, without the directory of the run (knip:
+/// `formatCauseMessage`).
+pub fn shown_cause(message: str, cwd: str) -> str {
+    let end = message.find("\n") ?? message.len()
+    let line: view str = message[0..end]
+    let prefix = "$cwd/"
+    let out: str = ""
+    match try line.find(prefix) {
+        .Ok(at) => {
+            out.push(line[0..at])
+            out.push(line[at + prefix.len()..])
+        },
+        .Err(_) => out.push(line),
+    }
+    out
+}

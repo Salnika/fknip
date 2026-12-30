@@ -1,0 +1,172 @@
+namespace fknip.plugins.docusaurus
+
+/// The components of `@docusaurus/core` that a site imports as `@docusaurus/Link`.
+priv const CORE_CLIENT_API: [str; 20] = [
+    "BrowserOnly", "ComponentCreator", "constants", "ErrorBoundary", "ExecutionEnvironment",
+    "Head", "Interpolate", "isInternalUrl", "Link", "Noop", "renderRoutes", "router",
+    "Translate", "useBaseUrl", "useBrokenLinks", "useDocusaurusContext", "useGlobalData",
+    "useIsBrowser", "useIsomorphicLayoutEffect", "useRouteContext",
+]
+
+/// The site a `docusaurus` command works on: its directory, and the `--config` option,
+/// a path relative to it.
+priv struct Site {
+    dir: str
+    config: Option<str>
+}
+
+/// knip's `toSite`: the site of a command line, for the commands that take one.
+priv fn site_of(args: fknip.shell.ParsedArgs, cwd: str) -> Option<Site> {
+    let command = fknip.plugins.positional_text(args, 0)
+    let position: u64 = match command {
+        "build" | "deploy" | "serve" | "start" | "write-translations" => 1,
+        "swizzle" => 3,
+        _ => return .None,
+    }
+    let dir = if position < args.positionals.len() { args.positionals[position].text.clone() } else { "." }
+    let configs = fknip.plugins.arg_texts(args, "config")
+    let config: Option<str> = if configs.len() > 0 { .Some(configs[configs.len() - 1].clone()) } else { .None }
+    .Some(Site { dir: fknip.vfs.to_absolute(dir, cwd), config })
+}
+
+/// knip's `getSiteDir`: the directory of the site this configuration file is for: the one
+/// of the command that names the file, else the file's own.
+priv fn site_dir(ctx: fknip.plugins.Ctx) -> str {
+    for command in ctx.config_args {
+        if site_of(command.args, command.cwd) is .Some(site) {
+            if site.config is .Some(config) {
+                if config.len() > 0 && fknip.vfs.to_absolute(config, site.dir) == ctx.config_file_path {
+                    return site.dir.clone()
+                }
+            }
+        }
+    }
+    if ctx.config_file_name.starts_with("docusaurus.config.") { ctx.config_file_dir.clone() } else { ctx.cwd.clone() }
+}
+
+/// The input of a plugin, theme or preset name: a file of the project or a package.
+priv fn module_input(ctx: fknip.plugins.Ctx, name: str, kind: str) -> fknip.model.Input {
+    if name.starts_with(".") || fknip.vfs.is_absolute(name) {
+        return fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.to_absolute(name, ctx.config_file_dir)))
+    }
+    fknip.model.Input { production: kind != "plugin", ..fknip.model.to_dependency(module_name(ctx, name, kind)) }
+}
+
+/// knip's `resolveSidebarPath`: the sidebar file in the options of a plugin or a preset.
+priv fn sidebar_path(ctx: fknip.plugins.Ctx, options: u32) -> str {
+    let path = ctx.get(options, "sidebarPath")
+    if ctx.is_nullish(path) {
+        path = ctx.get_path(options, ["docs", "sidebarPath"])
+    }
+    ctx.str(path)
+}
+
+/// Whether a function of the configuration file is `async`, by its text. knip does not
+/// await the function that makes a plugin, and finds nothing in the promise it gets.
+priv fn is_async_function(mut ctx: fknip.plugins.Ctx, function: u32) -> bool needs { std.sys.Fs } {
+    let checker = ctx.js_module("is-async-function", "module.exports = f => /^async\\b(?!\\s*=>)/.test(f.toString())")
+    let answer = ctx.call(checker, [function])
+    ctx.is_true(answer)
+}
+
+/// knip's `resolveConfigItems`: the items of `themes`, `plugins` or `presets`: a name, a
+/// name with options, or a plugin written in the configuration file.
+priv fn module_inputs(mut ctx: fknip.plugins.Ctx, items: u32, kind: str, dir: str, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    for listed in ctx.items(items) {
+        let item = listed
+        if ctx.is_func(listed) {
+            if is_async_function(mut ctx, listed) {
+                continue
+            }
+            item = fknip.plugins.eleventy.call_config_function(mut ctx, listed, 0, [])?
+        }
+        if ctx.is_str(item) {
+            if ctx.str(item).len() > 0 {
+                out.push(module_input(ctx, ctx.str(item), kind))
+            }
+        } else if ctx.is_array(item) {
+            let name = ctx.item(item, 0)
+            if !ctx.is_str(name) {
+                continue
+            }
+            out.push(module_input(ctx, ctx.str(name), kind))
+            let sidebar = if kind == "theme" { "" } else { sidebar_path(ctx, ctx.item(item, 1)) }
+            if sidebar.len() > 0 {
+                out.push(fknip.plugins.in_dir(fknip.plugins.in_production(fknip.model.to_entry_path(sidebar)), dir))
+            }
+        } else if ctx.is_object(item) {
+            let configure = ctx.ev.get(item, "configureWebpack")
+            if ctx.is_func(configure) {
+                let no_loaders = ctx.add_array([])
+                let style_loaders = ctx.constant_function(no_loaders)
+                let js_loader = ctx.constant_function(fknip.data.NULL)
+                let tools = ctx.add_object(["getStyleLoaders", "getJSLoader"], [style_loaders, js_loader])
+                let empty = ctx.add_object([], [])
+                let config = fknip.plugins.eleventy.call_config_function(mut ctx, configure, item, [empty, fknip.data.FALSE, tools])?
+                fknip.plugins.webpack.config_inputs(mut ctx, config, mut out)
+            }
+        }
+    }
+}
+
+/// knip's `resolveStaticAssets`: the files in `static/` that `scripts` or `stylesheets`
+/// load. An item is an address, or an object with one in `src` or `href`.
+priv fn static_assets(ctx: fknip.plugins.Ctx, items: u32, dir: str, mut out: fknip.plugins.Inputs) {
+    for item in ctx.items(items) {
+        let address = item
+        if !ctx.is_str(item) {
+            address = ctx.get(item, "src")
+            if ctx.is_nullish(address) {
+                address = ctx.get(item, "href")
+            }
+        }
+        if ctx.is_str(address) && !ctx.str(address).contains("://") {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.join3(dir, "static", ctx.str(address)))))
+        }
+    }
+}
+
+/// knip: `resolveConfig`: the aliases and virtual modules of a site, its pages, and the
+/// modules and files the configuration names.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let dir = site_dir(ctx)
+    out.push(fknip.plugins.in_dir(fknip.model.to_alias("@site/*", ["./*"]), dir))
+    out.push(fknip.plugins.in_dir(fknip.model.to_alias("/*", ["./*"]), dir))
+    out.push(fknip.plugins.in_dir(fknip.model.to_config("babel", "babel.config"), dir))
+    out.optional_dependency("@docusaurus/module-type-aliases")
+    out.ignore("(@theme|@theme-init|@theme-original)/*", .Dependencies)
+    out.ignore("@docusaurus/(${fknip.plugins.join_strs(CORE_CLIENT_API, "|")})", .Dependencies)
+    out.ignore("@generated/.*", .Dependencies)
+    if ctx.truthy(ctx.get_path(config, ["future", "experimental_faster"])) {
+        out.dependency("@docusaurus/faster")
+    }
+    for pattern in meta().production {
+        out.push(fknip.plugins.in_dir(fknip.model.to_production_entry(pattern), dir))
+    }
+    module_inputs(mut ctx, ctx.get(config, "themes"), "theme", dir, mut out)?
+    module_inputs(mut ctx, ctx.get(config, "plugins"), "plugin", dir, mut out)?
+    module_inputs(mut ctx, ctx.get(config, "presets"), "preset", dir, mut out)?
+    static_assets(ctx, ctx.get(config, "scripts"), dir, mut out)
+    static_assets(ctx, ctx.get(config, "stylesheets"), dir, mut out)
+    for item in ctx.items(ctx.get(config, "clientModules")) {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.to_absolute(ctx.str(item), dir))))
+    }
+}
+
+/// knip: `registerCompilers`: Markdown pages that are entry files are read as MDX.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    setup.register_entry(".md", 0)
+}
+
+/// The Markdown entry compiler.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_mdx(source)
+}
+
+/// knip: `args.resolveInputs`: the configuration file of the site a command works on.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    match site_of(parsed, cwd) {
+        .Some(site) => [fknip.plugins.in_dir(fknip.model.to_config("docusaurus", site.config ?? "docusaurus.config"), site.dir)],
+        .None => [],
+    }
+}

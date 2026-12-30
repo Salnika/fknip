@@ -1,0 +1,301 @@
+namespace fknip.shell
+
+/// Where an ANSI-C quoted string (`$'...'`) ends, and whether its closing quote was found.
+@derive(Copy)
+priv struct AnsiC {
+    end: u64
+    closed: bool
+}
+
+@inline
+priv fn is_octal(c: u8) -> bool {
+    c >= '0' && c <= '7'
+}
+
+@inline
+priv fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')
+}
+
+@inline
+priv fn hex_value(c: u8) -> u64 {
+    if c <= '9' {
+        (c - '0').to_u64()
+    } else if c <= 'F' {
+        (c - 'A').to_u64() + 10
+    } else {
+        (c - 'a').to_u64() + 10
+    }
+}
+
+/// The number written in hexadecimal in `src[from, to)`.
+priv fn parse_hex(src: [u8], from: u64, to: u64) -> u64 {
+    let v: u64 = 0
+    for i in from..to {
+        v = v * 16 + hex_value(src[i])
+    }
+    v
+}
+
+/// Appends the UTF-8 form of code point `cp` (surrogates become U+FFFD).
+priv fn push_code_point(mut out: Vec<u8>, cp: u64) {
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xC0 | (cp >> 6)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        if cp >= 0xD800 && cp <= 0xDFFF {
+            out.push(0xEF)
+            out.push(0xBF)
+            out.push(0xBD)
+            return
+        }
+        out.push((0xE0 | (cp >> 12)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push((0xF0 | (cp >> 18)).to_u8())
+        out.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// The UTF-16 code unit that starts at byte `pos`: the character itself inside the basic
+/// plane, else the surrogate half the position stands for.
+priv fn unit_at(src: [u8], pos: u64) -> u64 {
+    let c = at(src, pos).to_u64()
+    if c < 0x80 {
+        return c
+    }
+    if c < 0xC0 {
+        // Second half of a four-byte character: its low surrogate.
+        return 0xDC00 | ((c & 0x0F) << 6) | (at(src, pos + 1).to_u64() & 0x3F)
+    }
+    if c < 0xE0 {
+        return ((c & 0x1F) << 6) | (at(src, pos + 1).to_u64() & 0x3F)
+    }
+    if c < 0xF0 {
+        return ((c & 0x0F) << 12) | ((at(src, pos + 1).to_u64() & 0x3F) << 6) | (at(src, pos + 2).to_u64() & 0x3F)
+    }
+    let cp = ((c & 0x07) << 18) | ((at(src, pos + 1).to_u64() & 0x3F) << 12) | ((at(src, pos + 2).to_u64() & 0x3F) << 6) | (at(src, pos + 3).to_u64() & 0x3F)
+    0xD800 + ((cp - 0x10000) >> 10)
+}
+
+/// Appends the character unit at `pos` to `out` and returns the position after it.
+priv fn push_unit(mut out: Vec<u8>, src: [u8], pos: u64) -> u64 {
+    if pos >= src.len() {
+        return pos + 1
+    }
+    let n = unit_len(src[pos])
+    let stop = if pos + n > src.len() { src.len() } else { pos + n }
+    out.push_bytes(src[pos..stop])
+    stop
+}
+
+/// The position after a backslash at `pos` and the character unit it escapes.
+@inline
+priv fn after_escape(src: [u8], pos: u64) -> u64 {
+    if pos + 1 >= src.len() {
+        return pos + 2
+    }
+    pos + 1 + unit_len(src[pos + 1])
+}
+
+/// Replaces the raw bytes `out[from..]` by their reading as UTF-8, a byte outside a
+/// well-formed sequence becoming U+FFFD.
+priv fn decode_byte_run(mut out: Vec<u8>, from: u64) {
+    if out.len() <= from {
+        return
+    }
+    let text = std.text.from_utf8_lossy(out[from..out.len()])
+    out.truncate(from)
+    let bytes: [u8] = text
+    out.push_bytes(bytes)
+}
+
+/// Decodes the ANSI-C quoted string whose content starts at `start` (after `$'`), reading
+/// no further than `limit`, and appends its value to `out`. Follows Bash: `\xHH` and `\NNN`
+/// are bytes (runs of them are read as UTF-8), the value stops at the first NUL an escape
+/// produces, unknown escapes stay as written.
+priv fn decode_ansi_c(src: [u8], start: u64, limit_in: u64, mut out: Vec<u8>) -> AnsiC {
+    let limit = if limit_in < src.len() { limit_in } else { src.len() }
+    let mark = out.len()
+    let pos = start
+    let run: i64 = -1
+    let nul: i64 = -1
+    let high_at: i64 = -1
+    let high: u64 = 0
+    while pos < limit && src[pos] != '\'' {
+        let escape_start = pos
+        // A `\xHH` or `\NNN` escape: one byte.
+        let is_byte = false
+        let byte: u64 = 0
+        let byte_end = pos
+        if src[pos] == '\\' && pos + 2 <= limit {
+            let escaped = src[pos + 1]
+            let digits = pos + 2
+            let e = digits
+            if escaped == 'x' {
+                if digits < limit && src[digits] == '{' {
+                    e += 1
+                    while e < limit && is_hex(src[e]) {
+                        e += 1
+                    }
+                    let lo = if e >= digits + 3 { e - 2 } else { digits + 1 }
+                    byte = parse_hex(src, lo, e)
+                    byte_end = if e < limit && src[e] == '}' { e + 1 } else { e }
+                    is_byte = true
+                } else {
+                    while e < limit && e - digits < 2 && is_hex(src[e]) {
+                        e += 1
+                    }
+                    if e > digits {
+                        byte = parse_hex(src, digits, e)
+                        byte_end = e
+                        is_byte = true
+                    }
+                }
+            } else if is_octal(escaped) {
+                while e < limit && e - digits < 2 && is_octal(src[e]) {
+                    e += 1
+                }
+                let v: u64 = 0
+                for i in (pos + 1)..e {
+                    v = v * 8 + (src[i] - '0').to_u64()
+                }
+                byte = v & 0xFF
+                byte_end = e
+                is_byte = true
+            }
+        }
+        if is_byte && byte >= 0x80 {
+            if run < 0 {
+                run = out.len().to_i64()
+            }
+            out.push(byte.to_u8())
+            pos = byte_end
+            continue
+        }
+        if run >= 0 {
+            decode_byte_run(mut out, run.to_u64())
+            run = -1
+        }
+        if is_byte {
+            if byte == 0 && nul == -1 {
+                nul = out.len().to_i64()
+            }
+            out.push(byte.to_u8())
+            pos = byte_end
+            continue
+        }
+        if src[pos] != '\\' || pos + 1 >= limit {
+            let run_start = pos
+            while pos < limit {
+                let code = src[pos]
+                if code == '\'' || (code == '\\' && pos + 1 < limit) {
+                    break
+                }
+                pos += 1
+            }
+            out.push_bytes(src[run_start..pos])
+            continue
+        }
+        pos += 1
+        let escaped = src[pos]
+        let unit_start = pos
+        pos += unit_len(escaped)
+        if pos > src.len() {
+            pos = src.len()
+        }
+        match escaped {
+            'a' => out.push(7),
+            'b' => out.push(8),
+            'e' | 'E' => out.push(27),
+            'f' => out.push(12),
+            'n' => out.push(10),
+            'r' => out.push(13),
+            't' => out.push(9),
+            'v' => out.push(11),
+            '\\' => out.push('\\'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            '?' => out.push('?'),
+            '\n' => {},
+            'c' => {
+                let code: u64 = if pos < limit { unit_at(src, pos) } else { 39 }
+                if code == 39 {
+                    out.push_bytes(src[escape_start..pos])
+                } else {
+                    pos += unit_len(src[pos])
+                    if code == 92 {
+                        let pair = pos < limit && src[pos] == '\\'
+                        if pair {
+                            pos += 1
+                        }
+                        out.push(0x1C)
+                        if !pair && pos < limit {
+                            pos = push_unit(mut out, src, pos)
+                        }
+                    } else {
+                        let control: u64 = if code == 63 { 127 } else { code & 31 }
+                        if control == 0 && code < 128 && nul == -1 {
+                            nul = out.len().to_i64()
+                        }
+                        out.push(control.to_u8())
+                    }
+                }
+            },
+            'u' | 'U' => {
+                let digits = pos
+                let max: u64 = if escaped == 'u' { 4 } else { 8 }
+                while pos < limit && pos - digits < max && is_hex(src[pos]) {
+                    pos += 1
+                }
+                if pos == digits {
+                    out.push('\\')
+                    out.push(escaped)
+                } else {
+                    let point = parse_hex(src, digits, pos)
+                    if point == 0 && nul == -1 {
+                        nul = out.len().to_i64()
+                    }
+                    if point >= 0xDC00 && point <= 0xDFFF && high_at >= 0 && high_at == out.len().to_i64() - 3 {
+                        // Two escapes that spell a surrogate pair make one character.
+                        out.truncate(high_at.to_u64())
+                        push_code_point(mut out, 0x10000 + ((high - 0xD800) << 10) + (point - 0xDC00))
+                        high_at = -1
+                    } else if point <= 0x10FFFF {
+                        if point >= 0xD800 && point <= 0xDBFF {
+                            high_at = out.len().to_i64()
+                            high = point
+                        }
+                        push_code_point(mut out, point)
+                    } else if point <= 0x7FFFFFFF {
+                        let n: u64 = if point < 0x200000 { 4 } else if point < 0x4000000 { 5 } else { 6 }
+                        for _ in 0..n {
+                            push_code_point(mut out, 0xFFFD)
+                        }
+                    }
+                }
+            },
+            _ => {
+                out.push('\\')
+                out.push_bytes(src[unit_start..pos])
+            },
+        }
+    }
+    if run >= 0 {
+        decode_byte_run(mut out, run.to_u64())
+    }
+    if nul != -1 {
+        out.truncate(nul.to_u64())
+    }
+    let closed = pos < limit
+    if closed {
+        pos += 1
+    }
+    let _ = mark
+    AnsiC { end: pos, closed }
+}

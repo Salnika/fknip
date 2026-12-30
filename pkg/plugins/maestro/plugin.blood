@@ -1,0 +1,52 @@
+namespace fknip.plugins.maestro
+
+/// knip: `isEnabled`: a `.maestro` folder.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool needs { std.sys.Fs } {
+    o.is_dir(".maestro")
+}
+
+/// knip: `parseConfig`: a flow is a stream of YAML documents: a header and the commands.
+pub fn parse_config(mut ctx: fknip.plugins.Ctx, source: str) -> u32 fails { fknip.plugins.LoadFailure } {
+    fknip.plugins.parse_yaml_all(mut ctx, source)?
+}
+
+/// knip's `getFile`: the path given to a command, as a text or as `{ file }`.
+priv fn file_of(ctx: fknip.plugins.Ctx, value: u32) -> Option<str> {
+    let path = if ctx.is_str(value) { value } else { ctx.get(value, "file") }
+    if ctx.is_str(path) { .Some(ctx.str(path)) } else { .None }
+}
+
+/// How deep commands inside commands are followed.
+priv const MAX_DEPTH: u32 = 100
+
+/// knip's `addInputs`: the scripts and flows a list of commands runs, also inside
+/// `runFlow`, `repeat` and `retry` blocks.
+priv fn add_inputs(ctx: fknip.plugins.Ctx, commands: u32, depth: u32, mut out: fknip.plugins.Inputs) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    for command in ctx.items(commands) {
+        if file_of(ctx, ctx.get(command, "runScript")) is .Some(script) {
+            out.entry_path(script)
+        }
+        for key in ["runFlow", "retry"] {
+            if file_of(ctx, ctx.get(command, key)) is .Some(flow) {
+                out.config("maestro", flow)
+            }
+        }
+        for key in ["runFlow", "repeat", "retry"] {
+            add_inputs(ctx, ctx.get(ctx.get(command, key), "commands"), depth + 1, mut out)
+        }
+    }
+}
+
+/// knip: `resolveConfig`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    if ctx.len(config) != 2 {
+        return
+    }
+    let header = ctx.item(config, 0)
+    for commands in [ctx.get(header, "onFlowStart"), ctx.get(header, "onFlowComplete"), ctx.item(config, 1)] {
+        add_inputs(ctx, commands, 0, mut out)
+    }
+}

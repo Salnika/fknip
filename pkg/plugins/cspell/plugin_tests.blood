@@ -1,0 +1,29 @@
+namespace fknip.plugins.cspell
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("cspell ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: one import or several" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"cspell":"8"}}"#)?
+        fknip.plugins.fixture_put("/p/cspell.json", r#"{"import":"@cspell/dict-a/cspell-ext.json"}"#)?
+        fknip.plugins.fixture_put("/p/.cspell.json", r#"{"import":["./x.json","@cspell/dict-b"]}"#)?
+        assert found()? == [
+            "cspell deferResolve:./x.json",
+            "cspell deferResolve:@cspell/dict-b",
+            "cspell entry:/p/.cspell.json",
+            "cspell deferResolve:@cspell/dict-a/cspell-ext.json",
+            "cspell entry:/p/cspell.json",
+        ]
+    }
+}

@@ -1,0 +1,284 @@
+namespace fknip.graph
+
+/// The dependency issues of a run, by kind, each in the order knip finds them (knip:
+/// what `settleDependencyIssues` returns).
+pub struct DependencyIssues {
+    pub dependencies: Vec<fknip.model.Issue> = []
+    pub dev_dependencies: Vec<fknip.model.Issue> = []
+    pub optional_peer_dependencies: Vec<fknip.model.Issue> = []
+}
+
+/// knip's `isReferencedDependency`: is the listed dependency used by the workspace at
+/// `slot`? Directly, or because a package that has it as a peer dependency is used. An
+/// `@types/x` package follows `x`: it is unused when `x` brings its own types, used when
+/// a host of either is, and otherwise needs both itself and `x` to be referenced.
+/// `visited` stops the walk over peers that name each other.
+priv fn deputy_is_referenced_dependency(d: Deputy, slot: u64, dependency: str, mut visited: Set<str>) -> bool {
+    let workspace = d.manifests[slot].name
+    if d.is_referenced(workspace, dependency) {
+        return true
+    }
+    if !visited.insert(dependency.clone()) {
+        return false
+    }
+    let parts = dependency.split("/")
+    if parts.len() > 0 && parts[0] == "@types" {
+        let typed_dependency = if parts.len() > 1 { parts[1].clone() } else { "" }
+        let typed_package_name = fknip.resolve.package_from_definitely_typed(typed_dependency)
+        if deputy_is_lone_typed(typed_package_name) {
+            return true
+        }
+        if d.manifests[slot].meta is .Some(meta) {
+            if meta.types_included.contains(typed_package_name) {
+                return false
+            }
+        }
+        let hosts = deputy_host_names(d, workspace, dependency)
+        for host in deputy_host_names(d, workspace, typed_package_name) {
+            hosts.push(host.clone())
+        }
+        if hosts.len() > 0 {
+            for host in hosts {
+                if deputy_is_referenced_dependency(d, slot, host, mut visited) {
+                    return true
+                }
+            }
+            return false
+        }
+        // knip asks again whether the `@types` package itself is referenced (it is
+        // not, or the function had returned) before looking at the package it types.
+        return false
+    }
+    for host in deputy_host_names(d, workspace, dependency) {
+        if deputy_is_referenced_dependency(d, slot, host, mut visited) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn deputy_issue(kind: fknip.model.IssueType, workspace: str, file_path: str, symbol: str, at: Option<fknip.model.Pos>) -> fknip.model.Issue {
+    fknip.model.Issue {
+        kind,
+        file_path: file_path.clone(),
+        workspace: workspace.clone(),
+        symbol: symbol.clone(),
+        at: at ?? fknip.model.Pos {},
+    }
+}
+
+/// knip's `settleDependencyIssues`: for every workspace, the production dependencies
+/// nobody references, the devDependencies nobody references (or that are also listed
+/// in `dependencies`), and the optional peer dependencies that are referenced without
+/// being listed as a dependency too. Each issue points at the name in the manifest.
+pub fn Deputy.settle_dependency_issues(d: Deputy) -> DependencyIssues {
+    let out = DependencyIssues {}
+    for slot in 0..d.manifests.len() {
+        let m = d.manifests[slot]
+        let peeker = PackagePeeker.new(m.manifest_text)
+        for symbol in deputy_production_dependencies(d, slot) {
+            let visited: Set<str> = Set.new()
+            if deputy_is_referenced_dependency(d, slot, symbol, mut visited) {
+                continue
+            }
+            let at = peeker.property_location("dependencies", symbol)
+            if at is .None {
+                at = peeker.property_location("peerDependencies", symbol)
+            }
+            let issue = deputy_issue(fknip.model.IssueType.Dependencies, m.name, m.manifest_path, symbol, at)
+            if m.has_type_references && m.type_references.contains(symbol) {
+                issue.is_fixable = false
+            }
+            out.dependencies.push(issue)
+        }
+        for symbol in m.dev_dependencies {
+            if !m.dependencies.contains(symbol) {
+                let visited: Set<str> = Set.new()
+                if deputy_is_referenced_dependency(d, slot, symbol, mut visited) {
+                    continue
+                }
+            }
+            let at = peeker.property_location("devDependencies", symbol)
+            out.dev_dependencies.push(deputy_issue(fknip.model.IssueType.DevDependencies, m.name, m.manifest_path, symbol, at))
+        }
+        for symbol in m.optional_peer_dependencies.items_view() {
+            if !d.is_referenced(m.name, symbol) {
+                continue
+            }
+            if m.dependencies.contains(symbol) || m.dev_dependencies.contains(symbol) {
+                continue
+            }
+            let at = peeker.property_location("peerDependencies", symbol)
+            out.optional_peer_dependencies.push(deputy_issue(fknip.model.IssueType.OptionalPeerDependencies, m.name, m.manifest_path, symbol, at))
+        }
+    }
+    out
+}
+
+/// Which of the three ignore lists.
+@derive(Copy, Eq)
+priv enum DeputyList {
+    Dependencies,
+    Binaries,
+    Unresolved,
+}
+
+/// Looks `name` up in one ignore list; a match marks the pattern as used (knip:
+/// `findMatch` followed by `unusedIgnore….delete`).
+priv fn deputy_match_in(mut list: DeputyIgnores, name: str) -> bool {
+    let .Some(at) = fknip.config.find_match(list.items, name) else {
+        return false
+    }
+    if at < list.unused.len() {
+        list.unused[at] = false
+    }
+    true
+}
+
+priv fn deputy_match_set(mut set: DeputyIgnoreSet, which: DeputyList, name: str) -> bool {
+    match which {
+        .Dependencies => deputy_match_in(mut set.dependencies, name),
+        .Binaries => deputy_match_in(mut set.binaries, name),
+        .Unresolved => deputy_match_in(mut set.unresolved, name),
+    }
+}
+
+/// The same in the lists of the root: its manifest's when the root is a workspace of
+/// the run, else the ones given with `set_root_ignores`.
+priv fn deputy_match_root(mut d: Deputy, which: DeputyList, name: str) -> bool {
+    if deputy_slot(d, fknip.model.ROOT_WORKSPACE_NAME) is .Some(slot) {
+        return deputy_match_set(mut d.manifests[slot].ignores, which, name)
+    }
+    let found = false
+    if d.root_ignores is .Some(_) {
+        let set = std.mem.replace(mut d.root_ignores, Option.None)
+        if set is .Some(inner) {
+            let owned = inner
+            found = deputy_match_set(mut owned, which, name)
+            d.root_ignores = .Some(owned)
+        }
+    }
+    found
+}
+
+/// What `remove_ignored_issues` needs of one collected issue.
+priv struct DeputyIssueRef {
+    file: str
+    name: str
+    symbol: str
+    workspace: str
+}
+
+priv fn deputy_issue_refs(collector: fknip.report.Collector, kind: fknip.model.IssueType) -> Vec<DeputyIssueRef> {
+    let out: Vec<DeputyIssueRef> = []
+    for f in collector.issues.of(kind).files {
+        for i in 0..f.issues.len() {
+            out.push(DeputyIssueRef { file: f.file.clone(), name: f.names[i].clone(), symbol: f.issues[i].symbol.clone(), workspace: f.issues[i].workspace.clone() })
+        }
+    }
+    out
+}
+
+/// knip's `handleIgnoredDependencies` for one kind of issue.
+priv fn deputy_handle_ignored_dependencies(mut d: Deputy, mut collector: fknip.report.Collector, kind: fknip.model.IssueType) {
+    for r in deputy_issue_refs(collector, kind) {
+        let package_name: str = fknip.resolve.package_name_from_specifier(r.symbol).to_owned()
+        if package_name.len() == 0 {
+            continue
+        }
+        let slot = deputy_slot(d, r.workspace)
+        if deputy_is_never_reported(package_name) {
+            if kind == fknip.model.IssueType.DevDependencies {
+                if slot is .Some(s) && d.manifests[s].dependencies.contains(package_name) {
+                    continue
+                }
+            }
+            let _ = collector.remove_issue(kind, r.file, r.name)
+            continue
+        }
+        let .Some(s) = slot else {
+            continue
+        }
+        if deputy_match_set(mut d.manifests[s].ignores, .Dependencies, package_name) {
+            let _ = collector.remove_issue(kind, r.file, r.name)
+        } else if r.workspace != fknip.model.ROOT_WORKSPACE_NAME {
+            if deputy_match_root(mut d, .Dependencies, package_name) {
+                let _ = collector.remove_issue(kind, r.file, r.name)
+            }
+        }
+    }
+}
+
+/// knip's `handleIgnoredBinaries` and `handleIgnoredUnresolved`: the symbol of the issue
+/// is looked up in the list of its workspace, then in the root's.
+priv fn deputy_handle_ignored_symbols(mut d: Deputy, mut collector: fknip.report.Collector, kind: fknip.model.IssueType, which: DeputyList) {
+    for r in deputy_issue_refs(collector, kind) {
+        let .Some(s) = deputy_slot(d, r.workspace) else {
+            continue
+        }
+        if deputy_match_set(mut d.manifests[s].ignores, which, r.symbol) {
+            let _ = collector.remove_issue(kind, r.file, r.name)
+        } else if deputy_match_root(mut d, which, r.symbol) {
+            let _ = collector.remove_issue(kind, r.file, r.name)
+        }
+    }
+}
+
+/// knip's `removeIgnoredIssues`: takes the issues about ignored dependencies, binaries
+/// and unresolved imports out of the collector again (and lowers its counters), and
+/// remembers which ignore entries were needed. `knip` and `typescript` are never
+/// reported as unused.
+pub fn Deputy.remove_ignored_issues(mut d: Deputy, mut collector: fknip.report.Collector) {
+    deputy_handle_ignored_dependencies(mut d, mut collector, fknip.model.IssueType.Dependencies)
+    deputy_handle_ignored_dependencies(mut d, mut collector, fknip.model.IssueType.DevDependencies)
+    deputy_handle_ignored_dependencies(mut d, mut collector, fknip.model.IssueType.OptionalPeerDependencies)
+    deputy_handle_ignored_dependencies(mut d, mut collector, fknip.model.IssueType.Unlisted)
+    deputy_handle_ignored_dependencies(mut d, mut collector, fknip.model.IssueType.Unresolved)
+    deputy_handle_ignored_symbols(mut d, mut collector, fknip.model.IssueType.Binaries, .Binaries)
+    deputy_handle_ignored_symbols(mut d, mut collector, fknip.model.IssueType.Unresolved, .Unresolved)
+}
+
+priv fn deputy_push_hints(mut out: Vec<fknip.model.ConfigurationHint>, workspace_name: str, list: DeputyIgnores, kind: fknip.model.HintType) {
+    for i in 0..list.unused.len() {
+        if !list.unused[i] {
+            continue
+        }
+        let p = list.items[i]
+        let is_regex = p.kind == fknip.config.PatternKind.Regex || p.is_regexp_value
+        out.push(fknip.model.ConfigurationHint {
+            kind,
+            identifier: p.source(),
+            is_regex,
+            regex_flags: p.flags.clone(),
+            workspace_name: workspace_name.clone(),
+            config_key: deputy_config_key(list, i),
+        })
+    }
+}
+
+priv fn deputy_config_key(list: DeputyIgnores, i: u64) -> str {
+    match list.keys[i] {
+        .Some(key) => key.clone(),
+        .None => "",
+    }
+}
+
+priv fn deputy_push_set_hints(mut out: Vec<fknip.model.ConfigurationHint>, workspace_name: str, set: DeputyIgnoreSet) {
+    deputy_push_hints(mut out, workspace_name, set.dependencies, fknip.model.HintType.IgnoreDependencies)
+    deputy_push_hints(mut out, workspace_name, set.binaries, fknip.model.HintType.IgnoreBinaries)
+    deputy_push_hints(mut out, workspace_name, set.unresolved, fknip.model.HintType.IgnoreUnresolved)
+}
+
+/// knip's `getConfigurationHints`: a hint for every configured ignore entry that no
+/// issue needed, workspace by workspace (the root's own lists last when the root is not
+/// part of the run). Call it after `remove_ignored_issues`.
+pub fn Deputy.configuration_hints(d: Deputy) -> Vec<fknip.model.ConfigurationHint> {
+    let out: Vec<fknip.model.ConfigurationHint> = []
+    for m in d.manifests {
+        deputy_push_set_hints(mut out, m.name, m.ignores)
+    }
+    if d.root_ignores is .Some(set) {
+        deputy_push_set_hints(mut out, fknip.model.ROOT_WORKSPACE_NAME, set)
+    }
+    out
+}

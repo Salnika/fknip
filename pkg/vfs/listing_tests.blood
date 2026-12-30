@@ -1,0 +1,129 @@
+namespace fknip.vfs
+
+/// The names of `entries`, space-separated, each followed by a letter for its kind.
+priv fn show_entries(entries: [Entry]) -> str {
+    let out: str = ""
+    for e in entries {
+        if out.len() > 0 {
+            out.push(" ")
+        }
+        out.push(e.name)
+        out.push(match e.kind {
+            .File => ":f",
+            .Dir => ":d",
+            .Symlink => ":l",
+            .Other => ":o",
+        })
+    }
+    out
+}
+
+/// Makes a small tree below `root`: dot files, upper and lower case names, a non-ASCII
+/// name, links to a file and to a directory, and a link that leads nowhere.
+priv fn seed_repo_at(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(join(root, "src/deep"))?
+    std.sys.Fs.make_dir_all(join(root, "empty"))?
+    std.sys.write_text(join(root, "b.ts"), "b")?
+    std.sys.write_text(join(root, "a.ts"), "a")?
+    std.sys.write_text(join(root, "B.ts"), "B")?
+    std.sys.write_text(join(root, ".gitignore"), "dist\n")?
+    std.sys.write_text(join(root, "é.ts"), "e")?
+    std.sys.write_text(join(root, "src/index.ts"), "export {}")?
+    std.sys.write_text(join(root, "src/deep/x.ts"), "x")?
+    std.sys.Fs.symlink("src/index.ts", join(root, "link-file"))?
+    std.sys.Fs.symlink("src", join(root, "link-dir"))?
+    std.sys.Fs.symlink("nowhere", join(root, "link-dangling"))?
+}
+
+/// The small tree of `seed_repo_at` at `/repo`, for the in-memory file system.
+priv fn seed_repo() needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_repo_at("/repo")?
+}
+
+test "listing: read_dir gives the entries in name order with their kinds" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let all = ".gitignore:f B.ts:f a.ts:f b.ts:f empty:d link-dangling:l link-dir:l link-file:l src:d é.ts:f"
+        assert show_entries(read_dir("/repo")) == all
+        assert show_entries(read_dir("/repo/")) == all
+        assert show_entries(read_dir("/repo/src")) == "deep:d index.ts:f"
+        assert read_dir("/repo/empty").len() == 0
+        // A link to a directory lists what it leads to.
+        assert show_entries(read_dir("/repo/link-dir")) == "deep:d index.ts:f"
+    }
+}
+
+test "listing: read_dir of what cannot be listed is empty" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        assert read_dir("/repo/missing").len() == 0
+        assert read_dir("/repo/a.ts").len() == 0
+        assert read_dir("/repo/link-file").len() == 0
+        assert read_dir("/repo/link-dangling").len() == 0
+        assert read_dir("").len() == 0
+    }
+}
+
+// Byte order is the order of the UTF-8 bytes: capitals before small letters, and U+FF5E
+// (bytes EF BD 9E) before U+1F600 (bytes F0 9F 98 80), which JavaScript's default sort,
+// comparing UTF-16 units, has the other way round.
+test "listing: names are ordered by their bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let names: Vec<str> = ["z", "\u{1F600}", "a", "_", "\u{FF5E}", "B", "é", "ab", "a.b", "a-b", "a b", "a0", "A"]
+        for name in names {
+            std.sys.write_text(join("/d", name), "")?
+        }
+        let got: str = ""
+        for e in read_dir("/d") {
+            got.push(e.name)
+            got.push("|")
+        }
+        assert got == "A|B|_|a|a b|a-b|a.b|a0|ab|z|é|\u{FF5E}|\u{1F600}|"
+    }
+}
+
+test "listing: find_entry is an exact search" {
+    provide { std.sys.MemFs } {
+        seed_repo()?
+        let entries = read_dir("/repo")
+        let i: u64 = 0
+        while i < entries.len() {
+            assert find_entry(entries, entries[i].name) == Option.Some(i)
+            i += 1
+        }
+        assert find_entry(entries, "a.ts") == Option.Some(2)
+        assert find_entry(entries, "a.t").is_none()
+        assert find_entry(entries, "a.tsx").is_none()
+        assert find_entry(entries, "A.ts").is_none()
+        assert find_entry(entries, "").is_none()
+        assert find_entry(entries, "\u{FFFD}").is_none()
+        let none: Vec<Entry> = []
+        assert find_entry(none, "a.ts").is_none()
+        let one: Vec<Entry> = [Entry { name: "only", kind: .File }]
+        assert find_entry(one, "only") == Option.Some(0)
+        assert find_entry(one, "onl").is_none()
+        assert find_entry(one, "only1").is_none()
+    }
+}
+
+test "listing: read_dir on the real disk" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("fknip-vfs-listing")?
+        let root = real_path(tmp.path())
+        defer std.test.TempDir.close_quiet(move tmp)
+        seed_repo_at(root)?
+        assert show_entries(read_dir(root)) == ".gitignore:f B.ts:f a.ts:f b.ts:f empty:d link-dangling:l link-dir:l link-file:l src:d é.ts:f"
+        assert show_entries(read_dir(join(root, "link-dir"))) == "deep:d index.ts:f"
+        assert read_dir(join(root, "empty")).len() == 0
+        assert read_dir(join(root, "missing")).len() == 0
+        assert read_dir(join(root, "a.ts")).len() == 0
+        assert read_dir(join(root, "link-dangling")).len() == 0
+        let dev = read_dir("/dev")
+        if find_entry(dev, "null") is .Some(at) {
+            assert dev[at].kind == EntryKind.Other
+        } else {
+            assert false
+        }
+    }
+}

@@ -1,0 +1,395 @@
+namespace fknip.graph
+
+// knip's `principal.walkAndAnalyze` with the `analyzeSourceFile` of `build`: from the
+// entry files, every file is read and analysed, the files it imports are queued, and
+// what the analysis found is put in the graph.
+
+/// The setting of `ignoreExportsUsedInFile` as the per-file analysis takes it.
+priv fn used_in_file_of(setting: fknip.config.IgnoreExports) -> fknip.extract.UsedInFile {
+    let out = fknip.extract.UsedInFile { on: setting.is_set(), all: setting.all }
+    let one: u32 = 1
+    for k in setting.kinds {
+        if k.on {
+            out.kinds = out.kinds | (one << std.arena.Ordinal.index(k.kind).to_u32())
+        }
+    }
+    out
+}
+
+/// knip's `extensionAlias`: the extensions a written `.js`, `.jsx`, `.mjs` or `.cjs`
+/// may stand for, besides itself.
+priv fn extension_aliases(ext: str) -> Vec<str> {
+    if ext == ".js" {
+        return [".ts", ".tsx", ".d.ts"]
+    }
+    if ext == ".jsx" {
+        return [".tsx"]
+    }
+    if ext == ".mjs" {
+        return [".mts", ".d.mts"]
+    }
+    if ext == ".cjs" {
+        return [".cts", ".d.cts"]
+    }
+    []
+}
+
+/// Makes the module resolver of the walk from what the workspaces registered (knip:
+/// `principal.init`), and starts the subpath references afresh.
+priv fn prepare_walk(mut a: Analysis, chief: fknip.config.Chief) needs { std.sys.Fs } {
+    let table = std.mem.replace(mut a.setup.workspaces, fknip.resolve.WorkspaceTable.new())
+    let tsconfig: str = if a.options.ts_config_file.len() > 0 { fknip.vfs.to_absolute(a.options.ts_config_file, a.options.cwd) } else { "" }
+    a.setup = fknip.resolve.ModuleSetup.new(move table, a.principal.compiler_extensions, tsconfig, a.scoped_paths)
+    subpath_reset(mut a, chief)
+}
+
+/// The parameters of the analysis of the project file `file` of workspace `workspace`.
+priv fn file_params(a: Analysis, chief: fknip.config.Chief, workspace: u64, file: u32, path: str) -> fknip.extract.Params {
+    let params = fknip.extract.Params {
+        is_fix_exports: a.options.is_fix_unused_exports,
+        is_fix_types: a.options.is_fix_unused_types,
+        is_report_exports: a.options.is_report_exports,
+        tags_include: a.options.tags_include.clone(),
+        tags_exclude: a.options.tags_exclude.clone(),
+        used_in_file: used_in_file_of(chief.workspaces[workspace].config.ignore_exports_used_in_file),
+        skip_exports_for_file: a.principal.skip_exports.has(file),
+    }
+    if params.is_fix_exports || params.is_fix_types {
+        let ext: view str = fknip.vfs.extname(path)
+        let is_default = false
+        for e in fknip.model.DEFAULT_EXTENSIONS {
+            if e == ext {
+                is_default = true
+            }
+        }
+        if !is_default && (a.principal.has_compiler(ext) || a.principal.entry_compiled.has(file)) {
+            params.is_fix_exports = false
+            params.is_fix_types = false
+        }
+    }
+    params
+}
+
+/// What `build`'s `analyzeSourceFile` does with the facts of a project file: imports
+/// that lead nowhere are sorted out, the files and scripts the file names become entry
+/// files, dependencies are credited, and the file goes in the graph. Returns the files
+/// to visit next.
+priv fn integrate_file<P: fknip.shell.PluginArgs>(mut a: Analysis, chief: fknip.config.Chief, plugins: P, workspace: u64, file: u32, path: str, move facts: fknip.model.FileFacts) -> Vec<u32> needs { std.sys.Fs } {
+    let dir: str = "${fknip.vfs.dirname(path)}"
+    let ws_name = chief.workspaces[workspace].name.clone()
+
+    let unresolved: Vec<fknip.model.Import> = []
+    let found_unresolved = std.mem.replace(mut facts.unresolved, [])
+    for item in move found_unresolved {
+        if item.specifier.starts_with("http") {
+            continue
+        }
+        let sanitized: str = "${fknip.resolve.sanitize_specifier(item.specifier)}"
+        if fknip.resolve.starts_like_package_name(sanitized) {
+            subpath_add(mut a, chief, sanitized, path, "")
+            let external = item
+            external.specifier = sanitized
+            facts.external.push(external)
+            continue
+        }
+        let candidate = fknip.vfs.join(dir, sanitized)
+        let ext: str = "${fknip.vfs.extname(sanitized)}"
+        let ignored = a.glob.is_git_ignored(candidate)
+        if !ignored {
+            let aliases = extension_aliases(ext)
+            if aliases.len() > 0 {
+                let base: str = "${candidate[..candidate.len() - ext.len()]}"
+                for alias in aliases {
+                    if a.glob.is_git_ignored("$base$alias") {
+                        ignored = true
+                        break
+                    }
+                }
+            }
+        }
+        if !ignored && (ext.len() == 0 || (ext != ".json" && !fknip.extract.is_foreign_extension(ext))) {
+            unresolved.push(item)
+        }
+    }
+
+    for i in 0..facts.program_files.len() {
+        if !a.glob.is_git_ignored(facts.program_files[i]) {
+            a.principal.add_program(mut a.files, facts.program_files[i])
+        }
+    }
+    for i in 0..facts.entry_files.len() {
+        if !a.glob.is_git_ignored(facts.entry_files[i]) {
+            a.principal.add_entry(mut a.files, facts.entry_files[i], .Skip)
+        }
+    }
+    if facts.has_subpath_imports {
+        for i in 0..facts.subpath_imports.len() {
+            subpath_add(mut a, chief, facts.subpath_imports[i].id, path, facts.subpath_imports[i].alias)
+        }
+    }
+
+    for i in 0..facts.imports.len() {
+        if facts.imports[i].file_path.len() == 0 {
+            continue
+        }
+        let package_name: str = "${fknip.resolve.package_name_from_specifier(facts.imports[i].specifier)}"
+        if package_name.len() == 0 {
+            continue
+        }
+        let is_workspace = chief.is_workspace_package_name(package_name)
+        if is_workspace || a.deputy.dependencies(ws_name).contains(package_name) {
+            let external = facts.imports[i].clone()
+            external.specifier = package_name
+            facts.external.push(external)
+            if is_workspace {
+                subpath_add(mut a, chief, facts.imports[i].specifier, path, facts.imports[i].file_path)
+            }
+        }
+    }
+
+    if facts.scripts.len() > 0 {
+        if chief.workspaces[workspace].package is .Some(p) {
+            let options = fknip.shell.ScriptOptions {
+                cwd: dir.clone(),
+                root_cwd: a.options.cwd.clone(),
+                containing_file_path: path.clone(),
+                manifest_dir: chief.workspaces[workspace].dir.clone(),
+            }
+            let inputs: Vec<fknip.model.Input> = match take_supplied_script_inputs(mut a, path) {
+                .Some(supplied) => supplied,
+                .None => fknip.shell.inputs_from_scripts(plugins, facts.scripts, options, chief.packages[p].manifest, a.manifests, mut a.modules.resolver, mut a.script_analyzer),
+            }
+            for found in move inputs {
+                let input = found
+                if input.kind == .Catalog {
+                    a.counselor.add_reference(input.catalog_name, input.specifier)
+                    continue
+                }
+                if input.containing_file_path.len() == 0 {
+                    input.containing_file_path = path.clone()
+                }
+                if input.dir.len() == 0 {
+                    input.dir = dir.clone()
+                }
+                if a.options.is_production {
+                    input.production = true
+                }
+                if input.kind == .Entry && fknip.glob.is_dynamic(input.specifier) {
+                    let entries = a.glob.sync_glob(input.dir, [input.specifier.clone()], true)
+                    for entry in entries {
+                        a.principal.add_entry(mut a.files, entry, .Skip)
+                    }
+                    continue
+                }
+                if a.handle_input(chief, input, workspace, path) is .Some(resolved) {
+                    a.principal.add_entry(mut a.files, resolved, .Skip)
+                }
+            }
+        }
+    }
+
+    if facts.import_globs.len() > 0 {
+        let ws_dir = chief.workspaces[workspace].dir.clone()
+        let analyzed = resolve_import_globs(facts.import_globs, true, path, a.setup, ws_dir, mut a.glob)
+        for imported in analyzed {
+            a.principal.add_program(mut a.files, imported)
+        }
+        let entries = resolve_import_globs(facts.import_globs, false, path, a.setup, ws_dir, mut a.glob)
+        for imported in entries {
+            a.principal.add_entry(mut a.files, imported, .Skip)
+        }
+    }
+
+    facts.unresolved = unresolved
+
+    let internal: Vec<u32> = Vec.with_capacity(facts.internal.len())
+    let next: Vec<u32> = []
+    for i in 0..facts.internal.len() {
+        let target = a.files.intern(facts.internal[i].path)
+        internal.push(target)
+        if !fknip.vfs.is_in_node_modules(facts.internal[i].path) {
+            next.push(target)
+        }
+    }
+    a.graph.integrate(file, move facts, move internal, a.keep_forward)
+    next
+}
+
+/// knip's `onNonProjectSpecifier`: an import in a file outside the project may
+/// reference a subpath, and in an ignored file it still credits a dependency.
+priv fn non_project_specifier(mut a: Analysis, chief: fknip.config.Chief, specifier: str, path: str) needs { std.sys.Fs } {
+    subpath_add(mut a, chief, specifier, path, "")
+    if !a.options.is_report_dependencies {
+        return
+    }
+    let package_name: str = "${fknip.resolve.package_name_from_specifier(specifier)}"
+    if package_name.len() == 0 || !a.glob.is_git_ignored(path) {
+        return
+    }
+    if chief.find_workspace_by_file_path(path) is .Some(w) {
+        let _ = a.deputy.maybe_add_referenced_external_dependency(chief.workspaces[w], package_name, DependencyReference { specifier: specifier.clone() })
+    }
+}
+
+/// True when the declaration file `text` exports nothing by a statement of its own
+/// (knip: `isAmbientDeclarationFile`, oxc's `staticExports` is empty): what it declares
+/// is global, so nobody needs to import it.
+priv fn is_ambient_declaration(mut scratch: fknip.extract.Scratch, path: str, text: str) -> bool {
+    fknip.syntax.parse(text, fknip.extract.parse_lang(path), mut scratch.ast)
+    let ast: view fknip.syntax.Ast = scratch.ast
+    let body: [u32] = if ast.salvaged.len() > 0 { ast.salvaged } else { ast.list(ast.root, .Body) }
+    for stmt in body {
+        let kind = ast.kind(stmt)
+        if kind == .ExportDefaultDeclaration || kind == .ExportAllDeclaration {
+            return false
+        }
+        if kind == .ExportNamedDeclaration {
+            if ast.child(stmt, .Declaration) != 0 || ast.list_len(stmt, .Specifiers) > 0 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The text to analyse for the file `path`: a compiler function of the configuration
+/// comes before the compilers of knip and of the plugins. `functions` are the extensions
+/// such a function exists for.
+priv fn walk_source_text<H: fknip.extract.Host>(host: H, builtins: fknip.extract.BuiltinCompilers, functions: [str], path: str, configured: (str, str) -> str) -> str needs { std.sys.Fs } {
+    if functions.len() > 0 {
+        let ext = fknip.vfs.extname(path)
+        for f in functions {
+            if f == ext {
+                return configured(path, f)
+            }
+        }
+    }
+    fknip.extract.load_source_text(host, builtins, path)
+}
+
+/// Notes for `--debug` that the file `path` is read through a compiler, when it is.
+priv fn note_compiled<H: fknip.extract.Host>(mut a: Analysis, host: H, functions: [str], path: str) {
+    let ext = fknip.vfs.extname(path)
+    let is_compiled = a.builtins.for_extension(ext) is .Some(_) || host.compiles(ext, path)
+    for f in functions {
+        if f == ext {
+            is_compiled = true
+        }
+    }
+    if is_compiled {
+        a.glob.debug.events.push(fknip.model.DebugEvent { shape: .Line, context: "*", heading: "Compiled $path" })
+    }
+}
+
+/// The walk (knip: `principal.walkAndAnalyze` as `build` calls it, and what follows it):
+/// every file reachable from the entry files is analysed and put in the graph;
+/// afterwards `unreferenced_files` holds the project files that were not reached.
+///
+/// `host` gives the plugin visitors and compilers, `plugins` how the binaries of
+/// plugins read their arguments (for scripts found in source files). `configured` is
+/// asked for the text of each file whose extension has a compiler function in the
+/// configuration of knip: it gets the path and the extension, and reads the file itself.
+pub fn Analysis.walk<H: fknip.extract.Host, P: fknip.shell.PluginArgs>(mut a: Analysis, chief: fknip.config.Chief, host: H, plugins: P, configured: (str, str) -> str) needs { std.sys.Fs, std.tasks.Tasks } {
+    let functions: Vec<str> = []
+    for setting in chief.config.compilers {
+        if setting.kind == .Function {
+            functions.push(setting.extension.clone())
+        }
+    }
+    prepare_walk(mut a, chief)
+    a.principal.begin_walk()
+    let scratch = fknip.extract.Scratch.new()
+    let ahead = read_ahead_new(a)
+    let timings = fknip.model.Timings { on: a.glob.timings.on }
+    let i: u64 = 0
+    while i < a.principal.queue.len() {
+        let file = a.principal.queue[i]
+        i += 1
+        let path = a.files.path(file).to_owned()
+        let is_project = a.principal.project_paths.has(file)
+        if a.glob.debug.on {
+            note_compiled(mut a, host, functions, path)
+        }
+        let ready = take_ahead(a, chief, host, functions, i - 1, mut ahead, mut timings)
+        if !is_project {
+            a.principal.mark_extracted(file)
+            if ready is .Some(found) && !found.is_project {
+                for k in 0..found.specifiers.len() {
+                    non_project_specifier(mut a, chief, found.specifiers[k], path)
+                    if found.targets[k].found && !fknip.vfs.is_in_node_modules(found.targets[k].path) {
+                        let target = a.files.intern(found.targets[k].path)
+                        a.principal.enqueue(target)
+                    }
+                }
+                continue
+            }
+            let reading = timings.start()
+            let text: str = match supplied_text(a, path) {
+                .Some(supplied) => supplied,
+                .None => walk_source_text(host, a.builtins, functions, path, configured),
+            }
+            timings.stop("reading", reading)
+            if text.len() == 0 {
+                continue
+            }
+            let parsing = timings.start()
+            let specifiers = fknip.extract.extract_specifiers(mut scratch, path, text)
+            timings.stop("parsing", parsing)
+            for specifier in specifiers {
+                non_project_specifier(mut a, chief, specifier, path)
+                let resolving = timings.start()
+                let resolved = a.modules.resolve(a.setup, specifier, path)
+                timings.stop("resolving", resolving)
+                if resolved.found && !fknip.vfs.is_in_node_modules(resolved.path) {
+                    let target = a.files.intern(resolved.path)
+                    a.principal.enqueue(target)
+                }
+            }
+            continue
+        }
+        if !a.analyzed_files.add(file) {
+            continue
+        }
+        subpath_release(mut a.subpaths, path)
+        let .Some(workspace) = chief.find_workspace_by_file_path(path) else {
+            continue
+        }
+        let facts: fknip.model.FileFacts = fknip.model.FileFacts {}
+        let is_known = false
+        if take_supplied_facts(mut a, path) is .Some(supplied) {
+            facts = supplied
+            is_known = true
+        }
+        if ready is .Some(found) && found.is_project && found.skip_exports == a.principal.skip_exports.has(file) {
+            facts = move found.facts
+            is_known = true
+        }
+        if !is_known {
+            let params = file_params(a, chief, workspace, file, path)
+            let reading = timings.start()
+            let text = walk_source_text(host, a.builtins, functions, path, configured)
+            timings.stop("reading", reading)
+            facts = analyze_with(mut scratch, host, a.setup, mut a.modules, mut timings, path, text, params)
+        }
+        let linking = timings.start()
+        let next = integrate_file(mut a, chief, plugins, workspace, file, path, move facts)
+        timings.stop("linking", linking)
+        for target in next {
+            a.principal.enqueue(target)
+        }
+    }
+    a.principal.end_walk()
+    a.glob.timings.take_over(timings)
+
+    a.unreferenced_files = []
+    for file in a.principal.unreferenced_files() {
+        if is_declaration_path(a.files.path(file)) {
+            let path = a.files.path(file).to_owned()
+            let text = walk_source_text(host, a.builtins, functions, path, configured)
+            if is_ambient_declaration(mut scratch, path, text) {
+                continue
+            }
+        }
+        a.unreferenced_files.push(file)
+    }
+}

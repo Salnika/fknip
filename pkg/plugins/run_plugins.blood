@@ -1,0 +1,549 @@
+namespace fknip.plugins
+
+// The port of knip's `WorkspaceWorker.runPlugins`: from the plugins that are on in a
+// workspace to the inputs of that workspace.
+
+/// The configuration files handed to a plugin of a workspace by a script or by another
+/// configuration file (one entry of knip's `configFilesMap`).
+priv struct Handed {
+    workspace: str
+    plugin: u64
+    paths: Vec<str>
+}
+
+/// One run of a plugin in a workspace, as the `plugin` event of `tools/probe` records it.
+pub struct PluginRunTrace {
+    pub plugin: u64
+    pub patterns: Vec<str>
+    pub config_file_paths: Vec<str>
+    pub is_resolved_config_files: bool
+    pub inputs: Vec<fknip.model.Input>
+}
+
+/// A workspace whose plugins are to run.
+pub struct WorkspaceJob {
+    /// The name of the workspace: its directory relative to the root, `.` for the root.
+    pub name: view str
+    /// Absolute path of its directory.
+    pub dir: view str
+    /// Its knip configuration (knip: `chief.getConfigForWorkspace(name, extensions)`).
+    pub config: view fknip.config.WorkspaceConfig
+    /// Its `package.json`.
+    pub manifest: view fknip.model.Manifest
+    /// The plugins that are on, from `enabled_plugins`.
+    pub enabled: view Vec<u64>
+    /// See `workspace_dependencies`.
+    pub dependencies: view Set<str>
+}
+
+/// Runs the plugins of the workspaces of one knip run, one workspace after the other in
+/// knip's order. It carries what one workspace leaves for the next: the configuration
+/// files handed over, the errors.
+pub struct Runner {
+    pub ctx: Ctx
+    /// How many configuration files failed to load (knip: `handleConfigLoadError` calls).
+    pub config_load_errors: u64 = 0
+    /// What knip prints on standard error for them, one line each.
+    pub error_lines: Vec<str> = []
+    /// knip itself fails on a script of this run (see `fknip.shell.Analyzer.crashed`).
+    pub crashed: bool = false
+    /// Keep a `PluginRunTrace` of every plugin run in `trace`.
+    pub keep_trace: bool = false
+    pub trace: Vec<PluginRunTrace> = []
+    /// The visitors and compilers registered by `begin_workspace`.
+    pub host: HostTable
+    /// The plugins that are on in each workspace set up so far, by workspace name
+    /// (knip: `enabledPluginsStore`).
+    priv enabled_by_workspace: Map<str, Vec<u64>> = Map.new()
+    priv handed: Vec<Handed> = []
+    /// The tree of the configuration file being read.
+    priv ast: fknip.syntax.Ast
+    /// The directory `ctx.root_manifest` was set for; empty before the first workspace.
+    priv root_manifest_set: bool = false
+}
+
+/// A runner for one knip run in `root_cwd`. `manifests` holds the `package.json` of
+/// every workspace, by directory.
+pub fn Runner.new(root_cwd: str, is_production: bool, move manifests: fknip.shell.ManifestTable) -> Runner {
+    let ctx = Ctx.new(move manifests)
+    ctx.root_cwd = root_cwd.clone()
+    ctx.is_production = is_production
+    ctx.ignores = fknip.glob.RunIgnores.new(root_cwd, true)
+    ctx.ev.cwd = root_cwd.clone()
+    Runner { ctx, host: HostTable.new(), ast: fknip.syntax.Ast.new() }
+}
+
+/// What one `run_plugins` call keeps: the configuration files each plugin has seen
+/// (knip: `seen`).
+priv struct Seen {
+    plugins: Vec<u64> = []
+    paths: Vec<Set<str>> = []
+}
+
+priv fn seen_slot(mut s: Seen, plugin: u64) -> u64 {
+    for i in 0..s.plugins.len() {
+        if s.plugins[i] == plugin {
+            return i
+        }
+    }
+    s.plugins.push(plugin)
+    s.paths.push(Set.new())
+    s.plugins.len() - 1
+}
+
+priv fn seen_has(s: Seen, plugin: u64, path: str) -> bool {
+    for i in 0..s.plugins.len() {
+        if s.plugins[i] == plugin {
+            return s.paths[i].contains(path)
+        }
+    }
+    false
+}
+
+priv fn handed_index(r: Runner, workspace: str, plugin: u64) -> Option<u64> {
+    for i in 0..r.handed.len() {
+        if r.handed[i].plugin == plugin && r.handed[i].workspace == workspace {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The first plugin with files handed over in `workspace` (knip:
+/// `configFiles.entries().next()`).
+priv fn handed_first(r: Runner, workspace: str) -> Option<u64> {
+    for i in 0..r.handed.len() {
+        if r.handed[i].workspace == workspace {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Takes the files handed to `plugin` in `workspace` (knip: `get` then `delete`).
+priv fn handed_take(mut r: Runner, workspace: str, plugin: u64) -> Vec<str> {
+    match handed_index(r, workspace, plugin) {
+        .Some(i) => {
+            let entry = r.handed.remove(i) ?? Handed { workspace: "", plugin: 0, paths: [] }
+            entry.paths
+        },
+        .None => [],
+    }
+}
+
+priv fn handed_add(mut r: Runner, workspace: str, plugin: u64, path: str) {
+    match handed_index(r, workspace, plugin) {
+        .Some(i) => {
+            if !r.handed[i].paths.contains(path) {
+                r.handed[i].paths.push(path.clone())
+            }
+        },
+        .None => r.handed.push(Handed { workspace: workspace.clone(), plugin, paths: [path.clone()] }),
+    }
+}
+
+/// knip's `storeConfigFilePath`: resolves a `config` input to a file and hands the file
+/// to its plugin, in the workspace that owns it when the root found it.
+priv fn store_config_file(mut r: Runner, chief: fknip.config.Chief, ws_name: str, seen: Seen, input: fknip.model.Input, handle_input: fknip.model.Input -> Option<str>) {
+    let .Some(plugin) = plugin_id(input.plugin_name) else {
+        return
+    }
+    let .Some(path) = handle_input(input) else {
+        return
+    }
+    let .Some(owner) = chief.find_workspace_by_file_path(path) else {
+        return
+    }
+    let name = if ws_name == "." { chief.workspaces[owner].name.clone() } else { ws_name.clone() }
+    if name == ws_name && seen_has(seen, plugin, path) {
+        return
+    }
+    handed_add(mut r, name, plugin, path)
+}
+
+/// knip's `compact`: without duplicates and empty texts, first occurrences kept.
+priv fn compact(move items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let had: Set<str> = Set.new()
+    for item in move items {
+        if item.len() > 0 && had.insert(item.clone()) {
+            out.push(item)
+        }
+    }
+    out
+}
+
+/// The configuration file patterns of plugin `id` in a workspace (knip:
+/// `getConfigurationFilePatterns`): those of the knip configuration, else the plugin's.
+pub fn config_file_patterns(registry: Registry, id: u64, config: fknip.config.WorkspaceConfig, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    if config.plugin(plugin_name(id)) is .Some(i) {
+        if !config.plugins[i].is_switch {
+            if config.plugins[i].config is .Some(patterns) {
+                return patterns.clone()
+            }
+        }
+    }
+    if plugin_hooks(id) & HOOK_CONFIG_PATTERNS != 0 {
+        return call_config_patterns(id, dir)
+    }
+    registry.metas[id].config.clone()
+}
+
+/// knip's `isExternalReExportsOnly`: the file has `export ... from` statements only,
+/// all from packages, and imports nothing.
+priv fn is_external_re_exports_only(a: fknip.syntax.Ast, src: str) -> bool {
+    let exports: u64 = 0
+    for stmt in a.list(a.root, .Body) {
+        let kind = a.kind(stmt)
+        if kind == .ImportDeclaration {
+            return false
+        }
+        if kind == .ExportDefaultDeclaration {
+            return false
+        }
+        if kind == .ExportAllDeclaration || kind == .ExportNamedDeclaration {
+            exports += 1
+            let source = a.child(stmt, .Source)
+            if source == 0 {
+                if kind == .ExportNamedDeclaration && a.child(stmt, .Declaration) == 0 && a.list_len(stmt, .Specifiers) == 0 {
+                    continue
+                }
+                return false
+            }
+            if fknip.vfs.is_internal(a.string_value(src, source)) {
+                return false
+            }
+        }
+    }
+    exports > 0
+}
+
+/// Adds a hook's input to the plugin's inputs, or hands a `config` input over (knip:
+/// `addInput`).
+priv fn add_input(mut r: Runner, chief: fknip.config.Chief, ws_name: str, seen: Seen, move input: fknip.model.Input, containing: str, mut inputs: Vec<fknip.model.Input>, handle_input: fknip.model.Input -> Option<str>) {
+    let placed = fknip.model.Input { containing_file_path: containing.clone(), ..input }
+    if placed.kind == .Config {
+        store_config_file(mut r, chief, ws_name, seen, placed, handle_input)
+    } else {
+        inputs.push(placed)
+    }
+}
+
+/// Runs one plugin over its configuration files (knip: `runPlugin`).
+priv fn run_plugin(mut r: Runner, chief: fknip.config.Chief, job: WorkspaceJob, mut seen: Seen, id: u64, move patterns: Vec<str>, is_resolved: bool, handle_input: fknip.model.Input -> Option<str>) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    let name = plugin_name(id)
+    let ws_name = job.name.to_owned()
+    let cwd = job.dir.to_owned()
+    let manifest_path = fknip.vfs.join(cwd, "package.json")
+    let hooks = plugin_hooks(id)
+    let knip = knip_hooks(id)
+    let inputs: Vec<fknip.model.Input> = []
+    let slot = seen_slot(mut seen, id)
+
+    let options = PluginOptions {}
+    if job.config.plugin(name) is .Some(i) {
+        if !job.config.plugins[i].is_switch {
+            options = PluginOptions { config: job.config.plugins[i].config.clone(), entry: job.config.plugins[i].entry.clone(), project: .Some(job.config.plugins[i].project.clone()) }
+        }
+    }
+
+    let config_file_paths = r.ctx.glob(cwd, patterns)
+    if is_resolved {
+        for path in patterns {
+            if !config_file_paths.contains(path) {
+                let _ = seen.paths[slot].insert(path.clone())
+            }
+        }
+    }
+
+    let has_production = r.ctx.registry.metas[id].production.len() > 0
+    if options.entry is .Some(entries) {
+        for pattern in entries {
+            inputs.push(fknip.model.Input { production: r.ctx.is_production && has_production, is_listed: true, ..fknip.model.to_entry(pattern) })
+        }
+    } else {
+        let has_non_manifest = false
+        for path in config_file_paths {
+            if fknip.vfs.basename(path) != "package.json" {
+                has_non_manifest = true
+            }
+        }
+        let reads_config = knip & (HOOK_RESOLVE_CONFIG | HOOK_RESOLVE_FROM_AST) != 0
+        if !reads_config || (!has_non_manifest && handed_index(r, ws_name, id) is .None) {
+            for pattern in r.ctx.registry.metas[id].entry {
+                inputs.push(fknip.model.Input { is_listed: true, ..fknip.model.to_entry(pattern) })
+            }
+            for pattern in r.ctx.registry.metas[id].production {
+                inputs.push(fknip.model.Input { is_listed: true, ..fknip.model.to_production_entry(pattern) })
+            }
+        }
+    }
+
+    r.ctx.cwd = cwd.clone()
+    r.ctx.plugin_name = name.clone()
+    r.ctx.options = options
+    r.ctx.is_resolved_config_file = is_resolved
+    r.ctx.config_args = []
+    for command in r.ctx.analyzer.config_args {
+        if command.plugin == name {
+            r.ctx.config_args.push(fknip.shell.PluginCommand { plugin: command.plugin.clone(), cwd: command.cwd.clone(), args: command.args.clone() })
+        }
+    }
+    r.ctx.config_file_path = manifest_path.clone()
+    r.ctx.config_file_dir = cwd.clone()
+    r.ctx.config_file_name = ""
+
+    if hooks & HOOK_SETUP != 0 {
+        call_setup(id, mut r.ctx)
+    }
+
+    for path in config_file_paths {
+        if seen.paths[slot].contains(path) {
+            continue
+        }
+        let _ = seen.paths[slot].insert(path.clone())
+        let base = fknip.vfs.basename(path).to_owned()
+        let is_manifest = base == "package.json"
+        let ext = fknip.vfs.extname(path).to_owned()
+
+        let source = ""
+        let parsed = false
+        if !is_manifest && (knip & HOOK_PARSE_CONFIG == 0 || knip & HOOK_RESOLVE_FROM_AST != 0) {
+            source = fknip.vfs.read_text(path) ?? ""
+            if source.len() > 0 {
+                fknip.syntax.parse(source, fknip.syntax.Lang.of_path(path), mut r.ast)
+                parsed = true
+            }
+        }
+
+        r.ctx.config_file_path = path.clone()
+        r.ctx.config_file_dir = fknip.vfs.dirname(path).to_owned()
+        r.ctx.config_file_name = base
+
+        let has_load_error = false
+        let is_load_config = true
+        let from_ast = Inputs.new()
+        let has_from_ast = false
+
+        if hooks & HOOK_RESOLVE_FROM_AST != 0 && parsed {
+            let ast = std.mem.replace(mut r.ast, fknip.syntax.Ast.new())
+            let outcome = call_resolve_from_ast(id, mut r.ctx, ConfigSource { ast, src: source, path }, mut from_ast)
+            match outcome {
+                .Inputs => has_from_ast = true,
+                .Object { is_load_config: load } => {
+                    if is_default_extension(ext) && ast.errors.len() == 0 {
+                        has_from_ast = true
+                        is_load_config = load
+                    }
+                },
+            }
+            r.ast = ast
+        }
+
+        if knip & HOOK_RESOLVE_CONFIG != 0 && is_load_config {
+            let is_re_exports = knip & HOOK_PARSE_CONFIG == 0 && parsed && is_external_re_exports_only(r.ast, source)
+            let skip = is_re_exports && r.ctx.registry.metas[id].entry.len() == 0 && r.ctx.registry.metas[id].production.len() == 0
+            if !skip && hooks & HOOK_RESOLVE_CONFIG != 0 {
+                let is_load = if hooks & HOOK_IS_LOAD_CONFIG != 0 { call_is_load_config(id, r.ctx) } else { true }
+                if is_load {
+                    let found = Inputs.new()
+                    match try resolve_loaded_config(mut r.ctx, id, mut found) {
+                        .Ok(ran) => {
+                            if ran {
+                                if (r.ctx.registry.metas[id].is_filter_transitive_dependencies || is_re_exports) && !is_manifest {
+                                    filter_transitive_dependencies(mut found.items, path)
+                                }
+                                for input in move found.items {
+                                    add_input(mut r, chief, ws_name, seen, move input, path, mut inputs, handle_input)
+                                }
+                            }
+                        },
+                        .Err(failure) => {
+                            has_load_error = true
+                            if !r.ctx.registry.metas[id].is_load_config_optional {
+                                r.config_load_errors += 1
+                                let rel = fknip.vfs.to_relative(path, r.ctx.root_cwd)
+                                r.error_lines.push("Error loading $rel (${fknip.config.shown_cause(failure.message, r.ctx.root_cwd)})")
+                                r.error_lines.push("Please fix or visit https://knip.dev/reference/known-issues")
+                            }
+                        },
+                    }
+                }
+            }
+        }
+
+        if has_from_ast {
+            for input in move from_ast.items {
+                add_input(mut r, chief, ws_name, seen, move input, path, mut inputs, handle_input)
+            }
+        }
+
+        if !is_manifest && ext.len() > 0 {
+            inputs.push(fknip.model.to_entry(path))
+        }
+    }
+
+    if hooks & HOOK_RESOLVE != 0 {
+        r.ctx.config_file_path = manifest_path.clone()
+        r.ctx.config_file_dir = cwd.clone()
+        r.ctx.config_file_name = ""
+        let found = Inputs.new()
+        call_resolve(id, mut r.ctx, mut found)
+        for input in move found.items {
+            let containing = if input.containing_file_path.len() > 0 { input.containing_file_path.clone() } else { manifest_path.clone() }
+            add_input(mut r, chief, ws_name, seen, move input, containing, mut inputs, handle_input)
+        }
+    }
+
+    // Any negated pattern moves all inputs of the plugin to a group of their own, except
+    // its configuration files (a plugin may exclude its own).
+    let has_negated = false
+    for input in inputs {
+        if input.specifier.starts_with("!") {
+            has_negated = true
+        }
+    }
+    if has_negated {
+        for input in mut inputs {
+            if !seen.paths[slot].contains(input.specifier) {
+                input.group = name.clone()
+            }
+        }
+    }
+
+    if r.keep_trace {
+        let copy: Vec<fknip.model.Input> = []
+        for input in inputs {
+            copy.push(input.clone())
+        }
+        r.trace.push(PluginRunTrace { plugin: id, patterns, config_file_paths, is_resolved_config_files: is_resolved, inputs: copy })
+    }
+    inputs
+}
+
+priv fn is_default_extension(ext: str) -> bool {
+    ext == ".js" || ext == ".mjs" || ext == ".cjs" || ext == ".jsx" || ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".cts"
+}
+
+/// Loads the configuration file of `ctx` and gives its value to `resolve_config` (knip:
+/// `loadConfigForPlugin` then `resolveConfig`). False when the file has no value
+/// (`undefined`, `null`, `false`, `0`, an empty text): the hook does not run then.
+priv fn resolve_loaded_config(mut ctx: Ctx, id: u64, mut out: Inputs) -> bool needs { std.sys.Fs } fails { LoadFailure } {
+    let value = load_config_for_plugin(mut ctx, id)?
+    if !ctx.ev.doc.truthy(value) {
+        return false
+    }
+    call_resolve_config(id, mut ctx, value, mut out)?
+    true
+}
+
+/// The inputs of a workspace from its package scripts and its plugins, in knip's order
+/// (knip: `WorkspaceWorker.runPlugins`).
+///
+/// `handle_input` is knip's `handleInput` for a `config` input: it resolves the
+/// specifier (a file or a package, relative to `dir` or to `containing_file_path`),
+/// records the dependency, and answers the absolute path of the configuration file when
+/// it is a file of the project. The module graph layer supplies it.
+pub fn run_plugins(mut r: Runner, chief: fknip.config.Chief, job: WorkspaceJob, handle_input: fknip.model.Input -> Option<str>) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    let ws_name = job.name.to_owned()
+    let cwd = job.dir.to_owned()
+    let manifest_path = fknip.vfs.join(cwd, "package.json")
+    let inputs: Vec<fknip.model.Input> = []
+    let seen = Seen {}
+
+    // The context of the workspace.
+    if !r.root_manifest_set {
+        r.root_manifest_set = true
+        if chief.package_of(".") is .Some(p) {
+            r.ctx.root_manifest = r.ctx.ev.doc.copy_from(chief.packages[p].manifest.doc, chief.packages[p].manifest.doc.root)
+        }
+    }
+    r.ctx.cwd = cwd.clone()
+    r.ctx.manifest = r.ctx.ev.doc.copy_from(job.manifest.doc, job.manifest.doc.root)
+    r.ctx.enabled_plugins = []
+    for id in job.enabled {
+        r.ctx.enabled_plugins.push(plugin_name(id))
+    }
+    r.ctx.dependencies = Set.new()
+    for name in job.dependencies.items_view() {
+        let _ = r.ctx.dependencies.insert(name.clone())
+    }
+    r.ctx.config_file_path = manifest_path.clone()
+    r.ctx.config_file_dir = cwd.clone()
+    r.ctx.config_file_name = ""
+
+    // The package scripts: `start` is the production script, the others are development.
+    let development: Vec<str> = []
+    let production: Vec<str> = []
+    let scripts = job.manifest.get("scripts")
+    if job.manifest.doc.is_object(scripts) {
+        for i in 0..job.manifest.doc.len(scripts) {
+            let script_name = job.manifest.doc.key(scripts, i)
+            if fknip.shell.is_production_script(script_name) is .Some(is_start) {
+                let text = job.manifest.doc.as_str(job.manifest.doc.value(scripts, i)).to_owned()
+                if is_start {
+                    production.push(text)
+                } else {
+                    development.push(text)
+                }
+            }
+        }
+    }
+    r.ctx.analyzer.config_args = []
+    let script_options = fknip.shell.ScriptOptions { cwd: cwd.clone(), root_cwd: r.ctx.root_cwd.clone(), containing_file_path: manifest_path.clone(), record_config_args: true }
+    let from_manifest = fknip.shell.inputs_from_scripts(r.ctx.registry, development, script_options, job.manifest, r.ctx.manifests, mut r.ctx.resolver, mut r.ctx.analyzer)
+    let from_start = fknip.shell.inputs_from_scripts(r.ctx.registry, production, script_options, job.manifest, r.ctx.manifests, mut r.ctx.resolver, mut r.ctx.analyzer)
+    if r.ctx.analyzer.crashed {
+        r.ctx.analyzer.crashed = false
+        r.crashed = true
+    }
+    let is_production = r.ctx.is_production
+    for round in 0..2u64 {
+        let list = if round == 0 { std.mem.take(mut from_manifest) } else { std.mem.take(mut from_start) }
+        for found in move list {
+            let containing = if found.containing_file_path.len() > 0 { found.containing_file_path.clone() } else { manifest_path.clone() }
+            let input = fknip.model.Input { containing_file_path: containing, production: found.production || round == 1, ..found }
+            if input.kind == .Config {
+                store_config_file(mut r, chief, ws_name, seen, input, handle_input)
+            } else {
+                inputs.push(to_script_input(move input, is_production))
+            }
+        }
+    }
+
+    for id in job.enabled {
+        let patterns = config_file_patterns(r.ctx.registry, id, job.config, cwd)
+        for path in handed_take(mut r, ws_name, id) {
+            patterns.push(path.clone())
+        }
+        let found = run_plugin(mut r, chief, job, mut seen, id, compact(move patterns), false, handle_input)
+        for input in move found {
+            inputs.push(input)
+        }
+    }
+
+    // The configuration files handed over while the plugins ran, also to plugins that
+    // are not on.
+    while handed_first(r, ws_name) is .Some(at) {
+        let entry = r.handed.remove(at) ?? Handed { workspace: "", plugin: 0, paths: [] }
+        if plugin_setting(job.config, plugin_name(entry.plugin)) == Setting.Off {
+            for path in entry.paths {
+                inputs.push(fknip.model.to_entry(path))
+            }
+            continue
+        }
+        let unprocessed: Vec<str> = []
+        for path in entry.paths {
+            if !seen_has(seen, entry.plugin, path) {
+                unprocessed.push(path.clone())
+            }
+        }
+        if unprocessed.len() > 0 {
+            let found = run_plugin(mut r, chief, job, mut seen, entry.plugin, move unprocessed, true, handle_input)
+            for input in move found {
+                inputs.push(input)
+            }
+        }
+    }
+    inputs
+}

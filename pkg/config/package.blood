@@ -1,0 +1,15 @@
+/// The command line, the knip configuration, the workspaces of a project and what each of
+/// them is configured with (knip: `cli-arguments`, `createOptions`, `ConfigurationChief`).
+Package {
+    name: "fknip.config"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "fknip.text" },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.glob", caps: [.Fs] },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.eval", caps: [.Fs] },
+    ]
+}

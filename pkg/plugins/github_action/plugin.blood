@@ -1,0 +1,38 @@
+namespace fknip.plugins.github_action
+
+/// knip's `isAssumeArtifact`: a path of the workspace that a build writes.
+priv fn is_build_output(path: str) -> bool {
+    path.starts_with("dist/") || path.starts_with("build/")
+}
+
+/// knip: `resolveConfig`: the scripts an `action.yml` runs. A script in `dist` or
+/// `build` is made by a build: it is left out of the project instead of being an entry.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    if ctx.str(ctx.get_path(config, ["runs", "using"])) == "composite" {
+        let steps = fknip.plugins.Inputs.new()
+        fknip.plugins.github_actions.resolve_config(mut ctx, config, mut steps)?
+        for input in move steps.items {
+            let dir = if input.dir.len() > 0 { input.dir.clone() } else { ctx.cwd.clone() }
+            let path = fknip.vfs.relative(ctx.cwd, fknip.vfs.join(dir, input.specifier))
+            if input.kind == .DeferResolveEntry && is_build_output(path) {
+                out.project("!$path")
+            } else {
+                out.push(move input)
+            }
+        }
+        return
+    }
+    let seen: Vec<str> = []
+    for script in fknip.plugins.github_actions.action_scripts(ctx, config) {
+        if seen.contains(script) {
+            continue
+        }
+        seen.push(script.clone())
+        let path = fknip.vfs.relative(ctx.cwd, script)
+        if is_build_output(path) {
+            out.project("!$path")
+        } else {
+            out.entry_path(script)
+        }
+    }
+}

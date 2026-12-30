@@ -1,0 +1,63 @@
+namespace fknip.plugins.github_action
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: a JavaScript action, its build output left out" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@actions/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/action.yml", "runs:\n  using: node20\n  pre: src/pre.js\n  main: dist/index.js\n  post: dist/index.js\n")?
+        assert found("github-action", [])? == [
+            "github-action deferResolveEntry:/p/src/pre.js",
+            "github-action project:!dist/index.js",
+            "github-action entry:/p/action.yml",
+        ]
+    }
+}
+
+test "resolve_config: a composite action, its build output left out" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@actions/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/action.yaml", "runs:\n  using: composite\n  steps:\n    - run: node dist/a.js\n    - run: node ./src/b.js\n    - run: node $${{ github.action_path }}/build/c.js\n    - run: node b.js\n      working-directory: build\n")?
+        assert found("github-action", [])? == [
+            "github-action binary:node optional dir=/p",
+            "github-action project:!dist/a.js",
+            "github-action binary:node optional dir=/p",
+            "github-action deferResolveEntry:./src/b.js optional dir=/p",
+            "github-action binary:node optional dir=/p",
+            "github-action project:!build/c.js",
+            "github-action binary:node optional dir=/p/build",
+            "github-action project:!build/b.js",
+            "github-action entry:/p/action.yaml",
+        ]
+    }
+}
+
+test "resolve_config: a Docker action has no scripts" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@actions/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/action.yml", "runs:\n  using: docker\n  image: Dockerfile\n")?
+        assert found("github-action", [])? == [
+            "github-action entry:/p/action.yml",
+        ]
+    }
+}
+
+test "resolve_config: a blank `runs` section" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@actions/core":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/action.yml", "runs: null\n")?
+        assert found("github-action", [])? == [
+            "github-action entry:/p/action.yml",
+        ]
+    }
+}

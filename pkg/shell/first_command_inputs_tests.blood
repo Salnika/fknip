@@ -1,0 +1,34 @@
+namespace fknip.shell
+
+/// What the first command of `script` uses, then the scripts it hands on. The expected
+/// values below are the real knip's (`getDependenciesFromCommand` with a `fromArgs` that
+/// keeps what it is given).
+priv fn first_command(script: str) -> str needs { std.sys.Fs } {
+    let options = ScriptOptions { cwd: "/w", root_cwd: "/w", containing_file_path: "/w/package.json" }
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = Analyzer.new()
+    let manifest = fknip.model.Manifest.empty()
+    let .Some(found) = first_command_inputs(NoPlugins {}, script, options, manifest, ManifestTable.new(), mut resolver, mut analyzer) else {
+        return "no command"
+    }
+    let out = show_inputs(found.inputs)
+    for held in found.scripts {
+        out.push("runs $held\n")
+    }
+    if found.failed {
+        out.push("failed\n")
+    }
+    out
+}
+
+test "first command: the scripts it runs are handed back, not analysed" {
+    provide { std.sys.MemFs } {
+        assert first_command("cross-env A=1 npx tool x && other") == "binary cross-env\nruns A='1' npx tool x\n"
+        assert first_command("NODE_OPTIONS=\"--require ./r.js\" cross-env tool") == "binary cross-env\nmodule ./r.js\nruns tool\n"
+        assert first_command("find . -exec npx a {} \\;") == "binary find\nruns npx a\n"
+        assert first_command("concurrently \"one\" \"two x\"") == "binary concurrently\nruns one\nruns two x\n"
+        assert first_command("plain ./x.js") == "binary plain\n"
+        assert first_command("A=1") == ""
+        assert first_command("") == "no command"
+    }
+}

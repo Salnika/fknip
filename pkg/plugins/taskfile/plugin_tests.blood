@@ -1,0 +1,65 @@
+namespace fknip.plugins.taskfile
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: every shape of a command, and included files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"eslint":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/Taskfile.yml", "\nversion: '3'\nincludes:\n  a: ./sub/Taskfile.yml\n  b: { taskfile: ./other.yml, dir: x }\n  c: { dir: x }\n  d: null\ntasks:\n  s: node one.js\n  l: [node two.js, { cmd: node no.js }]\n  o: { cmd: node three.js, cmds: [node four.js, { cmd: node five.js, for: [1, 2] }, { defer: node six.js }, { defer: { cmd: node seven.js } }, { defer: { task: x } }, { task: y }, null] }\n  t: { cmds: node eight.js }\n  n: null\n  u: { cmd: 5 }\n  v: { cmds: [\"eslint .\"] }\n")?
+        fknip.plugins.fixture_put("/p/sub/Taskfile.yml", "tasks: { q: { cmds: [node q.js, node --test] } }")?
+        fknip.plugins.fixture_put("/p/other.yml", "tasks: { r: node r.js }")?
+        assert found("taskfile", [])? == [
+            "taskfile binary:node optional dir=/p",
+            "taskfile deferResolveEntry:one.js optional dir=/p",
+            "taskfile binary:node optional dir=/p",
+            "taskfile deferResolveEntry:two.js optional dir=/p",
+            "taskfile binary:node optional dir=/p",
+            "taskfile deferResolveEntry:three.js optional dir=/p",
+            "taskfile binary:node optional dir=/p",
+            "taskfile deferResolveEntry:four.js optional dir=/p",
+            "taskfile binary:node optional dir=/p",
+            "taskfile deferResolveEntry:five.js optional dir=/p",
+            "taskfile binary:node optional dir=/p",
+            "taskfile deferResolveEntry:five.js optional dir=/p",
+            "taskfile binary:node optional dir=/p",
+            "taskfile deferResolveEntry:six.js optional dir=/p",
+            "taskfile binary:node optional dir=/p",
+            "taskfile deferResolveEntry:seven.js optional dir=/p",
+            "taskfile binary:node optional dir=/p",
+            "taskfile deferResolveEntry:eight.js optional dir=/p",
+            "taskfile binary:eslint optional dir=/p",
+            "taskfile entry:/p/Taskfile.yml",
+            "taskfile binary:node optional dir=/p/sub",
+            "taskfile deferResolveEntry:q.js optional dir=/p/sub",
+            "taskfile binary:node optional dir=/p/sub",
+            "taskfile entry:/p/sub/Taskfile.yml",
+            "taskfile binary:node optional dir=/p",
+            "taskfile deferResolveEntry:r.js optional dir=/p",
+            "taskfile entry:/p/other.yml",
+        ]
+    }
+}
+
+test "resolve_config: lists where Taskfile wants objects" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{}}"#)?
+        fknip.plugins.fixture_put("/p/Taskfile.yaml", "includes: [./a.yml]\ntasks: [node a.js]\n")?
+        fknip.plugins.fixture_put("/p/a.yml", "x: 1")?
+        assert found("taskfile", [])? == [
+            "taskfile binary:node optional dir=/p",
+            "taskfile deferResolveEntry:a.js optional dir=/p",
+            "taskfile entry:/p/Taskfile.yaml",
+            "taskfile entry:/p/a.yml",
+        ]
+    }
+}

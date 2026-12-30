@@ -1,0 +1,245 @@
+namespace fknip.text
+
+// A few `String.prototype` methods of JavaScript whose exact behaviour is easy to get
+// wrong. `indexOf`, `startsWith` and friends are plain byte searches: use `std.text`.
+
+/// `s.trim()`: `s` without the white space and line terminators at both ends, as
+/// JavaScript defines them (tab, LF, VT, FF, CR, space, U+00A0, U+1680, U+2000..U+200A,
+/// U+2028, U+2029, U+202F, U+205F, U+3000 and U+FEFF). Lends a slice of `s`.
+pub fn trim(s: str) -> view str from { s } {
+    let b: [u8] = s
+    let start = skip_space(b, 0)
+    let end = skip_space_back(b, start, b.len())
+    s[start..end]
+}
+
+/// `s.trimStart()`: see `trim`.
+pub fn trim_start(s: str) -> view str from { s } {
+    let b: [u8] = s
+    let start = skip_space(b, 0)
+    s[start..]
+}
+
+/// `s.trimEnd()`: see `trim`.
+pub fn trim_end(s: str) -> view str from { s } {
+    let b: [u8] = s
+    let end = skip_space_back(b, 0, b.len())
+    s[0..end]
+}
+
+/// `s.toLowerCase()`.
+///
+/// Exact for ASCII and Latin-1 text. Other characters get the one-to-one lowercase mapping
+/// of the Unicode character database, plus the one unconditional special case JavaScript
+/// applies (`İ` becomes `i` and a combining dot). Not applied: the Greek final sigma rule
+/// (JavaScript writes a `Σ` at the end of a word as `ς`; here it is always `σ`).
+pub fn to_lower_case(s: str) -> str {
+    if std.bytes.is_ascii(s) {
+        return std.text.ascii_lower_str(s)
+    }
+    if s.contains("\u{130}") {
+        return std.text.lower(std.text.replace(s, "\u{130}", "i\u{307}"))
+    }
+    std.text.lower(s)
+}
+
+/// `s.toUpperCase()`.
+///
+/// Exact for ASCII and Latin-1 text (`ß` becomes `SS`). Other characters get the
+/// one-to-one uppercase mapping of the Unicode character database; the characters that
+/// JavaScript uppercases to several characters are listed in `UPPER_SPECIAL`, and those
+/// outside that list stay as they are.
+pub fn to_upper_case(s: str) -> str {
+    if std.bytes.is_ascii(s) {
+        return std.text.ascii_upper_str(s)
+    }
+    let b: [u8] = s
+    let out = std.text.Builder.with_capacity(b.len() + 8)
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 0x80 {
+            i += 1
+            continue
+        }
+        let n = std.text.scalar_len(c)
+        let to = upper_special(std.text.scalar_at(s, i))
+        if to.len() > 0 {
+            if i > run {
+                let before: view str = s[run..i]
+                out.push_str(std.text.upper(before))
+            }
+            out.push_str(to)
+            run = i + n
+        }
+        i += n
+    }
+    if run == 0 {
+        return std.text.upper(s)
+    }
+    if run < b.len() {
+        let rest: view str = s[run..]
+        out.push_str(std.text.upper(rest))
+    }
+    std.text.Builder.finish(move out)
+}
+
+/// `s.split(/\r?\n/)`: the lines of `s`, split at every `\n`, with one `\r` before it
+/// dropped. Always at least one line; a text that ends with a line break ends with an
+/// empty line. The lines are slices of `s`.
+pub fn split_lines(s: str) -> Vec<view str> {
+    let b: [u8] = s
+    let n = b.len()
+    let out: Vec<view str> = []
+    let start: u64 = 0
+    while start <= n {
+        let nl = std.bytes.find_byte(b, start, n, '\n')
+        if nl == n {
+            break
+        }
+        let end = if nl > start && b[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line: view str = s[start..end]
+        out.push(line)
+        start = nl + 1
+    }
+    let last: view str = s[start..]
+    out.push(last)
+    out
+}
+
+/// `s.padStart(width, fill)`: `s` with copies of `fill` put before it until it is `width`
+/// UTF-16 code units long. `s` comes back unchanged when it is long enough already or
+/// `fill` is empty. The last copy of `fill` is cut to fit; where JavaScript would cut a
+/// surrogate pair in two, the whole character is left out.
+pub fn pad_start(s: str, width: u64, fill: str) -> str {
+    let have = utf16_len(s)
+    if width <= have || fill.len() == 0 {
+        return s.clone()
+    }
+    let out = std.text.Builder.with_capacity(s.len() + (width - have) * fill.len())
+    push_filler(mut out, fill, width - have)
+    out.push_str(s)
+    std.text.Builder.finish(move out)
+}
+
+/// `s.padEnd(width, fill)`: like `pad_start`, with the copies of `fill` after `s`.
+pub fn pad_end(s: str, width: u64, fill: str) -> str {
+    let have = utf16_len(s)
+    if width <= have || fill.len() == 0 {
+        return s.clone()
+    }
+    let out = std.text.Builder.with_capacity(s.len() + (width - have) * fill.len())
+    out.push_str(s)
+    push_filler(mut out, fill, width - have)
+    std.text.Builder.finish(move out)
+}
+
+/// Appends `units` UTF-16 code units of `fill`, repeated as often as needed.
+priv fn push_filler(mut out: std.text.Builder, fill: str, units: u64) {
+    let each = utf16_len(fill)
+    let left = units
+    while left >= each {
+        out.push_str(fill)
+        left -= each
+    }
+    if left > 0 {
+        out.push_str_range(fill, 0, utf16_to_byte(fill, left))
+    }
+}
+
+/// The length in bytes of the JavaScript white space character at `b[i]`, or 0 when there
+/// is none.
+pub fn space_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c < 0x80 {
+        return if c == ' ' || (c >= 9 && c <= 13) { 1 } else { 0 }
+    }
+    if c == 0xC2 {
+        return if i + 1 < b.len() && b[i + 1] == 0xA0 { 2 } else { 0 }
+    }
+    if i + 2 < b.len() && is_wide_space(c, b[i + 1], b[i + 2]) {
+        return 3
+    }
+    0
+}
+
+/// True when the three bytes are the UTF-8 form of U+1680, U+2000..U+200A, U+2028,
+/// U+2029, U+202F, U+205F, U+3000 or U+FEFF.
+priv fn is_wide_space(b0: u8, b1: u8, b2: u8) -> bool {
+    if b0 == 0xE2 {
+        if b1 == 0x80 {
+            return (b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF
+        }
+        return b1 == 0x81 && b2 == 0x9F
+    }
+    if b0 == 0xE1 {
+        return b1 == 0x9A && b2 == 0x80
+    }
+    if b0 == 0xE3 {
+        return b1 == 0x80 && b2 == 0x80
+    }
+    b0 == 0xEF && b1 == 0xBB && b2 == 0xBF
+}
+
+/// The first offset at or after `from` that is not JavaScript white space.
+priv fn skip_space(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let n = space_len(b, i)
+        if n == 0 {
+            break
+        }
+        i += n
+    }
+    i
+}
+
+/// The end of `b[from..to]` once the JavaScript white space at its end is cut off.
+priv fn skip_space_back(b: [u8], from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from {
+        let c = b[end - 1]
+        if c < 0x80 {
+            if c == ' ' || (c >= 9 && c <= 13) {
+                end -= 1
+                continue
+            }
+            break
+        }
+        if end - from >= 2 && b[end - 2] == 0xC2 && c == 0xA0 {
+            end -= 2
+            continue
+        }
+        if end - from >= 3 && is_wide_space(b[end - 3], b[end - 2], c) {
+            end -= 3
+            continue
+        }
+        break
+    }
+    end
+}
+
+/// What JavaScript's `toUpperCase` makes of the character `c` when that is more than one
+/// character; empty for every other character. Latin letters and ligatures only (observed
+/// in Node 24): the Greek and Armenian entries of Unicode's SpecialCasing are left out.
+priv fn upper_special(c: u32) -> str {
+    match c {
+        0xDF => "SS",
+        0x149 => "\u{2BC}N",
+        0x1F0 => "J\u{30C}",
+        0x1E96 => "H\u{331}",
+        0x1E97 => "T\u{308}",
+        0x1E98 => "W\u{30A}",
+        0x1E99 => "Y\u{30A}",
+        0x1E9A => "A\u{2BE}",
+        0xFB00 => "FF",
+        0xFB01 => "FI",
+        0xFB02 => "FL",
+        0xFB03 => "FFI",
+        0xFB04 => "FFL",
+        0xFB05 => "ST",
+        0xFB06 => "ST",
+        _ => "",
+    }
+}

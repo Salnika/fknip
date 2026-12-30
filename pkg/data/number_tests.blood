@@ -1,0 +1,41 @@
+namespace fknip.data
+
+test "number: JavaScript spelling" {
+    assert js_number_text(0.0) == "0"
+    assert js_number_text(-0.0) == "0"
+    assert js_number_text(1.0) == "1"
+    assert js_number_text(-42.0) == "-42"
+    assert js_number_text(1.5) == "1.5"
+    assert js_number_text(0.1) == "0.1"
+    assert js_number_text(0.000001) == "0.000001"
+    assert js_number_text(0.0000001) == "1e-7"
+    assert js_number_text(1e21) == "1e+21"
+    assert js_number_text(123456789012345680000.0) == "123456789012345680000"
+    assert js_number_text(9007199254740993.0) == "9007199254740992"
+    assert js_number_text(5e-324) == "5e-324"
+    assert js_number_text(1.7976931348623157e308) == "1.7976931348623157e+308"
+    assert js_number_text(std.f64.NAN) == "NaN"
+    assert js_number_text(std.f64.INFINITY) == "Infinity"
+    assert js_number_text(-std.f64.INFINITY) == "-Infinity"
+}
+
+test "number: digits in base 8 and 16 round as parseInt does" {
+    assert radix_value("17", 3) == 15.0
+    assert radix_value("1F", 4) == 31.0
+    assert radix_value("deadBEEF", 4) == 3735928559.0
+    assert radix_value("20000000000001", 4) == 9007199254740992.0
+    assert radix_value("20000000000003", 4) == 9007199254740996.0
+    assert radix_value("ffffffffffffffff", 4) == 18446744073709551616.0
+}
+
+test "number: floats with a dot or an exponent" {
+    assert float_value("1.5") == .Some(1.5)
+    assert float_value("-.5") == .Some(-0.5)
+    assert float_value("1.") == .Some(1.0)
+    assert float_value("+1.5E-3") == .Some(0.0015)
+    assert float_value("1e3") == .Some(1000.0)
+    assert float_value("12") == .None
+    assert float_value(".") == .None
+    assert float_value("1e") == .None
+    assert float_value("1.5x") == .None
+}

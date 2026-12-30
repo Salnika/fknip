@@ -1,0 +1,6 @@
+namespace fknip.plugins.retry_cli
+
+/// knip: `args.fromArgs`: the command that is retried.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    .Words(fknip.plugins.spawning_args(parsed, args))
+}

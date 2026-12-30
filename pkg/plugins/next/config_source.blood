@@ -1,0 +1,162 @@
+namespace fknip.plugins.next
+
+// Reading a Next.js configuration from its source (knip: `resolveFromAST`): what counts
+// when the file cannot be evaluated, and what it writes that evaluation does not reach.
+
+/// The expression a configuration file exports: the last `export default x` or
+/// `module.exports = x` at the top level; 0 when there is none. The postcss plugin uses
+/// it too.
+pub fn exported_expression(file: fknip.plugins.ConfigSource) -> u32 {
+    let a = file.ast
+    let found: u32 = 0
+    for statement in fknip.plugins.program_body(file) {
+        if a.kind(statement) == .ExportDefaultDeclaration {
+            found = a.child(statement, .Declaration)
+        } else if a.kind(statement) == .ExpressionStatement {
+            let assignment = a.child(statement, .Expression)
+            let left = a.child(assignment, .Left)
+            if a.kind(assignment) == .AssignmentExpression && a.kind(left) == .MemberExpression && a.is_ident(file.src, a.child(left, .Object), "module") && a.is_ident(file.src, a.child(left, .Property), "exports") {
+                found = a.child(assignment, .Right)
+            }
+        }
+    }
+    found
+}
+
+/// The value the last top-level `const name = value` gives a name; 0 when there is none.
+pub fn declared_value(file: fknip.plugins.ConfigSource, name: str) -> u32 {
+    let a = file.ast
+    let found: u32 = 0
+    for statement in fknip.plugins.program_body(file) {
+        if a.kind(statement) != .VariableDeclaration {
+            continue
+        }
+        for declaration in a.list(statement, .Declarations) {
+            if a.is_ident(file.src, a.child(declaration, .Id), name) && a.child(declaration, .Init) != 0 {
+                found = a.child(declaration, .Init)
+            }
+        }
+    }
+    found
+}
+
+/// knip's `getConfigObject`: the object literal the exported value comes from, through
+/// names, wrappers like `withMDX(config)` and functions; 0 when it is not found.
+priv fn config_object(file: fknip.plugins.ConfigSource) -> u32 {
+    let a = file.ast
+    let node = exported_expression(file)
+    let followed: Vec<str> = []
+    while node != 0 {
+        let kind = a.kind(node)
+        if kind == .TSSatisfiesExpression || kind == .TSAsExpression || kind == .ParenthesizedExpression {
+            node = a.child(node, .Expression)
+        } else if kind == .CallExpression {
+            node = fknip.plugins.argument(file, node, 0)
+        } else if kind == .Identifier {
+            let name = a.name(file.src, node).to_owned()
+            if followed.contains(name) {
+                return 0
+            }
+            node = declared_value(file, name)
+            followed.push(name)
+        } else {
+            return fknip.plugins.resolve_object_arg(file, node)
+        }
+    }
+    0
+}
+
+/// knip's `collectAliasTargets`: what an alias stands for: a specifier, a list, or an
+/// object with conditions of which `browser` counts.
+priv fn read_alias(file: fknip.plugins.ConfigSource, alias: str, value: u32, mut facts: ConfigFacts) {
+    let node = value
+    while file.ast.kind(node) == .ObjectExpression {
+        node = fknip.plugins.find_property(file, node, "browser")
+    }
+    let target = fknip.plugins.string_or_empty(file, node)
+    if target.len() > 0 {
+        add_once(target, mut facts.alias_targets)
+        return
+    }
+    for element in fknip.plugins.elements(file, node) {
+        if fknip.plugins.string_value(file, element) is .Some(item) {
+            add_alias_item(alias, item, mut facts)
+        }
+    }
+}
+
+/// knip's `collectTurbopackAliases`.
+priv fn read_aliases(file: fknip.plugins.ConfigSource, aliases: u32, mut facts: ConfigFacts) {
+    for alias in fknip.plugins.properties(file, aliases) {
+        if file.ast.kind(alias) == .Property {
+            read_alias(file, fknip.plugins.property_key(file, alias) ?? "", file.ast.child(alias, .Value), mut facts)
+        }
+    }
+}
+
+/// knip's `collectLoaders`: the loaders of a Turbopack rule: a name, `{ loader }`,
+/// `{ loaders: [...] }`, or a list of these.
+priv fn read_loaders(file: fknip.plugins.ConfigSource, rule: u32, depth: u32, mut facts: ConfigFacts) {
+    if depth > MAX_DEPTH {
+        return
+    }
+    if file.ast.kind(rule) == .ArrayExpression {
+        for element in fknip.plugins.elements(file, rule) {
+            read_loaders(file, element, depth + 1, mut facts)
+        }
+        return
+    }
+    let loader = fknip.plugins.string_value(file, rule) ?? fknip.plugins.string_or_empty(file, fknip.plugins.find_property(file, rule, "loader"))
+    if loader.len() > 0 {
+        add_once(loader, mut facts.loaders)
+    }
+    let nested = fknip.plugins.find_property(file, rule, "loaders")
+    if file.ast.kind(nested) == .ArrayExpression {
+        read_loaders(file, nested, depth + 1, mut facts)
+    }
+}
+
+/// Reads one object literal of the file: any of them may be (part of) the configuration.
+priv fn read_object(file: fknip.plugins.ConfigSource, object: u32, mut facts: ConfigFacts) {
+    let a = file.ast
+    for extension in fknip.plugins.property_values(file, object, "pageExtensions") {
+        add_once(extension, mut facts.page_extensions)
+    }
+    let turbopack = fknip.plugins.find_property(file, object, "turbopack")
+    let turbo = fknip.plugins.find_property(file, fknip.plugins.find_property(file, object, "experimental"), "turbo")
+    if a.kind(turbopack) == .ConditionalExpression {
+        read_aliases(file, fknip.plugins.find_property(file, a.child(turbopack, .Consequent), "resolveAlias"), mut facts)
+        read_aliases(file, fknip.plugins.find_property(file, a.child(turbopack, .Alternate), "resolveAlias"), mut facts)
+    } else {
+        let aliases = fknip.plugins.find_property(file, turbopack, "resolveAlias")
+        read_aliases(file, if aliases != 0 { aliases } else { fknip.plugins.find_property(file, turbo, "resolveAlias") }, mut facts)
+    }
+    let rules = fknip.plugins.find_property(file, turbopack, "rules")
+    if rules == 0 {
+        rules = fknip.plugins.find_property(file, turbo, "rules")
+    }
+    for rule in fknip.plugins.properties(file, rules) {
+        if a.kind(rule) == .Property {
+            read_loaders(file, a.child(rule, .Value), 0, mut facts)
+        }
+    }
+}
+
+/// The facts the source of a configuration file gives.
+priv fn facts_of_source(file: fknip.plugins.ConfigSource) -> ConfigFacts {
+    let facts = ConfigFacts {}
+    let config = config_object(file)
+    let loader_file = fknip.plugins.find_property(file, fknip.plugins.find_property(file, config, "images"), "loaderFile")
+    for node in [loader_file, fknip.plugins.find_property(file, config, "cacheHandler")] {
+        if fknip.plugins.string_value(file, node) is .Some(path) {
+            add_specifier(path, mut facts.files)
+        }
+    }
+    for path in fknip.plugins.property_values(file, config, "cacheHandlers") {
+        add_specifier(path, mut facts.files)
+    }
+    for object in fknip.plugins.nodes_of_kind(file, .ObjectExpression) {
+        read_object(file, object, mut facts)
+    }
+    facts
+}

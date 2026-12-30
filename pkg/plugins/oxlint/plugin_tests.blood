@@ -1,0 +1,68 @@
+namespace fknip.plugins.oxlint
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: plugins, extended files, overrides and settings" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"oxlint":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.oxlintrc.json", r#"{"jsPlugins":["eslint-plugin-a","./local.js",{"name":"n","specifier":"@s/eslint-plugin"},{"name":"l","specifier":"sub/up.js"}],"extends":["./base.json","conf/more.json"],"overrides":[{"files":["*"],"jsPlugins":["o-plugin","./o.js"],"settings":{"import/resolver":{"typescript":{}}}},{}],"settings":{"import/resolver":"node","import/parsers":{"@typescript-eslint/parser":[".ts"]}},"options":{"typeAware":true}}"#)?
+        fknip.plugins.fixture_put("/p/base.json", r#"{"jsPlugins":["base-plugin"]}"#)?
+        fknip.plugins.fixture_put("/p/conf/more.json", r#"{"jsPlugins":["./m.js"]}"#)?
+        assert found("oxlint", [])? == [
+            "dependency:eslint-plugin-a",
+            "deferResolveEntry:/p/local.js",
+            "dependency:@s/eslint-plugin",
+            "dependency:sub/up.js optional",
+            "dependency:o-plugin",
+            "deferResolveEntry:/p/o.js",
+            "deferResolve:eslint-import-resolver-typescript optional",
+            "deferResolve:@typescript-eslint/parser optional",
+            "dependency:tsrs optional",
+            "entry:/p/.oxlintrc.json",
+        ]
+    }
+}
+
+test "resolve_config: configurations extended as objects" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"oxlint":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/oxlint.config.ts", r#"import shared from "./shared"; export default { extends: [shared, { jsPlugins: ["deep"], extends: [{ jsPlugins: ["deeper"] }, "./x.json"] }], jsPlugins: ["top"] };"#)?
+        fknip.plugins.fixture_put("/p/shared.ts", r#"export default { jsPlugins: ["shared-plugin"], overrides: [{ jsPlugins: ["shared-override"] }] };"#)?
+        fknip.plugins.fixture_put("/p/x.json", "{}")?
+        assert found("oxlint", [])? == [
+            "dependency:shared-plugin optional",
+            "dependency:shared-override optional",
+            "dependency:deeper",
+            "dependency:deep",
+            "dependency:top",
+            "entry:/p/oxlint.config.ts",
+        ]
+    }
+}
+
+test "resolve_inputs: options that name packages and files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1"},"gitHooks":{"h0":"oxlint --config ox.json","h1":"oxlint --type-aware src","h2":"oxlint --tsconfig ts.json -c .ox/a.json --type-check","h3":"oxlint -A all --format=junit","h4":"oxlint"}}"#)?
+        assert found("yorkie", [])? == [
+            "dependency:yorkie",
+            "binary:oxlint",
+            "binary:oxlint",
+            "dependency:tsrs optional",
+            "binary:oxlint",
+            "binary:oxlint",
+            "binary:oxlint",
+        ]
+    }
+}

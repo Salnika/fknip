@@ -1,0 +1,22 @@
+namespace fknip.plugins.babel_node
+
+/// knip: `args.positional`: the script `node` would run, also when it follows `--`.
+pub fn positionals(parsed: fknip.shell.ParsedArgs) -> Vec<fknip.shell.ArgValue> {
+    let all = parsed.clone()
+    for arg in parsed.rest {
+        all.positionals.push(fknip.shell.ArgValue { kind: .Text, text: arg.clone() })
+    }
+    fknip.plugins.node.scripts_to_run(all)
+}
+
+/// knip: `args.resolveInputs`: the file of the last `--config-file`, and the presets and
+/// plugins named on the command line.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out = fknip.plugins.Inputs.new()
+    let config_files = fknip.plugins.arg_texts(parsed, "config-file")
+    if config_files.len() > 0 && config_files[config_files.len() - 1].len() > 0 {
+        out.push(fknip.plugins.in_dir(fknip.model.to_config("babel", config_files[config_files.len() - 1]), cwd))
+    }
+    out.append(fknip.plugins.babel.args_inputs(parsed))
+    out.items
+}

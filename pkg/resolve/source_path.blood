@@ -1,0 +1,130 @@
+namespace fknip.resolve
+
+/// The length of a script extension at the end of a path (`.js`, `.mjs`, `.cts`, `.tsx`,
+/// ...), 0 when there is none. `typescript` says which family to look for.
+priv fn script_extension_len(path: str, typescript: bool) -> u64 {
+    let b: [u8] = path
+    let i = b.len()
+    if i > 0 && b[i - 1] == 'x' {
+        i -= 1
+    }
+    if i < 2 || b[i - 1] != 's' || b[i - 2] != (if typescript { 't' } else { 'j' }) {
+        return 0
+    }
+    i -= 2
+    if i >= 2 && (b[i - 1] == 'm' || b[i - 1] == 'c') && b[i - 2] == '.' {
+        return b.len() - i + 2
+    }
+    if i >= 1 && b[i - 1] == '.' {
+        return b.len() - i + 1
+    }
+    0
+}
+
+/// True for `a.js`, `a.mjs`, `a.cjs`, `a.jsx`.
+priv fn has_js_extension(path: str) -> bool {
+    script_extension_len(path, false) > 0
+}
+
+/// True for `a.ts`, `a.mts`, `a.cts`, `a.tsx`, but not for `a.d.ts`.
+priv fn has_ts_extension(path: str) -> bool {
+    let len = script_extension_len(path, true)
+    if len == 0 {
+        return false
+    }
+    let head: view str = path[..path.len() - len]
+    !head.ends_with(".d")
+}
+
+/// The path without its script extension, `.d.ts` included: `a` of `a.js` and `a.d.mts`.
+priv fn without_script_extension(path: str) -> view str from { path } {
+    let len = script_extension_len(path, true)
+    if len == 0 {
+        len = script_extension_len(path, false)
+    }
+    if len == 0 {
+        return path
+    }
+    let head: view str = path[..path.len() - len]
+    if head.ends_with(".d") {
+        return path[..head.len() - 2]
+    }
+    head
+}
+
+priv fn is_under(path: str, dir: str) -> bool {
+    if !path.starts_with(dir) {
+        return false
+    }
+    let b: [u8] = path
+    b.len() == dir.len() || b[dir.len()] == '/'
+}
+
+/// The source file a build output file was made from (knip: `getModuleSourcePathHandler`):
+/// for `dist/a.js` of a workspace whose output directory `dist` maps to `src`, the first
+/// of `src/a` + each of `extensions` that exists. Empty when `file_path` is not build
+/// output of a workspace, is itself a TypeScript source, or has no source.
+pub fn to_source_path(mut r: Resolver, workspaces: WorkspaceTable, file_path: str, extensions: [str]) -> str needs { std.sys.Fs } {
+    if !fknip.vfs.is_internal(file_path) || has_ts_extension(file_path) {
+        return ""
+    }
+    let .Some(index) = workspaces.find_by_file(file_path) else {
+        return ""
+    }
+    let entry: view WorkspaceEntry = workspaces.entries[index.to_u64()]
+    for i in 0..entry.out_dir_maps.len() {
+        let src_dir: view str = entry.out_dir_maps[i].src_dir
+        let out_dir: view str = entry.out_dir_maps[i].out_dir
+        if !is_under(file_path, out_dir) {
+            continue
+        }
+        if src_dir == out_dir && has_js_extension(file_path) && path_exists(mut r, file_path) {
+            continue
+        }
+        let moved: str = src_dir.to_owned()
+        let rest: view str = file_path[out_dir.len()..]
+        moved.push(rest)
+        let base: str = without_script_extension(moved).to_owned()
+        for e in 0..extensions.len() {
+            let candidate: str = base.clone()
+            candidate.push(extensions[e])
+            if path_exists(mut r, candidate) {
+                if candidate != file_path {
+                    return candidate
+                }
+                break
+            }
+        }
+    }
+    ""
+}
+
+/// True when something exists at `path` (a link counts when its target exists).
+priv fn path_exists(mut r: Resolver, path: str) -> bool needs { std.sys.Fs } {
+    let id = r.paths.intern(path)
+    r.paths.kind(id) != KIND_MISSING
+}
+
+/// The source patterns a manifest specifier may stand for (knip:
+/// `toSourceMappedSpecifiers`): for each output directory of the workspace that
+/// `abs_specifier` is in, the same path under the source directory with its script
+/// extension replaced by `extensions` (a brace group such as `.{js,ts}`).
+pub fn to_source_mapped_specifiers(entry: WorkspaceEntry, abs_specifier: str, extensions: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..entry.out_dir_maps.len() {
+        let src_dir: view str = entry.out_dir_maps[i].src_dir
+        let out_dir: view str = entry.out_dir_maps[i].out_dir
+        if src_dir == out_dir || !is_under(abs_specifier, out_dir) {
+            continue
+        }
+        let rest: str = copy_range(abs_specifier, out_dir.len(), abs_specifier.len())
+        let stem: view str = without_script_extension(rest)
+        let mapped: str = src_dir.to_owned()
+        mapped.push(stem)
+        if stem.len() != rest.len() {
+            mapped.push(extensions)
+        }
+        out.push(mapped)
+    }
+    out
+}

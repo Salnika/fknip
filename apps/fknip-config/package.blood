@@ -1,0 +1,14 @@
+/// Dev tool: prints what `fknip.config` makes of a directory and a command line, as the
+/// `options` and `workspaces` events of `tools/probe`, so `tools/layers/config/diff.cjs` can
+/// compare them with what the real knip computed. Not part of the fknip tool.
+Package {
+    name: "fknip-config"
+    version: "0.1.0"
+    entry: "fknip_config.main"
+    deps: [
+        Dep { name: "fknip.config", caps: [.Fs] },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.glob", caps: [.Fs] },
+    ]
+}

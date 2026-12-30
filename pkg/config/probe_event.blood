@@ -1,0 +1,444 @@
+namespace fknip.config
+
+// The `options` and `workspaces` events of tools/probe, written by fknip: the same JSON
+// the instrumented knip prints, so `tools/layers/config/diff.cjs` can compare the two.
+
+priv fn put_key(mut out: std.bytes.Bytes, mut first: bool, key: str) {
+    if !first {
+        out.push_byte(',')
+    }
+    first = false
+    fknip.data.write_json_string(mut out, key)
+    out.push_byte(':')
+}
+
+priv fn put_bool(mut out: std.bytes.Bytes, mut first: bool, key: str, value: bool) {
+    put_key(mut out, mut first, key)
+    out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn put_str(mut out: std.bytes.Bytes, mut first: bool, key: str, value: str) {
+    put_key(mut out, mut first, key)
+    fknip.data.write_json_string(mut out, value)
+}
+
+priv fn write_strs(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        fknip.data.write_json_string(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn put_strs(mut out: std.bytes.Bytes, mut first: bool, key: str, items: [str]) {
+    put_key(mut out, mut first, key)
+    write_strs(mut out, items)
+}
+
+/// Writes value `v` of `doc`, or `fallback` (JSON text) when it is undefined or null.
+priv fn put_raw(mut out: std.bytes.Bytes, mut first: bool, key: str, doc: fknip.data.Doc, v: u32, fallback: str) {
+    put_key(mut out, mut first, key)
+    if doc.is_nullish(v) {
+        out.push_str(fallback)
+    } else {
+        fknip.data.write_json(doc, v, mut out)
+    }
+}
+
+/// The `options` event for a project: knip's `MainOptions` as JSON, keys in knip's order.
+/// `createdFrom` is left out; the keys knip leaves undefined in some runs (`isFixFiles`,
+/// `isShowProgress`, `isUseTscFiles`) are always written.
+pub fn options_event(project: Project) -> str {
+    let o = project.options
+    let out = std.bytes.Bytes.new()
+    let first = true
+    out.push_str("{\"t\":\"options\",\"options\":{")
+    put_str(mut out, mut first, "cacheLocation", o.cache_location)
+    put_key(mut out, mut first, "catalog")
+    out.push_byte('[')
+    for i in 0..project.catalogs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let c = project.catalogs[i]
+        out.push_str("{\"filePath\":")
+        fknip.data.write_json_string(mut out, c.file_path)
+        for key in ["catalog", "catalogs", "overrides"] {
+            let v = c.doc.get(c.doc.root, key)
+            if !c.doc.is_undefined(v) {
+                out.push_str(",\"$key\":")
+                fknip.data.write_json(c.doc, v, mut out)
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if o.config.len() > 0 {
+        put_str(mut out, mut first, "config", o.config)
+    }
+    if o.config_file_path.len() > 0 {
+        put_str(mut out, mut first, "configFilePath", o.config_file_path)
+    }
+    put_str(mut out, mut first, "cwd", o.cwd)
+    put_bool(mut out, mut first, "cycles", o.cycles)
+    put_bool(mut out, mut first, "dependencies", o.dependencies)
+    put_bool(mut out, mut first, "exports", o.exports)
+    put_bool(mut out, mut first, "files", o.files)
+    put_strs(mut out, mut first, "fixTypes", o.fix_types)
+    put_bool(mut out, mut first, "gitignore", o.gitignore)
+    put_key(mut out, mut first, "includedIssueTypes")
+    out.push_byte('{')
+    let inner = true
+    for name in ISSUE_TYPES {
+        if fknip.model.IssueType.of_key(name) is .Some(kind) {
+            put_bool(mut out, mut inner, name, o.includes(kind))
+        }
+    }
+    out.push_byte('}')
+    put_bool(mut out, mut first, "isCache", o.is_cache)
+    put_bool(mut out, mut first, "isDebug", o.is_debug)
+    put_bool(mut out, mut first, "isDisableConfigHints", o.is_disable_config_hints)
+    put_bool(mut out, mut first, "isDisableTagHints", o.is_disable_tag_hints)
+    put_bool(mut out, mut first, "isFix", o.is_fix)
+    put_bool(mut out, mut first, "isFixCatalog", o.is_fix_catalog)
+    put_bool(mut out, mut first, "isFixDependencies", o.is_fix_dependencies)
+    put_bool(mut out, mut first, "isFixFiles", o.is_fix_files)
+    put_bool(mut out, mut first, "isFixUnusedExports", o.is_fix_unused_exports)
+    put_bool(mut out, mut first, "isFixUnusedTypes", o.is_fix_unused_types)
+    put_bool(mut out, mut first, "isFormat", o.is_format)
+    put_bool(mut out, mut first, "isIncludeEntryExports", o.is_include_entry_exports)
+    put_bool(mut out, mut first, "isIncludeSubpathExports", o.is_include_subpath_exports)
+    put_bool(mut out, mut first, "isProduction", o.is_production)
+    put_bool(mut out, mut first, "isReportDependencies", o.is_report_dependencies)
+    put_bool(mut out, mut first, "isReportExports", o.is_report_exports)
+    put_bool(mut out, mut first, "isReportCycles", o.is_report_cycles)
+    put_bool(mut out, mut first, "isReportFiles", o.is_report_files)
+    put_bool(mut out, mut first, "isReportTypes", o.is_report_types)
+    put_bool(mut out, mut first, "isReportValues", o.is_report_values)
+    put_bool(mut out, mut first, "isSession", o.is_session)
+    put_bool(mut out, mut first, "isShowProgress", o.is_show_progress)
+    put_bool(mut out, mut first, "isStrict", o.is_strict)
+    put_bool(mut out, mut first, "isPruneSuppressions", o.is_prune_suppressions)
+    put_bool(mut out, mut first, "isSuppressAll", o.is_suppress_all)
+    put_bool(mut out, mut first, "isTrace", o.is_trace)
+    put_bool(mut out, mut first, "isTreatConfigHintsAsErrors", o.is_treat_config_hints_as_errors)
+    put_bool(mut out, mut first, "isTreatTagHintsAsErrors", o.is_treat_tag_hints_as_errors)
+    put_bool(mut out, mut first, "isUseTscFiles", o.is_use_tsc_files)
+    put_bool(mut out, mut first, "isWatch", o.is_watch)
+    put_key(mut out, mut first, "maxIssues")
+    out.push_u64(o.max_issues)
+    if o.max_show_issues is .Some(n) {
+        put_key(mut out, mut first, "maxShowIssues")
+        out.push_u64(n)
+    }
+    put_raw(mut out, mut first, "parsedConfig", project.config, project.config.root, "{}")
+    put_strs(mut out, mut first, "preprocessor", o.preprocessor)
+    put_strs(mut out, mut first, "preprocessorInputs", o.preprocessor_inputs)
+    put_str(mut out, mut first, "preprocessorOptions", o.preprocessor_options)
+    put_bool(mut out, mut first, "checkSuppressions", o.check_suppressions)
+    put_bool(mut out, mut first, "noSuppressions", o.no_suppressions)
+    put_key(mut out, mut first, "rules")
+    out.push_byte('{')
+    inner = true
+    for name in ISSUE_TYPES {
+        if fknip.model.IssueType.of_key(name) is .Some(kind) {
+            let text = match o.rule(kind) {
+                .Error => "error",
+                .Warn => "warn",
+                .Off => "off",
+            }
+            put_str(mut out, mut inner, name, text)
+        }
+    }
+    out.push_byte('}')
+    put_key(mut out, mut first, "tags")
+    out.push_byte('[')
+    write_strs(mut out, o.tags_include)
+    out.push_byte(',')
+    write_strs(mut out, o.tags_exclude)
+    out.push_byte(']')
+    put_str(mut out, mut first, "suppressionsLocation", o.suppressions_location)
+    if o.trace_dependency is .Some(v) {
+        put_str(mut out, mut first, "traceDependency", v)
+    }
+    if o.trace_export is .Some(v) {
+        put_str(mut out, mut first, "traceExport", v)
+    }
+    if o.trace_file is .Some(v) {
+        put_str(mut out, mut first, "traceFile", v)
+    }
+    if o.ts_config_file.len() > 0 {
+        put_str(mut out, mut first, "tsConfigFile", o.ts_config_file)
+    }
+    if o.workspace.len() > 0 {
+        put_strs(mut out, mut first, "workspace", o.workspace)
+    }
+    put_strs(mut out, mut first, "workspaces", o.workspaces)
+    out.push_str("}}")
+    out.to_str() ?? ""
+}
+
+priv fn write_pattern(mut out: std.bytes.Bytes, p: IgnorePattern) {
+    if p.is_regexp_value || p.kind == .Regex {
+        out.push_str("{\"$$regexp\":")
+        fknip.data.write_json_string(mut out, p.source())
+        out.push_str(",\"flags\":")
+        fknip.data.write_json_string(mut out, p.flags)
+        out.push_byte('}')
+    } else {
+        fknip.data.write_json_string(mut out, p.text)
+    }
+}
+
+priv fn write_ignore_exports(mut out: std.bytes.Bytes, i: IgnoreExports) {
+    if !i.is_object {
+        out.push_str(if i.all { "true" } else { "false" })
+        return
+    }
+    out.push_byte('{')
+    let first = true
+    for k in i.kinds {
+        put_bool(mut out, mut first, k.kind.name(), k.on)
+    }
+    out.push_byte('}')
+}
+
+priv fn write_optional_strs(mut out: std.bytes.Bytes, items: Option<Vec<str>>) {
+    if items is .Some(list) {
+        write_strs(mut out, list)
+    } else {
+        out.push_str("null")
+    }
+}
+
+priv fn put_plugins(mut out: std.bytes.Bytes, mut first: bool, plugins: Vec<PluginConfig>) {
+    for p in plugins {
+        put_key(mut out, mut first, p.name)
+        if p.is_switch {
+            out.push_str(if p.enabled { "true" } else { "false" })
+            continue
+        }
+        out.push_str("{\"config\":")
+        write_optional_strs(mut out, p.config)
+        out.push_str(",\"entry\":")
+        write_optional_strs(mut out, p.entry)
+        out.push_str(",\"project\":")
+        write_strs(mut out, p.project)
+        out.push_byte('}')
+    }
+}
+
+priv fn write_aliases(mut out: std.bytes.Bytes, aliases: Vec<Alias>) {
+    out.push_str("{\"$$map\":[")
+    for i in 0..aliases.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        fknip.data.write_json_string(mut out, aliases[i].alias)
+        out.push_byte(',')
+        fknip.data.write_json_string(mut out, aliases[i].pkg_name)
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+}
+
+priv fn write_workspace(mut out: std.bytes.Bytes, chief: Chief, w: Workspace) {
+    let first = true
+    out.push_byte('{')
+    put_str(mut out, mut first, "name", w.name)
+    put_str(mut out, mut first, "pkgName", w.pkg_name)
+    put_str(mut out, mut first, "dir", w.dir)
+    put_key(mut out, mut first, "config")
+    out.push_byte('{')
+    let inner = true
+    let c = w.config
+    put_strs(mut out, mut inner, "entry", c.entry)
+    put_strs(mut out, mut inner, "project", c.project)
+    put_key(mut out, mut inner, "paths")
+    out.push_byte('{')
+    let in_paths = true
+    for m in c.paths {
+        put_strs(mut out, mut in_paths, m.key, m.targets)
+    }
+    out.push_byte('}')
+    put_strs(mut out, mut inner, "ignore", c.ignore)
+    put_strs(mut out, mut inner, "ignoreFiles", c.ignore_files)
+    put_bool(mut out, mut inner, "ignoreGlobalBinaries", c.ignore_global_binaries)
+    put_key(mut out, mut inner, "ignoreExportsUsedInFile")
+    write_ignore_exports(mut out, c.ignore_exports_used_in_file)
+    put_bool(mut out, mut inner, "isIncludeEntryExports", c.is_include_entry_exports)
+    put_bool(mut out, mut inner, "isIncludeSubpathExports", c.is_include_subpath_exports)
+    put_plugins(mut out, mut inner, c.plugins)
+    out.push_byte('}')
+    put_strs(mut out, mut first, "ancestors", w.ancestors)
+    put_key(mut out, mut first, "aliases")
+    write_aliases(mut out, w.aliases)
+    put_str(mut out, mut first, "manifestPath", w.manifest_path)
+    let text = if w.package is .Some(at) { chief.packages[at].manifest_text.clone() } else { "" }
+    put_str(mut out, mut first, "manifestStr", text)
+    put_key(mut out, mut first, "ignoreMembers")
+    out.push_byte('[')
+    for i in 0..w.ignore_members.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        write_pattern(mut out, w.ignore_members[i])
+    }
+    out.push_byte(']')
+    if w.config_key is .Some(key) {
+        put_str(mut out, mut first, "configKey", key)
+    }
+    out.push_byte('}')
+}
+
+/// The `workspaces` event for a chief: the workspaces of the run in working order, the
+/// available and the selected names, the run-wide configuration and the ignored patterns.
+pub fn workspaces_event(chief: Chief) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    out.push_str("{\"t\":\"workspaces\",")
+    put_key(mut out, mut first, "workspaces")
+    out.push_byte('[')
+    for i in 0..chief.workspaces.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        write_workspace(mut out, chief, chief.workspaces[i])
+    }
+    out.push_byte(']')
+    put_strs(mut out, mut first, "available", chief.available)
+    if chief.selected is .Some(selection) {
+        put_key(mut out, mut first, "selected")
+        out.push_str("{\"$$set\":")
+        write_strs(mut out, selection)
+        out.push_byte('}')
+    }
+    let raw = chief.raw
+    let root = raw.root
+    let c = chief.config
+    put_key(mut out, mut first, "config")
+    out.push_byte('{')
+    let inner = true
+    put_strs(mut out, mut inner, "ignore", c.ignore)
+    put_strs(mut out, mut inner, "ignoreFiles", c.ignore_files)
+    put_raw(mut out, mut inner, "cycles", raw, raw.get(root, "cycles"), "{}")
+    put_raw(mut out, mut inner, "ignoreBinaries", raw, raw.get(root, "ignoreBinaries"), "[]")
+    put_bool(mut out, mut inner, "ignoreGlobalBinaries", c.ignore_global_binaries)
+    put_raw(mut out, mut inner, "ignoreDependencies", raw, raw.get(root, "ignoreDependencies"), "[]")
+    put_raw(mut out, mut inner, "ignoreMembers", raw, raw.get(root, "ignoreMembers"), "[]")
+    put_raw(mut out, mut inner, "ignoreUnresolved", raw, raw.get(root, "ignoreUnresolved"), "[]")
+    put_key(mut out, mut inner, "ignoreExportsUsedInFile")
+    write_ignore_exports(mut out, c.ignore_exports_used_in_file)
+    put_raw(mut out, mut inner, "ignoreIssues", raw, raw.get(root, "ignoreIssues"), "{}")
+    put_strs(mut out, mut inner, "ignoreWorkspaces", c.ignore_workspaces)
+    put_bool(mut out, mut inner, "isIncludeEntryExports", c.is_include_entry_exports)
+    put_bool(mut out, mut inner, "isIncludeSubpathExports", c.is_include_subpath_exports)
+    put_key(mut out, mut inner, "compilers")
+    out.push_str("{\"$$map\":[")
+    for i in 0..c.compilers.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        fknip.data.write_json_string(mut out, c.compilers[i].extension)
+        out.push_byte(',')
+        match c.compilers[i].kind {
+            .BuiltIn => out.push_str("true"),
+            .Function => out.push_str("{\"$$function\":\"\"}"),
+            .Other => fknip.data.write_json(raw, c.compilers[i].value, mut out),
+        }
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+    put_key(mut out, mut inner, "rootPluginConfigs")
+    out.push_byte('{')
+    let in_plugins = true
+    put_plugins(mut out, mut in_plugins, c.plugins)
+    out.push_byte('}')
+    out.push_byte('}')
+    put_strs(mut out, mut first, "ignoredWorkspacePatterns", chief.ignored_workspace_patterns)
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+/// A `hints` line: the configuration hints the chief gives without looking at any source
+/// file, as knip adds them to its collector at the end of a run. `workspaces` are the
+/// unused keys of `workspaces`, `ignoreWorkspaces` the unused ignored workspaces,
+/// `topLevel` the hints about top-level `entry` and `project`.
+pub fn hints_event(chief: Chief) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    out.push_str("{\"t\":\"hints\",")
+    put_strs(mut out, mut first, "workspaces", chief.unused_configured_workspaces())
+    put_strs(mut out, mut first, "ignoreWorkspaces", chief.unused_ignored_workspaces)
+    put_key(mut out, mut first, "topLevel")
+    out.push_byte('[')
+    let hints = chief.top_level_hints()
+    for i in 0..hints.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let inner = true
+        out.push_byte('{')
+        put_str(mut out, mut inner, "type", if hints[i].kind == .EntryTopLevel { "entry-top-level" } else { "project-top-level" })
+        put_str(mut out, mut inner, "identifier", hints[i].identifier)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn write_ignore_items(mut out: std.bytes.Bytes, items: Vec<IgnoreItem>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('[')
+        // The entry as configured: knip's dependency deputy is the one that makes regular
+        // expressions of these strings.
+        let p = items[i].pattern
+        if p.is_regexp_value {
+            write_pattern(mut out, p)
+        } else {
+            fknip.data.write_json_string(mut out, p.text)
+        }
+        out.push_byte(',')
+        if items[i].config_key is .Some(key) {
+            fknip.data.write_json_string(mut out, key)
+        } else {
+            out.push_str("null")
+        }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+/// An `ignores` line: for every workspace of the run, its name and what `Chief.ignores`
+/// gives for it, every item as a pair of the pattern and its configuration key (or null).
+pub fn ignores_event(chief: Chief) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"t\":\"ignores\",\"workspaces\":[")
+    for i in 0..chief.workspaces.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let name = chief.workspaces[i].name
+        let ignores = chief.ignores(name)
+        out.push_byte('[')
+        fknip.data.write_json_string(mut out, name)
+        out.push_str(",{\"ignoreDependencies\":")
+        write_ignore_items(mut out, ignores.dependencies)
+        out.push_str(",\"ignoreBinaries\":")
+        write_ignore_items(mut out, ignores.binaries)
+        out.push_str(",\"ignoreUnresolved\":")
+        write_ignore_items(mut out, ignores.unresolved)
+        out.push_str("}]")
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}

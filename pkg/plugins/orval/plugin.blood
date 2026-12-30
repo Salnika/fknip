@@ -1,0 +1,19 @@
+namespace fknip.plugins.orval
+
+/// knip: `resolveFromAST`: the files of mutators (`path`) and transformers, relative to
+/// the configuration file or to an `output.workspace`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let files = fknip.plugins.collect_property_values(file, "path")
+    for path in fknip.plugins.collect_property_values(file, "transformer") {
+        files.push(path.clone())
+    }
+    let dirs: Vec<str> = [ctx.config_file_dir.clone()]
+    for workspace in fknip.plugins.collect_property_values(file, "workspace") {
+        dirs.push(fknip.vfs.to_absolute(workspace, ctx.config_file_dir))
+    }
+    for dir in dirs {
+        for path in files {
+            out.push(fknip.plugins.in_dir(fknip.model.to_entry(path), dir))
+        }
+    }
+}

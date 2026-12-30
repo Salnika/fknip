@@ -1,0 +1,269 @@
+namespace fknip_glob
+
+// Usage:
+//
+//   fknip-glob [FLAGS] CWD PATTERN...     print the matches of one walk, one per line
+//   fknip-glob --batch FILE               run the cases of FILE (see `run_batch`)
+//
+// Flags: --dot, --absolute, --dirs (only directories), --exclude nm|nm-git (skip
+// entries by name), --gitignore SCOPE (use the ignore rules of the scope directory, with
+// knip's engine settings), --repeat N (walk N times, print timings on stderr).
+
+priv const USAGE: str = "usage: fknip-glob [--dot] [--absolute] [--dirs] [--exclude nm|nm-git] [--gitignore SCOPE] [--repeat N] CWD PATTERN...\n       fknip-glob --batch FILE\n"
+
+/// The ignore engines of a run, one per scope and exclude rule, as knip keeps them.
+priv struct Engines {
+    keys: Vec<str> = []
+    engines: Vec<fknip.glob.Gitignore> = []
+}
+
+priv fn engine_index(mut e: Engines, scope: str, exclude: fknip.glob.Exclude) -> u64 needs { std.sys.Fs } {
+    let tag = match exclude {
+        .None => "-",
+        .NodeModules => "n",
+        .NodeModulesAndGit => "N",
+    }
+    let key = "$tag$scope"
+    for i in 0..e.keys.len() {
+        if e.keys[i] == key {
+            return i
+        }
+    }
+    e.keys.push(key)
+    e.engines.push(fknip.glob.Gitignore.create(scope, exclude))
+    e.engines.len() - 1
+}
+
+priv fn exclude_of(letter: u8) -> fknip.glob.Exclude {
+    if letter == 'n' {
+        return .NodeModules
+    }
+    if letter == 'N' {
+        return .NodeModulesAndGit
+    }
+    .None
+}
+
+/// Runs the cases of a batch file and prints, for each, a line `#INDEX COUNT` followed by
+/// its results. A line of the file is tab-separated:
+///
+///   glob  FLAGS  CWD  SCOPE  PATTERN...       FLAGS: d dot, a absolute, o only
+///                                             directories, n/N exclude node_modules
+///                                             (and .git), g/G gitignore of SCOPE (G: the
+///                                             engine also excludes node_modules and .git),
+///                                             - nothing
+///   ignored  g|G  SCOPE  PATH  d|f|u          prints 1 when PATH is ignored, else 0
+///                                             (d directory, f file, u look it up)
+///   root  DIR                                 prints the git root of DIR
+priv fn run_batch(file: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(text) = fknip.vfs.read_text(file) else {
+        std.sys.Stdio.write_err_bytes("cannot read $file\n") ?? ()
+        return 2
+    }
+    let tree = fknip.vfs.Tree.new()
+    let walker = fknip.glob.Walker.new()
+    let engines = Engines {}
+    let out: str = ""
+    let index: u64 = 0
+    for line in text.split("\n") {
+        if line.len() == 0 {
+            continue
+        }
+        let f = line.split("\t")
+        if f[0] == "glob" {
+            let flags: [u8] = f[1]
+            let options = fknip.glob.WalkOptions { cwd: f[2].clone() }
+            let gitignore: u8 = 0
+            for c in flags {
+                if c == 'd' {
+                    options.dot = true
+                } else if c == 'a' {
+                    options.absolute = true
+                } else if c == 'o' {
+                    options.only_directories = true
+                } else if c == 'n' || c == 'N' {
+                    options.exclude = exclude_of(c)
+                } else if c == 'g' || c == 'G' {
+                    gitignore = c
+                }
+            }
+            let patterns: Vec<str> = []
+            for i in 4..f.len() {
+                patterns.push(f[i].clone())
+            }
+            let found: Vec<str> = []
+            if gitignore != 0 {
+                let scope: str = f[3].clone()
+                let at = engine_index(mut engines, scope, if gitignore == 'G' { .NodeModulesAndGit } else { .None })
+                found = walker.glob_ignoring(mut tree, mut engines.engines[at], patterns, options)
+            } else {
+                found = walker.glob(mut tree, patterns, options)
+            }
+            out.push("#$index ${found.len()}\n")
+            for path in found {
+                out.push(path)
+                out.push("\n")
+            }
+        } else if f[0] == "ignored" {
+            let flags: [u8] = f[1]
+            let scope: str = f[2].clone()
+            let at = engine_index(mut engines, scope, if flags[0] == 'G' { .NodeModulesAndGit } else { .None })
+            let path: str = f[3].clone()
+            let ignored = if f[4] == "u" { engines.engines[at].is_ignored_path(path) } else { engines.engines[at].is_ignored(path, f[4] == "d") }
+            out.push("#$index 1\n")
+            out.push(if ignored { "1\n" } else { "0\n" })
+        } else if f[0] == "root" {
+            let dir: str = f[1].clone()
+            out.push("#$index 1\n")
+            out.push(fknip.glob.git_root(dir))
+            out.push("\n")
+        }
+        index += 1
+        if out.len() > 1_000_000 {
+            std.sys.Stdio.write_out(out) ?? ()
+            out = ""
+        }
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
+
+/// `--bench PATHS_FILE OPTIONS GLOB...`: matches every line of the file against each glob
+/// (OPTIONS: letters d dot, b match_base, - none) and prints `GLOB<TAB>ns per match<TAB>
+/// matches` for each.
+priv fn run_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let .Some(text) = fknip.vfs.read_text(args[1]) else {
+        return 2
+    }
+    let paths: Vec<str> = []
+    for line in text.split("\n") {
+        if line.len() > 0 {
+            paths.push(line.clone())
+        }
+    }
+    let letters: [u8] = args[2]
+    let options = fknip.glob.Options {}
+    for c in letters {
+        if c == 'd' {
+            options.dot = true
+        } else if c == 'b' {
+            options.match_base = true
+        }
+    }
+    let out: str = ""
+    for k in 3..args.len() {
+        let pattern = fknip.glob.Pattern.compile(args[k], options)
+        let rounds: u64 = 200
+        let hits: u64 = 0
+        let started = std.sys.Clock.now()
+        for round in 0..rounds {
+            for path in paths {
+                if pattern.matches(path) {
+                    hits += 1
+                }
+            }
+        }
+        let elapsed = std.sys.Clock.now() - started
+        let per = (elapsed * 10) / (rounds * paths.len())
+        out.push("${args[k]}\t${per / 10}.${per % 10}\t${hits / rounds}\n")
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live } {
+        run()
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args: Vec<str> = []
+    // `Env.arg(0)` is the first argument, not the program name.
+    let i: u64 = 0
+    loop {
+        let .Some(arg) = std.sys.Env.arg(i) else {
+            break
+        }
+        args.push(arg)
+        i += 1
+    }
+    if args.len() == 2 && args[0] == "--batch" {
+        return run_batch(args[1])
+    }
+    if args.len() >= 4 && args[0] == "--bench" {
+        return run_bench(args)
+    }
+    let options = fknip.glob.WalkOptions { cwd: "" }
+    let scope: str = ""
+    let repeat: u64 = 1
+    let rest: Vec<str> = []
+    let k: u64 = 0
+    while k < args.len() {
+        let a: str = args[k].clone()
+        if rest.len() > 0 {
+            rest.push(a)
+        } else if a == "--dot" {
+            options.dot = true
+        } else if a == "--absolute" {
+            options.absolute = true
+        } else if a == "--dirs" {
+            options.only_directories = true
+        } else if a == "--exclude" && k + 1 < args.len() {
+            k += 1
+            options.exclude = if args[k] == "nm" { .NodeModules } else { .NodeModulesAndGit }
+        } else if a == "--gitignore" && k + 1 < args.len() {
+            k += 1
+            scope = args[k].clone()
+        } else if a == "--repeat" && k + 1 < args.len() {
+            k += 1
+            repeat = std.text.parse_u64(args[k]) ?? 1
+        } else {
+            rest.push(a)
+        }
+        k += 1
+    }
+    if rest.len() < 2 {
+        std.sys.Stdio.write_err_bytes(USAGE) ?? ()
+        return 2
+    }
+    options.cwd = rest[0].clone()
+    let patterns: Vec<str> = []
+    for n in 1..rest.len() {
+        patterns.push(rest[n].clone())
+    }
+    let found: Vec<str> = []
+    for round in 0..repeat {
+        // Every round starts cold: nothing listed, nothing compiled, no rules read.
+        let started = std.sys.Clock.now()
+        let tree = fknip.vfs.Tree.new()
+        let walker = fknip.glob.Walker.new()
+        if scope.len() > 0 {
+            let engine = fknip.glob.Gitignore.create(scope, .NodeModulesAndGit)
+            found = walker.glob_ignoring(mut tree, mut engine, patterns, options)
+        } else {
+            found = walker.glob(mut tree, patterns, options)
+        }
+        let cold = std.sys.Clock.now() - started
+        // And once more with the listings in memory.
+        let again = std.sys.Clock.now()
+        let count: u64 = 0
+        if scope.len() > 0 {
+            let engine = fknip.glob.Gitignore.create(scope, .NodeModulesAndGit)
+            count = walker.glob_ignoring(mut tree, mut engine, patterns, options).len()
+        } else {
+            count = walker.glob(mut tree, patterns, options).len()
+        }
+        let warm = std.sys.Clock.now() - again
+        if repeat > 1 {
+            std.sys.Stdio.write_err_bytes("round $round: ${found.len()} matches, cold ${cold / 1000} us, listed ${warm / 1000} us ($count), ${tree.listed_count()} directories\n") ?? ()
+        }
+    }
+    let out: str = ""
+    for path in found {
+        out.push(path)
+        out.push("\n")
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}

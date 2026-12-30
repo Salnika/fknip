@@ -1,0 +1,479 @@
+namespace fknip.shell
+
+/// Appends the value of a node that has one (`Literal`, `Word`, quotes, `Glob`) to the
+/// text stack.
+priv fn push_node_value(mut t: Script, n: u32) {
+    let node = t.nodes[n.to_u64()]
+    if node.flags & F_SAME != 0 {
+        push_arena_span(mut t, node.start.to_u64(), node.end.to_u64())
+    } else {
+        push_arena_span(mut t, node.a.to_u64(), node.b.to_u64())
+    }
+}
+
+/// Appends arena bytes `[from, to)` to the text stack.
+priv fn push_arena_span(mut t: Script, from: u64, to_in: u64) {
+    let to = source_limit(t, from.to_u32(), to_in.to_u32()).to_u64()
+    if to <= from {
+        return
+    }
+    let bytes: [u8] = t.arena
+    t.work.txt.push_bytes(bytes[from..to])
+}
+
+/// Appends the text of an expansion to the text stack, without the line continuations
+/// between its `$` (or extended glob operator) and its `(`.
+priv fn push_continued_text(mut t: Script, from: u64, to_in: u64) {
+    let to = source_limit(t, from.to_u32(), to_in.to_u32()).to_u64()
+    if to <= from {
+        return
+    }
+    let bytes: [u8] = t.arena
+    let pos = from + 1
+    while pos + 1 < to && bytes[pos] == '\\' && bytes[pos + 1] == '\n' {
+        pos += 2
+    }
+    if pos == from + 1 || pos >= to || bytes[pos] != '(' {
+        t.work.txt.push_bytes(bytes[from..to])
+        return
+    }
+    t.work.txt.push(bytes[from])
+    t.work.txt.push_bytes(bytes[pos..to])
+}
+
+/// Appends the value a list of word parts stands for to the text stack: quotes removed,
+/// expansions as written. The parts are `count` node ids at `links[from]`.
+priv fn push_parts_value(mut t: Script, from: u64, count: u64) {
+    for i in 0..count {
+        let n = t.links[from + i]
+        let node = t.nodes[n.to_u64()]
+        match node.kind {
+            .Literal | .Glob | .SingleQuoted | .AnsiCQuoted => push_node_value(mut t, n),
+            .DoubleQuoted | .LocaleString => {
+                for j in 0..node.count.to_u64() {
+                    let c = t.links[node.kids.to_u64() + j]
+                    if t.nodes[c.to_u64()].kind == .Literal {
+                        push_node_value(mut t, c)
+                    } else {
+                        push_arena_span(mut t, t.nodes[c.to_u64()].start.to_u64(), t.nodes[c.to_u64()].end.to_u64())
+                    }
+                }
+            },
+            .CommandExpansion => {
+                let bytes: [u8] = t.arena
+                let dollar = node.end > node.start && bytes[node.start.to_u64()] == '$'
+                if dollar {
+                    push_continued_text(mut t, node.start.to_u64(), node.end.to_u64())
+                } else {
+                    push_arena_span(mut t, node.start.to_u64(), node.end.to_u64())
+                }
+            },
+            .ExtendedGlob => push_continued_text(mut t, node.start.to_u64(), node.end.to_u64()),
+            _ => push_arena_span(mut t, node.start.to_u64(), node.end.to_u64()),
+        }
+    }
+}
+
+/// Appends `src[from, to)` with its backslashes removed, as an unquoted word reads: the
+/// character after a backslash stays, a backslash-newline pair vanishes, a last backslash
+/// stays.
+priv fn push_unescaped(mut out: Vec<u8>, src: [u8], from: u64, to_in: u64) {
+    let to = if to_in < src.len() { to_in } else { src.len() }
+    let i = from
+    let run = from
+    while i < to {
+        if src[i] != '\\' {
+            i += 1
+            continue
+        }
+        if i > run {
+            out.push_bytes(src[run..i])
+        }
+        i += 1
+        if i >= to {
+            out.push('\\')
+            run = i
+            break
+        }
+        if src[i] != '\n' {
+            let stop = i + unit_len(src[i])
+            let hi = if stop > to { to } else { stop }
+            out.push_bytes(src[i..hi])
+            i = hi
+        } else {
+            i += 1
+        }
+        run = i
+    }
+    if to > run {
+        out.push_bytes(src[run..to])
+    }
+}
+
+/// Gives node `n` the bytes above `mark` on the text stack as its value, and pops them.
+priv fn set_value_from_txt(mut t: Script, n: u32, mark: u64) {
+    let txt = std.mem.take(mut t.work.txt)
+    set_value(mut t, n, txt[mark..txt.len()])
+    t.work.txt = txt
+    t.work.txt.truncate(mark)
+}
+
+/// Gives node `n` the bytes above `mark` on the literal stack as its value, and pops them.
+priv fn set_value_from_lit(mut t: Script, n: u32, mark: u64) {
+    let lit = std.mem.take(mut t.work.lit)
+    set_value(mut t, n, lit[mark..lit.len()])
+    t.work.lit = lit
+    t.work.lit.truncate(mark)
+}
+
+/// Adds a `Literal` over source `[from, to)` whose value is its text unescaped.
+priv fn bare_literal(mut t: Script, src: [u8], base: u32, from: u64, to: u64) -> u32 {
+    let n = add_node(mut t, .Literal, base.to_u64() + from, base.to_u64() + to)
+    let has_escape = find_byte(src, from, to, '\\') < to
+    if !has_escape {
+        set_flag(mut t, n, F_SAME)
+        return n
+    }
+    let mark = t.work.txt.len()
+    push_unescaped(mut t.work.txt, src, from, to)
+    set_value_from_txt(mut t, n, mark)
+    n
+}
+
+/// One of the old parts while glob parts are computed: its source span and whether it is
+/// a `Literal`. `i` counts from `mark` on the id stack.
+priv fn old_start(t: Script, base: u32, mark: u64, i: u64) -> u64 {
+    (t.nodes[t.work.ids[mark + i].to_u64()].start - base).to_u64()
+}
+
+priv fn old_end(t: Script, base: u32, mark: u64, i: u64) -> u64 {
+    (t.nodes[t.work.ids[mark + i].to_u64()].end - base).to_u64()
+}
+
+priv fn old_literal(t: Script, mark: u64, i: u64) -> bool {
+    t.nodes[t.work.ids[mark + i].to_u64()].kind == .Literal
+}
+
+/// Copies to the top of the id stack what covers source `[start, end)`: the old parts that
+/// lie inside it, and new literals for the text between or cut out of them. `index` is the
+/// first old part that may matter; the next one to look at is returned.
+priv fn append_range(mut t: Script, src: [u8], base: u32, start_in: u64, end: u64, mark: u64, old: u64, index_in: u64) -> u64 {
+    let start = start_in
+    let index = index_in
+    while start < end {
+        while index < old && old_end(t, base, mark, index) <= start {
+            index += 1
+        }
+        if index < old {
+            let ps = old_start(t, base, mark, index)
+            let pe = old_end(t, base, mark, index)
+            if ps == start && pe <= end {
+                let id = t.work.ids[mark + index]
+                t.work.ids.push(id)
+                start = pe
+                index += 1
+                continue
+            }
+            let edge = if ps > start { ps } else { pe }
+            let stop = if edge < end { edge } else { end }
+            let lit = bare_literal(mut t, src, base, start, stop)
+            t.work.ids.push(lit)
+            start = stop
+        } else {
+            let lit = bare_literal(mut t, src, base, start, end)
+            t.work.ids.push(lit)
+            start = end
+        }
+    }
+    index
+}
+
+/// Works out where each `[` of `src[start, end)` closes as a bracket glob, the way Bash's
+/// matcher reads them, and leaves the answer in the glob tables: token positions in
+/// `glob_pos`, and for an opening bracket its end in `glob_close` (0 when it stays
+/// literal). Returns false when no bracket can close at all.
+priv fn bracket_ends(mut t: Script, src: [u8], base: u32, start: u64, end: u64, mark: u64, old: u64) -> bool {
+    t.work.glob_pos.clear()
+    t.work.glob_kind.clear()
+    t.work.glob_members.clear()
+    t.work.glob_symbol.clear()
+    t.work.glob_end.clear()
+    t.work.glob_close.clear()
+    let close = end - 1
+    while close > start && src[close] != ']' {
+        close -= 1
+    }
+    if close == start {
+        return false
+    }
+    let part: u64 = 0
+    let symbols = false
+    let pos = start
+    while pos < end {
+        while part < old && old_end(t, base, mark, part) <= pos {
+            part += 1
+        }
+        let token_pos = pos
+        let kind: u8 = 0
+        if part < old && old_start(t, base, mark, part) <= pos && !old_literal(t, mark, part) {
+            pos = old_end(t, base, mark, part) - 1
+        } else {
+            kind = src[pos]
+            if kind == '\\' && pos + 1 < end && src[pos + 1] == '\n' {
+                pos += 2
+                continue
+            }
+            if BRACKET_SYNTAX[kind.to_u64()] == 0 {
+                kind = 0
+            }
+        }
+        pos += 1
+        let n = t.work.glob_kind.len()
+        if kind == 0 && n > 0 && t.work.glob_kind[n - 1] == 0 {
+            t.work.glob_members[n - 1] = t.work.glob_members[n - 1] + 1
+            continue
+        }
+        if n > 0 && t.work.glob_kind[n - 1] == '[' && (kind == ':' || kind == '=' || kind == '.') {
+            symbols = true
+        }
+        t.work.glob_pos.push(token_pos)
+        t.work.glob_kind.push(kind)
+        t.work.glob_members.push(1)
+    }
+    let count = t.work.glob_kind.len()
+    // Two sentinels so that reads past the last token see "no token".
+    t.work.glob_kind.push(0xFF)
+    t.work.glob_kind.push(0xFF)
+    t.work.glob_kind.push(0xFF)
+    t.work.glob_kind.push(0xFF)
+    for _ in 0..count {
+        t.work.glob_symbol.push(-1)
+    }
+    if symbols {
+        let near: i64 = -1
+        let colon: i64 = -1
+        let eq: i64 = -1
+        let dot: i64 = -1
+        let i = count
+        while i > 0 {
+            i -= 1
+            let kind = t.work.glob_kind[i + 2]
+            if i + 2 < count {
+                if kind == ']' {
+                    near = (i + 2).to_i64()
+                } else if i + 3 < count && t.work.glob_kind[i + 3] == ']' {
+                    if kind == ':' {
+                        colon = (i + 2).to_i64()
+                    } else if kind == '=' {
+                        eq = (i + 2).to_i64()
+                    } else if kind == '.' {
+                        dot = (i + 2).to_i64()
+                    }
+                }
+            }
+            if t.work.glob_kind[i] != '[' {
+                continue
+            }
+            let kind1 = if i + 1 < count { t.work.glob_kind[i + 1] } else { 0xFF }
+            let found: i64 = if kind1 == ':' { colon } else if kind1 == '=' { eq } else if kind1 == '.' { dot } else { -1 }
+            if found != -1 && (kind1 == '.' || near == -1 || near > found) {
+                t.work.glob_symbol[i] = found + 2
+            }
+        }
+    }
+    for _ in 0..(count + 2) {
+        t.work.glob_end.push(-1)
+    }
+    let k = count
+    while k > 0 {
+        k -= 1
+        let kind = t.work.glob_kind[k]
+        let after = k + 1
+        let range = true
+        if kind == '\\' {
+            if k + 1 >= count {
+                continue
+            }
+            after = k + 2
+        } else if kind == '[' {
+            let kind1 = if k + 1 < count { t.work.glob_kind[k + 1] } else { 0xFF }
+            if kind1 == ':' || kind1 == '=' || kind1 == '.' {
+                let symbol = t.work.glob_symbol[k]
+                if symbol != -1 {
+                    after = symbol.to_u64()
+                    range = kind1 == '.'
+                }
+            }
+        }
+        let r = bracket_resume(t, count, after, range)
+        t.work.glob_end[k] = r
+    }
+    for k2 in 0..count {
+        t.work.glob_close.push(0)
+        if t.work.glob_kind[k2] != '[' {
+            continue
+        }
+        let first = k2 + 1
+        if first < count && (t.work.glob_kind[first] == '!' || t.work.glob_kind[first] == '^') {
+            first += 1
+        }
+        if first >= count {
+            continue
+        }
+        let closing: i64 = if t.work.glob_kind[first] == ']' { bracket_resume(t, count, first + 1, true) } else { t.work.glob_end[first] }
+        if closing != -1 {
+            t.work.glob_close[k2] = t.work.glob_pos[closing.to_u64() - 1] + 1
+        }
+    }
+    true
+}
+
+/// The token after the `]` that closes a bracket whose next member starts at token `next`,
+/// or -1. With `range`, a `-` there makes a range that consumes one more member.
+priv fn bracket_resume(t: Script, count: u64, next: u64, range: bool) -> i64 {
+    if next >= count {
+        return -1
+    }
+    let kinds = t.work.glob_kind
+    if range && kinds[next] == '-' && next + 1 < count && kinds[next + 1] != ']' {
+        let last = next + 1
+        if kinds[last] == '\\' {
+            if last + 1 >= count {
+                return -1
+            }
+            last += 1
+        }
+        let after = last + 1
+        if kinds[last] == '[' && last + 1 < count && kinds[last + 1] == '.' {
+            let symbol = t.work.glob_symbol[last]
+            if symbol != -1 {
+                after = symbol.to_u64()
+            }
+        } else if kinds[last] == 0 && t.work.glob_members[last] > 1 {
+            return t.work.glob_end[last]
+        }
+        if after >= count {
+            return -1
+        }
+        return if kinds[after] == ']' { (after + 1).to_i64() } else { t.work.glob_end[after] }
+    }
+    if kinds[next] == ']' { (next + 1).to_i64() } else { t.work.glob_end[next] }
+}
+
+/// The end of the bracket glob that opens at `pos`, or 0.
+priv fn bracket_close_at(t: Script, pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = t.work.glob_pos.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.work.glob_pos[mid] < pos {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < t.work.glob_pos.len() && t.work.glob_pos[lo] == pos && lo < t.work.glob_close.len() {
+        return t.work.glob_close[lo]
+    }
+    0
+}
+
+/// Splits the pathname patterns (`*`, `?`, `[...]`) out of the literal text of a word.
+/// The word's parts so far are the ids above `mark` (none when `has_parts` is false: the
+/// word is plain text `src[start, end)`). The new list replaces them; the result says
+/// whether the word has parts now.
+priv fn glob_parts(mut t: Script, src: [u8], base: u32, start: u64, end_in: u64, mark: u64, has_parts: bool) -> bool {
+    let end = if end_in < src.len() { end_in } else { src.len() }
+    let old = t.work.ids.len() - mark
+    let found = false
+    let brackets: u8 = 0
+    let part: u64 = 0
+    let emitted: u64 = 0
+    let literal_start = start
+    let pos = start
+    while pos < end {
+        while part < old && old_end(t, base, mark, part) <= pos {
+            part += 1
+        }
+        if part < old && old_start(t, base, mark, part) <= pos && !old_literal(t, mark, part) {
+            pos = old_end(t, base, mark, part)
+            continue
+        }
+        let c = src[pos]
+        if c == '\\' {
+            pos += 2
+            continue
+        }
+        let glob_end: u64 = 0
+        if c == '*' || c == '?' {
+            let limit = end
+            if part < old {
+                let pe = old_end(t, base, mark, part)
+                if pe < limit {
+                    limit = pe
+                }
+            }
+            let nx = skip_continuations(src, pos + 1, limit)
+            if nx < limit && src[nx] == '(' {
+                pos += 1
+                continue
+            }
+            glob_end = pos + 1
+            if c == '*' {
+                while glob_end < limit && src[glob_end] == '*' {
+                    let nx2 = skip_continuations(src, glob_end + 1, limit)
+                    if nx2 < limit && src[nx2] == '(' {
+                        break
+                    }
+                    glob_end += 1
+                }
+            }
+        } else if c == '[' {
+            if brackets == 0 {
+                brackets = if bracket_ends(mut t, src, base, pos, end, mark, old) { 1 } else { 2 }
+            }
+            let closing: u64 = if brackets == 1 { bracket_close_at(t, pos) } else { 0 }
+            if closing == 0 {
+                pos += 1
+                continue
+            }
+            glob_end = closing
+        } else {
+            pos += 1
+            continue
+        }
+        found = true
+        emitted = append_range(mut t, src, base, literal_start, pos, mark, old, emitted)
+        let glob = add_node(mut t, .Glob, base.to_u64() + pos, base.to_u64() + glob_end)
+        if c == '[' {
+            let inner_mark = t.work.ids.len()
+            emitted = append_range(mut t, src, base, pos + 1, glob_end - 1, mark, old, emitted)
+            take_kids(mut t, glob, inner_mark)
+            set_flag(mut t, glob, F_PARTS)
+            let tm = t.work.txt.len()
+            t.work.txt.push('[')
+            let node = t.nodes[glob.to_u64()]
+            push_parts_value(mut t, node.kids.to_u64(), node.count.to_u64())
+            t.work.txt.push(']')
+            set_value_from_txt(mut t, glob, tm)
+        } else {
+            set_flag(mut t, glob, F_SAME)
+        }
+        t.work.ids.push(glob)
+        literal_start = glob_end
+        pos = glob_end
+    }
+    if !found {
+        return has_parts
+    }
+    // The word can end one unit past the source (a backslash at its very end).
+    let _ = append_range(mut t, src, base, literal_start, end_in, mark, old, emitted)
+    // Drop the old list from under the new one.
+    let total = t.work.ids.len()
+    let n = total - mark - old
+    for i in 0..n {
+        t.work.ids[mark + i] = t.work.ids[mark + old + i]
+    }
+    t.work.ids.truncate(mark + n)
+    true
+}

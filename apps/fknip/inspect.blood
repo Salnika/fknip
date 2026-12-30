@@ -1,0 +1,367 @@
+namespace fknip.cli
+
+// Prints a `fknip.data.Doc` value the way Node's `util.inspect` prints a JavaScript value
+// with `{ depth: null, maxArrayLength: null }`: knip's `--debug` output is made of such
+// texts. The layout rules (what fits on a line, arrays in columns) are Node's.
+
+/// Tag of an object without a prototype: prints as `[Object: null prototype] { ... }`. The
+/// payload is the object. The other tags are those of `fknip.eval`.
+pub const TAG_BARE_OBJECT: u8 = 100
+
+/// Lines longer than this are broken up.
+priv const BREAK_LENGTH: u64 = 80
+/// How many levels of nesting may share a line.
+priv const COMPACT_LEVELS: i64 = 3
+/// A stop for documents that nest too deep for the stack.
+priv const MAX_DEPTH: i64 = 200
+
+priv struct Inspector {
+    colors: bool
+    /// Columns the current line is indented by.
+    indentation: u64 = 0
+    /// Depth of the object that was formatted last.
+    current_depth: i64 = 0
+}
+
+/// Which bracket kind a list of formatted entries belongs to.
+@derive(Copy, Eq)
+priv enum EntryKind {
+    Array,
+    Object,
+}
+
+/// The value `v` of `d` as text, with terminal colours when `colors`.
+pub fn inspect(d: fknip.data.Doc, v: u32, colors: bool) -> str {
+    let c = Inspector { colors }
+    inspect_value(d, v, mut c, 0, "")
+}
+
+priv fn Inspector.paint(c: Inspector, text: str, open: str, close: str) -> str {
+    if !c.colors {
+        return "$text"
+    }
+    "\x1b[${open}m${text}\x1b[${close}m"
+}
+
+/// `key` is the name of the property that holds the value: an unnamed function is called
+/// after it.
+priv fn inspect_value(d: fknip.data.Doc, v: u32, mut c: Inspector, depth: i64, key: str) -> str {
+    match d.kind(v) {
+        .Undefined => c.paint("undefined", "90", "39"),
+        .Null => c.paint("null", "1", "22"),
+        .Bool => c.paint(if d.as_bool(v) { "true" } else { "false" }, "33", "39"),
+        .Num => c.paint(fknip.data.js_number_text(d.as_num(v)), "33", "39"),
+        .Str => inspect_string(d.as_str(v), c),
+        .Func => inspect_function(c, key),
+        .Array => {
+            if d.len(v) == 0 {
+                return "[]"
+            }
+            if depth > MAX_DEPTH {
+                return c.paint("[Array]", "36", "39")
+            }
+            inspect_items(d, v, mut c, depth, "[", "]")
+        },
+        .Object => inspect_object(d, v, mut c, depth, ""),
+        .Opaque => inspect_opaque(d, v, mut c, depth, key),
+    }
+}
+
+priv fn inspect_function(c: Inspector, key: str) -> str {
+    c.paint(if key == "" { "[Function (anonymous)]" } else { "[Function: $key]" }, "36", "39")
+}
+
+priv fn inspect_opaque(d: fknip.data.Doc, v: u32, mut c: Inspector, depth: i64, key: str) -> str {
+    let payload = d.tag_a(v)
+    let tag = d.tag(v)
+    if tag == TAG_BARE_OBJECT {
+        return inspect_object(d, payload, mut c, depth, "[Object: null prototype] ")
+    }
+    if tag == fknip.eval.TAG_REGEXP {
+        return c.paint("/${d.as_str(d.get(payload, "source"))}/${d.as_str(d.get(payload, "flags"))}", "31", "39")
+    }
+    if tag == fknip.eval.TAG_SET {
+        if d.len(payload) == 0 {
+            return "Set(0) {}"
+        }
+        return inspect_items(d, payload, mut c, depth, "Set(${d.len(payload)}) {", "}")
+    }
+    if tag == fknip.eval.TAG_MAP {
+        return inspect_map(d, payload, mut c, depth)
+    }
+    inspect_function(c, key)
+}
+
+/// The entries of the array `v` between `open` and `close`.
+priv fn inspect_items(d: fknip.data.Doc, v: u32, mut c: Inspector, depth: i64, open: str, close: str) -> str {
+    let level = depth + 1
+    c.current_depth = level
+    c.indentation += 2
+    let entries: Vec<str> = []
+    let all_numbers = true
+    for item in d.items(v) {
+        entries.push(inspect_value(d, item, mut c, level, ""))
+        if !d.is_num(item) {
+            all_numbers = false
+        }
+    }
+    c.indentation -= 2
+    let kind = if open == "[" { EntryKind.Array } else { EntryKind.Object }
+    lay_out(c, move entries, open, close, kind, level, all_numbers)
+}
+
+/// `pairs` is the array of the `[key, value]` pairs of a map.
+priv fn inspect_map(d: fknip.data.Doc, pairs: u32, mut c: Inspector, depth: i64) -> str {
+    if d.len(pairs) == 0 {
+        return "Map(0) {}"
+    }
+    let level = depth + 1
+    c.current_depth = level
+    c.indentation += 2
+    let entries: Vec<str> = []
+    for pair in d.items(pairs) {
+        let key = inspect_value(d, d.item(pair, 0), mut c, level, "")
+        entries.push("$key => ${inspect_value(d, d.item(pair, 1), mut c, level, "")}")
+    }
+    c.indentation -= 2
+    lay_out(c, move entries, "Map(${d.len(pairs)}) {", "}", .Object, level, false)
+}
+
+/// `prefix` is what comes before the opening brace.
+priv fn inspect_object(d: fknip.data.Doc, v: u32, mut c: Inspector, depth: i64, prefix: str) -> str {
+    if d.len(v) == 0 {
+        return "$prefix{}"
+    }
+    if depth > MAX_DEPTH {
+        return c.paint("[Object]", "36", "39")
+    }
+    let level = depth + 1
+    c.current_depth = level
+    let entries: Vec<str> = []
+    for i in 0..d.len(v) {
+        let key: str = "${d.key(v, i)}"
+        c.indentation += 2
+        let value = inspect_value(d, d.value(v, i), mut c, level, key)
+        c.indentation -= 2
+        let name = if is_plain_name(key) { key } else { c.paint(quote(key), "32", "39") }
+        entries.push("$name: $value")
+    }
+    lay_out(c, move entries, "$prefix{", "}", .Object, level, false)
+}
+
+/// Puts formatted entries together: on one line when they are short and do not nest deep,
+/// else one per line; an array of more than six gets columns.
+priv fn lay_out(c: Inspector, move entries: Vec<str>, open: str, close: str, kind: EntryKind, level: i64, all_numbers: bool) -> str {
+    let lines = move entries
+    let is_grouped = false
+    if kind == .Array && lines.len() > 6 {
+        let before = lines.len()
+        lines = in_columns(c, move lines, all_numbers)
+        is_grouped = lines.len() != before
+    }
+    if c.current_depth - level < COMPACT_LEVELS && !is_grouped {
+        let total = lines.len() * 2 + c.indentation + fknip.text.utf16_len(open) + 10
+        let has_break = false
+        for line in lines {
+            total += visible_width(c, line)
+            if line.contains("\n") {
+                has_break = true
+            }
+        }
+        if total <= BREAK_LENGTH && !has_break {
+            return "$open ${std.text.join(lines, ", ")} $close"
+        }
+    }
+    let indent = "\n${spaces(c.indentation)}"
+    let out = "$open"
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(indent)
+        out.push("  ")
+        out.push(lines[i])
+    }
+    out.push(indent)
+    out.push(close)
+    out
+}
+
+/// Node's `groupArrayElements`: entries of similar length side by side, in columns.
+/// Entries of very different length stay as they are.
+priv fn in_columns(c: Inspector, move entries: Vec<str>, all_numbers: bool) -> Vec<str> {
+    let widths: Vec<u64> = []
+    let total: u64 = 0
+    let longest: u64 = 0
+    for entry in entries {
+        let width = visible_width(c, entry)
+        widths.push(width)
+        total += width + 2
+        if width > longest {
+            longest = width
+        }
+    }
+    let cell = longest + 2
+    if cell * 3 + c.indentation >= BREAK_LENGTH || !(total.to_f64() / cell.to_f64() > 5.0 || longest <= 6) {
+        return entries
+    }
+    let count: f64 = entries.len().to_f64()
+    let bias = (cell.to_f64() - total.to_f64() / count).sqrt()
+    let biased = cell.to_f64() - 3.0 - bias
+    if biased < 1.0 {
+        biased = 1.0
+    }
+    let ideal = ((2.5 * biased * count).sqrt() / biased + 0.5).floor()
+    let columns: u64 = ideal.to_u64()
+    for limit in [(BREAK_LENGTH - c.indentation) / cell, 12, 15] {
+        if limit < columns {
+            columns = limit
+        }
+    }
+    if columns <= 1 {
+        return entries
+    }
+    let column_widths: Vec<u64> = []
+    for i in 0..columns {
+        let width: u64 = 0
+        let j = i
+        while j < entries.len() {
+            if widths[j] > width {
+                width = widths[j]
+            }
+            j += columns
+        }
+        column_widths.push(width + 2)
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let end = if i + columns < entries.len() { i + columns } else { entries.len() }
+        let line = ""
+        for j in i..end {
+            let is_last = j == end - 1
+            let width = widths[j] + if is_last { 0 } else { 2 }
+            let room = column_widths[j - i] - if is_last { 2 } else { 0 }
+            let fill = if room > width { spaces(room - width) } else { "" }
+            if all_numbers {
+                line.push(fill)
+            }
+            line.push(entries[j])
+            if !is_last {
+                line.push(", ")
+                if !all_numbers {
+                    line.push(fill)
+                }
+            }
+        }
+        out.push(line)
+        i += columns
+    }
+    out
+}
+
+/// The length of `text` in UTF-16 units without its colour codes.
+priv fn visible_width(c: Inspector, text: str) -> u64 {
+    if !c.colors {
+        return fknip.text.utf16_len(text)
+    }
+    fknip.report.visible_len(text)
+}
+
+priv fn spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(" ")
+    }
+    out
+}
+
+/// True for a property name that prints without quotes.
+priv fn is_plain_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 || (b[0] >= '0' && b[0] <= '9') {
+        return false
+    }
+    for x in b {
+        if !(x == '_' || (x >= '0' && x <= '9') || (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z')) {
+            return false
+        }
+    }
+    true
+}
+
+/// A string value; one that is too long for the line is cut after its line breaks.
+priv fn inspect_string(text: str, c: Inspector) -> str {
+    let length = fknip.text.utf16_len(text)
+    if length <= 16 || length + c.indentation + 4 <= BREAK_LENGTH || !text.contains("\n") {
+        return c.paint(quote(text), "32", "39")
+    }
+    let out = ""
+    let from: u64 = 0
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if b[i] == '\n' || i + 1 == b.len() {
+            if from > 0 {
+                out.push(" +\n")
+                out.push(spaces(c.indentation + 2))
+            }
+            out.push(c.paint(quote(text[from..i + 1]), "32", "39"))
+            from = i + 1
+        }
+    }
+    out
+}
+
+/// `text` in quotes: single ones unless it holds some and no double ones (then double) or
+/// both (then backticks when it holds none). Control characters are escaped.
+priv fn quote(text: str) -> str {
+    let mark = "'"
+    if text.contains("'") {
+        if !text.contains("\"") {
+            mark = "\""
+        } else if !text.contains("`") && !text.contains("$${") {
+            mark = "`"
+        }
+    }
+    let out = "$mark"
+    let from: u64 = 0
+    let b: [u8] = text
+    for i in 0..b.len() {
+        let escaped = ""
+        let length: u64 = 1
+        if b[i] == '\\' {
+            escaped = "\\\\"
+        } else if b[i] == '\'' && mark == "'" {
+            escaped = "\\'"
+        } else if b[i] < 0x20 || b[i] == 0x7f {
+            escaped = escape_control(b[i])
+        } else if b[i] == 0xc2 && i + 1 < b.len() && b[i + 1] < 0xa0 {
+            escaped = escape_control(b[i + 1])
+            length = 2
+        }
+        if escaped != "" {
+            out.push(text[from..i])
+            out.push(escaped)
+            from = i + length
+        }
+    }
+    out.push(text[from..])
+    out.push(mark)
+    out
+}
+
+priv fn escape_control(byte: u8) -> str {
+    match byte {
+        0x08 => "\\b",
+        0x09 => "\\t",
+        0x0a => "\\n",
+        0x0c => "\\f",
+        0x0d => "\\r",
+        _ => {
+            let digits = "0123456789ABCDEF"
+            let high = (byte >> 4).to_u64()
+            let low = (byte & 0x0f).to_u64()
+            "\\x${digits[high..high + 1]}${digits[low..low + 1]}"
+        },
+    }
+}

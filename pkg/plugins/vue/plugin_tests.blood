@@ -1,0 +1,40 @@
+namespace fknip.plugins.vue
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("vue ") {
+            out.push(line[4..].clone())
+        }
+    }
+    out
+}
+
+test "vue: configureWebpack as a function" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"vue":"3"},"scripts":{"lint":"NODE_ENV=x vue-cli-service --a lint --fix"}}"#)?
+        fknip.plugins.fixture_put("/p/vue.config.js", "module.exports = { configureWebpack: config => { config.entry = './src/main.js'; config.module.rules.push({ test: /x/, use: 'raw-loader' }) } }")?
+        assert inputs_found([])? == [
+            "deferResolve:raw-loader",
+            "deferResolveEntry:./src/main.js dir=/p",
+            "dependency:@vue/cli-plugin-eslint",
+            "entry:/p/vue.config.js",
+        ]
+    }
+}
+
+test "vue: configureWebpack as an object" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","dependencies":{"vue":"3"},"scripts":{"lint":"vue-cli-service lints"}}"#)?
+        fknip.plugins.fixture_put("/p/vue.config.js", "module.exports = { configureWebpack: { resolve: { alias: { '@': './src' } }, module: { rules: [{ use: ['css-loader', { loader: 'sass-loader' }] }] } } }")?
+        assert inputs_found([])? == [
+            "deferResolve:css-loader",
+            "deferResolve:sass-loader",
+            "alias:@/* dir=/p",
+            "entry:/p/vue.config.js",
+        ]
+    }
+}

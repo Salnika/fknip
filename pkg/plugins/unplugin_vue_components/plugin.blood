@@ -1,0 +1,12 @@
+namespace fknip.plugins.unplugin_vue_components
+
+/// knip: `registerCompilers`: `.vue` files get the imports of the components they use.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) needs { std.sys.Fs } {
+    if setup.has_dependency("unplugin-vue-components") {
+        fknip.plugins.vue_auto_import.register_project_compiler(mut setup, ".vue", 0)
+    }
+}
+
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.plugins.vue_auto_import.compile_vue(data, source, path)
+}

@@ -1,0 +1,78 @@
+namespace fknip.eval
+
+// Promises that are rejected while nothing listens to them. Node tells the program about
+// one as soon as the running code pauses (`unhandledRejection`), and knip then fails the
+// run. Only rejections the program certainly made are kept, and none that happened while a
+// package was being loaded.
+
+/// A promise that was rejected and that nothing handled.
+pub struct Rejection {
+    /// The file `load` was last asked for when it happened, or when the timer whose callback
+    /// did it was set.
+    pub file: str
+    /// The message of the error.
+    pub message: str
+}
+
+/// A rejected promise that may still get a handler.
+@derive(Copy)
+priv struct Floating {
+    /// The promise, or the object its `reject` function writes to.
+    promise: u32
+    error: u32
+    /// Module that `Rejection.file` names; `NO_MODULE` for none.
+    origin: u32
+    /// Counts the rejections of the evaluator.
+    number: u64
+}
+
+/// The rejections nothing handled since the last call, in the order they happened.
+pub fn Evaluator.take_rejections(mut ev: Evaluator) -> Vec<Rejection> {
+    std.mem.take(mut ev.rejections)
+}
+
+/// Notes that `promise` (or the object its `reject` function writes to) is rejected with
+/// `error`.
+priv fn note_rejection(mut ev: Evaluator, promise: u32, error: u32) {
+    if ev.uncertain > 0 || ev.loading_package > 0 {
+        return
+    }
+    ev.floating.push(Floating { promise, error, origin: ev.origin, number: ev.rejection_count })
+    ev.rejection_count += 1
+}
+
+/// Notes that something handles promise `v` from now on: an `await`, a `catch`, code that
+/// is not known. Any other value is left alone.
+priv fn handle_promise(mut ev: Evaluator, v: u32) {
+    if ev.doc.kind(v) != .Opaque || ev.doc.tag(v) != TAG_PROMISE {
+        return
+    }
+    let promise = v
+    if ev.doc.tag_b(v) == PROMISE_WAITS {
+        promise = ev.doc.tag_a(v)
+        ev.doc.set(promise, "handled", fknip.data.TRUE)
+    }
+    let kept: Vec<Floating> = []
+    for f in ev.floating {
+        if f.promise != promise {
+            kept.push(f)
+        }
+    }
+    ev.floating = kept
+}
+
+/// The running code pauses: what was rejected since `ev.pause_floor` stays without handler.
+/// The code that did the earlier rejections has not paused yet.
+priv fn settle_rejections(mut ev: Evaluator) {
+    let kept: Vec<Floating> = []
+    for f in std.mem.take(mut ev.floating) {
+        if f.number < ev.pause_floor {
+            kept.push(f)
+        } else {
+            let message = error_message(mut ev, f.error)
+            let file: str = if f.origin == NO_MODULE { "" } else { ev.modules[f.origin].path.clone() }
+            ev.rejections.push(Rejection { file, message })
+        }
+    }
+    ev.floating = kept
+}

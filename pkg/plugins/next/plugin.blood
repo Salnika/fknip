@@ -1,0 +1,87 @@
+namespace fknip.plugins.next
+
+/// knip: `resolveConfig`. A configuration function is asked for its production build
+/// configuration. When it cannot be, `resolve_from_ast` reads the source.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let value = config
+    if ctx.is_func(config) {
+        let phase = ctx.add_str("phase-production-build")
+        let context = ctx.json("{\"defaultConfig\":{}}")
+        value = ctx.ev.try_call(config, 0, [phase, context]) catch {
+            fknip.eval.LoadError { message } => fail fknip.plugins.LoadFailure { message }
+        }
+    }
+    let facts = facts_of_value(ctx, value)
+    add_config_inputs(mut ctx, facts, mut out)
+}
+
+/// knip: `resolveFromAST`.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let facts = facts_of_source(file)
+    add_config_inputs(mut ctx, facts, mut out)
+}
+
+/// knip's `getProjectDir`: the folder of `next dev|build|start DIR`; empty when none is given.
+priv fn project_dir(parsed: fknip.shell.ParsedArgs) -> str {
+    if fknip.plugins.is_one_of(fknip.plugins.positional_text(parsed, 0), ["dev", "build", "start"]) {
+        return fknip.plugins.positional_text(parsed, 1)
+    }
+    ""
+}
+
+/// knip's `useDefaultEntries`: no configuration file from `dir` up to the root.
+priv fn has_no_config(mut ctx: fknip.plugins.Ctx, dir: str) -> bool needs { std.sys.Fs } {
+    let root = ctx.root_cwd.clone()
+    let base = dir.clone()
+    while fknip.vfs.is_same_or_ancestor(root, base) {
+        for ext in [".js", ".ts", ".cjs", ".mjs", ".mts"] {
+            if ctx.is_file(fknip.vfs.join(base, "next.config$ext")) {
+                return false
+            }
+        }
+        if base == root {
+            return true
+        }
+        base = fknip.vfs.dirname(base).to_owned()
+    }
+    false
+}
+
+/// knip: `resolve`: the modules Next.js provides, and the applications the scripts name
+/// by their folder which have no configuration file.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for id in ["client-only", "server-only"] {
+        if !ctx.has_dependency(id) {
+            out.ignore(id, .Unlisted)
+        }
+    }
+    if ctx.options.entry is .Some(_) {
+        return
+    }
+    let dirs: Vec<str> = []
+    for command in ctx.config_args {
+        let dir = project_dir(command.args)
+        if dir.len() > 0 {
+            add_once(fknip.vfs.to_absolute(dir, command.cwd), mut dirs)
+        }
+    }
+    for dir in dirs {
+        if dir == ctx.cwd || !ctx.is_dir(dir) || !has_no_config(mut ctx, dir) {
+            continue
+        }
+        let patterns = entry_patterns(mut ctx, [], dir)
+        patterns.push("!${ROOT_OR_SRC}app/**/_*/**")
+        for pattern in patterns {
+            out.push(fknip.plugins.in_dir(fknip.model.to_production_entry(pattern), dir))
+        }
+    }
+}
+
+/// knip: `args.resolveInputs`: the configuration file in the folder `next` is run on.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let dir = project_dir(parsed)
+    if dir.len() == 0 {
+        return []
+    }
+    [fknip.model.to_config("next", fknip.vfs.join(dir, "next.config"))]
+}

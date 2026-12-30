@@ -1,0 +1,29 @@
+namespace fknip.plugins.marko
+
+test "tag_packages: the tags of each package, and the packages whose tags are not known" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/node_modules/tl-a/package.json", "{\"name\":\"tl-a\"}")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-a/marko.json", "{\"exports\":\"./tags\"}")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-a/tags/a-tag.marko", "")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-a/tags/.h.marko", "")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-a/tags/grp/deep-tag/index.marko", "")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-a/tags/grp/c-tag.marko", "")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-b/package.json", "{\"name\":\"tl-b\"}")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-b/marko.json", "{/*c*/\"tags-dir\":\"c\"}")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-b/c/a-tag/a-tag.marko", "")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-c/package.json", "{\"name\":\"tl-c\"}")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-c/marko.json", "{bad")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-d/package.json", "{\"name\":\"tl-d\"}")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-d/marko.json", "{\"x\":1}")?
+        fknip.plugins.fixture_put("/p/node_modules/tl-e/package.json", "{\"name\":\"tl-e\"}")?
+        let setup = fknip.plugins.CompilerSetup { cwd: "/p", dependencies: Set.new() }
+        for name in ["marko", "tl-a", "tl-b", "tl-c", "tl-d", "tl-e"] {
+            let _ = setup.all_dependencies.insert(name.clone())
+        }
+        // The real knip's answer for the same files; the order of the tags does not matter.
+        let lines = tag_packages(setup).split("\n")
+        assert lines[0] == "tl-c tl-d"
+        lines.sort()
+        assert lines == ["a-tag tl-a tl-b", "c-tag tl-a", "deep-tag tl-a", "tl-c tl-d"]
+    }
+}

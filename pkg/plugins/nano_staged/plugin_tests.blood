@@ -1,0 +1,52 @@
+namespace fknip.plugins.nano_staged
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("nano-staged ") {
+            out.push(line[12..].clone())
+        }
+    }
+    out
+}
+
+test "nano-staged: commands, lists and functions" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"nano-staged":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/nano-staged.mjs", "export default { '*.js': ['lint-a --fix', 'lint-b'], '*.ts': 'lint-c', '*.css': ({ filenames }) => `lint-d $${filenames.join(' ')}`, '*.md': [async api => ['lint-e', 'lint-f']] }")?
+        assert inputs_found([])? == [
+            "binary:lint-a",
+            "binary:lint-b",
+            "binary:lint-c",
+            "binary:lint-d",
+            "binary:lint-e",
+            "binary:lint-f",
+            "entry:/p/nano-staged.mjs",
+        ]
+    }
+}
+
+test "nano-staged: nothing in production" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"nano-staged":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/nano-staged.mjs", "export default { '*.js': ['lint-a --fix', 'lint-b'], '*.ts': 'lint-c', '*.css': ({ filenames }) => `lint-d $${filenames.join(' ')}`, '*.md': [async api => ['lint-e', 'lint-f']] }")?
+        assert inputs_found(["--production"])? == [
+            "entry:/p/nano-staged.mjs",
+        ]
+    }
+}
+
+test "nano-staged: a function and a section of package.json" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"nano-staged":"1"},"nano-staged":{"*":"lint-g"}}"#)?
+        fknip.plugins.fixture_put("/p/.nano-staged.cjs", "module.exports = () => ({ '*.js': 'lint-h' })")?
+        assert inputs_found([])? == [
+            "binary:lint-h",
+            "entry:/p/.nano-staged.cjs",
+            "binary:lint-g",
+        ]
+    }
+}

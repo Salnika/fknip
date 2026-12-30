@@ -1,0 +1,57 @@
+namespace fknip.cli
+
+test "part_names: every --performance-fn, in both spellings" {
+    assert part_names(["--performance-fn", "globbing", "--debug", "--performance-fn=options"]) == ["globbing", "options"]
+    assert part_names(["--performance"]).len() == 0
+    assert part_names(["--performance-fn"]).len() == 0
+    assert part_names(["--", "--performance-fn", "globbing"]).len() == 0
+}
+
+priv fn some_timings() -> fknip.model.Timings {
+    let t = fknip.model.Timings { on: true }
+    t.add("short", 1_000_000)
+    t.add("long", 6_000_000)
+    t.add("long", 2_000_000)
+    t.add("long", 4_000_000)
+    t
+}
+
+test "timings_table: turns, extremes, median, sum and share, the longest first" {
+    let lines: Vec<str> = []
+    for line in timings_table(some_timings(), [], 24_000_000, 0).split("\n") {
+        lines.push(line.trim())
+    }
+    assert lines.len() >= 4
+    let long = lines[lines.len() - 2]
+    let short = lines[lines.len() - 1]
+    assert long.starts_with("long")
+    for part in [" 3 ", "2.00ms", "6.00ms", "4.00ms", "12.00ms", "50%"] {
+        assert long.contains(part)
+    }
+    assert short.starts_with("short")
+    assert short.contains("1.00ms")
+    assert short.contains("4%")
+}
+
+test "timings_table: only the parts asked for" {
+    let text = timings_table(some_timings(), ["short"], 24_000_000, 0)
+    assert text.contains("short")
+    assert !text.contains("long")
+}
+
+test "measures: nothing is kept or printed without the options" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let sink = fknip.report.Sink {}
+        let args = fknip.config.parse_args([])?
+        let m = Measures.begin(args, [], 0, mut sink)
+        m.mark("build", mut sink)
+        let start = m.timings.start()
+        assert start == 0
+        m.timings.stop("graph", start)
+        m.report(80, mut sink)
+        assert m.marks.len() == 0
+        assert m.timings.parts.len() == 0
+        assert sink.out == ""
+        assert sink.err == ""
+    }
+}

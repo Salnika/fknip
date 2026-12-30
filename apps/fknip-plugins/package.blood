@@ -1,0 +1,24 @@
+/// Dev tool for `fknip.plugins`: runs the plugins of every workspace of a project and
+/// prints the `enabled`, `plugin` and `inputs` events of `tools/probe`, so that
+/// `tools/layers/plugins/diff.cjs` can compare them with what the real knip computed. The
+/// values of JavaScript configuration files can be handed in from a recording. Not part
+/// of the fknip tool.
+Package {
+    name: "fknip-plugins"
+    version: "0.1.0"
+    entry: "fknip_plugins.main"
+    deps: [
+        Dep { name: "fknip.plugins", caps: [.Fs] },
+        Dep { name: "fknip.config", caps: [.Fs] },
+        Dep { name: "fknip.shell", caps: [.Fs] },
+        Dep { name: "fknip.eval", caps: [.Fs] },
+        Dep { name: "fknip.resolve", caps: [.Fs] },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.glob", caps: [.Fs] },
+        Dep { name: "fknip.extract", caps: [.Fs] },
+        Dep { name: "fknip.syntax" },
+        Dep { name: "fknip.text" },
+    ]
+}

@@ -1,0 +1,11 @@
+namespace fknip.plugins.dotenv
+
+/// knip: `args.args`: `dotenv run x` is read as `dotenv x`.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    if args.len() > 0 && args[0] == "run" { fknip.plugins.copy_strs(args[1..]) } else { fknip.plugins.copy_strs(args) }
+}
+
+/// knip: `args.fromArgs`: the command dotenv runs.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    .Words(fknip.plugins.spawning_args(parsed, args))
+}

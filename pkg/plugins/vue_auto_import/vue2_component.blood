@@ -1,0 +1,400 @@
+namespace fknip.plugins.vue_auto_import
+
+// How Vue 2.7 reads a single file component: `parse` and `compileTemplate` of
+// `vue/compiler-sfc`.
+
+/// An element of the template that is open.
+priv struct OpenNode {
+    tag: str
+    /// The size of the list of local names, and of the tags found, before the element.
+    locals_before: u64
+    tags_before: u64
+    /// The element itself, or the last element in it, starts a `v-if` chain.
+    has_if: bool
+    child_has_if: bool
+    /// It continues the `v-if` chain of the element before it.
+    continues_if: bool
+    has_pre: bool
+    /// A `<style>` or `<script>`, which Vue leaves out of the tree.
+    is_forbidden: bool
+}
+
+/// The template being read.
+priv struct TemplateReader {
+    ast: fknip.syntax.Ast
+    tags: Vec<str>
+    reads: Set<str>
+    /// The names that `v-for` and slots declare around the current element.
+    locals: Vec<str>
+    open: Vec<OpenNode>
+    in_pre: bool
+    roots: u64
+    root_has_if: bool
+    /// The compiler reports an error: the template then has no code, only its elements.
+    failed: bool
+}
+
+/// Reads a component as Vue 2.7 does: the last block of a kind counts.
+pub fn read_vue2_component(src: str) -> Component {
+    let out = Component {}
+    let markup = read_markup(src, false)
+    let depth: u64 = 0
+    // The block being read: 0 none, 1 script, 2 setup script, 3 template.
+    let block: u64 = 0
+    let from: u64 = 0
+    let has_template = false
+    let template_from: u64 = 0
+    let template_to: u64 = 0
+    let template_lang = ""
+    for e in markup.events {
+        if e.kind == .Text {
+            continue
+        }
+        if e.kind == .Open {
+            if depth == 0 {
+                block = 0
+                from = e.to
+                if e.tag == "script" {
+                    if attribute_index(e.attributes, "setup") is .Some(_) {
+                        block = 2
+                        out.setup_script = ""
+                    } else {
+                        block = 1
+                        out.script = ""
+                    }
+                } else if e.tag == "template" {
+                    block = 3
+                    has_template = true
+                    template_from = e.to
+                    template_to = e.to
+                    template_lang = if attribute_index(e.attributes, "lang") is .Some(at) { e.attributes[at].value.clone() } else { "" }
+                }
+            }
+            if !e.unary {
+                depth += 1
+            }
+            continue
+        }
+        if depth == 1 {
+            if block == 1 {
+                out.script = src[from..e.from].clone()
+            } else if block == 2 {
+                out.setup_script = src[from..e.from].clone()
+            } else if block == 3 {
+                template_to = e.from
+            }
+            block = 0
+        }
+        if depth > 0 {
+            depth -= 1
+        }
+    }
+    // knip: a template in another language is compiled by its own package (`pug`), which
+    // fknip does not run: such a template gives no names.
+    if has_template && template_lang.len() == 0 {
+        read_vue2_template(src[template_from..template_to], mut out)
+    }
+    out
+}
+
+/// The index of the last attribute called `name`.
+priv fn attribute_index(attributes: [Attribute], name: str) -> Option<u64> {
+    let i = attributes.len()
+    while i > 0 {
+        i -= 1
+        if attributes[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Adds the elements of a template to `out.tags` and, when the template has no error, the
+/// names it takes from the component to `out.reads`.
+priv fn read_vue2_template(template: str, mut out: Component) {
+    let markup = read_markup(template, true)
+    let r = TemplateReader {
+        ast: fknip.syntax.Ast.new(),
+        tags: [],
+        reads: Set.new(),
+        locals: [],
+        open: [],
+        in_pre: false,
+        roots: 0,
+        root_has_if: false,
+        failed: markup.has_error,
+    }
+    for e in markup.events {
+        if e.kind == .Open {
+            open_node(mut r, e)
+            if e.unary {
+                close_node(mut r)
+            }
+        } else if e.kind == .Close {
+            close_node(mut r)
+        } else {
+            read_text(mut r, template[e.from..e.to])
+        }
+    }
+    std.mem.swap(mut out.tags, mut r.tags)
+    if !r.failed {
+        std.mem.swap(mut out.reads, mut r.reads)
+    }
+}
+
+/// The interpolations of a text (Vue: `/\{\{((?:.|\r?\n)+?)\}\}/g`).
+priv fn read_text(mut r: TemplateReader, source: str) {
+    if r.open.len() == 0 {
+        if fknip.text.trim(source).len() > 0 {
+            r.failed = true
+        }
+        return
+    }
+    if r.in_pre {
+        return
+    }
+    let tag = r.open[r.open.len() - 1].tag.clone()
+    let text = if tag == "script" || tag == "style" { source.clone() } else { decode_references(source, false) }
+    let b: [u8] = text
+    let n = b.len()
+    let at: u64 = 0
+    while at < n {
+        let start = find_bytes(b, "{{", at)
+        if start + 3 > n {
+            break
+        }
+        let end = find_bytes(b, "}}", start + 3)
+        if end >= n {
+            break
+        }
+        if !filtered_names(mut r.ast, fknip.text.trim(text[start + 2..end]).to_owned(), r.locals, mut r.reads) {
+            r.failed = true
+        }
+        at = end + 2
+    }
+}
+
+/// True when a plain attribute holds an interpolation, which Vue 2 refuses.
+priv fn has_interpolation(value: str) -> bool {
+    let b: [u8] = value
+    let start = find_bytes(b, "{{", 0)
+    start + 3 <= b.len() && find_bytes(b, "}}", start + 3) < b.len()
+}
+
+/// Goes into the element `e`: its tag, the names it declares and those it uses.
+priv fn open_node(mut r: TemplateReader, e: MarkupEvent) {
+    let node = OpenNode {
+        tag: e.tag.clone(),
+        locals_before: r.locals.len(),
+        tags_before: r.tags.len(),
+        has_if: false,
+        child_has_if: false,
+        continues_if: false,
+        has_pre: false,
+        is_forbidden: false,
+    }
+    r.tags.push(e.tag.clone())
+    let is_root = r.open.len() == 0
+    let is_template = e.tag == "template"
+    let type_at = attribute_index(e.attributes, "type")
+    let script_type = if type_at is .Some(at) { e.attributes[at].value.clone() } else { "" }
+    if e.tag == "style" || (e.tag == "script" && (script_type.len() == 0 || script_type == "text/javascript")) {
+        r.failed = true
+        node.is_forbidden = true
+    }
+    for i in 0..e.attributes.len() {
+        for k in 0..i {
+            if e.attributes[k].name == e.attributes[i].name && e.attributes[k].value.len() > 0 {
+                r.failed = true
+            }
+        }
+    }
+    if is_root && (is_template || e.tag == "slot" || attribute_index(e.attributes, "v-for") is .Some(_)) {
+        r.failed = true
+    }
+    if !r.in_pre && attribute_index(e.attributes, "v-pre") is .Some(_) {
+        r.in_pre = true
+        node.has_pre = true
+    }
+    if !r.in_pre {
+        if attribute_index(e.attributes, "v-for") is .Some(at) {
+            read_for(mut r, e.attributes[at].value)
+        }
+        for a in e.attributes {
+            if !is_slot_scope(a.name, is_template) {
+                continue
+            }
+            if a.value.len() > 0 {
+                read_parameters(mut r, a.value)
+            }
+            if !is_template && a.name != "slot-scope" {
+                // Vue puts the content of the element in a `<template>` of its own.
+                r.tags.push("template")
+            }
+        }
+        for a in e.attributes {
+            if a.name == "v-if" && a.value.len() > 0 {
+                node.has_if = true
+            } else if a.name == "v-else" || (a.name == "v-else-if" && a.value.len() > 0) {
+                node.continues_if = true
+            }
+            read_attribute(mut r, a, is_template)
+        }
+        if node.has_if {
+            node.continues_if = false
+        }
+    }
+    r.open.push(move node)
+}
+
+/// True for the attributes whose value declares names for the content of the element.
+priv fn is_slot_scope(name: str, is_template: bool) -> bool {
+    name == "slot-scope" || (is_template && name == "scope") || name == "v-slot" || name.starts_with("v-slot:") || name.starts_with("#")
+}
+
+/// Leaves the innermost element. One that is no part of the component (a second root, an
+/// `v-else` without `v-if`) is dropped with all that is in it.
+priv fn close_node(mut r: TemplateReader) {
+    let at = r.open.len()
+    if at == 0 {
+        return
+    }
+    at -= 1
+    let has_if = r.open[at].has_if
+    let continues_if = r.open[at].continues_if
+    let tags_before = r.open[at].tags_before
+    let is_forbidden = r.open[at].is_forbidden
+    if r.open[at].has_pre {
+        r.in_pre = false
+    }
+    r.locals.truncate(r.open[at].locals_before)
+    r.open.truncate(at)
+    if at == 0 {
+        r.roots += 1
+        if r.roots == 1 {
+            r.root_has_if = has_if
+        } else if !r.root_has_if || !continues_if {
+            r.failed = true
+            r.tags.truncate(tags_before)
+        }
+        return
+    }
+    if is_forbidden {
+        r.tags.truncate(tags_before)
+        return
+    }
+    if continues_if {
+        if !r.open[at - 1].child_has_if {
+            r.failed = true
+            r.tags.truncate(tags_before)
+        }
+        return
+    }
+    r.open[at - 1].child_has_if = has_if
+}
+
+/// Adds the names of the expression `source`.
+priv fn read_expression(mut r: TemplateReader, source: str) {
+    if !free_names(mut r.ast, "($source)", r.locals, mut r.reads) {
+        r.failed = true
+    }
+}
+
+/// Reads the parameters of a slot: `{ item }`, `props`. Their names are local from here on;
+/// the names in default values are used.
+priv fn read_parameters(mut r: TemplateReader, source: str) {
+    let program = "(($source) => {})"
+    if !free_names(mut r.ast, program, r.locals, mut r.reads) {
+        r.failed = true
+        return
+    }
+    let names: Vec<str> = []
+    let a: view fknip.syntax.Ast = r.ast
+    for n in visit_order(a) {
+        if a.kind(n) == .ArrowFunctionExpression {
+            for p in a.list(n, .Params) {
+                pattern_names(a, program, p, mut names)
+            }
+            break
+        }
+    }
+    r.locals.append_move(move names)
+}
+
+/// Reads the value of a `v-for`: `(item, index) in items`.
+priv fn read_for(mut r: TemplateReader, value: str) {
+    if value.len() == 0 {
+        return
+    }
+    // Vue: /([\s\S]*?)\s+(?:in|of)\s+([\s\S]*)/
+    let b: [u8] = value
+    let n = b.len()
+    let i: u64 = 0
+    while i + 3 < n {
+        if is_markup_space(b[i]) && ((b[i + 1] == 'i' && b[i + 2] == 'n') || (b[i + 1] == 'o' && b[i + 2] == 'f')) && is_markup_space(b[i + 3]) {
+            break
+        }
+        i += 1
+    }
+    if i + 3 >= n {
+        r.failed = true
+        return
+    }
+    read_expression(mut r, fknip.text.trim(value[i + 4..]).to_owned())
+    let alias: view str = fknip.text.trim(value[0..i])
+    let from: u64 = if alias.starts_with("(") { 1 } else { 0 }
+    let to = if alias.len() > from && alias.ends_with(")") { alias.len() - 1 } else { alias.len() }
+    read_parameters(mut r, alias[from..to])
+}
+
+/// Adds the names an attribute uses: a dynamic argument, and the value of a directive.
+priv fn read_attribute(mut r: TemplateReader, a: Attribute, is_template: bool) {
+    let c = first_byte(a.name)
+    let is_directive = a.name.starts_with("v-") || c == ':' || c == '@' || c == '#'
+    if !is_directive {
+        if has_interpolation(a.value) && !is_slot_scope(a.name, is_template) {
+            r.failed = true
+        }
+        return
+    }
+    let directive = read_directive(a.name)
+    if directive.dynamic_argument.len() > 0 {
+        // The modifiers are no part of the argument here, not even in a slot name.
+        let argument = directive.dynamic_argument.clone()
+        if directive.name == "slot" {
+            let from = a.name.find("[") ?? 0
+            let to = a.name.find("]") ?? a.name.len()
+            argument = a.name[from + 1..to].clone()
+        }
+        read_expression(mut r, argument)
+    }
+    if directive.name == "for" || directive.name == "slot" || directive.name == "else" || directive.name == "once" {
+        return
+    }
+    if a.value.len() == 0 {
+        let target: view str = a.name[(try a.name.find(":")).ok() ?? 0..]
+        if directive.name == "bind" && target.len() > 1 && !fknip.plugins.is_one_of(target, [":key", ":ref", ":is", ":slot", ":class", ":style"]) {
+            r.failed = true
+        }
+        return
+    }
+    if directive.name == "on" && (c == '@' || a.name.starts_with("v-on:")) {
+        // Vue checks that the handler can follow `return`: an expression, or one and more
+        // statements. `$event` is the parameter of the function it makes.
+        let handler = a.value
+        if !free_names(mut r.ast, "(function($$event) { return $handler\n })", r.locals, mut r.reads) {
+            r.failed = true
+        }
+        return
+    }
+    if directive.name == "bind" && (c == ':' || a.name.starts_with("v-bind:")) {
+        if is_template && (a.name == ":key" || a.name == "v-bind:key") {
+            r.failed = true
+        }
+        if !filtered_names(mut r.ast, a.value, r.locals, mut r.reads) {
+            r.failed = true
+        }
+        return
+    }
+    read_expression(mut r, a.value)
+}

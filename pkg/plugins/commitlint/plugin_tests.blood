@@ -1,0 +1,97 @@
+namespace fknip.plugins.commitlint
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("commitlint ") {
+            out.push(line[11..].clone())
+        }
+    }
+    out
+}
+
+test "commitlint: configurations, plugins, the formatter and a preset by path" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@commitlint/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/commitlint.config.js", "module.exports = { extends: ['./base.js', 'conventional', 'commitlint-config-x', '@org', '@org/cfg'], plugins: ['a', 'commitlint-plugin-b', '@org', '@org/', '@org/commitlint-plugin', '@org/commitlint-plugin-c', '@org/d/e', { rules: {} }], formatter: './fmt.js', parserPreset: { path: './preset' } }")?
+        fknip.plugins.fixture_put("/p/base.js", "module.exports = { extends: 'nested', formatter: 'fmt-pkg', parserPreset: 'preset-pkg' }")?
+        assert inputs_found([])? == [
+            "dependency:commitlint-config-conventional",
+            "dependency:commitlint-config-x",
+            "dependency:@org/commitlint-config",
+            "dependency:@org/cfg",
+            "dependency:commitlint-plugin-a",
+            "dependency:commitlint-plugin-b",
+            "dependency:@org/commitlint-plugin",
+            "dependency:@org/commitlint-plugin",
+            "dependency:@org/commitlint-plugin",
+            "dependency:@org/commitlint-plugin-c",
+            "dependency:@org/commitlint-plugin-d/e",
+            "deferResolve:./fmt.js",
+            "dependency:./preset",
+            "entry:/p/commitlint.config.js",
+            "dependency:commitlint-config-nested",
+            "dependency:fmt-pkg",
+            "dependency:preset-pkg",
+            "entry:/p/base.js",
+        ]
+    }
+}
+
+test "commitlint: a section of package.json" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@commitlint/cli":"1"},"commitlint":{"extends":"x","plugins":"y","parserPreset":"./p.js","formatter":""}}"#)?
+        assert inputs_found([])? == [
+            "dependency:commitlint-config-x",
+            "dependency:commitlint-plugin-y",
+            "deferResolve:./p.js",
+        ]
+    }
+}
+
+test "commitlint: a preset that is a promise" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@commitlint/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/commitlint.config.mjs", "export default { parserPreset: Promise.resolve({ path: 'late' }) }")?
+        assert inputs_found([])? == [
+            "dependency:late",
+            "entry:/p/commitlint.config.mjs",
+        ]
+    }
+}
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","@commitlint/cli":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "commitlint: command lines" {
+    provide { std.sys.MemFs } {
+        assert script_uses("commitlint --edit")? == [
+            "binary:commitlint",
+        ]
+        assert script_uses("commitlint -x ./c.js -x conventional --extends @org -x @org/x")? == [
+            "binary:commitlint",
+            "config:./c.js plugin=commitlint",
+            "dependency:commitlint-config-conventional",
+            "dependency:@org/commitlint-config",
+            "dependency:@org/x",
+        ]
+        assert script_uses(r#"commitlint --extends "$(npm root -g)/x""#)? == [
+            "binary:commitlint",
+        ]
+        assert script_uses("commitlint -p ./parser.js -o fmt --config c.js")? == [
+            "binary:commitlint",
+            "deferResolve:./parser.js",
+            "config:c.js plugin=commitlint",
+        ]
+    }
+}

@@ -1,0 +1,145 @@
+namespace fknip.graph
+
+/// Writes `text` to `path` in the in-memory file system, making its directory.
+priv fn pipeline_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${fknip.vfs.dirname(path)}"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(path, text)?
+}
+
+/// A run of knip with `flags` in `/p`, without plugins: the graph is built.
+priv fn pipeline_run(flags: [str]) -> Analysis needs { std.sys.Fs, std.tasks.Tasks } fails { fknip.config.Error } {
+    let tree = fknip.vfs.Tree.new()
+    let project = pipeline_project(flags, mut tree)?
+    let chief = fknip.config.Chief.build(project, mut tree, mut fknip.glob.Walker.new())?
+    pipeline_build(project, chief, move tree)
+}
+
+/// The same, analysed: the issues are in the collector.
+priv fn pipeline_analyzed(flags: [str]) -> Analysis needs { std.sys.Fs, std.tasks.Tasks } fails { fknip.config.Error } {
+    let tree = fknip.vfs.Tree.new()
+    let project = pipeline_project(flags, mut tree)?
+    let chief = fknip.config.Chief.build(project, mut tree, mut fknip.glob.Walker.new())?
+    let a = pipeline_build(project, chief, move tree)
+    a.analyze(chief)
+    a
+}
+
+priv fn pipeline_project(flags: [str], mut tree: fknip.vfs.Tree) -> fknip.config.Project needs { std.sys.Fs } fails { fknip.config.Error } {
+    let args = fknip.config.parse_args(flags) catch {
+        e => fail fknip.config.Error.configuration(e.message)
+    }
+    fknip.config.create_options(args, fknip.config.Host { cwd: "/p" }, mut tree)?
+}
+
+priv fn pipeline_build(project: fknip.config.Project, chief: fknip.config.Chief, move tree: fknip.vfs.Tree) -> Analysis needs { std.sys.Fs, std.tasks.Tasks } {
+    let plugins = fknip.shell.NoPlugins {}
+    let a = Analysis.new(project.options, project, move fknip.glob.Walker.new(), move tree)
+    a.prepare(chief, plugins)
+    for index in 0..chief.workspaces.len() {
+        if !a.begin_workspace(chief, index).runs {
+            continue
+        }
+        let _ = a.setup_workspace(chief, PluginSetup {})
+        a.finish_workspace(chief, [], PluginPatterns {})
+    }
+    a.walk(chief, fknip.extract.NoHost {}, plugins, { _path, _ext => "" })
+    a
+}
+
+/// The keys of the issues of one kind, as `file:key`, in the collector's order.
+priv fn pipeline_issue_keys(a: Analysis, kind: fknip.model.IssueType) -> Vec<str> {
+    let out: Vec<str> = []
+    let of_kind: view fknip.report.KindIssues = a.collector.issues.of(kind)
+    for f in 0..of_kind.files.len() {
+        for name in of_kind.files[f].names {
+            out.push("${of_kind.files[f].file}:$name")
+        }
+    }
+    out
+}
+
+priv fn pipeline_paths(a: Analysis, ids: [u32]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        out.push(a.files.path(id).to_owned())
+    }
+    out
+}
+
+test "build: entry files, the files they import and the unreferenced rest" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        pipeline_put("/p/package.json", "{\"name\":\"p\"}")?
+        pipeline_put("/p/index.ts", "import { a } from './a'\nexport const main = a\n")?
+        pipeline_put("/p/a.ts", "export const a = 1\nexport const unused = 2\n")?
+        pipeline_put("/p/orphan.ts", "export const o = 1\n")?
+        let a = pipeline_run([])?
+        assert pipeline_paths(a, a.principal.entry_paths.to_vec()) == ["/p/index.ts"]
+        assert pipeline_paths(a, a.analyzed_files.to_vec()) == ["/p/index.ts", "/p/a.ts"]
+        assert pipeline_paths(a, a.unreferenced_files) == ["/p/orphan.ts"]
+        // The importee has its node before the importing file.
+        assert a.files.path(a.graph.nodes[0].file) == "/p/a.ts"
+        assert a.graph.nodes[0].has_imported_by
+        assert a.graph.nodes[0].imported_by.import.has("a")
+    }
+}
+
+test "build: a script in a source file names binaries and entry files" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        pipeline_put("/p/package.json", "{\"name\":\"p\"}")?
+        pipeline_put("/p/index.ts", "import { execSync } from 'node:child_process'\nexecSync('mango --ripe')\nexecSync('node ./scripts/run.js')\n")?
+        pipeline_put("/p/scripts/run.js", "export {}\n")?
+        let a = pipeline_run([])?
+        // Without plugins nothing knows how `node` reads its arguments: it is a binary.
+        assert pipeline_issue_keys(a, .Binaries) == ["index.ts:mango"]
+    }
+}
+
+/// A project of 60 modules in a chain with side branches, where a file outside the project
+/// and an entry found late take part. The result of a run on it, as text.
+priv fn chain_summary() -> str needs { std.sys.Fs, std.tasks.Tasks } fails { fknip.config.Error, std.sys.IoError } {
+    pipeline_put("/p/package.json", "{\"name\":\"p\",\"dependencies\":{\"dep\":\"1\"}}")?
+    pipeline_put("/p/knip.json", "{\"project\":[\"src/**\"],\"entry\":[\"src/m0.ts\"]}")?
+    for i in 0..60 {
+        let text = "export const used$i = 1\nexport const spare$i = 2\n"
+        if i + 1 < 60 {
+            text.push("import { used${i + 1} } from './m${i + 1}'\nused${i + 1}\n")
+        }
+        if i % 7 == 0 {
+            text.push("import '../outside/o$i'\nimport 'dep'\nimport 'missing$i'\n")
+        }
+        pipeline_put("/p/src/m$i.ts", text)?
+        pipeline_put("/p/outside/o$i.ts", "import '../src/late$i'\n")?
+        pipeline_put("/p/src/late$i.ts", "export const late = $i\n")?
+    }
+    let a = pipeline_analyzed([])?
+    let out = "visited ${a.principal.visited.len()}\n"
+    for path in pipeline_paths(a, a.principal.queue) {
+        out.push("$path\n")
+    }
+    for path in pipeline_paths(a, a.unreferenced_files) {
+        out.push("unused $path\n")
+    }
+    for key in pipeline_issue_keys(a, .Exports) {
+        out.push("export $key\n")
+    }
+    for key in pipeline_issue_keys(a, .Unlisted) {
+        out.push("unlisted $key\n")
+    }
+    out
+}
+
+test "walk: reading files ahead on threads changes nothing" {
+    let on_threads: str = ""
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        on_threads = chain_summary()?
+    }
+    let one_by_one: str = ""
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        one_by_one = chain_summary()?
+    }
+    assert on_threads == one_by_one
+    // m0 leads to m1 and to a file outside the project, which leads to late0.
+    assert on_threads.contains("\n/p/src/m1.ts\n") && on_threads.contains("\n/p/outside/o56.ts\n") && on_threads.contains("\n/p/src/late56.ts\n")
+    assert on_threads.contains("unused /p/src/late1.ts\n") && on_threads.contains("export src/m1.ts:spare1\n")
+}

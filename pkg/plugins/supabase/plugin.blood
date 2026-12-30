@@ -1,0 +1,15 @@
+namespace fknip.plugins.supabase
+
+/// knip: `resolveConfig`: the edge functions, in their usual place and where
+/// `config.toml` says they are.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for pattern in meta().production {
+        out.push(fknip.plugins.in_dir(fknip.model.to_production_entry(pattern), ctx.cwd))
+    }
+    for function in ctx.values(ctx.get(config, "functions")) {
+        let entrypoint = ctx.get(function, "entrypoint")
+        if ctx.is_str(entrypoint) {
+            out.push(fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_entry_path(ctx.str(entrypoint)), ctx.config_file_dir)))
+        }
+    }
+}

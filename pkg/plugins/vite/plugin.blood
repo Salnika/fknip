@@ -1,0 +1,39 @@
+namespace fknip.plugins.vite
+
+/// knip: `resolveConfig`: the one of the vitest plugin, which reads both tools'
+/// configuration.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    fknip.plugins.vitest.resolve_config(mut ctx, config, mut out)?
+}
+
+/// knip: `resolveFromAST`: the Babel plugins and the MDX provider named in the options
+/// of Vite plugins.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    babel_inputs(file, mut out)
+    mdx_inputs(file, ctx.config_file_dir, mut out)
+}
+
+/// knip: `resolve`: `index.html` is an entry file, with or without a configuration file.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    index_html_inputs(ctx.cwd, "", mut out)
+}
+
+/// knip: `registerCompilers` (`registerHtmlEntryCompiler`): an HTML file that is an
+/// entry point is read for the scripts and style sheets it loads.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    setup.register_entry(".html", 0)
+}
+
+/// The HTML entry compiler.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_html(source)
+}
+
+/// knip: `args.resolveInputs`: `vite build --ssr src/entry-server.ts` names an entry file.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let ssr = parsed.get("ssr")
+    if !fknip.plugins.positional_is(parsed, 0, "build") || ssr.len() != 1 || ssr[0].kind != fknip.shell.ArgKind.Text || ssr[0].text.len() == 0 {
+        return []
+    }
+    [fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_entry_path(ssr[0].text), cwd))]
+}

@@ -1,0 +1,50 @@
+namespace fknip.plugins.qwik
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: `srcDir` and `routesDir`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@builder.io/qwik":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import { qwikVite } from "@builder.io/qwik/optimizer"; import { qwikCity } from "@builder.io/qwik-city/vite"; export default { plugins: [qwikCity({ routesDir: ["./r1", "", "r2"] }), qwikVite({ srcDir: "app" })] };"#)?
+        assert found("qwik", [])? == [
+            "entry:app/entry.dev.tsx",
+            "entry:app/root.tsx production",
+            "entry:app/entry.*.tsx production",
+            "entry:./r1/**/*.{tsx,ts,md,mdx} production",
+            "entry:r2/**/*.{tsx,ts,md,mdx} production",
+            "ignore:@qwik-city-plan",
+            "ignore:@qwik-city-sw-register",
+            "ignore:@qwik-client-manifest",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}
+
+test "resolve_from_ast: options given as a function" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@builder.io/qwik":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"export default (() => ({ plugins: [qwikCity(), qwikVite(() => ({ srcDir: "s" }))] }));"#)?
+        assert found("qwik", [])? == [
+            "entry:s/entry.dev.tsx",
+            "entry:s/root.tsx production",
+            "entry:s/entry.*.tsx production",
+            "entry:s/routes/**/*.{tsx,ts,md,mdx} production",
+            "ignore:@qwik-city-plan",
+            "ignore:@qwik-city-sw-register",
+            "ignore:@qwik-client-manifest",
+            "entry:/p/vite.config.ts",
+        ]
+    }
+}

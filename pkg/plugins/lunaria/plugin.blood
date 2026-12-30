@@ -1,0 +1,25 @@
+namespace fknip.plugins.lunaria
+
+/// knip: `resolveConfig`: the tracked files, and the modules and style sheets of the
+/// dashboard, relative to the configuration file.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let base = ctx.config_file_dir.clone()
+    for file in ctx.items(ctx.get(config, "files")) {
+        out.production_entry(fknip.vfs.to_absolute(ctx.str(ctx.get(file, "location")), base))
+    }
+    let paths: Vec<str> = []
+    let renderer = ctx.str(ctx.get(config, "renderer"))
+    if renderer.len() > 0 {
+        paths.push(renderer)
+    }
+    for path in ctx.strs(ctx.get_path(config, ["dashboard", "customCss"])) {
+        paths.push(path.clone())
+    }
+    let favicon = ctx.str(ctx.get_path(config, ["dashboard", "favicon", "inline"]))
+    if favicon.len() > 0 {
+        paths.push(favicon)
+    }
+    for path in paths {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.to_absolute(path, base))))
+    }
+}

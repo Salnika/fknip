@@ -1,0 +1,20 @@
+namespace fknip.plugins.svelte
+
+/// knip: `registerCompilers`: `.svelte` files, when Svelte is a dependency.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    if setup.has_dependency("svelte") {
+        setup.register(".svelte", 0)
+    }
+}
+
+/// knip's Svelte compiler: the imports of the `<script>` blocks, the `import()`
+/// expressions of the template and the imports of the style blocks.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    let parts: Vec<str> = []
+    for part in [fknip.extract.imports_within_scripts(source), fknip.extract.dynamic_imports_within_template(source), fknip.extract.style_preprocessor_imports(source)] {
+        if part.len() > 0 {
+            parts.push(part.clone())
+        }
+    }
+    fknip.plugins.join_strs(parts, ";\n")
+}

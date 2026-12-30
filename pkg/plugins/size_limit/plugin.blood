@@ -1,0 +1,12 @@
+namespace fknip.plugins.size_limit
+
+/// knip: `resolve`: size-limit loads every `@size-limit/` package that is listed.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    for section in ["dependencies", "devDependencies"] {
+        for name in ctx.keys(ctx.get(ctx.manifest, section)) {
+            if name.starts_with("@size-limit/") {
+                out.dependency(name)
+            }
+        }
+    }
+}

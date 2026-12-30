@@ -1,0 +1,103 @@
+namespace fknip.report
+
+/// How the cycles reporter names the way one file reaches the next.
+priv fn edge_label(kind: str) -> str {
+    if kind == "" || kind == "import" { return "import" }
+    if kind == "importAs" { return "aliased import" }
+    if kind == "importNS" { return "namespace import" }
+    if kind == "reExport" { return "re-export" }
+    if kind == "reExportAs" { return "aliased re-export" }
+    if kind == "reExportNS" { return "namespace re-export" }
+    if kind == "reExportStar" { return "star re-export" }
+    if kind == "dynamicImport" { return "dynamic import" }
+    if kind == "sideEffectImport" { return "side-effect import" }
+    kind.clone()
+}
+
+priv fn format_edge(style: Style, edge: fknip.model.IssueSymbol) -> str {
+    let specifier = if edge.specifier != "" { "${style.dim(" ")}${style.cyan_bright(edge.specifier)}" } else { "" }
+    "${style.cyan(edge_label(edge.kind))}${specifier}${style.dim(" → ")}"
+}
+
+priv fn file_location(file: fknip.model.IssueSymbol) -> str {
+    "${file.symbol}${position_suffix(file.at)}"
+}
+
+/// The files of a cycle: the symbols of the issue, or its symbol split at the arrows.
+priv fn cycle_files(issue: fknip.model.Issue) -> Vec<fknip.model.IssueSymbol> {
+    if issue.symbols.len() > 0 {
+        return issue.symbols.clone()
+    }
+    let files: Vec<fknip.model.IssueSymbol> = []
+    for name in issue.symbol.split(" → ") {
+        files.push(fknip.model.IssueSymbol { symbol: name.clone() })
+    }
+    files
+}
+
+priv fn root_location(issue: fknip.model.Issue, cwd: str) -> str {
+    if issue.symbols.len() > 0 {
+        return file_location(issue.symbols[0])
+    }
+    fknip.vfs.relative(cwd, issue.file_path)
+}
+
+/// The cycles reporter (knip: `reporters/cycles.ts`): every circular dependency as a small
+/// tree, grouped by the file the cycle starts from.
+pub fn report_cycles(results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) {
+    let style = env.style
+    let cwd = options.cwd
+    let k = results.issues.of(fknip.model.IssueType.Cycles)
+    let cycles = k.flatten()
+    sort_refs(k, mut cycles) { a, b =>
+        let by_file = fknip.text.compare(fknip.vfs.relative(cwd, a.file_path), fknip.vfs.relative(cwd, b.file_path))
+        if by_file != Ordering.Equal {
+            by_file
+        } else {
+            let by_root = fknip.text.compare(root_location(a, cwd), root_location(b, cwd))
+            if by_root != Ordering.Equal { by_root } else { fknip.text.compare(a.symbol, b.symbol) }
+        }
+    }
+    if cycles.len() == 0 {
+        if options.is_show_progress {
+            sink.write("✂️  No circular dependencies found.")
+        }
+        return
+    }
+    let lines: Vec<str> = [colored_title(style, fknip.model.IssueType.Cycles.title(), cycles.len())]
+    let root_counts: Map<str, u64> = Map.new()
+    for r in cycles {
+        let files = cycle_files(k.at(r))
+        if files.len() == 0 {
+            continue
+        }
+        let root = file_location(files[0])
+        let count = root_counts.lookup(root) ?? 0
+        root_counts.insert(root, count + 1)
+    }
+    let previous_root = ""
+    for r in cycles {
+        let files = cycle_files(k.at(r))
+        if files.len() == 0 {
+            continue
+        }
+        let root = file_location(files[0])
+        if root != previous_root {
+            let count = root_counts.lookup(root) ?? 0
+            let label = if count > 1 { style.dim(" (${count} cycles)") } else { "" }
+            lines.push("\n${style.white(root)}${label}")
+            previous_root = root.clone()
+        } else {
+            lines.push("")
+        }
+        for depth in 1..=files.len() {
+            let is_close = depth == files.len()
+            let edge = files[depth - 1]
+            let file = if is_close { files[0] } else { files[depth] }
+            let connector = style.dim("${std.text.repeat("    ", depth - 1)}└── ")
+            let close = if is_close { style.dim(" ↩") } else { "" }
+            lines.push("${connector}${format_edge(style, edge)}${style.white(file_location(file))}${close}")
+        }
+    }
+    sink.write(std.text.join(lines, "\n"))
+}

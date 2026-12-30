@@ -1,0 +1,23 @@
+namespace fknip.report
+
+/// The disclosure reporter (knip: `reporters/disclosure.ts`): per kind a collapsible
+/// `<details>` block with the table of issues, for a pull request comment.
+pub fn report_disclosure(results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) {
+    let kinds = included_kinds(options)
+    let multiple = kinds.len() > 1
+    let lines: Vec<str> = []
+    // Tables in a comment are never cut: colours are off.
+    let plain = Env { style: Style { on: false }, columns: env.columns, process_cwd: env.process_cwd.clone(), version: env.version.clone() }
+    for kind in kinds {
+        let k = results.issues.of(kind)
+        let refs = k.flatten()
+        if refs.len() == 0 {
+            continue
+        }
+        let summary = if multiple { "<summary>${kind.title()} (${refs.len()})</summary>\n" } else { "" }
+        lines.push("<details>\n${summary}\n```")
+        lines.push(table_for_type(k, refs, options.cwd, plain, false).to_text())
+        lines.push("```\n\n</details>\n")
+    }
+    sink.write(std.text.join(lines, "\n"))
+}

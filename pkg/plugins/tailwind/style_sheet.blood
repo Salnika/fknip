@@ -1,0 +1,210 @@
+namespace fknip.plugins.tailwind
+
+// knip's Tailwind compiler (`plugins/tailwind/compiler.ts`) reads a style sheet with one
+// regular expression whose alternatives are the functions below. Style sheets can be large
+// and are read in every run, so the text is scanned once by hand instead.
+
+/// The offset after the white space at `b[i]`.
+priv fn skip_space(b: [u8], i: u64) -> u64 {
+    let at = i
+    while at < b.len() {
+        let width = fknip.text.space_len(b, at)
+        if width == 0 {
+            break
+        }
+        at += width
+    }
+    at
+}
+
+priv fn is_quote(c: u8) -> bool {
+    c == '"' || c == '\''
+}
+
+/// The offset after the CSS string that starts at `b[i]`: after its closing quote, or
+/// after the line it is not closed on. A backslash keeps the character that follows it.
+priv fn string_end(b: [u8], i: u64) -> u64 {
+    let quote = b[i]
+    let at = i + 1
+    while at < b.len() {
+        let c = b[at]
+        if c == '\\' {
+            at += if at + 2 < b.len() && b[at + 1] == '\r' && b[at + 2] == '\n' { 3 } else { 2 }
+            continue
+        }
+        at += 1
+        if c == quote || c == '\r' || c == '\n' || c == 12 {
+            return at
+        }
+    }
+    b.len()
+}
+
+/// The offset after the comment that starts at `b[i]`, or the end of the text.
+priv fn comment_end(b: [u8], i: u64) -> u64 {
+    let at = i + 2
+    while at + 1 < b.len() {
+        if b[at] == '*' && b[at + 1] == '/' {
+            return at + 2
+        }
+        at += 1
+    }
+    b.len()
+}
+
+/// A piece of the text that names something: `from..to`, and `end` where the scan goes on.
+@derive(Copy)
+priv struct Named {
+    from: u64
+    to: u64
+    end: u64
+}
+
+/// What `url( ... )` at `b[i]` names, with or without quotes. Without quotes it is not
+/// empty; with quotes it may be when `allow_empty`. A quoted `url()` ends with its line
+/// unless `any_line`.
+priv fn url_at(b: [u8], i: u64, allow_empty: bool, any_line: bool) -> Option<Named> {
+    if i + 4 > b.len() || b[i] != 'u' || b[i + 1] != 'r' || b[i + 2] != 'l' || b[i + 3] != '(' {
+        return .None
+    }
+    let from = skip_space(b, i + 4)
+    let is_quoted = from < b.len() && is_quote(b[from])
+    if is_quoted {
+        from += 1
+    }
+    let to = from
+    while to < b.len() && !is_quote(b[to]) {
+        if is_quoted {
+            if !any_line && (b[to] == '\r' || b[to] == '\n') {
+                return .None
+            }
+        } else if b[to] == ')' || fknip.text.space_len(b, to) > 0 {
+            break
+        }
+        to += 1
+    }
+    if to >= b.len() || (to == from && !(is_quoted && allow_empty)) || (is_quoted && !is_quote(b[to])) {
+        return .None
+    }
+    let close = skip_space(b, if is_quoted { to + 1 } else { to })
+    if close >= b.len() || b[close] != ')' {
+        return .None
+    }
+    .Some(Named { from, to, end: close + 1 })
+}
+
+/// The offset after the statement that goes on at `b[i]`: after `{` when only white
+/// space comes before it, else after the next `;`. `.None` when there is neither.
+priv fn statement_end(b: [u8], i: u64) -> Option<u64> {
+    let at = skip_space(b, i)
+    if at < b.len() && b[at] == '{' {
+        return .Some(at + 1)
+    }
+    at = i
+    while at < b.len() {
+        if b[at] == ';' {
+            return .Some(at + 1)
+        }
+        at += 1
+    }
+    .None
+}
+
+/// A directive that loads something.
+priv struct Directive {
+    name: Named
+    /// The name was written `url(...)`.
+    is_url: bool
+}
+
+/// The `@import`, `@config`, `@plugin` or `@reference` at `b[i]` and what it names.
+priv fn directive_at(b: [u8], i: u64) -> Option<Directive> {
+    let after: u64 = 0
+    for word in ["@import", "@config", "@plugin", "@reference"] {
+        let w: [u8] = word
+        if i + w.len() <= b.len() && b[i..i + w.len()].eq(w) {
+            after = i + w.len()
+        }
+    }
+    if after == 0 {
+        return .None
+    }
+    let at = skip_space(b, after)
+    if at == after || at >= b.len() {
+        return .None
+    }
+    if is_quote(b[at]) {
+        let to = at + 1
+        while to < b.len() && !is_quote(b[to]) {
+            to += 1
+        }
+        if to >= b.len() || to == at + 1 {
+            return .None
+        }
+        let .Some(end) = statement_end(b, to + 1) else {
+            return .None
+        }
+        return .Some(Directive { name: Named { from: at + 1, to, end }, is_url: false })
+    }
+    if b[i + 1] != 'i' {
+        return .None
+    }
+    let .Some(url) = url_at(b, at, false, true) else {
+        return .None
+    }
+    let .Some(end) = statement_end(b, url.end) else {
+        return .None
+    }
+    .Some(Directive { name: Named { from: url.from, to: url.to, end }, is_url: true })
+}
+
+/// Adds one import line.
+priv fn push_import(mut out: str, mut count: u64, specifier: str) {
+    if count > 0 {
+        out.push("\n")
+    }
+    out.push("import _$$$count from '$specifier';")
+    count += 1
+}
+
+/// The JavaScript imports a style sheet stands for.
+pub fn compile_css(text: str) -> str {
+    let out = ""
+    if !text.contains("@import") && !text.contains("@config") && !text.contains("@plugin") && !text.contains("@reference") && !text.contains("url(") {
+        return out
+    }
+    let b: [u8] = text
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if is_quote(c) {
+            i = string_end(b, i)
+        } else if c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+            i = comment_end(b, i)
+        } else if c == '@' {
+            let .Some(directive) = directive_at(b, i) else {
+                i += 1
+                continue
+            }
+            let specifier = "${text[directive.name.from..directive.name.to]}"
+            if !directive.is_url || !(specifier.starts_with("//") || has_scheme(specifier)) {
+                push_import(mut out, mut count, specifier)
+            }
+            i = directive.name.end
+        } else if c == 'u' {
+            let .Some(url) = url_at(b, i, true, false) else {
+                i += 1
+                continue
+            }
+            let specifier = asset_specifier("${text[url.from..url.to]}")
+            if specifier.len() > 0 {
+                push_import(mut out, mut count, specifier)
+            }
+            i = url.end
+        } else {
+            i += 1
+        }
+    }
+    out
+}

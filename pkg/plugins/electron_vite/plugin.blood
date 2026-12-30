@@ -1,0 +1,84 @@
+namespace fknip.plugins.electron_vite
+
+/// A part of an Electron application and where its entry point is by default (knip's
+/// `defaultEntry`).
+priv struct Section {
+    name: str
+    entry: str
+}
+
+priv const SECTIONS: [Section; 3] = [
+    Section { name: "main", entry: "src/main/{index,main}.{js,mjs,cjs,ts,mts,cts}" },
+    Section { name: "preload", entry: "src/preload/{index,preload}.{js,mjs,cjs,ts,mts,cts}" },
+    Section { name: "renderer", entry: "src/renderer/index.html" },
+]
+
+/// The value of a configuration, or of a part of it, that may be a function.
+priv fn called(mut ctx: fknip.plugins.Ctx, value: u32) -> u32 needs { std.sys.Fs } {
+    if !ctx.is_func(value) {
+        return value
+    }
+    let env = ctx.json("{\"command\":\"build\",\"mode\":\"production\"}")
+    ctx.call(value, [env])
+}
+
+/// Adds the files of an `input` or `entry` option: one path, a list, or an object of
+/// paths.
+priv fn add_ids(ctx: fknip.plugins.Ctx, input: u32, mut ids: Vec<str>) {
+    if ctx.is_str(input) {
+        ids.push(ctx.str(input))
+        return
+    }
+    for value in ctx.values(input) {
+        if ctx.is_str(value) {
+            ids.push(ctx.str(value))
+        }
+    }
+}
+
+/// knip: `resolveConfig`: the entry points of the main process, the preload scripts and
+/// the pages; `/x` in a page starts at the page's directory.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let options = called(mut ctx, config)
+    for part in SECTIONS {
+        let section = ctx.get(options, part.name)
+        if !ctx.truthy(section) {
+            continue
+        }
+        section = called(mut ctx, section)
+        let build = ctx.get(section, "build")
+        let bundler = ctx.get(build, "rolldownOptions")
+        if ctx.is_nullish(bundler) {
+            bundler = ctx.get(build, "rollupOptions")
+        }
+        let ids: Vec<str> = []
+        add_ids(ctx, ctx.get(bundler, "input"), mut ids)
+        add_ids(ctx, ctx.get_path(build, ["lib", "entry"]), mut ids)
+        let is_default = ids.len() == 0
+        if is_default {
+            ids.push(part.entry.clone())
+        }
+        for id in ids {
+            let path = fknip.vfs.to_absolute(id, ctx.cwd)
+            if is_default {
+                out.production_entry(path)
+            } else {
+                out.push(fknip.plugins.in_production(fknip.model.to_entry_path(path)))
+            }
+            if part.name == "renderer" && path.ends_with(".html") {
+                out.push(fknip.plugins.vite.root_alias("${fknip.vfs.dirname(path)}", ""))
+            }
+        }
+    }
+}
+
+/// knip: `registerCompilers` (`registerHtmlEntryCompiler`): an HTML file that is an
+/// entry point is read for the scripts and style sheets it loads.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    setup.register_entry(".html", 0)
+}
+
+/// The HTML entry compiler.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_html(source)
+}

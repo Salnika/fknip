@@ -1,0 +1,57 @@
+namespace fknip.model
+
+/// Imported name that stands for "everything": `import * as ns`, `export * from`.
+pub const IMPORT_STAR: str = "*"
+/// Identifier recorded for an import made only for its side effects.
+pub const SIDE_EFFECTS: str = "__side-effects"
+/// Identifier recorded when a module is used in a way that cannot be followed name by name.
+pub const OPAQUE: str = "__opaque"
+/// Identifier recorded when only the default export is consumed through an inline loader.
+pub const LOADER_DEFAULT: str = "__loader-default"
+
+pub const PUBLIC_TAG: str = "@public"
+pub const INTERNAL_TAG: str = "@internal"
+pub const BETA_TAG: str = "@beta"
+pub const ALIAS_TAG: str = "@alias"
+
+/// Extensions fknip parses without a compiler, in knip's order.
+pub const DEFAULT_EXTENSIONS: [str; 8] = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts"]
+pub const DTS_EXTENSIONS: [str; 3] = [".d.ts", ".d.mts", ".d.cts"]
+
+/// Name of the root workspace.
+pub const ROOT_WORKSPACE_NAME: str = "."
+
+pub fn is_default_extension(ext: str) -> bool {
+    for e in DEFAULT_EXTENSIONS {
+        if e == ext {
+            return true
+        }
+    }
+    false
+}
+
+/// True for a path ending in `.d.ts`, `.d.mts` or `.d.cts`.
+pub fn is_dts(path: str) -> bool {
+    path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
+}
+
+// --- Import.modifiers bits (knip: IMPORT_FLAGS)
+pub const IMPORT_NONE: u32 = 0
+pub const IMPORT_RE_EXPORT: u32 = 1
+pub const IMPORT_TYPE_ONLY: u32 = 2
+/// The target is an entry file whose exports are not analyzed.
+pub const IMPORT_ENTRY: u32 = 4
+/// A `require()` target in a TypeScript module: add it to the program.
+pub const IMPORT_BRIDGE: u32 = 8
+/// No issue when it does not resolve.
+pub const IMPORT_OPTIONAL: u32 = 16
+pub const IMPORT_SIDE_EFFECTS: u32 = 32
+pub const IMPORT_OPAQUE: u32 = 64
+/// A module augmentation: counted only when it resolves to a file of the project.
+pub const IMPORT_AUGMENT: u32 = 128
+/// A dynamic `import()`: left out of cycle detection.
+pub const IMPORT_DYNAMIC: u32 = 256
+/// An inline arrow loader in call arguments: uses the default export only.
+pub const IMPORT_LOADER: u32 = 512
+/// A dynamic `import()` whose failure is caught by a surrounding try/catch.
+pub const IMPORT_CAUGHT: u32 = 1024

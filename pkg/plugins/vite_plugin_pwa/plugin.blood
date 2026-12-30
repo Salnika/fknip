@@ -1,0 +1,29 @@
+namespace fknip.plugins.vite_plugin_pwa
+
+/// knip's `getInjectManifestEntry`: the service worker written by hand, when the options
+/// of the plugin say `strategies: "injectManifest"`.
+priv fn add_service_worker(ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, options: u32, mut out: fknip.plugins.Inputs) {
+    if !fknip.plugins.property_values(file, options, "strategies").contains("injectManifest") {
+        return
+    }
+    let dir = fknip.plugins.first_property_value(file, options, "srcDir") ?? "public"
+    let name = fknip.plugins.first_property_value(file, options, "filename") ?? "sw.js"
+    out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.join3(ctx.config_file_dir, dir, name))))
+}
+
+/// knip: `resolveFromAST`: the options are the `pwa` section of a Nuxt configuration, or
+/// the argument of the Vite plugin.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    if ctx.config_file_name.starts_with("nuxt.config.") {
+        for object in fknip.plugins.nodes_of_kind(file, .ObjectExpression) {
+            let options = fknip.plugins.find_property(file, object, "pwa")
+            if options != 0 && file.ast.kind(options) == .ObjectExpression {
+                add_service_worker(ctx, file, options, mut out)
+            }
+        }
+        return
+    }
+    for call in fknip.plugins.find_imported_calls(file, ["vite-plugin-pwa"]) {
+        add_service_worker(ctx, file, fknip.plugins.argument(file, call, 0), mut out)
+    }
+}

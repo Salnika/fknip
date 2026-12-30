@@ -1,0 +1,9 @@
+namespace fknip.plugins.vite_plugin_vue_layouts_next
+
+/// knip: `resolveFromAST`: the layouts in the `layoutsDirs` of the plugin's options.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) {
+    let dirs = fknip.plugins.vite.plugin_dirs(file, meta().enablers, "layoutsDirs") ?? ["src/layouts"]
+    for dir in dirs {
+        out.production_entry(fknip.vfs.join(ctx.config_file_dir, "$dir/**/*.vue"))
+    }
+}

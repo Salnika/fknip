@@ -1,0 +1,50 @@
+namespace fknip.graph
+
+priv const PEEKER_SAMPLE: str = "{\n  \"name\": \"x\",\n  \"scripts\": { \"dependencies\": \"echo\" },\n  \"dependencies\": {\n    \"a\": \"1\",\n    \"é\\\"q\": \"1\",\n    \"b\": \"2\"\n  },\n  \"devDependencies\": {\"b\" : \"3\"}\n}\n"
+
+test "peeker finds a key of a section" {
+    let p = PackagePeeker.new(PEEKER_SAMPLE)
+    let at = p.property_location("dependencies", "a")
+    assert at is .Some(_)
+    if at is .Some(pos) {
+        assert pos.line == 5
+        assert pos.col == 6
+    }
+    let b = p.property_location("dependencies", "b")
+    if b is .Some(pos) {
+        assert pos.line == 7
+        assert pos.col == 6
+        // "é" is one UTF-16 unit, two bytes.
+        assert pos.pos == 114
+    }
+    assert b is .Some(_)
+}
+
+test "peeker finds the section itself and ignores nested or missing names" {
+    let p = PackagePeeker.new(PEEKER_SAMPLE)
+    let s = p.property_location("dependencies", "")
+    assert s is .Some(_)
+    if s is .Some(pos) {
+        assert pos.line == 4
+        assert pos.col == 4
+    }
+    let dev = p.property_location("devDependencies", "b")
+    if dev is .Some(pos) {
+        assert pos.line == 9
+    }
+    assert dev is .Some(_)
+    assert p.property_location("dependencies", "zzz") is .None
+    assert p.property_location("peerDependencies", "") is .None
+    assert p.property_location("scripts", "a") is .None
+}
+
+test "peeker reads a value string that is not a key as text" {
+    let p = PackagePeeker.new("{\"a\": \"dependencies\", \"dependencies\": {\"x\": \"dependencies\"}}")
+    let at = p.property_location("dependencies", "x")
+    assert at is .Some(_)
+    if at is .Some(pos) {
+        assert pos.line == 1
+        assert pos.pos == 40
+        assert pos.col == 41
+    }
+}

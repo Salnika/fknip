@@ -1,0 +1,8 @@
+namespace fknip.plugins.playwright_ct
+
+/// knip: `resolveConfig`: what a Playwright configuration names, and the page components
+/// are mounted in.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    fknip.plugins.playwright.resolve_config(mut ctx, config, mut out)
+    out.entry("playwright/index.{js,ts,jsx,tsx}")
+}

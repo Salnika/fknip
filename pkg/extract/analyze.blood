@@ -1,0 +1,447 @@
+namespace fknip.extract
+
+/// What one worker reuses from file to file: the syntax tree, the line index and every
+/// table of the analysis. Make one per thread and pass it to each `analyze` call.
+pub struct Scratch {
+    /// The tree of the last file analysed (of its compiled text for a non-JS file).
+    pub ast: fknip.syntax.Ast
+    priv jsdoc: fknip.syntax.Ast
+    priv walk: Walk
+    priv patterns: CommentPatterns
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch {
+        ast: fknip.syntax.Ast.new(),
+        jsdoc: fknip.syntax.Ast.new(),
+        walk: Walk {},
+        patterns: comment_patterns(),
+    }
+}
+
+/// Analyses one JavaScript or TypeScript source text: what the file imports, exports and
+/// refers to (knip's `getImportsAndExports`).
+///
+/// - `path` is the absolute path of the file. Its extension picks the syntax: `.js`,
+///   `.mjs`, `.cjs`, `.jsx`, `.ts`, `.tsx`, `.mts`, `.cts`; anything else is read as
+///   TypeScript (the text a compiler made of a `.vue`, `.mdx`... file).
+/// - `source` is the text to analyse. For a non-JS file pass the compiled text (see
+///   `analyze_file`, which compiles first).
+/// - `resolve(specifier, importing_file)` answers where a module specifier leads. It is
+///   called at most once per distinct specifier of the file, while the tree is walked.
+///
+/// Positions in the result are knip's: `pos` and `col` count UTF-16 code units, `line`
+/// and `col` start at 1; `Fix.start`/`Fix.end` are UTF-16 offsets too.
+pub fn analyze<H: Host>(mut scratch: Scratch, host: H, path: str, source: str, params: Params, resolve: (view str, view str) -> fknip.model.Resolved) -> fknip.model.FileFacts needs { std.sys.Fs } {
+    fknip.syntax.parse(source, parse_lang(path), mut scratch.ast)
+    analyze_parsed(mut scratch.walk, scratch.patterns, mut scratch.jsdoc, host, scratch.ast, path, source, params, resolve)
+}
+
+/// The syntax knip parses `path` with: by extension, TypeScript for unknown ones.
+pub fn parse_lang(path: str) -> fknip.syntax.Lang {
+    fknip.syntax.Lang.of_path(path)
+}
+
+priv fn analyze_parsed<H: Host>(mut w: Walk, patterns: CommentPatterns, mut jsdoc: fknip.syntax.Ast, host: H, a: fknip.syntax.Ast, path: str, s: str, params: Params, resolve: (view str, view str) -> fknip.model.Resolved) -> fknip.model.FileFacts needs { std.sys.Fs } {
+    walk_reset(mut w)
+    w.path = own(path)
+    w.is_js = path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs") || path.ends_with(".jsx")
+    w.is_dts = path.ends_with(".d.ts") || path.ends_with(".d.cts") || path.ends_with(".d.mts")
+    w.skip_exports = params.skip_exports_for_file || !params.is_report_exports
+    w.fix_exports = params.is_fix_exports
+    w.fix_types = params.is_fix_types
+    w.count_local_refs = params.used_in_file.on || params.used_in_file.all
+    w.tags_include = params.tags_include.clone()
+    w.tags_exclude = params.tags_exclude.clone()
+    w.lines.fill(s)
+    w.facts.skip_exports = w.skip_exports
+    build_tag_sets(mut w, a, s)
+
+    let body = a.list(a.root, .Body)
+    if a.salvaged.len() > 0 {
+        // The parse failed: like oxc's module record, the imports and exports of the
+        // statements before the error still count.
+        static_imports(mut w, a, s, a.salvaged, resolve)
+        static_exports(mut w, a, s, a.salvaged, resolve)
+    } else {
+        static_imports(mut w, a, s, body, resolve)
+        static_exports(mut w, a, s, body, resolve)
+    }
+
+    w.is_module_file = a.has_module_syntax
+    if !w.is_module_file {
+        for stmt in body {
+            if a.nodes[stmt].kind == .TSImportEqualsDeclaration && a.nodes[a.child(stmt, .ModuleReference)].kind == .TSExternalModuleReference {
+                w.is_module_file = true
+                break
+            }
+        }
+    }
+
+    walk_tree(mut w, host, a, s, params.plugins, resolve)
+    finish_walk(mut w, a, s)
+
+    let first_statement = if body.len() > 0 { a.start(body[0]) } else { 0xffff_ffffu32 }
+    comment_imports(mut w, patterns, mut jsdoc, a, s, first_statement, resolve)
+
+    for i in 0..w.facts.exports.len() {
+        let id = name_find(w, w.facts.exports[i].identifier)
+        if has_flag(w, id, NF_SPECIFIER_EXPORT) {
+            let binding = name_find(w, w.facts.exports[i].binding)
+            if has_flag(w, binding, NF_BUILTIN_IMPORT) {
+                w.facts.exports[i].is_re_export = true
+                w.facts.exports[i].is_binding_re_export = true
+            }
+        }
+        // referencedIn: the exports whose signature mentions this one, oldest first.
+        let at = w.info[id].in_exports
+        let first = w.facts.exports[i].referenced_in.len()
+        while at != NONE {
+            let name = own(name_text(w, w.links[at].name))
+            w.facts.exports[i].referenced_in.push(name)
+            at = w.links[at].next
+        }
+        reverse_texts(mut w.facts.exports[i].referenced_in, first)
+        if w.count_local_refs && params.used_in_file.counts(w.facts.exports[i].kind) && has_flag(w, id, NF_LOCAL_REF) {
+            w.facts.exports[i].has_refs_in_file = true
+        }
+    }
+    std.mem.replace(mut w.facts, fknip.model.FileFacts {})
+}
+
+priv fn reverse_texts(mut list: Vec<str>, first: u64) {
+    let last = list.len()
+    if last < first + 2 {
+        return
+    }
+    let i = first
+    let j = last - 1
+    while i < j {
+        list.swap(i, j)
+        i += 1
+        j -= 1
+    }
+}
+
+/// The first loop of knip's `getImportsAndExports`: the `import` declarations at the top
+/// level of the file (oxc's `module.staticImports`).
+priv fn static_imports(mut w: Walk, a: fknip.syntax.Ast, s: str, body: [u32], resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    for stmt in body {
+        if a.nodes[stmt].kind != .ImportDeclaration {
+            continue
+        }
+        let source = a.child(stmt, .Source)
+        let specifier: view str = a.string_value(s, source)
+        let is_path = specifier == "node:path" || specifier == "path"
+        let is_child_process = specifier == "node:child_process" || specifier == "child_process"
+        if specifier == "node:module" || specifier == "module" {
+            w.has_node_module_import = true
+        } else if specifier == "node:worker_threads" || specifier == "worker_threads" {
+            w.has_worker_threads_import = true
+        } else if is_child_process {
+            w.has_child_process_import = true
+        }
+        let pos = a.start(source)
+        let tags = tags_at(w, a.start(stmt))
+        let specifiers = a.list(stmt, .Specifiers)
+        if specifiers.len() == 0 {
+            let _ = add_import(mut w, s, specifier, "", "", "", pos, fknip.model.IMPORT_SIDE_EFFECTS, NONE, tags, resolve)
+            continue
+        }
+        let internal = internal_path(mut w, specifier, resolve)
+        let declaration_is_type = a.has_flag(stmt, fknip.syntax.FLAG_TYPE_ONLY)
+        for spec in specifiers {
+            let kind = a.nodes[spec].kind
+            let is_type = declaration_is_type || a.has_flag(spec, fknip.syntax.FLAG_TYPE_ONLY)
+            let modifiers = if is_type { fknip.model.IMPORT_TYPE_ONLY } else { fknip.model.IMPORT_NONE }
+            let local_node = a.child(spec, .Local)
+            let local: view str = a.name(s, local_node)
+            let local_id = name_id(mut w, local)
+            let local_pos = a.start(local_node)
+            w.info[local_id].import_spec = spec
+            w.info[local_id].import_stmt = stmt
+            let is_builtin = false
+            if kind == .ImportNamespaceSpecifier {
+                if is_child_process {
+                    set_flag(mut w, local_id, NF_CHILD_PROCESS_NS)
+                }
+                is_builtin = add_import(mut w, s, specifier, fknip.model.IMPORT_STAR, local, "", local_pos, modifiers, pos, tags, resolve)
+                if internal != NONE {
+                    let star = name_id(mut w, fknip.model.IMPORT_STAR)
+                    local_set(mut w, local_id, LocalImport { imported: star, path: internal, is_namespace: true })
+                }
+            } else if kind == .ImportDefaultSpecifier {
+                if is_child_process {
+                    set_flag(mut w, local_id, NF_CHILD_PROCESS_NS)
+                }
+                let alias: view str = if local != "default" { local } else { s[0..0] }
+                is_builtin = add_import(mut w, s, specifier, "default", alias, "", local_pos, modifiers, pos, tags, resolve)
+                if internal != NONE {
+                    let imported = name_id(mut w, "default")
+                    local_set(mut w, local_id, LocalImport { imported, path: internal, is_namespace: false })
+                }
+            } else {
+                let imported: view str = module_name(a, s, a.child(spec, .Imported))
+                let alias: view str = if local != imported { local } else { s[0..0] }
+                let imported_id = name_id(mut w, imported)
+                if is_child_process {
+                    w.info[local_id].cp_method = imported_id
+                }
+                if is_path && alias.len() == 0 {
+                    if imported == "join" {
+                        w.has_path_join_import = true
+                    } else if imported == "resolve" {
+                        w.has_path_resolve_import = true
+                    }
+                }
+                is_builtin = add_import(mut w, s, specifier, imported, alias, "", local_pos, modifiers, pos, tags, resolve)
+                if internal != NONE {
+                    local_set(mut w, local_id, LocalImport { imported: imported_id, path: internal, is_namespace: false })
+                }
+            }
+            if is_builtin {
+                set_flag(mut w, local_id, NF_BUILTIN_IMPORT)
+            }
+        }
+    }
+}
+
+/// Marks an entry of `Walk.order` as an `export ... from` statement (else it is an index
+/// into `Walk.re_exports`).
+priv const ORDER_STATEMENT: u64 = 0x8000_0000
+
+/// The second loop: the re-exports at the top level, which are imports too. These are
+/// the entries of oxc's `module.staticExports` that have a module request:
+/// `export ... from "x"` statements, and `export { name }` where `name` is a static
+/// import. oxc files the latter under the `import` declaration, and lists the groups in
+/// source order.
+priv fn static_exports(mut w: Walk, a: fknip.syntax.Ast, s: str, body: [u32], resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    for stmt in body {
+        let kind = a.nodes[stmt].kind
+        if kind != .ExportAllDeclaration && kind != .ExportNamedDeclaration {
+            continue
+        }
+        if a.child(stmt, .Source) != 0 {
+            w.order.push((a.start(stmt).to_u64() << 32) | ORDER_STATEMENT | stmt.to_u64())
+            continue
+        }
+        if kind != .ExportNamedDeclaration {
+            continue
+        }
+        for spec in a.list(stmt, .Specifiers) {
+            let local = a.child(spec, .Local)
+            if !is_id(a, local) {
+                continue
+            }
+            let id = name_find(w, a.name(s, local))
+            if id == NONE || w.info[id].import_spec == 0 {
+                continue
+            }
+            let import_stmt = w.info[id].import_stmt
+            w.order.push((a.start(import_stmt).to_u64() << 32) | w.re_exports.len())
+            w.re_exports.push(ReExport { export_spec: spec, export_stmt: stmt, import_spec: w.info[id].import_spec, import_stmt })
+        }
+    }
+    if w.order.len() == 0 {
+        return
+    }
+    std.slice.sort_u64(mut w.order)
+    for i in 0..w.order.len() {
+        let entry = w.order[i] & 0xffff_ffff
+        if (entry & ORDER_STATEMENT) != 0 {
+            export_from(mut w, a, s, (entry & 0x7fff_ffff).to_u32(), resolve)
+            continue
+        }
+        let link = w.re_exports[entry]
+        let source = a.child(link.import_stmt, .Source)
+        let specifier: view str = a.string_value(s, source)
+        let is_type = a.has_flag(link.import_stmt, fknip.syntax.FLAG_TYPE_ONLY) || a.has_flag(link.import_spec, fknip.syntax.FLAG_TYPE_ONLY) || a.has_flag(link.export_stmt, fknip.syntax.FLAG_TYPE_ONLY) || a.has_flag(link.export_spec, fknip.syntax.FLAG_TYPE_ONLY)
+        let modifiers = fknip.model.IMPORT_RE_EXPORT | (if is_type { fknip.model.IMPORT_TYPE_ONLY } else { 0u32 })
+        let exported_node = a.child(link.export_spec, .Exported)
+        let exported: view str = module_name(a, s, if exported_node != 0 { exported_node } else { a.child(link.export_spec, .Local) })
+        let import_kind = a.nodes[link.import_spec].kind
+        if import_kind == .ImportNamespaceSpecifier {
+            let tags = tags_at(w, a.start(link.import_stmt))
+            let _ = add_import(mut w, s, specifier, fknip.model.IMPORT_STAR, "", exported, a.start(link.export_spec), modifiers, a.start(source), tags, resolve)
+            continue
+        }
+        let imported: view str = if import_kind == .ImportDefaultSpecifier { "default" } else { module_name(a, s, a.child(link.import_spec, .Imported)) }
+        let alias: view str = if exported.len() > 0 && exported != imported { exported } else { s[0..0] }
+        let _ = add_import(mut w, s, specifier, imported, alias, "", a.start(link.export_spec), modifiers, a.start(source), NONE, resolve)
+    }
+}
+
+/// The imports of one `export ... from "x"` statement.
+priv fn export_from(mut w: Walk, a: fknip.syntax.Ast, s: str, stmt: u32, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    let source = a.child(stmt, .Source)
+    let specifier: view str = a.string_value(s, source)
+    let pos = a.start(source)
+    let declaration_is_type = a.has_flag(stmt, fknip.syntax.FLAG_TYPE_ONLY)
+    let base = fknip.model.IMPORT_RE_EXPORT | (if declaration_is_type { fknip.model.IMPORT_TYPE_ONLY } else { 0u32 })
+    let tags = tags_at(w, a.start(stmt))
+    if a.nodes[stmt].kind == .ExportAllDeclaration {
+        let exported = a.child(stmt, .Exported)
+        if exported == 0 {
+            let _ = add_import(mut w, s, specifier, fknip.model.IMPORT_STAR, "", "", pos, base, NONE, tags, resolve)
+        } else {
+            let _ = add_import(mut w, s, specifier, fknip.model.IMPORT_STAR, "", module_name(a, s, exported), a.start(stmt), base, pos, tags, resolve)
+        }
+        return
+    }
+    for spec in a.list(stmt, .Specifiers) {
+        let modifiers = base | (if a.has_flag(spec, fknip.syntax.FLAG_TYPE_ONLY) { fknip.model.IMPORT_TYPE_ONLY } else { 0u32 })
+        let imported: view str = module_name(a, s, a.child(spec, .Local))
+        let exported: view str = module_name(a, s, a.child(spec, .Exported))
+        let alias: view str = if exported.len() > 0 && exported != imported { exported } else { s[0..0] }
+        let _ = add_import(mut w, s, specifier, imported, alias, "", a.start(spec), modifiers, pos, NONE, resolve)
+    }
+}
+
+/// What knip's `walkAST` does after the visit: duplicate exports, queued calls, member
+/// references, unused aliases and containers, bare references, registered elements.
+priv fn finish_walk(mut w: Walk, a: fknip.syntax.Ast, s: str) {
+    // exportAliases -> duplicates
+    let default_id = name_find(w, "default")
+    for i in 0..w.export_aliases.len() {
+        let alias = w.export_aliases[i]
+        let name = alias.local
+        let original = w.info[alias.local].export
+        if original == NONE && default_id != NONE {
+            let default_export = w.info[default_id].export
+            if default_export != NONE {
+                let binding_is_local = w.facts.exports[default_export].binding == name_text(w, alias.local)
+                if binding_is_local || links_have(w, w.info[alias.local].to_exports, default_id) {
+                    name = default_id
+                    original = default_export
+                }
+            }
+        }
+        if original == NONE || name == alias.symbol || w.facts.exports[original].is_re_export {
+            continue
+        }
+        let has_alias_tag = false
+        for t in w.facts.exports[original].tags {
+            if t == fknip.model.ALIAS_TAG {
+                has_alias_tag = true
+            }
+        }
+        if has_alias_tag {
+            continue
+        }
+        if alias.symbol == default_id && has_flag(w, alias.local, NF_SPECIFIER_EXPORT) {
+            continue
+        }
+        let group: u64 = w.duplicate_names.len()
+        for g in 0..w.duplicate_names.len() {
+            if w.duplicate_names[g] == name {
+                group = g
+                break
+            }
+        }
+        if group == w.duplicate_names.len() {
+            w.duplicate_names.push(name)
+            let first = fknip.model.IssueSymbol { symbol: own(name_text(w, name)), at: w.facts.exports[original].at }
+            w.facts.duplicates.push([first])
+        }
+        let symbol = fknip.model.IssueSymbol { symbol: own(name_text(w, alias.symbol)), at: pos_at(w, s, alias.pos) }
+        w.facts.duplicates[group].push(symbol)
+    }
+    for g in 0..w.facts.duplicates.len() {
+        // A stable sort by position (the groups are short).
+        let n = w.facts.duplicates[g].len()
+        for i in 1..n {
+            let j = i
+            while j > 0 && w.facts.duplicates[g][j - 1].at.pos > w.facts.duplicates[g][j].at.pos {
+                w.facts.duplicates[g].swap(j - 1, j)
+                j -= 1
+            }
+        }
+    }
+
+    drain_pending_calls(mut w, a, s)
+
+    for i in 0..w.member_refs.len() {
+        let r = w.member_refs[i]
+        let export = w.info[r.root].export
+        if export == NONE || w.facts.exports[export].members.len() == 0 {
+            continue
+        }
+        for m in 0..w.facts.exports[export].members.len() {
+            if w.facts.exports[export].members[m].identifier == w.member_text[r.from.to_u64()..r.to.to_u64()] {
+                w.facts.exports[export].members[m].has_refs_in_file = true
+            }
+        }
+    }
+
+    for i in 0..w.alias_names.len() {
+        let name = w.alias_names[i]
+        if has_flag(w, name, NF_ACCESSED_ALIAS) {
+            continue
+        }
+        let at = w.info[name].aliases
+        while at != NONE {
+            let alias = w.aliases[at]
+            at = alias.next
+            if alias.import.is_namespace {
+                let uses = uses_of_import(w, alias.import)
+                if uses != NONE {
+                    use_opaque(mut w, uses)
+                }
+            }
+        }
+    }
+
+    for i in 0..w.container_names.len() {
+        let at = w.info[w.container_names[i]].containers
+        while at != NONE {
+            let entry = w.containers[at]
+            at = entry.next
+            if !entry.accessed {
+                let uses = uses_of_import(w, entry.import)
+                if uses != NONE {
+                    use_opaque(mut w, uses)
+                }
+            }
+        }
+    }
+
+    let any_imported_ref = false
+    for id in 0..w.info.len() {
+        let info = w.info[id]
+        if info.flags == 0 {
+            continue
+        }
+        if !w.count_local_refs && (info.flags & NF_BARE_EXPR_REF) != 0 && info.export != NONE {
+            w.facts.exports[info.export].has_refs_in_file = true
+        }
+        if (info.flags & NF_REGISTERED_ELEMENT) != 0 {
+            if info.export != NONE {
+                w.facts.exports[info.export].is_registered = true
+            }
+            let at = info.to_exports
+            while at != NONE {
+                let export = w.info[w.links[at].name].export
+                if export != NONE {
+                    w.facts.exports[export].is_registered = true
+                }
+                at = w.links[at].next
+            }
+        }
+        if (info.flags & NF_IMPORTED_REF) != 0 {
+            any_imported_ref = true
+        }
+    }
+    if w.count_local_refs && any_imported_ref {
+        for id in 0..w.info.len() {
+            if (w.info[id].flags & NF_IMPORTED_REF) == 0 {
+                continue
+            }
+            let at = w.info[id].to_exports
+            while at != NONE {
+                let target = w.links[at].name
+                set_flag(mut w, target, NF_LOCAL_REF)
+                at = w.links[at].next
+            }
+        }
+    }
+}

@@ -1,0 +1,208 @@
+namespace fknip.plugins
+
+// What the per-file analysis (`fknip.extract`) gets from the plugins: their visitors and
+// their compilers. `HostTable` is filled while the workspaces are set up; `PluginHost`
+// is the view of it that implements `fknip.extract.Host`.
+
+/// The compilers of one extension: knip's `scopedCompilers` entry.
+priv struct ExtensionCompilers {
+    ext: str
+    /// The first compiler registered for the extension, used for a file that belongs to
+    /// a workspace without one.
+    first: Compiler
+    /// The workspaces that registered one, by name, and theirs.
+    workspaces: Vec<str> = []
+    compilers: Vec<Compiler> = []
+}
+
+/// The entry compilers of one workspace (knip: `entryCompilers` in `graph/build.ts`).
+priv struct EntryCompilers {
+    workspace: str
+    compilers: Vec<Compiler>
+}
+
+/// The visitors and compilers the plugins registered in a run.
+pub struct HostTable {
+    /// The plugins whose visitors are registered, in the order registered.
+    priv visitor_plugins: Vec<u64> = []
+    /// By `Kind` ordinal: the plugins whose visitors want nodes of that kind.
+    priv by_kind: Vec<Vec<u64>> = []
+    priv extensions: Vec<ExtensionCompilers> = []
+    priv entry: Vec<EntryCompilers> = []
+    /// Files that are read through an entry compiler, by absolute path (knip:
+    /// `compilersByPath`).
+    priv by_path: Map<str, Compiler> = Map.new()
+}
+
+pub fn HostTable.new() -> HostTable {
+    let by_kind: Vec<Vec<u64>> = []
+    for _ in 0..fknip.syntax.KIND_COUNT + 1 {
+        by_kind.push([])
+    }
+    HostTable { by_kind }
+}
+
+/// knip's `worker.registerVisitors`: the visitors of the plugins in `enabled` that are
+/// not registered yet. Visitors are registered once for the whole run: they see the
+/// files of every workspace.
+pub fn HostTable.register_visitors(mut t: HostTable, enabled: [u64]) {
+    for id in enabled {
+        if plugin_hooks(id) & HOOK_REGISTER_VISITORS == 0 || t.visitor_plugins.contains(id) {
+            continue
+        }
+        t.visitor_plugins.push(id)
+        for kind in call_visitor_kinds(id) {
+            let at = std.arena.Ordinal.index(kind)
+            if !t.by_kind[at].contains(id) {
+                t.by_kind[at].push(id)
+            }
+        }
+    }
+}
+
+/// The plugins whose visitors are registered.
+pub fn HostTable.visitor_plugins(t: HostTable) -> Vec<u64> {
+    t.visitor_plugins.clone()
+}
+
+priv fn copy_compiler(c: Compiler) -> Compiler {
+    Compiler { ext: c.ext.clone(), plugin: c.plugin, local: c.local, data: c.data.clone() }
+}
+
+/// knip's `principal.addCompilers(workspace, compilers)` for the compilers plugins
+/// registered in one workspace, and its entry compilers.
+pub fn HostTable.add_compilers(mut t: HostTable, workspace: str, compilers: [Compiler], entry_compilers: [Compiler]) {
+    for c in compilers {
+        let at = t.extensions.len()
+        for i in 0..t.extensions.len() {
+            if t.extensions[i].ext == c.ext {
+                at = i
+            }
+        }
+        if at == t.extensions.len() {
+            t.extensions.push(ExtensionCompilers { ext: c.ext.clone(), first: copy_compiler(c) })
+        }
+        let known = false
+        for i in 0..t.extensions[at].workspaces.len() {
+            if t.extensions[at].workspaces[i] == workspace {
+                t.extensions[at].compilers[i] = copy_compiler(c)
+                known = true
+            }
+        }
+        if !known {
+            t.extensions[at].workspaces.push(workspace.clone())
+            t.extensions[at].compilers.push(copy_compiler(c))
+        }
+    }
+    if entry_compilers.len() > 0 {
+        let list: Vec<Compiler> = []
+        for c in entry_compilers {
+            list.push(copy_compiler(c))
+        }
+        t.entry.push(EntryCompilers { workspace: workspace.clone(), compilers: list })
+    }
+}
+
+/// An entry file of `workspace` whose extension knip does not read as source: when the
+/// workspace has an entry compiler for the extension, the file is read through it from
+/// now on and the answer is true (knip: `addWorkspaceEntry` in `graph/build.ts`).
+pub fn HostTable.add_entry_path(mut t: HostTable, workspace: str, path: str) -> bool {
+    let ext = fknip.vfs.extname(path)
+    for e in t.entry {
+        if e.workspace != workspace {
+            continue
+        }
+        for c in e.compilers {
+            if c.ext == ext {
+                t.by_path.insert(path.clone(), copy_compiler(c))
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The file is no longer read through an entry compiler (knip:
+/// `compilersByPath.delete`).
+pub fn HostTable.remove_entry_path(mut t: HostTable, path: str) {
+    let _ = t.by_path.remove(path)
+}
+
+/// The compiler for the file `path` with extension `ext`. `owner` is the name of the
+/// workspace the file belongs to, empty when it belongs to none.
+priv fn compiler_for(t: HostTable, ext: str, path: str, owner: str) -> Option<view Compiler> from { t } {
+    for e in t.extensions {
+        if e.ext != ext {
+            continue
+        }
+        for i in 0..e.workspaces.len() {
+            if e.workspaces[i] == owner {
+                return .Some(e.compilers[i])
+            }
+        }
+        return .Some(e.first)
+    }
+    t.by_path.get_view(path)
+}
+
+/// What `fknip.extract` asks the plugins while it analyses files. Short-lived: made for
+/// the analysis once every workspace is set up.
+pub struct PluginHost {
+    pub table: view HostTable
+    /// Tells which workspace a file belongs to.
+    pub chief: view fknip.config.Chief
+}
+
+priv fn owner_of(h: PluginHost, path: str) -> str {
+    match h.chief.find_workspace_by_file_path(path) {
+        .Some(i) => h.chief.workspaces[i].name.clone(),
+        .None => "",
+    }
+}
+
+impl fknip.extract.Host for PluginHost {
+    fn wants(h: PluginHost, kind: fknip.syntax.Kind) -> bool {
+        if h.table.visitor_plugins.len() == 0 {
+            return false
+        }
+        kind == fknip.syntax.Kind.Program || h.table.by_kind[std.arena.Ordinal.index(kind)].len() > 0
+    }
+    fn visit(h: PluginHost, ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut ctx: fknip.extract.VisitContext) {
+        let kind = ast.kind(n)
+        if kind == fknip.syntax.Kind.Program {
+            // A new file: the visitors start with nothing remembered.
+            ctx.notes.clear()
+        }
+        for id in h.table.by_kind[std.arena.Ordinal.index(kind)] {
+            call_visit(id, ast, src, path, n, mut ctx)
+        }
+    }
+    fn compile(h: PluginHost, ext: str, source: str, path: str) -> Option<str> {
+        let owner = owner_of(h, path)
+        match compiler_for(h.table, ext, path, owner) {
+            .Some(c) => .Some(call_compile(c.plugin.to_u64(), c.local, c.data, source, path)),
+            .None => .None,
+        }
+    }
+    fn compiles(h: PluginHost, ext: str, path: str) -> bool {
+        let owner = owner_of(h, path)
+        compiler_for(h.table, ext, path, owner) is .Some(_)
+    }
+}
+
+/// The text `note(vc, key, name)` keeps: for `vc.add_note(..)` and the last argument of
+/// `vc.add_import_at_end(..)`.
+pub fn note_text(key: str, name: str) -> str {
+    "$key\n$name"
+}
+
+/// Remembers `name` under `key` for the rest of the file (see
+/// `fknip.extract.VisitContext.notes`): a visitor's own set of names.
+pub fn note(mut vc: fknip.extract.VisitContext, key: str, name: str) {
+    let _ = vc.notes.insert(note_text(key, name))
+}
+
+/// Whether `note(vc, key, name)` was called in this file.
+pub fn noted(vc: fknip.extract.VisitContext, key: str, name: str) -> bool {
+    vc.notes.contains(note_text(key, name))
+}

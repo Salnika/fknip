@@ -1,0 +1,49 @@
+namespace fknip.syntax
+
+/// Which grammar to parse.
+@derive(Copy, Eq)
+pub enum Lang {
+    /// JavaScript without JSX (`.js`, `.mjs`, `.cjs`).
+    Js
+    /// JavaScript with JSX (`.jsx`).
+    Jsx
+    /// TypeScript (`.ts`, `.mts`, `.cts`, and any extension knip does not know).
+    Ts
+    /// TypeScript with JSX (`.tsx`).
+    Tsx
+    /// A TypeScript declaration file (`.d.ts`, `.d.mts`, `.d.cts`): the TypeScript
+    /// grammar in an ambient context.
+    Dts
+}
+
+/// Grammar for a file path, by extension, the way knip picks it:
+/// `.js .mjs .cjs` -> `Js` (JSX is not enabled there: oxc rejects it), `.jsx` -> `Jsx`,
+/// `.ts .mts .cts` -> `Ts`, `.tsx` -> `Tsx`, `.d.ts .d.mts .d.cts` -> `Dts`, anything
+/// else -> `Ts`.
+pub fn Lang.of_path(path: str) -> Lang {
+    if path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts") {
+        return .Dts
+    }
+    if path.ends_with(".tsx") {
+        return .Tsx
+    }
+    if path.ends_with(".jsx") {
+        return .Jsx
+    }
+    if path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs") {
+        return .Js
+    }
+    .Ts
+}
+
+/// True for the TypeScript grammars.
+@inline
+pub fn Lang.is_ts(l: Lang) -> bool {
+    l == .Ts || l == .Tsx || l == .Dts
+}
+
+/// True when JSX elements are part of the grammar.
+@inline
+pub fn Lang.is_jsx(l: Lang) -> bool {
+    l == .Jsx || l == .Tsx
+}

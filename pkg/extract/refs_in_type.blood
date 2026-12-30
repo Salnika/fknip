@@ -1,0 +1,259 @@
+namespace fknip.extract
+
+/// The node is inside a function body (knip: `inBody`).
+priv const IN_BODY: u32 = 0x8000_0000
+
+/// A fresh "seen" set for the calls followed from one export.
+@inline
+priv fn new_seen(mut w: Walk) -> u32 {
+    w.seen_sets += 1
+    w.seen_sets
+}
+
+/// knip's `collectRefsInType`: records the type names the export `export` (a name id)
+/// mentions in the subtree of `root`, and queues the calls whose result type has to be
+/// looked up once all declarations are known. With `signature_only` function bodies are
+/// skipped. `this_type` is the name id `this` stands for, or `NONE`.
+priv fn collect_refs_in_type(mut w: Walk, a: fknip.syntax.Ast, s: str, root: u32, export: u32, signature_only: bool, seen: u32, this_type: u32) {
+    if root == 0 {
+        return
+    }
+    let base = w.work.len()
+    w.work.push(root)
+    while w.work.len() > base {
+        let top = w.work.pop() ?? 0
+        let n = top & 0x7fff_ffff
+        let in_body = (top & IN_BODY) != 0
+        let kind = a.nodes[n].kind
+        if kind == .TSTypeQuery {
+            let e = a.child(n, .ExprName)
+            if is_id(a, e) {
+                let id = name_id(mut w, a.name(s, e))
+                add_ref_in_export(mut w, id, export)
+            }
+            continue
+        }
+        if kind == .TSTypeReference {
+            let t = a.child(n, .TypeName)
+            if is_id(a, t) {
+                let id = name_id(mut w, a.name(s, t))
+                add_ref_in_export(mut w, id, export)
+            }
+        } else if kind == .TSThisType {
+            if this_type != NONE {
+                add_ref_in_export(mut w, this_type, export)
+            }
+            continue
+        } else if kind == .CallExpression {
+            let callee = a.child(n, .Callee)
+            if is_id(a, callee) {
+                let name = name_id(mut w, a.name(s, callee))
+                w.pending.push(PendingCall { name, prop: NONE, export, seen, is_argument: false })
+            } else if is_dot_member(a, callee) && is_id(a, a.child(callee, .Object)) && is_id(a, a.child(callee, .Property)) {
+                let name = name_id(mut w, a.name(s, a.child(callee, .Object)))
+                let prop = name_id(mut w, a.name(s, a.child(callee, .Property)))
+                w.pending.push(PendingCall { name, prop, export, seen, is_argument: false })
+            }
+            if !in_body {
+                for arg in a.list(n, .Arguments) {
+                    if is_id(a, arg) {
+                        let name = name_id(mut w, a.name(s, arg))
+                        w.pending.push(PendingCall { name, prop: NONE, export, seen, is_argument: true })
+                    }
+                }
+            }
+        } else if kind == .BlockStatement {
+            if signature_only {
+                continue
+            }
+        } else if kind == .TSAsExpression || kind == .TSTypeAssertion || kind == .TSSatisfiesExpression {
+            if in_body {
+                let e = a.child(n, .Expression)
+                if e != 0 {
+                    w.work.push(e | IN_BODY)
+                }
+                continue
+            }
+        } else if kind == .VariableDeclarator {
+            if in_body {
+                let e = a.child(n, .Init)
+                if e != 0 {
+                    w.work.push(e | IN_BODY)
+                }
+                continue
+            }
+        }
+        let tag = if in_body || kind == .BlockStatement { IN_BODY } else { 0u32 }
+        push_children(a, n, mut w.work, tag)
+    }
+}
+
+/// knip's `collectRefsInDirectMemberResult`: for `(p: Iface) => p.member`, follows the
+/// type of `member` in the local interface `Iface`.
+priv fn collect_refs_in_member_result(mut w: Walk, a: fknip.syntax.Ast, s: str, func: u32, export: u32, seen: u32) -> bool {
+    let body = a.child(func, .Body)
+    if !is_dot_member(a, body) || !is_id(a, a.child(body, .Object)) || !is_id(a, a.child(body, .Property)) {
+        return false
+    }
+    let object: view str = a.name(s, a.child(body, .Object))
+    let param: u32 = 0
+    for p in a.list(func, .Params) {
+        if is_id(a, p) && a.name(s, p) == object {
+            param = p
+            break
+        }
+    }
+    if param == 0 {
+        return false
+    }
+    let annotation = a.child(param, .TypeAnnotation)
+    let param_type = if annotation == 0 { 0u32 } else { a.child(annotation, .TypeAnnotation) }
+    if a.nodes[param_type].kind != .TSTypeReference || !is_id(a, a.child(param_type, .TypeName)) || a.child(param_type, .TypeArguments) != 0 {
+        return false
+    }
+    let type_name = name_find(w, a.name(s, a.child(param_type, .TypeName)))
+    if type_name == NONE || has_flag(w, type_name, NF_INTERFACE_TWICE) {
+        return false
+    }
+    let declaration = w.info[type_name].iface
+    if declaration == 0 || a.child(declaration, .TypeParameters) != 0 {
+        return false
+    }
+    let property: view str = a.name(s, a.child(body, .Property))
+    let found: u32 = 0
+    let count: u32 = 0
+    for m in a.list(a.child(declaration, .Body), .Body) {
+        if a.nodes[m].kind == .TSPropertySignature && !a.has_flag(m, fknip.syntax.FLAG_COMPUTED) && is_id(a, a.child(m, .Key)) && a.name(s, a.child(m, .Key)) == property && a.child(m, .TypeAnnotation) != 0 {
+            found = m
+            count += 1
+        }
+    }
+    if count != 1 {
+        return false
+    }
+    collect_refs_in_type(mut w, a, s, a.child(found, .TypeAnnotation), export, true, seen, type_name)
+    true
+}
+
+/// knip's `collectRefsInCallResult`: the types in the result of calling declaration `n`
+/// (a function, a class, or a variable declarator).
+priv fn collect_refs_in_call_result(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, export: u32, seen: u32) {
+    let is_declarator = a.nodes[n].kind == .VariableDeclarator
+    let annotated: u32 = 0
+    if is_declarator {
+        let annotation = a.child(a.child(n, .Id), .TypeAnnotation)
+        if annotation != 0 {
+            annotated = a.child(annotation, .TypeAnnotation)
+        }
+    }
+    if annotated != 0 {
+        if a.nodes[annotated].kind == .TSFunctionType {
+            collect_refs_in_type(mut w, a, s, a.child(annotated, .TypeParameters), export, true, seen, NONE)
+            collect_refs_in_type(mut w, a, s, a.child(annotated, .ReturnType), export, true, seen, NONE)
+        } else {
+            collect_refs_in_type(mut w, a, s, annotated, export, true, seen, NONE)
+        }
+        return
+    }
+    let func = if is_declarator { a.child(n, .Init) } else { n }
+    let fk = a.nodes[func].kind
+    if fk != .ArrowFunctionExpression && fk != .FunctionDeclaration && fk != .FunctionExpression {
+        collect_refs_in_type(mut w, a, s, n, export, true, seen, NONE)
+        return
+    }
+    if a.child(func, .ReturnType) != 0 {
+        collect_refs_in_type(mut w, a, s, a.child(func, .TypeParameters), export, true, seen, NONE)
+        collect_refs_in_type(mut w, a, s, a.child(func, .ReturnType), export, true, seen, NONE)
+        return
+    }
+    if collect_refs_in_member_result(mut w, a, s, func, export, seen) {
+        return
+    }
+    collect_refs_in_type(mut w, a, s, func, export, true, seen, NONE)
+}
+
+/// Key of a followed call in `Walk.seen_calls`.
+@inline
+priv fn seen_key(seen: u32, sort: u64, name: u32) -> u64 {
+    (seen.to_u64() << 34) | (sort << 32) | name.to_u64()
+}
+
+/// Works off the calls queued by `collect_refs_in_type` (the loop at the end of knip's
+/// `walkAST`).
+priv fn drain_pending_calls(mut w: Walk, a: fknip.syntax.Ast, s: str) {
+    loop {
+        // knip drains the plain calls first, then the member calls, and starts over.
+        let at: u64 = w.pending.len()
+        let picked = false
+        let call = PendingCall { name: 0, prop: NONE, export: 0, seen: 0, is_argument: false }
+        while at > 0 {
+            at -= 1
+            if w.pending[at].prop == NONE {
+                call = w.pending[at]
+                picked = true
+                break
+            }
+        }
+        if !picked {
+            if w.pending.len() == 0 {
+                return
+            }
+            at = w.pending.len() - 1
+            call = w.pending[at]
+        }
+        let _ = w.pending.remove(at) ?? call
+        if call.prop == NONE {
+            let key = seen_key(call.seen, if call.is_argument { 1u64 } else { 0u64 }, call.name)
+            if w.seen_calls.contains(key) {
+                continue
+            }
+            let decl = w.info[call.name].decl
+            if decl == 0 {
+                continue
+            }
+            let _ = w.seen_calls.insert(key)
+            if call.is_argument {
+                collect_refs_in_type(mut w, a, s, decl, call.export, true, call.seen, NONE)
+            } else {
+                collect_refs_in_call_result(mut w, a, s, decl, call.export, call.seen)
+            }
+            continue
+        }
+        let joined = ""
+        joined.push(name_text(w, call.name))
+        joined.push(".")
+        joined.push(name_text(w, call.prop))
+        let joined_id = name_id(mut w, joined)
+        let key = seen_key(call.seen, 2, joined_id)
+        if w.seen_calls.contains(key) {
+            continue
+        }
+        let decl = w.info[call.name].decl
+        if decl == 0 || a.nodes[decl].kind != .VariableDeclarator {
+            continue
+        }
+        let init = a.child(decl, .Init)
+        if a.nodes[init].kind != .ObjectExpression {
+            continue
+        }
+        let wanted: str = own(name_text(w, call.prop))
+        let func: u32 = 0
+        let found = false
+        for p in a.list(init, .Properties) {
+            if a.nodes[p].kind == .Property && is_id(a, a.child(p, .Key)) && a.name(s, a.child(p, .Key)) == wanted {
+                func = a.child(p, .Value)
+                found = true
+                break
+            }
+        }
+        if !found {
+            continue
+        }
+        let fk = a.nodes[func].kind
+        if fk != .ArrowFunctionExpression && fk != .FunctionExpression {
+            continue
+        }
+        let _ = w.seen_calls.insert(key)
+        collect_refs_in_call_result(mut w, a, s, func, call.export, call.seen)
+    }
+}

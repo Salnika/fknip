@@ -1,0 +1,13 @@
+namespace fknip.plugins.pre_commit
+
+/// knip: `resolve`: the package itself is in use: installing it writes the git hook.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) {
+    for name in meta().enablers {
+        for section in ["dependencies", "devDependencies"] {
+            if ctx.truthy(ctx.get(ctx.get(ctx.manifest, section), name)) {
+                out.dependency(name)
+                break
+            }
+        }
+    }
+}

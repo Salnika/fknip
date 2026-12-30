@@ -1,0 +1,114 @@
+namespace fknip.plugins.playwright
+
+/// knip: `args.args`: the sub-commands `install` and `test` are dropped.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for arg in args {
+        if arg != "install" && arg != "test" {
+            out.push(arg.clone())
+        }
+    }
+    out
+}
+
+/// knip: the function of `args.config`: a directory stands for the `playwright.config`
+/// in it.
+pub fn config_path(option: str, value: str) -> str {
+    if fknip.plugins.ends_with_any(value, [".js", ".ts", ".cjs", ".cts", ".mjs", ".mts"]) {
+        return value.clone()
+    }
+    "./${fknip.vfs.join(value, "playwright.config")}"
+}
+
+/// knip: `args.resolveInputs`: the reporters that are not built in.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    for name in ["reporter", "add-reporter"] {
+        for value in fknip.plugins.arg_texts(parsed, name) {
+            for id in value.split(",") {
+                if !fknip.plugins.is_one_of(id, BUILTIN_REPORTERS) {
+                    out.push(fknip.plugins.in_dir(fknip.model.to_module(id), cwd))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv const BUILTIN_REPORTERS: [str; 12] = ["dot", "line", "list", "junit", "html", "blob", "json", "github", "null", "failures", "perfetto", "coverage"]
+
+/// knip's `toEntryPatterns`: the test files of one project. A pattern may name a
+/// directory above `testDir` (`e2e/login.test.ts` in `e2e/`), so it is also tried from
+/// each directory above it.
+priv fn add_test_files(ctx: fknip.plugins.Ctx, project: u32, root: u32, mut out: fknip.plugins.Inputs) {
+    let own_dir = ctx.get(project, "testDir")
+    let test_dir = ctx.str(if ctx.is_nullish(own_dir) { ctx.get(root, "testDir") } else { own_dir })
+    let dir = if test_dir.len() > 0 { fknip.vfs.to_absolute(test_dir, ctx.config_file_dir) } else { ctx.config_file_dir.clone() }
+    let patterns = ctx.strs(ctx.get(project, "testMatch"))
+    if patterns.len() == 0 {
+        patterns = ctx.strs(ctx.get(root, "testMatch"))
+    }
+    if patterns.len() == 0 {
+        patterns = meta().entry
+    }
+    for pattern in patterns {
+        let id = if pattern.starts_with("**/") { "${pattern[3..]}" } else { pattern.clone() }
+        out.entry(fknip.vfs.join3(dir, "**", id))
+        let base = "${fknip.vfs.dirname(dir)}"
+        loop {
+            let parent = "${fknip.vfs.dirname(base)}"
+            if parent == base {
+                break
+            }
+            let specifier = fknip.vfs.join(base, id)
+            if fknip.vfs.is_same_or_ancestor(dir, specifier) {
+                out.entry(specifier)
+            }
+            base = parent
+        }
+    }
+}
+
+/// The inputs of the commands that start the servers under test; they run in the `cwd`
+/// of the server.
+priv fn server_inputs(mut ctx: fknip.plugins.Ctx, servers: [u32], mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for server in servers {
+        let command = ctx.get(server, "command")
+        if !ctx.truthy(command) {
+            continue
+        }
+        let cwd = ctx.str(ctx.get(server, "cwd"))
+        let dir = if cwd.len() > 0 { fknip.vfs.to_absolute(cwd, ctx.config_file_dir) } else { ctx.config_file_dir.clone() }
+        let manifest_of = if ctx.manifests.find(dir) is .Some(_) { dir.clone() } else { "" }
+        for input in ctx.inputs_from_scripts(ctx.strs(command), fknip.plugins.ScriptRun { cwd: dir.clone(), optional_binaries: true, manifest_of }) {
+            out.push(if input.dir.len() > 0 { input.clone() } else { fknip.plugins.in_dir(input.clone(), dir) })
+        }
+    }
+}
+
+/// knip: `resolveConfig`. The plugin for component tests calls it too.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let projects = ctx.get(config, "projects")
+    let list: Vec<u32> = if ctx.is_nullish(projects) { [config] } else { ctx.items(projects) }
+    for project in list {
+        add_test_files(ctx, project, config, mut out)
+    }
+    for reporter in ctx.one_or_many(ctx.get(config, "reporter")) {
+        let name = ctx.str(if ctx.is_array(reporter) { ctx.item(reporter, 0) } else { reporter })
+        if name.len() > 0 && !fknip.plugins.is_one_of(name, BUILTIN_REPORTERS) {
+            out.push(fknip.model.Input { optional: fknip.vfs.is_absolute(name) && fknip.vfs.is_in_node_modules(name), ..fknip.model.to_module(name) })
+        }
+    }
+    for key in ["globalSetup", "globalTeardown"] {
+        for file in ctx.strs(ctx.get(config, key)) {
+            out.entry_path(fknip.vfs.to_absolute(file, ctx.config_file_dir))
+        }
+    }
+    let servers = ctx.one_or_many(ctx.get(config, "webServer"))
+    for project in ctx.items(projects) {
+        for server in ctx.one_or_many(ctx.get(project, "webServer")) {
+            servers.push(server)
+        }
+    }
+    server_inputs(mut ctx, servers, mut out)
+}

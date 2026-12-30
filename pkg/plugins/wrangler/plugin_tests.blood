@@ -1,0 +1,80 @@
+namespace fknip.plugins.wrangler
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("wrangler ") {
+            out.push(line[9..].clone())
+        }
+    }
+    out
+}
+
+test "wrangler: workers of the environments and their build commands" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"wrangler":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/wrangler.toml", "main = \"src/a.ts\"\n[build]\ncommand = \"node build.js\"\ncwd = \"scripts\"\n[env.x]\nmain = \"src/b.ts\"\n[env.y.build]\ncommand = \"tool-y --a && tool-z\"\n")?
+        fknip.plugins.fixture_put("/p/scripts/build.js", "")?
+        fknip.plugins.fixture_put("/p/build.js", "")?
+        assert inputs_found([])? == [
+            "deferResolveEntry:src/a.ts production",
+            "binary:node optional dir=/p/scripts",
+            "deferResolveEntry:build.js optional dir=/p/scripts",
+            "deferResolveEntry:src/b.ts production",
+            "binary:tool-y optional dir=/p",
+            "binary:tool-z optional dir=/p",
+            "entry:/p/wrangler.toml",
+        ]
+    }
+}
+
+test "wrangler: without a worker: the functions of Pages" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"wrangler":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/wrangler.jsonc", "{ // c\n \"env\": { \"x\": { \"main\": \"w.js\" } } }")?
+        assert inputs_found([])? == [
+            "entry:functions/**/*.{js,jsx,mjs,ts,tsx} production dir=/p",
+            "deferResolveEntry:w.js production",
+            "entry:/p/wrangler.jsonc",
+        ]
+    }
+}
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","wrangler":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "wrangler: command lines" {
+    provide { std.sys.MemFs } {
+        assert script_uses("wrangler dev src/a.ts")? == [
+            "binary:wrangler",
+            "deferResolveEntry:src/a.ts production dir=/p",
+        ]
+        assert script_uses("wrangler deploy ./b.js --dry-run")? == [
+            "binary:wrangler",
+            "deferResolveEntry:./b.js production dir=/p",
+        ]
+        assert script_uses("wrangler dev")? == [
+            "binary:wrangler",
+        ]
+        assert script_uses("wrangler dev static")? == [
+            "binary:wrangler",
+        ]
+        assert script_uses("wrangler pages dev a.ts")? == [
+            "binary:wrangler",
+        ]
+        assert script_uses("wrangler --minify deploy c.mjs")? == [
+            "binary:wrangler",
+            "deferResolveEntry:c.mjs production dir=/p",
+        ]
+    }
+}

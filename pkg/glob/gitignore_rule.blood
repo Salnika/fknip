@@ -1,0 +1,581 @@
+namespace fknip.glob
+
+// The rules of a `.gitignore` file, read the way globster reads them: every line becomes a
+// list of segments, one per directory level, and a segment is a literal name, a small
+// wildcard program, or "any number of directories" (`**`).
+//
+// Text is handled as UTF-16 code units, as JavaScript does: `?` and a bracket match one
+// unit, so a character outside the basic plane needs two.
+
+/// Stands for "no unit here" (reading past the end of a pattern).
+priv const NO_UNIT: u32 = 0xFFFFFFFF
+
+/// A rule with more segments than this is dropped (the positions of a rule are kept in the
+/// bits of one `u64`).
+priv const MAX_SEGMENTS: u64 = 64
+
+@derive(Copy, Eq)
+priv enum SegmentKind {
+    /// `**`: any number of directory levels.
+    Globstar,
+    /// Exactly one level, any name (`**\` before a slash).
+    AnyDirectory,
+    /// A name without wildcard syntax.
+    Literal,
+    /// A name with `*`, `?`, brackets or escapes.
+    Wild,
+}
+
+@derive(Copy, Eq)
+priv enum WildKind {
+    /// Any run of units, also none.
+    Star,
+    /// One unit.
+    Any,
+    /// The unit `unit`.
+    Unit,
+    /// One unit in (or, negated, outside) `count` ranges starting at `ranges[from]`.
+    Class,
+    /// Nothing: a bracket that is never closed.
+    Never,
+}
+
+@derive(Copy)
+priv struct WildOp {
+    kind: WildKind
+    unit: u32 = 0
+    from: u32 = 0
+    count: u32 = 0
+    negated: bool = false
+}
+
+/// A wildcard segment that is a fixed text with `*` on one or both sides, the common case
+/// (`*.log`, `build*`, `*cache*`): tested without running the program.
+@derive(Copy, Eq)
+priv enum WildShape {
+    General,
+    /// `*text`
+    Suffix,
+    /// `text*`
+    Prefix,
+    /// `*text*`
+    Infix,
+}
+
+priv struct Segment {
+    kind: SegmentKind
+    /// The name of a `Literal`; the fixed text of a shaped `Wild`.
+    literal: str = ""
+    shape: WildShape = .General
+    ops: Vec<WildOp> = []
+    /// Pairs `low, high` of units, for the `Class` operations.
+    ranges: Vec<u32> = []
+}
+
+/// One line of a `.gitignore` file.
+priv struct Rule {
+    /// The line starts with `!`: what it matches is not ignored.
+    negated: bool
+    /// The line ends with `/`: it matches directories only.
+    dir_only: bool
+    segments: Vec<Segment>
+}
+
+/// `text` as UTF-16 code units.
+priv fn to_units(text: str) -> Vec<u32> {
+    let b: [u8] = text
+    let out: Vec<u32> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 0x80 {
+            out.push(c.to_u32())
+            i += 1
+            continue
+        }
+        let cp = code_point_at(b, i)
+        if cp >= 0x10000 {
+            let v = cp - 0x10000
+            out.push(0xD800 + (v >> 10))
+            out.push(0xDC00 + (v & 0x3FF))
+        } else {
+            out.push(cp)
+        }
+        i += utf8_len(c)
+    }
+    out
+}
+
+/// The text of the units `u[from..to]`.
+priv fn units_to_str(u: [u32], from: u64, to: u64) -> str {
+    let out: str = ""
+    let i = from
+    while i < to {
+        let c = u[i]
+        let cp = c
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < to && u[i + 1] >= 0xDC00 && u[i + 1] < 0xE000 {
+            cp = 0x10000 + ((c - 0xD800) << 10) + (u[i + 1] - 0xDC00)
+            i += 1
+        }
+        if std.text.Char.check(cp) is .Some(ch) {
+            std.text.push_char(mut out, ch)
+        } else {
+            out.push("\u{FFFD}")
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn unit_or_none(u: [u32], i: u64) -> u32 {
+    if i < u.len() { u[i] } else { NO_UNIT }
+}
+
+/// True when the unit at `index` follows an odd number of backslashes that lie at or
+/// after `floor`.
+priv fn is_escaped_unit(u: [u32], floor: u64, index: u64) -> bool {
+    let start = index
+    while start > floor && u[start - 1] == '\\' {
+        start -= 1
+    }
+    (index - start) % 2 == 1
+}
+
+@derive(Copy)
+priv struct Bracket {
+    /// The bracket is never closed or names an unknown class: it matches nothing.
+    never: bool
+    /// The index of the closing `]` (or where reading stopped).
+    end: u64
+    negated: bool
+}
+
+/// The ranges of a POSIX class name such as `alpha`; false when the name is unknown.
+priv fn push_posix_class(name: str, mut ranges: Vec<u32>) -> bool {
+    let table: [u32] = match name {
+        "alnum" => ['A', 'Z', 'a', 'z', '0', '9'],
+        "alpha" => ['A', 'Z', 'a', 'z'],
+        "blank" => [' ', ' ', 9, 9],
+        "cntrl" => [0, 0x1F, 0x7F, 0x7F],
+        "digit" => ['0', '9'],
+        "graph" => [0x21, 0x7E],
+        "lower" => ['a', 'z'],
+        "print" => [0x20, 0x7E],
+        "punct" => [0x21, 0x2F, 0x3A, 0x40, 0x5B, 0x60, 0x7B, 0x7E],
+        "space" => [' ', ' ', 9, 9, 10, 10, 13, 13],
+        "upper" => ['A', 'Z'],
+        "xdigit" => ['0', '9', 'A', 'F', 'a', 'f'],
+        _ => [],
+    }
+    for v in table {
+        ranges.push(v)
+    }
+    table.len() > 0
+}
+
+/// Reads the bracket expression that opens at `u[start]` and adds its ranges to `ranges`.
+priv fn read_bracket(u: [u32], start: u64, mut ranges: Vec<u32>) -> Bracket {
+    let i = start + 1
+    let first = unit_or_none(u, i)
+    let negated = first == '!' || first == '^'
+    if negated {
+        i += 1
+    }
+    // The `]` that would close a `[:name:]`, once looked for; -1 when there is none.
+    let class_end: i64 = -1
+    let searched = false
+    loop {
+        if i >= u.len() {
+            return Bracket { never: true, end: i, negated }
+        }
+        let handled = false
+        if u[i] == '[' && unit_or_none(u, i + 1) == ':' {
+            if !searched || class_end < i.to_i64() {
+                searched = true
+                class_end = -1
+                let k = i + 2
+                while k < u.len() {
+                    if u[k] == ']' {
+                        class_end = k.to_i64()
+                        break
+                    }
+                    k += 1
+                }
+            }
+            if class_end < 0 {
+                return Bracket { never: true, end: u.len(), negated }
+            }
+            let ce = class_end.to_u64()
+            if u[ce - 1] == ':' && ce > i + 2 {
+                let name = units_to_str(u, i + 2, ce - 1)
+                if !push_posix_class(name, mut ranges) {
+                    return Bracket { never: true, end: u.len(), negated }
+                }
+                i = ce
+                handled = true
+            }
+        }
+        if !handled {
+            if u[i] == '\\' {
+                i += 1
+            }
+            let c = unit_or_none(u, i)
+            let after = unit_or_none(u, i + 2)
+            if unit_or_none(u, i + 1) == '-' && after != NO_UNIT && after != ']' {
+                i += 2
+                if u[i] == '\\' {
+                    i += 1
+                }
+                let e = unit_or_none(u, i)
+                if c != NO_UNIT {
+                    ranges.push(c)
+                    ranges.push(if e != NO_UNIT && e >= c { e } else { c })
+                }
+            } else if c != NO_UNIT {
+                ranges.push(c)
+                ranges.push(c)
+            }
+        }
+        i += 1
+        if unit_or_none(u, i) == ']' {
+            break
+        }
+    }
+    Bracket { never: false, end: i, negated }
+}
+
+priv fn is_wild_unit(c: u32) -> bool {
+    c == '*' || c == '?' || c == '[' || c == '\\'
+}
+
+/// The segment for the units `u[from..to]` of a rule.
+priv fn to_segment(u: [u32], from: u64, to: u64) -> Segment {
+    let stars = true
+    let wild = false
+    for i in from..to {
+        if u[i] != '*' {
+            stars = false
+        }
+        if is_wild_unit(u[i]) {
+            wild = true
+        }
+    }
+    if to - from > 1 && stars {
+        return Segment { kind: .Globstar }
+    }
+    if !wild {
+        return Segment { kind: .Literal, literal: units_to_str(u, from, to) }
+    }
+    let seg = Segment { kind: .Wild }
+    // A bracket is read with the units of this segment only.
+    let part: Vec<u32> = []
+    for i in from..to {
+        part.push(u[i])
+    }
+    let i: u64 = 0
+    while i < part.len() {
+        let c = part[i]
+        if c == '*' {
+            while i + 1 < part.len() && part[i + 1] == '*' {
+                i += 1
+            }
+            seg.ops.push(WildOp { kind: .Star })
+        } else if c == '?' {
+            seg.ops.push(WildOp { kind: .Any })
+        } else if c == '[' {
+            let at = seg.ranges.len()
+            let br = read_bracket(part, i, mut seg.ranges)
+            if br.never {
+                seg.ops.push(WildOp { kind: .Never })
+            } else {
+                seg.ops.push(WildOp { kind: .Class, from: at.to_u32(), count: ((seg.ranges.len() - at) / 2).to_u32(), negated: br.negated })
+            }
+            i = br.end
+        } else if c == '\\' {
+            i += 1
+            if i < part.len() {
+                seg.ops.push(WildOp { kind: .Unit, unit: part[i] })
+            }
+        } else {
+            seg.ops.push(WildOp { kind: .Unit, unit: c })
+        }
+        i += 1
+    }
+    shape_segment(mut seg)
+    seg
+}
+
+/// Recognises `*text`, `text*` and `*text*`.
+priv fn shape_segment(mut seg: Segment) {
+    let n = seg.ops.len()
+    if n < 2 {
+        return
+    }
+    let star_first = seg.ops[0].kind == .Star
+    let star_last = seg.ops[n - 1].kind == .Star
+    let from: u64 = if star_first { 1 } else { 0 }
+    let to: u64 = if star_last { n - 1 } else { n }
+    if (!star_first && !star_last) || from >= to {
+        return
+    }
+    let units: Vec<u32> = []
+    for i in from..to {
+        if seg.ops[i].kind != .Unit {
+            return
+        }
+        units.push(seg.ops[i].unit)
+    }
+    seg.literal = units_to_str(units, 0, units.len())
+    seg.shape = if star_first && star_last { .Infix } else if star_first { .Suffix } else { .Prefix }
+}
+
+/// True when `hay` holds `needle`.
+priv fn bytes_contain(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false
+    }
+    let last = hay.len() - needle.len()
+    let i: u64 = 0
+    while i <= last {
+        i = std.bytes.find_byte(hay, i, last + 1, needle[0])
+        if i > last {
+            return false
+        }
+        if std.bytes.eq(hay[i..i + needle.len()], needle) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Where the segments of a pattern with a slash start and end: pairs `from, to`. A slash
+/// inside a bracket expression does not split.
+priv fn split_segments(u: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let bracket = u.len()
+    for i in 0..u.len() {
+        if u[i] == '[' {
+            bracket = i
+            break
+        }
+    }
+    let aware = false
+    for i in bracket..u.len() {
+        if u[i] == '/' {
+            aware = true
+        }
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    let scratch: Vec<u32> = []
+    while i < u.len() {
+        if aware && u[i] == '[' && !is_escaped_unit(u, 0, i) {
+            i = read_bracket(u, i, mut scratch).end
+        } else if u[i] == '/' {
+            out.push(start)
+            out.push(i)
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(start)
+    out.push(u.len())
+    out
+}
+
+/// Reads the text of a `.gitignore` file and adds its rules to `rules`, in file order.
+priv fn parse_rules(content: str, mut rules: Vec<Rule>) {
+    let text: str = strip_mark(content)
+    for line in text.split("\n") {
+        let b: [u8] = line
+        let n = b.len()
+        if n > 0 && b[n - 1] == '\r' {
+            n -= 1
+        }
+        if n == 0 || b[0] == '#' {
+            continue
+        }
+        if b[n - 1] == ' ' {
+            let end = n - 1
+            while end > 0 && b[end - 1] == ' ' {
+                end -= 1
+            }
+            let slashes: u64 = 0
+            while slashes < end && b[end - 1 - slashes] == '\\' {
+                slashes += 1
+            }
+            n = if slashes % 2 == 1 { end + 1 } else { end }
+        }
+        let start: u64 = 0
+        let negated = n > 0 && b[0] == '!'
+        if negated {
+            start = 1
+        }
+        let dir_only = n > start && b[n - 1] == '/'
+        if dir_only {
+            n -= 1
+        }
+        let pattern: str = line[start..n].clone()
+        let u = to_units(pattern)
+        if is_escaped_unit(u, 0, u.len()) {
+            continue
+        }
+        let has_slash = false
+        for c in u {
+            if c == '/' {
+                has_slash = true
+            }
+        }
+        let segments: Vec<Segment> = []
+        if !has_slash {
+            segments.push(Segment { kind: .Globstar })
+            let seg = to_segment(u, 0, u.len())
+            if seg.kind != .Globstar {
+                segments.push(seg)
+            }
+        } else {
+            let body: Vec<u32> = []
+            let skip: u64 = if u.len() > 0 && u[0] == '/' { 1 } else { 0 }
+            for i in skip..u.len() {
+                body.push(u[i])
+            }
+            let bounds = split_segments(body)
+            let parts = bounds.len() / 2
+            for p in 0..parts {
+                let from = bounds[p * 2]
+                let to = bounds[p * 2 + 1]
+                if p + 1 < parts && to - from >= 3 && body[to - 1] == '\\' {
+                    let stars = true
+                    for i in from..to - 1 {
+                        if body[i] != '*' {
+                            stars = false
+                        }
+                    }
+                    if stars {
+                        segments.push(Segment { kind: .AnyDirectory })
+                        segments.push(Segment { kind: .Globstar })
+                        continue
+                    }
+                }
+                let seg = to_segment(body, from, to)
+                let after_globstar = segments.len() > 0 && segments[segments.len() - 1].kind == .Globstar
+                if !(seg.kind == .Globstar && after_globstar) {
+                    segments.push(seg)
+                }
+            }
+        }
+        if segments.len() > MAX_SEGMENTS {
+            continue
+        }
+        rules.push(Rule { negated, dir_only, segments })
+    }
+}
+
+/// `content` without a leading byte order mark.
+priv fn strip_mark(content: str) -> str {
+    let b: [u8] = content
+    if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+        return content[3..].clone()
+    }
+    content.clone()
+}
+
+/// A position in a name read as UTF-16 units: twice the byte index, plus one when it
+/// stands between the two units of a character outside the basic plane.
+priv fn name_unit(b: [u8], pos: u64) -> u32 {
+    let i = pos / 2
+    let c = b[i]
+    if c < 0x80 {
+        return c.to_u32()
+    }
+    let cp = code_point_at(b, i)
+    if cp < 0x10000 {
+        return cp
+    }
+    let v = cp - 0x10000
+    if pos % 2 == 0 { 0xD800 + (v >> 10) } else { 0xDC00 + (v & 0x3FF) }
+}
+
+priv fn name_next(b: [u8], pos: u64) -> u64 {
+    let i = pos / 2
+    let c = b[i]
+    if c < 0x80 {
+        return pos + 2
+    }
+    let len = utf8_len(c)
+    if len == 4 && pos % 2 == 0 {
+        return pos + 1
+    }
+    let next = i + len
+    if next > b.len() { b.len() * 2 } else { next * 2 }
+}
+
+/// True when the whole of `name` matches the wildcard program of `seg`.
+priv fn wild_matches(seg: Segment, name: [u8]) -> bool {
+    let ops: [WildOp] = seg.ops
+    let end = name.len() * 2
+    let pos: u64 = 0
+    let pc: u64 = 0
+    let star_pc: u64 = ops.len()
+    let star_pos: u64 = 0
+    loop {
+        if pc < ops.len() {
+            let op = ops[pc]
+            if op.kind == .Star {
+                star_pc = pc
+                star_pos = pos
+                pc += 1
+                continue
+            }
+            if op.kind != .Never && pos < end {
+                let c = name_unit(name, pos)
+                let ok = match op.kind {
+                    .Any => true,
+                    .Unit => c == op.unit,
+                    _ => in_ranges(seg.ranges, op, c),
+                }
+                if ok {
+                    pos = name_next(name, pos)
+                    pc += 1
+                    continue
+                }
+            }
+        } else if pos == end {
+            return true
+        }
+        if star_pc == ops.len() || star_pos >= end {
+            return false
+        }
+        star_pos = name_next(name, star_pos)
+        pos = star_pos
+        pc = star_pc + 1
+    }
+}
+
+priv fn in_ranges(ranges: [u32], op: WildOp, c: u32) -> bool {
+    let k = op.from.to_u64()
+    let stop = k + op.count.to_u64() * 2
+    while k < stop {
+        if c >= ranges[k] && c <= ranges[k + 1] {
+            return !op.negated
+        }
+        k += 2
+    }
+    op.negated
+}
+
+/// True when a directory entry called `name` matches `seg`.
+priv fn segment_matches(seg: Segment, name: str) -> bool {
+    match seg.kind {
+        .Globstar => true,
+        .AnyDirectory => true,
+        .Literal => seg.literal == name,
+        .Wild => match seg.shape {
+            .General => wild_matches(seg, name),
+            .Suffix => name.ends_with(seg.literal),
+            .Prefix => name.starts_with(seg.literal),
+            .Infix => bytes_contain(name, seg.literal),
+        },
+    }
+}

@@ -1,0 +1,463 @@
+namespace fknip.eval
+
+// JavaScript's conversions between kinds of values, and its comparisons.
+
+/// True for a value the evaluator did not compute: operations on it give it back.
+@inline
+priv fn is_unknown(ev: Evaluator, v: u32) -> bool {
+    if ev.doc.kind(v) != .Opaque {
+        return false
+    }
+    let tag = ev.doc.tag(v)
+    tag == TAG_NONE || tag == TAG_PROMISE
+}
+
+/// True for what `typeof` calls a function.
+priv fn is_callable(ev: Evaluator, v: u32) -> bool {
+    let k = ev.doc.kind(v)
+    if k == .Func {
+        return true
+    }
+    k == .Opaque && ev.doc.tag(v) == TAG_NAMESPACE && ns_is_function(ev.doc.tag_b(v))
+}
+
+/// True for what JavaScript calls an object: not a primitive.
+priv fn is_object_like(ev: Evaluator, v: u32) -> bool {
+    let k = ev.doc.kind(v)
+    if k == .Object || k == .Array || k == .Func {
+        return true
+    }
+    if k != .Opaque {
+        return false
+    }
+    let tag = ev.doc.tag(v)
+    tag != TAG_SYMBOL && tag != TAG_BIGINT
+}
+
+/// `typeof v` as text. Unknown values say `"object"`: callers that care check `is_unknown`.
+priv fn type_name(ev: Evaluator, v: u32) -> str {
+    match ev.doc.kind(v) {
+        .Undefined => "undefined",
+        .Null => "object",
+        .Bool => "boolean",
+        .Num => "number",
+        .Str => "string",
+        .Array => "object",
+        .Object => "object",
+        .Func => "function",
+        .Opaque => {
+            let tag = ev.doc.tag(v)
+            if tag == TAG_SYMBOL {
+                "symbol"
+            } else if tag == TAG_BIGINT {
+                "bigint"
+            } else if tag == TAG_NAMESPACE && ns_is_function(ev.doc.tag_b(v)) {
+                "function"
+            } else {
+                "object"
+            }
+        },
+    }
+}
+
+/// Orders two strings the way JavaScript's `<` and the default `sort` do: by UTF-16 code
+/// units. That is the order of the bytes, except that a character outside the basic plane
+/// (a surrogate pair in UTF-16) comes before the characters U+E000 to U+FFFF.
+priv fn utf16_order(a: str, b: str) -> std.Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        if x[i] != y[i] {
+            if x[i] >= 0xf0 && (y[i] == 0xee || y[i] == 0xef) {
+                return .Less
+            }
+            if y[i] >= 0xf0 && (x[i] == 0xee || x[i] == 0xef) {
+                return .Greater
+            }
+            return if x[i] < y[i] { .Less } else { .Greater }
+        }
+    }
+    if x.len() == y.len() { .Equal } else if x.len() < y.len() { .Less } else { .Greater }
+}
+
+/// `-x`, also for zero.
+@inline
+priv fn neg(x: f64) -> f64 {
+    std.f64.from_bits(std.f64.to_bits(x) ^ 0x8000_0000_0000_0000)
+}
+
+/// True for the name of a property that listings leave out: a private name (`#x`) or a
+/// symbol. Their internal names start with the byte 1, which no property name written in a
+/// program starts with: `\x01#x`, `\x01@description`.
+priv fn is_hidden_name(name: str) -> bool {
+    name.starts_with("\x01")
+}
+
+/// What `typeof` says for unknown value `v` when the evaluator knows that much: the
+/// reason of such a value starts with `number:`, `string:` or `function:`. Empty otherwise.
+priv fn unknown_type(ev: Evaluator, v: u32) -> str {
+    if ev.doc.tag(v) != TAG_NONE {
+        return ""
+    }
+    let why = ev.sym_names[ev.doc.tag_b(v)]
+    if why.starts_with("number:") {
+        return "number"
+    }
+    if why.starts_with("string:") {
+        return "string"
+    }
+    if why.starts_with("function:") {
+        return "function"
+    }
+    ""
+}
+
+/// `Number(v)`.
+priv fn to_number(mut ev: Evaluator, v: u32) -> f64 {
+    match ev.doc.kind(v) {
+        .Undefined => std.f64.NAN,
+        .Null => 0.0,
+        .Bool => if v == fknip.data.TRUE { 1.0 } else { 0.0 },
+        .Num => ev.doc.as_num(v),
+        .Str => text_to_number(ev.doc.as_str(v)),
+        .Array => {
+            let s = to_str(mut ev, v)
+            if ev.doc.kind(s) == .Str { text_to_number(ev.doc.as_str(s)) } else { std.f64.NAN }
+        },
+        .Object => std.f64.NAN,
+        .Func => std.f64.NAN,
+        .Opaque => std.f64.NAN,
+    }
+}
+
+/// `Number(s)` for a string: white space around is ignored, the empty string is 0, hex,
+/// octal and binary prefixes count, anything else that is not a decimal number is NaN.
+priv fn text_to_number(s: str) -> f64 {
+    let t = fknip.text.trim(s)
+    let b: [u8] = t
+    let n = b.len()
+    if n == 0 {
+        return 0.0
+    }
+    if t == "Infinity" || t == "+Infinity" {
+        return std.f64.INFINITY
+    }
+    if t == "-Infinity" {
+        return std.f64.NEG_INFINITY
+    }
+    if n > 2 && b[0] == '0' && (b[1] == 'x' || b[1] == 'X' || b[1] == 'o' || b[1] == 'O' || b[1] == 'b' || b[1] == 'B') {
+        for i in 2..n {
+            if !std.text.is_ascii_hexdigit(b[i]) {
+                return std.f64.NAN
+            }
+        }
+        return fknip.syntax.number_text_value(t)
+    }
+    // sign? digits [. digits] [e sign? digits]
+    let i: u64 = 0
+    if b[i] == '+' || b[i] == '-' {
+        i += 1
+    }
+    let digits: u64 = 0
+    while i < n && b[i] >= '0' && b[i] <= '9' {
+        i += 1
+        digits += 1
+    }
+    if i < n && b[i] == '.' {
+        i += 1
+        while i < n && b[i] >= '0' && b[i] <= '9' {
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 {
+        return std.f64.NAN
+    }
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        i += 1
+        if i < n && (b[i] == '+' || b[i] == '-') {
+            i += 1
+        }
+        let exp_digits: u64 = 0
+        while i < n && b[i] >= '0' && b[i] <= '9' {
+            i += 1
+            exp_digits += 1
+        }
+        if exp_digits == 0 {
+            return std.f64.NAN
+        }
+    }
+    if i != n {
+        return std.f64.NAN
+    }
+    let from: u64 = if b[0] == '+' { 1 } else { 0 }
+    std.num.parse_f64_bytes(b[from..n]) ?? std.f64.NAN
+}
+
+/// `ToInt32(x)`.
+priv fn to_int32(x: f64) -> i32 {
+    to_uint32(x).to_i32()
+}
+
+/// `ToUint32(x)`.
+priv fn to_uint32(x: f64) -> u32 {
+    if x.is_nan() || x.is_infinite() {
+        return 0
+    }
+    let t = std.f64.trunc(x)
+    if t >= 0.0 && t < 4294967296.0 {
+        return t.to_u32()
+    }
+    let m = std.f64.rem_euclid(t, 4294967296.0)
+    m.to_u64().to_u32()
+}
+
+/// `String(v)` as a string value. An unknown value comes back as it is: check `is_str`.
+priv fn to_str(mut ev: Evaluator, v: u32) -> u32 {
+    match ev.doc.kind(v) {
+        .Str => v,
+        .Undefined => sym_text(mut ev, S_UNDEFINED),
+        .Null => ev.doc.add_str("null"),
+        .Bool => ev.doc.add_str(if v == fknip.data.TRUE { "true" } else { "false" }),
+        .Num => {
+            let t = fknip.data.js_number_text(ev.doc.as_num(v))
+            ev.doc.add_str(t)
+        },
+        .Array => join_array(mut ev, v, ",", 0),
+        .Object => {
+            if ev.doc.is_marked(v) {
+                // A class instance may print itself: not computed.
+                if instance_class(ev, v) != 0 {
+                    return opaque_why(mut ev, "text of a class instance")
+                }
+            }
+            ev.doc.add_str("[object Object]")
+        },
+        .Func => {
+            let text = if ev.is_script { function_text(mut ev, v) } else { "function () { [native code] }" }
+            ev.doc.add_str(text)
+        },
+        .Opaque => {
+            let tag = ev.doc.tag(v)
+            let a = ev.doc.tag_a(v)
+            if tag == TAG_REGEXP {
+                let t: str = "/"
+                t.push(ev.doc.as_str(ev.doc.get(a, "source")))
+                t.push("/")
+                t.push(ev.doc.as_str(ev.doc.get(a, "flags")))
+                ev.doc.add_str(t)
+            } else if tag == TAG_URL || tag == TAG_BIGINT {
+                a
+            } else if tag == TAG_BYTES && ev.doc.is_str(a) {
+                a
+            } else if tag == TAG_ERROR {
+                let t: str = ""
+                t.push(ev.doc.as_str(ev.doc.get(a, "name")))
+                let m = ev.doc.as_str(ev.doc.get(a, "message"))
+                if m.len() > 0 {
+                    t.push(": ")
+                    t.push(m)
+                }
+                ev.doc.add_str(t)
+            } else if tag == TAG_SYMBOL {
+                let t: str = "Symbol("
+                t.push(ev.doc.as_str(a))
+                t.push(")")
+                ev.doc.add_str(t)
+            } else if tag == TAG_MAP {
+                ev.doc.add_str("[object Map]")
+            } else if tag == TAG_SET {
+                ev.doc.add_str("[object Set]")
+            } else if tag == TAG_NONE || tag == TAG_PROMISE {
+                v
+            } else if ev.is_script && tag == TAG_NAMESPACE && is_callable(ev, v) {
+                ev.doc.add_str("function ${ns_label(ev.doc.tag_b(v))}() { [native code] }")
+            } else {
+                opaque_why(mut ev, "text of a built-in")
+            }
+        },
+    }
+}
+
+/// `arr.join(sep)`: `null` and `undefined` items are empty. An unknown item makes the
+/// whole text unknown.
+priv fn join_array(mut ev: Evaluator, arr: u32, sep: str, level: u32) -> u32 {
+    let n = ev.doc.len(arr)
+    if n == 0 {
+        return ev.empty_str
+    }
+    if level > 50 {
+        return opaque_why(mut ev, "nested too deep to print")
+    }
+    // Counted as work; the caller's next step ends the run when the budget is spent.
+    ev.steps += 1 + n / 8
+    if ev.steps > ev.step_limit {
+        return opaque_why(mut ev, "too large to print")
+    }
+    let out: str = ""
+    for i in 0..n {
+        if i > 0 {
+            out.push(sep)
+        }
+        let item = ev.doc.item(arr, i)
+        let k = ev.doc.kind(item)
+        if k == .Undefined || k == .Null {
+            continue
+        }
+        let s = if k == .Array { join_array(mut ev, item, ",", level + 1) } else { to_str(mut ev, item) }
+        if ev.doc.kind(s) != .Str {
+            return s
+        }
+        if !(ev.second_halves.len() > 0 && ev.second_halves.contains(s) && out.ends_with(ev.doc.as_str(s))) {
+            out.push(ev.doc.as_str(s))
+        }
+        if out.len() > ev.max_bytes {
+            ev.steps = ev.step_limit + 1
+            return opaque_why(mut ev, "too large to print")
+        }
+    }
+    ev.doc.add_str(out)
+}
+
+/// The value used as a property key: a symbol number. `NO_KEY` for an unknown value.
+priv fn to_key(mut ev: Evaluator, v: u32) -> u32 {
+    let k = ev.doc.kind(v)
+    if k == .Str {
+        let found = known_sym(ev, ev.doc.as_str(v))
+        if found != NO_KEY {
+            return found
+        }
+        let owned: str = ""
+        owned.push(ev.doc.as_str(v))
+        return intern(mut ev, owned)
+    }
+    if k == .Opaque && ev.doc.tag(v) == TAG_SYMBOL {
+        let owned: str = "\x01@"
+        owned.push(ev.doc.as_str(ev.doc.tag_a(v)))
+        return intern(mut ev, owned)
+    }
+    let s = to_str(mut ev, v)
+    if ev.doc.kind(s) != .Str {
+        return NO_KEY
+    }
+    let owned: str = ""
+    owned.push(ev.doc.as_str(s))
+    intern(mut ev, owned)
+}
+
+priv const NO_KEY: u32 = 0xffff_ffff
+
+/// `a === b`.
+priv fn strict_equals(ev: Evaluator, a: u32, b: u32) -> bool {
+    let ka = ev.doc.kind(a)
+    if ka != ev.doc.kind(b) {
+        return false
+    }
+    match ka {
+        .Undefined => true,
+        .Null => true,
+        .Bool => a == b,
+        .Num => ev.doc.as_num(a) == ev.doc.as_num(b),
+        .Str => ev.doc.as_str(a) == ev.doc.as_str(b),
+        .Array => a == b,
+        .Object => a == b,
+        .Func => a == b || ev.doc.func_payload(a) == ev.doc.func_payload(b),
+        .Opaque => {
+            if a == b {
+                return true
+            }
+            let tag = ev.doc.tag(a)
+            if tag != ev.doc.tag(b) {
+                return false
+            }
+            if tag == TAG_NAMESPACE {
+                return ev.doc.tag_b(a) == ev.doc.tag_b(b)
+            }
+            if tag == TAG_BIGINT {
+                return ev.doc.as_str(ev.doc.tag_a(a)) == ev.doc.as_str(ev.doc.tag_a(b))
+            }
+            false
+        },
+    }
+}
+
+/// `a == b`.
+priv fn loose_equals(mut ev: Evaluator, a: u32, b: u32) -> bool {
+    let ka = ev.doc.kind(a)
+    let kb = ev.doc.kind(b)
+    if ka == kb {
+        return strict_equals(ev, a, b)
+    }
+    let a_nullish = ka == .Undefined || ka == .Null
+    let b_nullish = kb == .Undefined || kb == .Null
+    if a_nullish || b_nullish {
+        return a_nullish && b_nullish
+    }
+    let a_prim = ka == .Num || ka == .Str || ka == .Bool
+    let b_prim = kb == .Num || kb == .Str || kb == .Bool
+    if a_prim && b_prim {
+        return to_number(mut ev, a) == to_number(mut ev, b)
+    }
+    if ev.is_script && (is_big(ev, a) || is_big(ev, b)) {
+        let x = if is_big(ev, a) { big_number(ev, a) } else { to_number(mut ev, a) }
+        let y = if is_big(ev, b) { big_number(ev, b) } else { to_number(mut ev, b) }
+        return x == y
+    }
+    if a_prim || b_prim {
+        // An object against a primitive: the object becomes its text.
+        let other = if a_prim { b } else { a }
+        let prim = if a_prim { a } else { b }
+        let s = to_str(mut ev, other)
+        if ev.doc.kind(s) != .Str {
+            return false
+        }
+        return loose_equals(mut ev, prim, s)
+    }
+    false
+}
+
+/// `Object.is`-like equality used by `includes`, `Map` and `Set`: `NaN` equals `NaN`.
+priv fn same_value_zero(ev: Evaluator, a: u32, b: u32) -> bool {
+    if ev.doc.kind(a) == .Num && ev.doc.kind(b) == .Num {
+        let x = ev.doc.as_num(a)
+        let y = ev.doc.as_num(b)
+        return x == y || (x.is_nan() && y.is_nan())
+    }
+    strict_equals(ev, a, b)
+}
+
+/// The value an object turns into before `+` or a comparison: arrays and plain objects
+/// become text, primitives stay.
+priv fn to_primitive(mut ev: Evaluator, v: u32) -> u32 {
+    let k = ev.doc.kind(v)
+    if k == .Array || k == .Object || k == .Func || k == .Opaque {
+        return to_str(mut ev, v)
+    }
+    v
+}
+
+/// An array index when number `x` is one.
+priv fn index_of_num(x: f64) -> Option<u64> {
+    if x >= 0.0 && x < 4294967295.0 && x == std.f64.trunc(x) {
+        return .Some(x.to_u64())
+    }
+    .None
+}
+
+/// An array index when `name` spells one (`"0"`, `"12"`).
+priv fn index_of_text(name: str) -> Option<u64> {
+    let b: [u8] = name
+    let n = b.len()
+    if n == 0 || n > 10 || (b[0] == '0' && n > 1) {
+        return .None
+    }
+    let x: u64 = 0
+    for c in b {
+        if c < '0' || c > '9' {
+            return .None
+        }
+        x = x * 10 + (c - '0').to_u64()
+    }
+    if x >= 4294967295 { .None } else { .Some(x) }
+}

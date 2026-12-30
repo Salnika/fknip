@@ -1,0 +1,218 @@
+namespace fknip.plugins.astro
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: source directory, aliases, image service, Lunaria" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"astro":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/astro.config.mjs", "import { defineConfig, passthroughImageService as p } from \"astro/config\"; import path from \"node:path\"; import { fileURLToPath } from \"node:url\"; import lunaria from \"@lunariajs/starlight\"; export default defineConfig({ srcDir: \"./source\", image: { service: { entrypoint: \"./img.ts\" } }, integrations: [lunaria({ configPath: \"./lun.json\" })], vite: { resolve: { alias: { \"@\": \"./source\", \"~\": path.resolve(\"./lib\"), \"#x\": fileURLToPath(new URL(\"./u\", import.meta.url)), \"@\": \"./again\", e: \"\" } } } });")?
+        fknip.plugins.fixture_put("/p/node_modules/astro/package.json", r#"{"name":"astro","main":"index.js"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/astro/index.js", "exports.x = 1")?
+        fknip.plugins.fixture_put("/p/node_modules/astro/config.js", "exports.x = 1")?
+        fknip.plugins.fixture_put("/p/node_modules/@lunariajs/starlight/package.json", r#"{"name":"@lunariajs/starlight","main":"index.js"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/@lunariajs/starlight/index.js", "module.exports = () => ({}); module.exports.default = module.exports;")?
+        assert found("astro", [])? == [
+            "entry:./source/content/config.{js,mjs,mts,ts}",
+            "entry:./source/content.config.{js,mjs,mts,ts}",
+            "entry:./source/pages/**/*.{astro,mdx,js,ts} production",
+            "entry:!src/pages/**/_* production",
+            "entry:!src/pages/**/_*/** production",
+            "entry:./source/content/**/*.mdx production",
+            "entry:./source/middleware.{js,ts} production",
+            "entry:./source/middleware/index.{js,ts} production",
+            "entry:./source/actions/index.{js,ts} production",
+            "entry:./source/live.config.{js,mjs,mts,ts} production",
+            "alias:@/* dir=/p",
+            "alias:~/* dir=/p",
+            "alias:#x dir=/p",
+            "alias:#x/* dir=/p",
+            "deferResolveEntry:./img.ts production dir=/p",
+            "entry:/p/astro.config.mjs",
+            "alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve_from_ast: the three entry points of an image service" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"astro":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/astro.config.mjs", r#"import { defineConfig } from "astro/config"; export default defineConfig({ image: { service: { build: { entrypoint: "./b.ts" }, runtime: { entrypoint: "./r.ts" }, entrypoint: "astro/x" } } });"#)?
+        fknip.plugins.fixture_put("/p/node_modules/astro/package.json", r#"{"name":"astro","main":"index.js"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/astro/index.js", "exports.defineConfig = a => a")?
+        fknip.plugins.fixture_put("/p/node_modules/astro/config.js", "exports.defineConfig = a => a")?
+        assert found("astro", [])? == [
+            "entry:src/content/config.{js,mjs,mts,ts}",
+            "entry:src/content.config.{js,mjs,mts,ts}",
+            "entry:src/pages/**/*.{astro,mdx,js,ts} production",
+            "entry:!src/pages/**/_* production",
+            "entry:!src/pages/**/_*/** production",
+            "entry:src/content/**/*.mdx production",
+            "entry:src/middleware.{js,ts} production",
+            "entry:src/middleware/index.{js,ts} production",
+            "entry:src/actions/index.{js,ts} production",
+            "entry:src/live.config.{js,mjs,mts,ts} production",
+            "deferResolveEntry:./b.ts production dir=/p",
+            "deferResolveEntry:./r.ts production dir=/p",
+            "dependency:sharp optional",
+            "entry:/p/astro.config.mjs",
+            "alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve_from_ast: an image service that is not spelled out" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"astro":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/astro.config.mjs", r#"const x = "./a.ts"; export default { image: { service: { entrypoint: x } } };"#)?
+        assert found("astro", [])? == [
+            "entry:src/content/config.{js,mjs,mts,ts}",
+            "entry:src/content.config.{js,mjs,mts,ts}",
+            "entry:src/pages/**/*.{astro,mdx,js,ts} production",
+            "entry:!src/pages/**/_* production",
+            "entry:!src/pages/**/_*/** production",
+            "entry:src/content/**/*.mdx production",
+            "entry:src/middleware.{js,ts} production",
+            "entry:src/middleware/index.{js,ts} production",
+            "entry:src/actions/index.{js,ts} production",
+            "entry:src/live.config.{js,mjs,mts,ts} production",
+            "dependency:sharp optional",
+            "entry:/p/astro.config.mjs",
+            "alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve_from_ast: aliases of a configuration that is a function" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"astro":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/astro.config.mjs", r#"export default (() => ({ vite: { resolve: { alias: { q: "./q" } } } }));"#)?
+        assert found("astro", [])? == [
+            "entry:src/content/config.{js,mjs,mts,ts}",
+            "entry:src/content.config.{js,mjs,mts,ts}",
+            "entry:src/pages/**/*.{astro,mdx,js,ts} production",
+            "entry:!src/pages/**/_* production",
+            "entry:!src/pages/**/_*/** production",
+            "entry:src/content/**/*.mdx production",
+            "entry:src/middleware.{js,ts} production",
+            "entry:src/middleware/index.{js,ts} production",
+            "entry:src/actions/index.{js,ts} production",
+            "entry:src/live.config.{js,mjs,mts,ts} production",
+            "alias:q/* dir=/p",
+            "dependency:sharp optional",
+            "entry:/p/astro.config.mjs",
+            "alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve: `astro check` with options in between" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"astro":"1"},"scripts":{"a":"npx astro --root x check"}}"#)?
+        fknip.plugins.fixture_put("/p/astro.config.mjs", "export default {};")?
+        assert found("astro", [])? == [
+            "entry:src/content/config.{js,mjs,mts,ts}",
+            "entry:src/content.config.{js,mjs,mts,ts}",
+            "entry:src/pages/**/*.{astro,mdx,js,ts} production",
+            "entry:!src/pages/**/_* production",
+            "entry:!src/pages/**/_*/** production",
+            "entry:src/content/**/*.mdx production",
+            "entry:src/middleware.{js,ts} production",
+            "entry:src/middleware/index.{js,ts} production",
+            "entry:src/actions/index.{js,ts} production",
+            "entry:src/live.config.{js,mjs,mts,ts} production",
+            "dependency:sharp optional",
+            "entry:/p/astro.config.mjs",
+            "alias:/* dir=/p",
+            "dependency:@astrojs/check",
+        ]
+    }
+}
+
+test "resolve: scripts that only look like `astro check`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"astro":"1"},"scripts":{"a":"myastro check","b":"astro checker"}}"#)?
+        fknip.plugins.fixture_put("/p/astro.config.mjs", "export default {};")?
+        assert found("astro", [])? == [
+            "entry:src/content/config.{js,mjs,mts,ts}",
+            "entry:src/content.config.{js,mjs,mts,ts}",
+            "entry:src/pages/**/*.{astro,mdx,js,ts} production",
+            "entry:!src/pages/**/_* production",
+            "entry:!src/pages/**/_*/** production",
+            "entry:src/content/**/*.mdx production",
+            "entry:src/middleware.{js,ts} production",
+            "entry:src/middleware/index.{js,ts} production",
+            "entry:src/actions/index.{js,ts} production",
+            "entry:src/live.config.{js,mjs,mts,ts} production",
+            "dependency:sharp optional",
+            "entry:/p/astro.config.mjs",
+            "alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve: `astro check` does not count in production" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"astro":"1"},"scripts":{"a":"astro check"}}"#)?
+        fknip.plugins.fixture_put("/p/astro.config.mjs", "export default {};")?
+        assert found("astro", ["--production"])? == [
+            "entry:src/content/config.{js,mjs,mts,ts}",
+            "entry:src/content.config.{js,mjs,mts,ts}",
+            "entry:src/pages/**/*.{astro,mdx,js,ts} production",
+            "entry:!src/pages/**/_* production",
+            "entry:!src/pages/**/_*/** production",
+            "entry:src/content/**/*.mdx production",
+            "entry:src/middleware.{js,ts} production",
+            "entry:src/middleware/index.{js,ts} production",
+            "entry:src/actions/index.{js,ts} production",
+            "entry:src/live.config.{js,mjs,mts,ts} production",
+            "dependency:sharp optional",
+            "entry:/p/astro.config.mjs",
+            "alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve: the vite plugin says where `/x` starts when it is on" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"astro":"1","vite":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/astro.config.mjs", "export default {};")?
+        assert found("astro", [])? == [
+            "entry:src/content/config.{js,mjs,mts,ts}",
+            "entry:src/content.config.{js,mjs,mts,ts}",
+            "entry:src/pages/**/*.{astro,mdx,js,ts} production",
+            "entry:!src/pages/**/_* production",
+            "entry:!src/pages/**/_*/** production",
+            "entry:src/content/**/*.mdx production",
+            "entry:src/middleware.{js,ts} production",
+            "entry:src/middleware/index.{js,ts} production",
+            "entry:src/actions/index.{js,ts} production",
+            "entry:src/live.config.{js,mjs,mts,ts} production",
+            "dependency:sharp optional",
+            "entry:/p/astro.config.mjs",
+        ]
+    }
+}
+
+test "resolve_inputs: `--config` without `--root`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1"},"gitHooks":{"h0":"astro build --config conf/a.mjs","h1":"astro dev --root docs --config conf/b.mjs","h2":"astro check"}}"#)?
+        assert found("yorkie", [])? == [
+            "dependency:yorkie",
+            "binary:astro",
+            "binary:astro",
+            "binary:astro",
+        ]
+    }
+}

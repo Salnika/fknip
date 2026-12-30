@@ -1,0 +1,75 @@
+namespace fknip.eval
+
+// What is known of installed packages that are not evaluated, or that cannot be evaluated
+// because they look at the machine.
+
+/// The C library is found by reading the running program, which here is not Node: what
+/// `detect-libc` answers, asked in a way the evaluator can follow.
+priv const DETECT_LIBC: str = "const fs = require('fs')\nconst GLIBC = 'glibc', MUSL = 'musl'\nlet found = null\nif (process.platform === 'linux') {\n  found = GLIBC\n  try { if (fs.readdirSync('/lib').some(name => name.startsWith('ld-musl-'))) found = MUSL } catch {}\n}\nconst familySync = () => found\nconst isNonGlibcLinuxSync = () => found !== null && found !== GLIBC\nmodule.exports = { GLIBC, MUSL, familySync, family: async () => found, isNonGlibcLinuxSync, isNonGlibcLinux: async () => isNonGlibcLinuxSync(), versionSync: () => null, version: async () => null }\n"
+
+/// webpack and its plugins check their options with `schema-utils`, which has ajv write and
+/// compile a program for each schema. All that can come of it is an error for options the
+/// tool refuses, and it takes longer than the rest of a configuration.
+priv const SCHEMA_UTILS: str = "class ValidationError extends Error {}\nconst validate = () => {}\nmodule.exports = { __esModule: true, default: validate, validate, ValidationError, enableValidation: validate, disableValidation: validate, needValidate: () => false }\n"
+
+/// The source evaluated in place of the file `path` of a package; `.None` for nearly every
+/// file.
+priv fn stand_in_source(path: str) -> Option<str> {
+    if path.ends_with("/node_modules/detect-libc/lib/detect-libc.js") {
+        return .Some("$DETECT_LIBC")
+    }
+    if path.ends_with("/node_modules/schema-utils/dist/validate.js") {
+        return .Some("$SCHEMA_UTILS")
+    }
+    .None
+}
+
+/// The version of the package the file `path` belongs to; empty when it does not say.
+priv fn package_version(path: str) -> str needs { std.sys.Fs } {
+    let dir: str = fknip.vfs.dirname(path).to_owned()
+    while fknip.vfs.is_in_node_modules(dir) {
+        if fknip.vfs.read_text("$dir/package.json") is .Some(text) {
+            let .Ok(doc) = try fknip.data.parse_json(text) else {
+                return ""
+            }
+            let version = doc.get(doc.root, "version")
+            if doc.is_str(version) {
+                return doc.as_str(version).to_owned()
+            }
+        }
+        dir = fknip.vfs.dirname(dir).to_owned()
+    }
+    ""
+}
+
+/// Member `key` of the unknown value `obj`. The exports of a package that was not evaluated
+/// still have a `version` (and TypeScript's a `versionMajorMinor`): plugins refuse to work
+/// with a package whose version does not suit them.
+priv fn unknown_member(mut ev: Evaluator, obj: u32, key: u32) -> u32 needs { std.sys.Fs } {
+    let why = ev.doc.tag_b(obj)
+    let name = ev.doc.tag_a(obj)
+    if name == 0 || name == S_DEFAULT {
+        let is_minor = ev.sym_names[key] == "versionMajorMinor"
+        if key == S_VERSION || is_minor {
+            if ev.unknown_modules.lookup(why) is .Some(m) {
+                let version = package_version(ev.modules[m].path)
+                if is_minor {
+                    let parts: Vec<str> = version.split(".")
+                    version = if parts.len() > 1 { "${parts[0]}.${parts[1]}" } else { "" }
+                }
+                if version.len() > 0 {
+                    return ev.doc.add_str(version)
+                }
+            }
+        }
+    }
+    opaque(mut ev, key, why)
+}
+
+/// True for an unknown truth value that is more likely false: whether an unknown number is
+/// above or below another one. The code behind such a test is written for one range of
+/// versions or sizes; the way without it is the ordinary one.
+@inline
+priv fn is_unlikely(ev: Evaluator, v: u32) -> bool {
+    ev.doc.tag_b(v) == ev.unlikely
+}

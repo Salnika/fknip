@@ -1,0 +1,109 @@
+namespace fknip.plugins.vercel
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("vercel ") {
+            out.push(line[7..].clone())
+        }
+    }
+    out
+}
+
+test "vercel: the functions, the middleware and the commands" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vercel":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vercel.json", r#"{"ignoreCommand":"ignore-tool","installCommand":"install-tool","buildCommand":"build-tool","devCommand":null,"functions":{"api/a.ts":{"includeFiles":"data/**"},"api/b.ts":{"maxDuration":3}}}"#)?
+        assert inputs_found([])? == [
+            "binary:ignore-tool optional",
+            "binary:install-tool optional",
+            "binary:build-tool",
+            "entry:api/**/*.{js,mjs,ts,tsx} production",
+            "entry:!api/**/{_,.}* production",
+            "entry:!api/**/{_,.}*/** production",
+            "entry:!api/**/*.d.ts production",
+            "entry:middleware.{js,ts} production",
+            "entry:data/** production",
+            "entry:/p/vercel.json",
+        ]
+    }
+}
+
+test "vercel: builds list everything" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vercel":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vercel.json", r#"{"ignoreCommand":"i","buildCommand":"b","builds":[{"src":"a.js","use":"@vercel/node"},{"src":"public/**","use":"@vercel/static"},{"src":"x/package.json","use":"@vercel/static-build"},{"use":"@vercel/node"}]}"#)?
+        assert inputs_found([])? == [
+            "binary:i optional",
+            "entry:a.js production",
+            "entry:/p/vercel.json",
+        ]
+    }
+}
+
+test "vercel: services list their entrypoints" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vercel":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vercel.json", r#"{"services":{"web":{"root":"web/","entrypoint":"./src/index.ts"},"docs":{"root":"docs"}},"functions":{"a.ts":{"includeFiles":"x"}}}"#)?
+        assert inputs_found([])? == [
+            "entry:web/src/index.ts production",
+            "entry:/p/vercel.json",
+        ]
+    }
+}
+
+test "vercel: a proxy replaces the middleware" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vercel":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vercel.json", r#"{"proxy":{"entrypoint":"proxy.ts"},"framework":"remix"}"#)?
+        assert inputs_found([])? == [
+            "entry:proxy.ts production",
+            "entry:/p/vercel.json",
+        ]
+    }
+}
+
+test "vercel: a framework without functions or middleware" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vercel":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vercel.json", r#"{"framework":"storybook"}"#)?
+        assert inputs_found([])? == [
+            "entry:/p/vercel.json",
+        ]
+    }
+}
+
+test "vercel: a configuration module that exports config" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vercel":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vercel.ts", "export const config = { framework: 'nextjs', buildCommand: 'b2' }")?
+        assert inputs_found([])? == [
+            "binary:b2",
+            "entry:api/**/*.{js,mjs,ts,tsx} production",
+            "entry:!api/**/{_,.}* production",
+            "entry:!api/**/{_,.}*/** production",
+            "entry:!api/**/*.d.ts production",
+            "entry:middleware.{js,ts} production",
+            "entry:/p/vercel.ts",
+        ]
+    }
+}
+
+test "vercel: turned on by its configuration file" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p"}"#)?
+        fknip.plugins.fixture_put("/p/vercel.toml", "buildCommand = \"b3\"\n")?
+        assert inputs_found([])? == [
+            "binary:b3",
+            "entry:api/**/*.{js,mjs,ts,tsx} production",
+            "entry:!api/**/{_,.}* production",
+            "entry:!api/**/{_,.}*/** production",
+            "entry:!api/**/*.d.ts production",
+            "entry:middleware.{js,ts} production",
+            "entry:/p/vercel.toml",
+        ]
+    }
+}

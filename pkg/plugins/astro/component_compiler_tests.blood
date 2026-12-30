@@ -1,0 +1,29 @@
+namespace fknip.plugins.astro
+
+// The expected values are what knip's own compilers answer for the same text.
+
+test "compile_astro: front matter, scripts and style sheets" {
+    // frontmatter
+    assert compile_astro("---\r\nimport X from './X.astro';\r\n---\r\n<X/><script src=\"./a.js\"></script>") == "import X from './X.astro';\nimport \"./a.js\";"
+    // props
+    assert compile_astro("---\ninterface Props { a: string }\nconst { a } = Astro.props;\n---\n<p>{a}</p>") == "interface Props { a: string }\nconst { a } = Astro.props;\ntype __knip_astro_props = Props;"
+    // props without use
+    assert compile_astro("---\ntype Props = {};\n---\n<p/>") == "type Props = {};"
+    // scripts
+    assert compile_astro("<script>\nimport './x';\n</script>\n<script src='./b.js' ></script><script is:inline src=\"./no.js\"></script><script src=c.js></script><!-- <script src=\"./d.js\"></script> --><script src=\"//cdn/x.js\"></script><script src={e}></script><script src=\"\"></script><style lang=\"scss\">@use './s';</style>") == "\nimport './x';\n\nimport \"./b.js\";\nimport \"c.js\";\nimport _$$0 from './s.scss';\nimport _$$1 from './_s.scss';\nimport _$$2 from './s.sass';\nimport _$$3 from './_s.sass';\nimport _$$4 from './s/_index.scss';\nimport _$$5 from './s/index.scss';\nimport _$$6 from './s/_index.sass';\nimport _$$7 from './s/index.sass';"
+    // empty frontmatter
+    assert compile_astro("---\n\n---\n<script>let a;</script>") == "let a;"
+    // no end
+    assert compile_astro("---\nimport './a';\n<p/>") == ""
+    // not at the start
+    assert compile_astro("\n---\nimport './a';\n---\n") == ""
+}
+
+test "compile_astro_mdx: imports outside code, then the layout" {
+    // layout
+    assert compile_astro_mdx("---\nlayout: '../L.astro'\n---\nimport A from './A.astro'\n\n```js\nimport no from 'no'\n```\n\n`import('x')` text\n\nexport { b } from './b'\nimport {\n c\n} from \"./c\"") == "import A from './A.astro'\nimport {\n c\n} from \"./c\"\nimport layout from \"../L.astro\";"
+    // layout only
+    assert compile_astro_mdx("---\nlayout: \"../L.astro\"\n---\ntext") == "import layout from \"../L.astro\";"
+    // nothing
+    assert compile_astro_mdx("# title") == ""
+}

@@ -1,0 +1,215 @@
+namespace fknip.config
+
+/// The `cycles` setting: which circular dependencies are accepted.
+pub struct CyclesConfig {
+    /// Cycles to accept, each a list of file paths; `.None` when `allow` is absent.
+    pub allow: Option<Vec<Vec<str>>> = Option.None
+    /// Whether dynamic imports take part in cycle detection; `.None` when not set.
+    pub dynamic_imports: Option<bool> = Option.None
+}
+
+/// What stands in for a file extension in `compilers` or `asyncCompilers`.
+@derive(Copy, Eq)
+pub enum CompilerKind {
+    /// `true`: use the compiler knip has for the extension.
+    BuiltIn,
+    /// A function of a JavaScript configuration.
+    Function,
+    /// Anything else an `asyncCompilers` entry holds.
+    Other,
+}
+
+/// One entry of the compilers of the configuration.
+pub struct CompilerSetting {
+    /// The extension with one leading dot: `.vue`.
+    pub extension: str
+    pub kind: CompilerKind
+    /// The value in the raw configuration (`Chief.raw`).
+    pub value: u32
+}
+
+/// One entry of `ignoreIssues`: a glob of file paths and the issue types not to report
+/// for the files it matches.
+pub struct IgnoreIssuesEntry {
+    pub pattern: str
+    pub types: Vec<fknip.model.IssueType>
+}
+
+/// The settings of a configuration that hold for the whole run (knip's `Configuration`,
+/// made by `ConfigurationChief.normalize`).
+pub struct RootConfig {
+    pub ignore: Vec<str> = []
+    pub ignore_files: Vec<str> = []
+    pub cycles: CyclesConfig = CyclesConfig {}
+    pub ignore_binaries: Vec<IgnorePattern> = []
+    pub ignore_global_binaries: bool = true
+    pub ignore_dependencies: Vec<IgnorePattern> = []
+    pub ignore_members: Vec<IgnorePattern> = []
+    pub ignore_unresolved: Vec<IgnorePattern> = []
+    pub ignore_exports_used_in_file: IgnoreExports = IgnoreExports {}
+    pub ignore_issues: Vec<IgnoreIssuesEntry> = []
+    pub ignore_workspaces: Vec<str> = []
+    pub is_include_entry_exports: bool = false
+    pub is_include_subpath_exports: bool = false
+    pub compilers: Vec<CompilerSetting> = []
+    /// The plugin settings written at the top level, in the order of the configuration.
+    pub plugins: Vec<PluginConfig> = []
+}
+
+/// The patterns of an ignore list of a configuration: its strings and regular expressions.
+priv fn patterns_of(doc: fknip.data.Doc, v: u32) -> Vec<IgnorePattern> {
+    let out: Vec<IgnorePattern> = []
+    for item in doc.items(v) {
+        if IgnorePattern.of_value(doc, item) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// The issue types an array of a configuration names.
+priv fn issue_types_of(doc: fknip.data.Doc, v: u32) -> Vec<fknip.model.IssueType> {
+    let out: Vec<fknip.model.IssueType> = []
+    for item in doc.items(v) {
+        if fknip.model.IssueType.of_key(doc.as_str(item)) is .Some(kind) {
+            out.push(kind)
+        }
+    }
+    out
+}
+
+/// knip's `normalizeCompilerExtension`: the extension with exactly one leading dot.
+priv fn compiler_extension(key: str) -> str {
+    let b: [u8] = key
+    let from: u64 = 0
+    while from < b.len() && b[from] == '.' {
+        from += 1
+    }
+    ".${key[from..]}"
+}
+
+/// Puts a compiler under its extension: a later entry for the same extension replaces
+/// the earlier one and keeps its place.
+priv fn set_compiler(mut list: Vec<CompilerSetting>, extension: str, kind: CompilerKind, value: u32) {
+    for c in mut list {
+        if c.extension == extension {
+            c.kind = kind
+            c.value = value
+            return
+        }
+    }
+    list.push(CompilerSetting { extension: "$extension", kind: kind, value: value })
+}
+
+/// knip's `normalizeCompilers`: the entries of `compilers` that are a function or `true`,
+/// then every entry of `asyncCompilers`.
+priv fn compilers_of(doc: fknip.data.Doc, root: u32) -> Vec<CompilerSetting> {
+    let out: Vec<CompilerSetting> = []
+    let sync = doc.get(root, "compilers")
+    for i in 0..doc.len(sync) {
+        let v = doc.value(sync, i)
+        let ext = compiler_extension(doc.key(sync, i))
+        if is_function(doc, v) {
+            set_compiler(mut out, ext, .Function, v)
+        } else if doc.as_bool(v) {
+            set_compiler(mut out, ext, .BuiltIn, v)
+        }
+    }
+    let async_compilers = doc.get(root, "asyncCompilers")
+    for i in 0..doc.len(async_compilers) {
+        let v = doc.value(async_compilers, i)
+        let ext = compiler_extension(doc.key(async_compilers, i))
+        let kind: CompilerKind = if is_function(doc, v) { .Function } else if doc.as_bool(v) { .BuiltIn } else { .Other }
+        set_compiler(mut out, ext, kind, v)
+    }
+    out
+}
+
+/// knip's `normalizePluginConfig`: the settings of the plugin `name` from their raw
+/// value `v`. A boolean switches the plugin; a string or an array names its
+/// configuration files; an object gives `config`, `entry` and `project`, where `project`
+/// defaults to the entry patterns that are not negated.
+pub fn plugin_config_of(doc: fknip.data.Doc, name: str, v: u32) -> PluginConfig {
+    if doc.is_bool(v) {
+        return PluginConfig { name: "$name", is_switch: true, enabled: doc.as_bool(v) }
+    }
+    if doc.is_str(v) || doc.is_array(v) {
+        let config: Option<Vec<str>> = if doc.truthy(v) { .Some(doc.str_items(v)) } else { .None }
+        return PluginConfig { name: "$name", config: config }
+    }
+    let raw_config = doc.get(v, "config")
+    let raw_entry = doc.get(v, "entry")
+    let raw_project = doc.get(v, "project")
+    let config: Option<Vec<str>> = if doc.is_undefined(raw_config) { .None } else { .Some(doc.str_items(raw_config)) }
+    let entry: Option<Vec<str>> = if doc.is_undefined(raw_entry) { .None } else { .Some(doc.str_items(raw_entry)) }
+    let project: Vec<str> = []
+    if doc.is_undefined(raw_project) {
+        for pattern in doc.str_items(raw_entry) {
+            if !pattern.starts_with("!") {
+                project.push("$pattern")
+            }
+        }
+    } else {
+        project = doc.str_items(raw_project)
+    }
+    PluginConfig { name: "$name", config: config, entry: entry, project: project }
+}
+
+/// The plugin settings among the keys of the object `v`, in its order.
+priv fn plugins_of(doc: fknip.data.Doc, v: u32) -> Vec<PluginConfig> {
+    let out: Vec<PluginConfig> = []
+    for i in 0..doc.len(v) {
+        let key = doc.key(v, i)
+        let value = doc.value(v, i)
+        if is_plugin_name(key) && !doc.is_undefined(value) {
+            out.push(plugin_config_of(doc, key, value))
+        }
+    }
+    out
+}
+
+/// knip's `ConfigurationChief.normalize`: the run-wide settings of the raw configuration
+/// `root` of `doc`, with their defaults. `include_entry_exports` and
+/// `include_subpath_exports` are the values of the command line flags, which a setting
+/// of the configuration overrides.
+pub fn RootConfig.of(doc: fknip.data.Doc, root: u32, include_entry_exports: bool, include_subpath_exports: bool) -> RootConfig {
+    let raw_cycles = doc.get(root, "cycles")
+    let cycles = CyclesConfig {}
+    let allow = doc.get(raw_cycles, "allow")
+    if doc.is_array(allow) {
+        let groups: Vec<Vec<str>> = []
+        for group in doc.items(allow) {
+            groups.push(doc.str_items(group))
+        }
+        cycles.allow = .Some(groups)
+    }
+    let dynamic = doc.get(raw_cycles, "dynamicImports")
+    if doc.is_bool(dynamic) {
+        cycles.dynamic_imports = .Some(doc.as_bool(dynamic))
+    }
+    let ignore_issues: Vec<IgnoreIssuesEntry> = []
+    let raw_issues = doc.get(root, "ignoreIssues")
+    for i in 0..doc.len(raw_issues) {
+        ignore_issues.push(IgnoreIssuesEntry { pattern: "${doc.key(raw_issues, i)}", types: issue_types_of(doc, doc.value(raw_issues, i)) })
+    }
+    let global_binaries = doc.get(root, "ignoreGlobalBinaries")
+    let entry_exports = doc.get(root, "includeEntryExports")
+    let subpath_exports = doc.get(root, "includeSubpathExports")
+    RootConfig {
+        ignore: doc.str_items(doc.get(root, "ignore")),
+        ignore_files: doc.str_items(doc.get(root, "ignoreFiles")),
+        cycles: cycles,
+        ignore_binaries: patterns_of(doc, doc.get(root, "ignoreBinaries")),
+        ignore_global_binaries: if doc.is_nullish(global_binaries) { true } else { doc.as_bool(global_binaries) },
+        ignore_dependencies: patterns_of(doc, doc.get(root, "ignoreDependencies")),
+        ignore_members: patterns_of(doc, doc.get(root, "ignoreMembers")),
+        ignore_unresolved: patterns_of(doc, doc.get(root, "ignoreUnresolved")),
+        ignore_exports_used_in_file: ignore_exports_of(doc, doc.get(root, "ignoreExportsUsedInFile")) ?? IgnoreExports {},
+        ignore_issues: ignore_issues,
+        ignore_workspaces: doc.str_items(doc.get(root, "ignoreWorkspaces")),
+        is_include_entry_exports: if doc.is_nullish(entry_exports) { include_entry_exports } else { doc.as_bool(entry_exports) },
+        is_include_subpath_exports: if doc.is_nullish(subpath_exports) { include_subpath_exports } else { doc.as_bool(subpath_exports) },
+        compilers: compilers_of(doc, root),
+        plugins: plugins_of(doc, root),
+    }
+}

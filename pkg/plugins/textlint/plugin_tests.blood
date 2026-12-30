@@ -1,0 +1,92 @@
+namespace fknip.plugins.textlint
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("textlint ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let manifests = fknip.shell.ManifestTable.new()
+    let text = fknip.vfs.read_text("/p/package.json") ?? ""
+    manifests.add("/p", fknip.model.Manifest.of(fknip.data.parse_json_or_jsonc(text) ?? fknip.data.Doc.new(), "/p/package.json"))
+    let ctx = fknip.plugins.Ctx.new(move manifests)
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: rules, presets, filters and plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"textlint":"14","textlint-rule-b":"1","c":"1","@s/textlint-rule-d":"1","textlint-filter-rule-f":"1","@s/textlint-rule-preset-q":"1","preset-z":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.textlintrc.json", r#"{"rules":{"a":true,"b":{"x":1},"c":true,"off":false,"@s/d":true,"@s/textlint-rule-e":true,"textlint-rule-g":true,"@scope":true,"./rules/r.js":true,"preset-japanese":true,"@s/preset-q":true,"textlint-rule-preset-w":{},"@s/textlint-rule-preset-v":true,"preset-z":true,"@s/preset-n":true},"filters":{"f":false,"@s/h":true,"./filter.js":{}},"plugins":["html","@s/i","./plugin.js","textlint-plugin-j"]}"#)?
+        assert found()? == [
+            "textlint dependency:textlint-rule-a",
+            "textlint dependency:textlint-rule-b",
+            "textlint dependency:c",
+            "textlint dependency:@s/textlint-rule-d",
+            "textlint dependency:@s/textlint-rule-e",
+            "textlint dependency:textlint-rule-g",
+            "textlint dependency:@scope",
+            "textlint deferResolveEntry:./rules/r.js dir=/p",
+            "textlint dependency:textlint-rule-preset-japanese",
+            "textlint dependency:@s/textlint-rule-preset-q",
+            "textlint dependency:textlint-rule-preset-w",
+            "textlint dependency:@s/textlint-rule-preset-v",
+            "textlint dependency:preset-z",
+            "textlint dependency:@s/textlint-rule-preset-n",
+            "textlint dependency:textlint-filter-rule-f",
+            "textlint dependency:@s/textlint-filter-rule-h",
+            "textlint deferResolveEntry:./filter.js dir=/p",
+            "textlint dependency:textlint-plugin-html",
+            "textlint dependency:@s/textlint-plugin-i",
+            "textlint deferResolveEntry:./plugin.js dir=/p",
+            "textlint dependency:textlint-plugin-j",
+            "textlint entry:/p/.textlintrc.json",
+        ]
+    }
+}
+
+test "resolve_config: plugins by name" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"textlint":"14"}}"#)?
+        fknip.plugins.fixture_put("/p/.textlintrc", "plugins:\n  html:\n    x: 1\n  '@textlint/markdown': true\n")?
+        assert found()? == [
+            "textlint dependency:textlint-plugin-html",
+            "textlint dependency:@textlint/textlint-plugin-markdown",
+        ]
+    }
+}
+
+test "resolve_inputs: rules, presets and plugins, by the name the workspace lists" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"textlint":"14","c":"1","@s/textlint-rule-preset-q":"1"}}"#)?
+        assert used_by("textlint --rule a,b --rule ' ./r.js , c' docs") == [
+            "binary:textlint",
+            "dependency:textlint-rule-a",
+            "dependency:textlint-rule-b",
+            "deferResolveEntry:./r.js dir=/p",
+            "dependency:c",
+        ]
+        assert used_by("textlint --preset ja,preset-x --preset ./p.js,@s/preset-q docs") == [
+            "binary:textlint",
+            "dependency:textlint-rule-preset-ja",
+            "dependency:textlint-rule-preset-x",
+            "deferResolveEntry:./p.js dir=/p",
+            "dependency:@s/textlint-rule-preset-q",
+        ]
+        assert used_by("textlint --plugin html --rule '' docs") == [
+            "binary:textlint",
+            "dependency:textlint-plugin-html",
+        ]
+    }
+}

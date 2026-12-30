@@ -1,0 +1,346 @@
+namespace fknip.shell
+
+// The entry point (knip: `binaries/index.ts`) and the walk over a parsed script (knip:
+// `binaries/bash-parser.ts`): every command is read for what it uses, `cd` is followed,
+// subshells, pipelines and substitutions keep their directory to themselves.
+
+/// What stays the same during one `inputs_from_scripts` call.
+priv struct Env {
+    o: view ScriptOptions
+    /// The manifest given with the call: manifest 0.
+    top: view fknip.model.Manifest
+    /// The manifests of the workspaces: manifest `n` is `table.manifests[n - 1]`.
+    table: view ManifestTable
+}
+
+/// The options one script is analysed with, or one command of it (knip: the `options`
+/// object that `getDependenciesFromScript` copies and changes along the way).
+priv struct Scope {
+    /// The directory the command runs in.
+    cwd: str
+    /// Which manifest holds the package scripts: see `Env`.
+    manifest: u32 = 0
+    /// The directory package scripts run in when it is not `cwd` (knip: `manifestDir`).
+    manifest_dir: str = ""
+    /// knip: `isForwardedArgs`.
+    forwarded: bool = false
+    /// knip: `optionalBinaries`.
+    optional: bool = false
+    /// `optional` for the scripts this command runs: a package manager or a
+    /// `node_modules/.bin` path turns it off for them.
+    nested_optional: bool = false
+    /// 0, or 1 + the index in `Analyzer.expanded` of the package scripts being expanded.
+    expanded: u32 = 0
+    /// Collect the command lines of plugins that ask for it.
+    record: bool = false
+    /// A `cd` led to a directory that is not known: later ones are not followed.
+    unknown_cwd: bool = false
+}
+
+priv fn copy_scope(c: Scope) -> Scope {
+    Scope {
+        cwd: c.cwd.clone(),
+        manifest: c.manifest,
+        manifest_dir: c.manifest_dir.clone(),
+        forwarded: c.forwarded,
+        optional: c.optional,
+        nested_optional: c.nested_optional,
+        expanded: c.expanded,
+        record: c.record,
+        unknown_cwd: c.unknown_cwd,
+    }
+}
+
+/// What a command changes for the script it hands on (knip: the second argument of
+/// `fromArgs`).
+priv struct Forward {
+    /// Another directory; empty to keep it.
+    cwd: str = ""
+    set_manifest: bool = false
+    manifest: u32 = 0
+    clear_manifest_dir: bool = false
+    /// Another set of expanded package scripts; 0 to keep it.
+    expanded: u32 = 0
+    /// knip: `isForwardedArgs: true`.
+    forwarded: bool = false
+}
+
+/// The manifest with number `id`.
+priv fn manifest_of(env: Env, id: u32) -> view fknip.model.Manifest from { env } {
+    if id == 0 {
+        return env.top
+    }
+    env.table.manifests[(id - 1).to_u64()]
+}
+
+/// The number of the manifest of the workspace that contains `dir` (knip:
+/// `getManifest`).
+priv fn manifest_at(env: Env, dir: str) -> Option<u32> {
+    match env.table.find(dir) {
+        .Some(i) => .Some(i + 1),
+        .None => .None,
+    }
+}
+
+/// Whether a manifest has a package script of this name (knip: `scriptNames.has`).
+priv fn has_script_name(m: fknip.model.Manifest, name: str) -> bool {
+    if name.len() == 0 && m.script_names.len() == 0 {
+        return false
+    }
+    !m.doc.is_undefined(m.doc.get(m.doc.get(m.doc.root, "scripts"), name))
+}
+
+/// Scripts nested deeper than this (a command that runs a script that runs a script...)
+/// are not read. knip has no such limit; real scripts stay far below it.
+priv const MAX_SCRIPT_DEPTH: u32 = 64
+
+/// The inputs of the scripts `scripts` (knip: `getInputsFromScripts`): the binaries
+/// they run, the files and modules they name, the configuration files they point their
+/// tools at; in knip's order, with the same `dir`, `optional` and `production` fields.
+///
+/// `manifest` is the `package.json` whose scripts `npm run x` and the like refer to,
+/// `manifests` the manifests of the other workspaces for commands that change
+/// directory. `resolver` finds the files that `bun` and `nub` run. `analyzer` is the
+/// caller's, kept between calls.
+pub fn inputs_from_scripts<P: PluginArgs>(plugins: P, scripts: [str], options: ScriptOptions, manifest: fknip.model.Manifest, manifests: ManifestTable, mut resolver: fknip.resolve.Resolver, mut analyzer: Analyzer) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    let out: Vec<fknip.model.Input> = []
+    let env = Env { o: options, top: manifest, table: manifests }
+    std.mem.swap(mut analyzer.resolver, mut resolver)
+    for script in scripts {
+        analyzer.expanded.clear()
+        analyzer.depth = 0
+        let ctx = Scope {
+            cwd: options.cwd.clone(),
+            manifest_dir: options.manifest_dir.clone(),
+            forwarded: options.is_forwarded_args,
+            optional: options.optional_binaries,
+            record: options.record_config_args,
+        }
+        let found = script_inputs(plugins, env, mut analyzer, script, ctx)
+        for input in move found {
+            if input.specifier == NOT_TEXT_SPECIFIER {
+                analyzer.crashed = true
+            } else if input.specifier != NOT_AN_INPUT && keeps_input(input) {
+                out.push(input)
+            }
+        }
+    }
+    std.mem.swap(mut analyzer.resolver, mut resolver)
+    if analyzer.crashed {
+        out.clear()
+    }
+    out
+}
+
+/// knip's last filter: no empty specifiers, nothing that still holds a shell variable,
+/// no URLs as packages, no binary whose name does not start with a letter, a digit or
+/// an underscore.
+priv fn keeps_input(input: fknip.model.Input) -> bool {
+    let b: [u8] = input.specifier
+    if b.len() == 0 || b[0] == '$' {
+        return false
+    }
+    if input.specifier.contains("$$__knip__") {
+        return false
+    }
+    if input.kind == .Dependency && input.specifier.starts_with("http") {
+        return false
+    }
+    if input.kind == .Binary && !is_word_byte(b[0]) {
+        return false
+    }
+    true
+}
+
+/// The inputs of one script (knip: `getDependenciesFromScript`). Nothing when the
+/// script cannot be read.
+priv fn script_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, script: str, move ctx: Scope) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    let out: Vec<fknip.model.Input> = []
+    if script.len() == 0 || st.depth >= MAX_SCRIPT_DEPTH {
+        return out
+    }
+    st.depth += 1
+    let borrowed = take_tree(mut st, script)
+    if !borrowed.tree.failed {
+        ctx.nested_optional = ctx.optional
+        let walk = Walk { script_cwd: ctx.cwd.clone(), script_manifest: ctx.manifest, scopes: [ctx] }
+        let done = try walk_script(p, env, mut st, borrowed.tree, mut walk, borrowed.tree.root, mut out)
+        if done is .Err(_) {
+            out.clear()
+        }
+    }
+    give_tree(mut st, move borrowed)
+    st.depth -= 1
+    out
+}
+
+/// The script a command hands on (knip: `fromArgs`): `args` joined into script text,
+/// analysed with the options of the command and what `over` changes.
+priv fn from_args<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, args: [ScriptArg], over: Forward) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    if args.len() == 0 {
+        return []
+    }
+    if st.holds_scripts {
+        st.held.push(to_forwarded_script(args))
+        return []
+    }
+    let next = Scope {
+        cwd: if over.cwd.len() > 0 { over.cwd.clone() } else { ctx.cwd.clone() },
+        manifest: if over.set_manifest { over.manifest } else { ctx.manifest },
+        manifest_dir: if over.clear_manifest_dir { "" } else { ctx.manifest_dir.clone() },
+        forwarded: over.forwarded,
+        optional: ctx.nested_optional,
+        expanded: if over.expanded != 0 { over.expanded } else { ctx.expanded },
+        record: ctx.record,
+        unknown_cwd: ctx.unknown_cwd,
+    }
+    script_inputs(p, env, mut st, to_forwarded_script(args), next)
+}
+
+/// The command a wrapper such as `cross-env` runs (knip: `fromWords`): analysed with
+/// the options of the wrapper itself, unchanged.
+priv fn from_words<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, ctx: Scope, args: [ScriptArg]) -> Vec<fknip.model.Input> needs { std.sys.Fs } {
+    if st.holds_scripts {
+        st.held.push(to_forwarded_script(args))
+        return []
+    }
+    script_inputs(p, env, mut st, to_forwarded_script(args), copy_scope(ctx))
+}
+
+/// The state of the walk over one script.
+priv struct Walk {
+    /// The directory the script starts in.
+    script_cwd: str
+    /// The manifest the script starts with.
+    script_manifest: u32
+    /// The options in force at some point of the walk; `current` is the one now.
+    scopes: Vec<Scope>
+    current: u32 = 0
+    /// The shell functions the script defines: calls of them are not binaries.
+    functions: Vec<str> = []
+}
+
+/// Reads a `Script` node: the script itself or the body of a substitution.
+priv fn walk_script<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, s: Script, mut w: Walk, root: u32, mut out: Vec<fknip.model.Input>) needs { std.sys.Fs } fails { Thrown } {
+    for statement in s.commands(root) {
+        let command = s.command(statement)
+        if s.kind(command) == .Function {
+            w.functions.push(s.text(s.name(command)).to_owned())
+        }
+    }
+    walk_node(p, env, mut st, s, mut w, root, mut out)?
+}
+
+priv fn walk_node<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, s: Script, mut w: Walk, n: u32, mut out: Vec<fknip.model.Input>) needs { std.sys.Fs } fails { Thrown } {
+    let parent = w.current
+    let kind = s.kind(n)
+    if kind == .Command {
+        walk_command(p, env, mut st, s, mut w, n, mut out)?
+        change_directory(env, s, mut w, n)
+    }
+    if is_script_expansion(kind) {
+        let inner = s.script(n)
+        if inner != 0 {
+            walk_script(p, env, mut st, s, mut w, inner, mut out)?
+        }
+        w.current = parent
+        return
+    }
+    let own_shell = match kind {
+        .Subshell | .Function | .Coproc => true,
+        .Pipeline => s.operator_count(n) > 0,
+        .Statement => s.background(n),
+        _ => false,
+    }
+    for child in s.children(n) {
+        walk_node(p, env, mut st, s, mut w, child, mut out)?
+        if own_shell {
+            w.current = parent
+        }
+    }
+}
+
+/// Reads one command and gives its inputs the directory it runs in.
+priv fn walk_command<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, s: Script, mut w: Walk, n: u32, mut out: Vec<fknip.model.Input>) needs { std.sys.Fs } fails { Thrown } {
+    let name = s.name(n)
+    let binary = if name != 0 { fknip.resolve.extract_binary(owned_text(s.value(name))) } else { "" }
+    if name != 0 && w.functions.len() > 0 && w.functions.contains(binary) {
+        return
+    }
+    let ctx = copy_scope(w.scopes[w.current.to_u64()])
+    ctx.nested_optional = ctx.optional
+    let start = out.len()
+    let found = command_inputs(p, env, mut st, s, n, ctx)?
+    Vec.append_move(mut out, move found)
+    let cwd: view str = w.scopes[w.current.to_u64()].cwd
+    if cwd == w.script_cwd {
+        return
+    }
+    let is_runner = name != 0 && is_package_manager(binary)
+    for i in start..out.len() {
+        if is_runner || out[i].kind != .Binary {
+            if out[i].specifier == NOT_AN_INPUT {
+                fail Thrown {}
+            }
+            if out[i].dir.len() == 0 {
+                out[i].dir = "$cwd"
+            }
+        } else if out[i].dir == cwd {
+            out[i].dir = w.script_cwd.clone()
+        }
+    }
+}
+
+/// The directory a `cd` names when it is written out: one plain word that does not
+/// start with `-` or `~`.
+priv fn literal_dir(s: Script, n: u32) -> view str from { s } {
+    let found: u32 = 0
+    let count: u32 = 0
+    for item in s.suffix(n) {
+        if s.kind(item) == .Word {
+            if count == 0 {
+                found = item
+            }
+            count += 1
+        }
+    }
+    if count != 1 || s.has_parts(found) {
+        return ""
+    }
+    let value = s.value(found)
+    let b: [u8] = value
+    if b.len() == 0 || b[0] == '-' || b[0] == '~' {
+        return ""
+    }
+    value
+}
+
+/// Follows `cd` (knip: `changeDirectory`): a literal directory becomes the directory
+/// of what follows in the same shell; any other `cd`, `pushd` or `popd` leaves the
+/// directory unknown, and nothing is recorded for plugins from there on.
+priv fn change_directory(env: Env, s: Script, mut w: Walk, n: u32) {
+    let at = w.current.to_u64()
+    if w.scopes[at].unknown_cwd {
+        return
+    }
+    let name = s.name(n)
+    if name == 0 {
+        return
+    }
+    let command = s.value(name)
+    let dir: view str = if command == "cd" { literal_dir(s, n) } else { s.slice(0, 0) }
+    if dir.len() > 0 {
+        let next = copy_scope(w.scopes[at])
+        next.cwd = fknip.vfs.resolve(w.scopes[at].cwd, dir)
+        next.manifest = manifest_at(env, next.cwd) ?? w.script_manifest
+        next.manifest_dir = ""
+        w.scopes.push(next)
+        w.current = (w.scopes.len() - 1).to_u32()
+    } else if command == "cd" || command == "pushd" || command == "popd" {
+        let next = copy_scope(w.scopes[at])
+        next.record = false
+        next.unknown_cwd = true
+        w.scopes.push(next)
+        w.current = (w.scopes.len() - 1).to_u32()
+    }
+}

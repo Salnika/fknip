@@ -1,0 +1,387 @@
+namespace fknip.report
+
+/// What a table cell holds (knip: `string | number | undefined | false | null`).
+pub enum CellValue {
+    /// `undefined`, `false` or `null`: nothing to print. A column with only such cells is
+    /// left out of the table.
+    Empty,
+    Text(str),
+    Number(i64),
+}
+
+/// How a column gives way when the table is wider than the terminal.
+@derive(Copy, Eq)
+pub enum TruncateMode {
+    /// Cut the start of the cell (file paths: the end says more).
+    Start,
+    /// Cut the end of the cell. The default.
+    End,
+    /// Never cut.
+    None,
+}
+
+/// Which way `Table.sort` orders.
+@derive(Copy, Eq)
+pub enum SortOrder {
+    Ascending,
+    Descending,
+}
+
+priv struct Cell {
+    priv column: u32
+    priv value: CellValue
+    /// What is printed in place of the value, when a formatter made it.
+    priv formatted: Option<str>
+    priv width: u64
+    priv align: Align
+}
+
+priv struct Row {
+    priv cells: Vec<Cell>
+}
+
+/// A table of text cells laid out in padded columns (knip: `util/table.ts`).
+///
+/// Rows are started with `row`, then filled with `cell`. Columns appear in the order their
+/// names are first used. A table wider than `max_width` shares the room among the columns
+/// that may be cut.
+pub struct Table {
+    priv columns: Vec<str>
+    priv modes: Vec<TruncateMode>
+    priv rows: Vec<Row>
+    priv header: bool
+    priv max_width: u64
+    priv mode_names: Vec<str>
+    priv mode_values: Vec<TruncateMode>
+}
+
+/// A table at most `max_width` characters wide: pass the width of the terminal, or 0 for
+/// knip's fallback of 120 columns.
+pub fn Table.new(max_width: u64) -> Table {
+    Table {
+        columns: [],
+        modes: [],
+        rows: [],
+        header: false,
+        max_width: if max_width == 0 { 120 } else { max_width },
+        mode_names: [],
+        mode_values: [],
+    }
+}
+
+/// Prints a header row with the column names and a row of dashes below it.
+pub fn Table.with_header(mut t: Table) {
+    t.header = true
+}
+
+/// Sets how the column called `column` gives way when the table is too wide.
+pub fn Table.truncate(mut t: Table, column: str, mode: TruncateMode) {
+    t.mode_names.push(column.clone())
+    t.mode_values.push(mode)
+    for i in 0..t.columns.len() {
+        if t.columns[i] == column {
+            t.modes[i] = mode
+        }
+    }
+}
+
+/// Starts a new row.
+pub fn Table.row(mut t: Table) {
+    t.rows.push(Row { cells: [] })
+}
+
+priv fn Table.column(mut t: Table, name: str) -> u32 {
+    for i in 0..t.columns.len() {
+        if t.columns[i] == name {
+            return i.to_u32()
+        }
+    }
+    let mode = TruncateMode.End
+    for i in 0..t.mode_names.len() {
+        if t.mode_names[i] == name {
+            mode = t.mode_values[i]
+        }
+    }
+    t.columns.push(name.clone())
+    t.modes.push(mode)
+    (t.columns.len() - 1).to_u32()
+}
+
+priv fn display_of(value: CellValue) -> str {
+    match value {
+        .Empty => "",
+        .Text(s) => s.clone(),
+        .Number(n) => "${n}",
+    }
+}
+
+priv fn set_cell(mut t: Table, column: str, move value: CellValue, move formatted: Option<str>) {
+    let col = t.column(column)
+    let align = if value is .Number(_) { Align.Right } else { Align.Left }
+    let width = if formatted is .Some(f) { visible_len(f) } else { visible_len(display_of(value)) }
+    let cell = Cell { column: col, value, formatted, width, align }
+    let last = t.rows.len() - 1
+    for i in 0..t.rows[last].cells.len() {
+        if t.rows[last].cells[i].column == col {
+            t.rows[last].cells[i] = cell
+            return
+        }
+    }
+    t.rows[last].cells.push(cell)
+}
+
+/// Sets the cell of the current row in `column` to a text.
+pub fn Table.cell(mut t: Table, column: str, text: str) {
+    set_cell(mut t, column, CellValue.Text(text.clone()), .None)
+}
+
+/// Sets the cell to a text that is printed as `formatted` (the same text with colours, or
+/// another text altogether: its width is what counts).
+pub fn Table.cell_formatted(mut t: Table, column: str, text: str, formatted: str) {
+    set_cell(mut t, column, CellValue.Text(text.clone()), .Some(formatted.clone()))
+}
+
+/// Sets the cell to a number: numbers are right-aligned.
+pub fn Table.cell_number(mut t: Table, column: str, n: i64) {
+    set_cell(mut t, column, CellValue.Number(n), .None)
+}
+
+/// Sets the cell to a number that is printed as `formatted` (`1.50ms`): right-aligned, and
+/// sorted by the number.
+pub fn Table.cell_number_formatted(mut t: Table, column: str, n: i64, formatted: str) {
+    set_cell(mut t, column, CellValue.Number(n), .Some(formatted.clone()))
+}
+
+/// Sets the cell to nothing. The column exists from now on, but is only printed when some
+/// row has a text or a number in it.
+pub fn Table.cell_empty(mut t: Table, column: str) {
+    set_cell(mut t, column, CellValue.Empty, .None)
+}
+
+priv fn Row.find(r: Row, column: u32) -> Option<u64> {
+    for i in 0..r.cells.len() {
+        if r.cells[i].column == column {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Sorts the rows by the cells of `column`: texts in `Intl.Collator` order, numbers by
+/// value; rows without a printable cell there go last. The sort is stable.
+pub fn Table.sort(mut t: Table, column: str, order: SortOrder) {
+    let col: u32 = std.u32.MAX
+    for i in 0..t.columns.len() {
+        if t.columns[i] == column {
+            col = i.to_u32()
+        }
+    }
+    let descending = order == SortOrder.Descending
+    let ranks: Vec<u32> = []
+    for i in 0..t.rows.len() {
+        ranks.push(i.to_u32())
+    }
+    ranks.sort_by { a, b =>
+        let o = compare_cells(t.rows[a.to_u64()], t.rows[b.to_u64()], col, descending)
+        if o == Ordering.Equal { a.cmp(b) } else { o }
+    }
+    let old = std.mem.take(mut t.rows)
+    let slots: Vec<Option<Row>> = []
+    for r in move old {
+        slots.push(.Some(r))
+    }
+    for i in ranks {
+        if std.mem.take(mut slots[i.to_u64()]) is .Some(r) {
+            t.rows.push(r)
+        }
+    }
+}
+
+priv fn compare_cells(a: Row, b: Row, col: u32, descending: bool) -> Ordering {
+    let va = if a.find(col) is .Some(i) { a.cells[i].value.clone() } else { CellValue.Empty }
+    let vb = if b.find(col) is .Some(i) { b.cells[i].value.clone() } else { CellValue.Empty }
+    let o = Ordering.Equal
+    if va is .Text(x) && vb is .Text(y) {
+        o = fknip.text.compare(x, y)
+    } else if va is .Number(x) && vb is .Number(y) {
+        o = x.cmp(y)
+    } else if va is .Empty {
+        return Ordering.Greater
+    } else if vb is .Empty {
+        return Ordering.Less
+    } else {
+        return Ordering.Equal
+    }
+    if descending {
+        return match o {
+            .Less => Ordering.Greater,
+            .Greater => Ordering.Less,
+            .Equal => Ordering.Equal,
+        }
+    }
+    o
+}
+
+priv const MIN_TRUNCATED_WIDTH: u64 = 4
+priv const COLUMN_SEPARATOR: str = "  "
+
+/// Shares `max_width` among the columns in `shown` that may be cut: a column narrower than
+/// an equal share keeps its width, and what is left over is split among the others in
+/// proportion to what they need above the minimum.
+priv fn Table.distribute(t: Table, shown: [u32], mut widths: Vec<u64>, separator_width: u64) {
+    let unresolved: Vec<u32> = []
+    let reserved: u64 = 0
+    for c in shown {
+        if t.modes[c.to_u64()] == TruncateMode.None {
+            reserved += widths[c.to_u64()]
+        } else {
+            unresolved.push(c)
+        }
+    }
+    if unresolved.len() == 0 {
+        return
+    }
+    let taken = separator_width + reserved
+    let remaining: u64 = if t.max_width > taken { t.max_width - taken } else { 0 }
+    let original = widths.clone()
+    let changed = true
+    while changed && unresolved.len() > 0 {
+        changed = false
+        let share = remaining / unresolved.len()
+        // knip deletes from the set while it walks it: a column settled in this pass
+        // lowers the budget, but the share stays the same until the next pass.
+        let still: Vec<u32> = []
+        for c in unresolved {
+            let w = original[c.to_u64()]
+            if w <= share {
+                widths[c.to_u64()] = w
+                remaining -= w
+                changed = true
+            } else {
+                still.push(c)
+            }
+        }
+        unresolved = still
+    }
+    if unresolved.len() == 0 {
+        return
+    }
+    // From here on JavaScript's numbers may go below zero: a column narrower than the
+    // minimum that still did not fit its share.
+    let min: i64 = MIN_TRUNCATED_WIDTH.to_i64()
+    let over_min: i64 = 0
+    for c in unresolved {
+        over_min += original[c.to_u64()].to_i64() - min
+    }
+    let floor = unresolved.len() * MIN_TRUNCATED_WIDTH
+    let excess: i64 = if remaining > floor { (remaining - floor).to_i64() } else { 0 }
+    let distributed: i64 = 0
+    for c in unresolved {
+        let share: i64 = if over_min > 0 { floor_div((original[c.to_u64()].to_i64() - min) * excess, over_min) } else { 0 }
+        widths[c.to_u64()] = clamp_width(min + share)
+        distributed += share
+    }
+    let leftover = excess - distributed
+    if leftover > 0 {
+        let first = unresolved[0].to_u64()
+        widths[first] = clamp_width(widths[first].to_i64() + leftover)
+    }
+}
+
+/// `Math.floor(a / b)` for `b > 0`.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && a < 0 { q - 1 } else { q }
+}
+
+priv fn clamp_width(w: i64) -> u64 {
+    if w < 0 { 0 } else { w.to_u64() }
+}
+
+/// The lines of the table, without line breaks.
+pub fn Table.to_rows(t: Table) -> Vec<str> {
+    // Only the columns with something printable in some row.
+    let shown: Vec<u32> = []
+    for c in 0..t.columns.len() {
+        let printable = false
+        for r in t.rows {
+            if r.find(c.to_u32()) is .Some(i) && !(r.cells[i].value is .Empty) {
+                printable = true
+                break
+            }
+        }
+        if printable {
+            shown.push(c.to_u32())
+        }
+    }
+    let with_header = t.header && t.rows.len() > 0
+    let widths: Vec<u64> = Vec.filled(t.columns.len(), 0)
+    for c in shown {
+        let max: u64 = if with_header { fknip.text.utf16_len(t.columns[c.to_u64()]) } else { 0 }
+        for r in t.rows {
+            if r.find(c) is .Some(i) && r.cells[i].width > max {
+                max = r.cells[i].width
+            }
+        }
+        widths[c.to_u64()] = max
+    }
+    let separator_width: u64 = if shown.len() > 1 { (shown.len() - 1) * COLUMN_SEPARATOR.len() } else { 0 }
+    let total = separator_width
+    for c in shown {
+        total += widths[c.to_u64()]
+    }
+    if total > t.max_width {
+        t.distribute(shown, mut widths, separator_width)
+    }
+    let lines: Vec<str> = []
+    if with_header {
+        let names = ""
+        let dashes = ""
+        for k in 0..shown.len() {
+            let c = shown[k].to_u64()
+            let align = Align.Left
+            if t.rows[0].find(shown[k]) is .Some(i) && t.rows[0].cells[i].align == Align.Right {
+                align = Align.Center
+            }
+            if k > 0 {
+                names.push(COLUMN_SEPARATOR)
+                dashes.push(COLUMN_SEPARATOR)
+            }
+            names.push(render(t.modes[c], pad(t.columns[c], widths[c], " ", align), widths[c]))
+            dashes.push(render(t.modes[c], pad("", widths[c], "-", Align.Left), widths[c]))
+        }
+        lines.push(names)
+        lines.push(dashes)
+    }
+    for r in t.rows {
+        let line = ""
+        for k in 0..shown.len() {
+            let c = shown[k].to_u64()
+            if k > 0 {
+                line.push(COLUMN_SEPARATOR)
+            }
+            if r.find(shown[k]) is .Some(i) {
+                let cell = r.cells[i]
+                let display = if cell.formatted is .Some(f) { f.clone() } else { display_of(cell.value) }
+                line.push(render(t.modes[c], pad(display, widths[c], " ", cell.align), widths[c]))
+            } else {
+                line.push(render(t.modes[c], pad("", widths[c], " ", Align.Left), widths[c]))
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn render(mode: TruncateMode, padded: str, width: u64) -> str {
+    match mode {
+        .None => padded.clone(),
+        .Start => truncate_start(padded, width),
+        .End => truncate(padded, width),
+    }
+}
+
+/// The table as one text, its lines joined with line breaks.
+pub fn Table.to_text(t: Table) -> str {
+    std.text.join(t.to_rows(), "\n")
+}

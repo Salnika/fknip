@@ -1,0 +1,8 @@
+/// Text helpers that have to agree with JavaScript: positions in UTF-16 units, the order of
+/// `Intl.Collator`, JavaScript regular expressions and a few `String` methods.
+Package {
+    name: "fknip.text"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "regex", source: .Blood }]
+}

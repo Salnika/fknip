@@ -1,0 +1,9 @@
+namespace fknip.plugins.firebase
+
+/// knip: `args.fromArgs`: the script of `firebase emulators:exec "script"`.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    if fknip.plugins.positional_is(parsed, 0, "emulators:exec") && parsed.positionals.len() > 1 && parsed.positionals[1].kind == fknip.shell.ArgKind.Text && parsed.positionals[1].text.len() > 0 {
+        return .Text(parsed.positionals[1].text.clone())
+    }
+    .Words([])
+}

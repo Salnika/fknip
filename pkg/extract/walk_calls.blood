@@ -1,0 +1,418 @@
+namespace fknip.extract
+
+/// What knip puts in a script where the source has a `${...}` it cannot evaluate.
+pub const SCRIPT_INTERPOLATION: str = "$$__knip__"
+
+/// knip's `getScriptFromTemplate`: the raw text of a template literal, each `${...}`
+/// replaced by `SCRIPT_INTERPOLATION`.
+pub fn script_from_template(a: fknip.syntax.Ast, s: str, template: u32) -> str {
+    let out = ""
+    let quasis = a.list(template, .Quasis)
+    for i in 0..quasis.len() {
+        if i > 0 {
+            out.push(SCRIPT_INTERPOLATION)
+        }
+        out.push(a.template_raw(s, quasis[i]))
+    }
+    out
+}
+
+/// knip's `getScriptFromArg`; empty when the argument is not text.
+pub fn script_from_arg(a: fknip.syntax.Ast, s: str, arg: u32) -> str {
+    if is_text(a, arg) {
+        return own(text_of(a, s, arg))
+    }
+    if a.nodes[arg].kind == .TemplateLiteral {
+        return script_from_template(a, s, arg)
+    }
+    ""
+}
+
+/// knip's `SAFE_SCRIPT_ARG`: `/^[\w@.,:/=+~-]+$/`.
+priv fn is_safe_script_arg(text: str) -> bool {
+    let b: [u8] = text
+    if b.len() == 0 {
+        return false
+    }
+    for c in b {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '@' || c == '.' || c == ',' || c == ':' || c == '/' || c == '=' || c == '+' || c == '~' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// knip's `getSafeScriptFromArgs`: the command line of `spawn(executable, [args])` when
+/// it is plain enough to read; empty otherwise.
+pub fn safe_script_from_args(a: fknip.syntax.Ast, s: str, executable: u32, args: u32) -> str {
+    let is_exec_path = is_dot_member(a, executable) && a.is_ident(s, a.child(executable, .Object), "process") && a.name(s, a.child(executable, .Property)) == "execPath"
+    let out = ""
+    if is_exec_path {
+        out.push("node")
+    } else {
+        out.push(text_of(a, s, executable))
+    }
+    if !is_safe_script_arg(out) {
+        return ""
+    }
+    if args != 0 && a.nodes[args].kind == .ArrayExpression {
+        for el in a.list(args, .Elements) {
+            if a.nodes[el].kind == .SpreadElement {
+                continue
+            }
+            let arg: view str = text_of(a, s, el)
+            out.push(" ")
+            if is_safe_script_arg(arg) {
+                out.push(arg)
+            } else {
+                out.push(SCRIPT_INTERPOLATION)
+            }
+        }
+    }
+    out
+}
+
+/// knip's `getRegisteredCustomElement`: the class name registered by
+/// `customElements.define("tag", Class)`; empty when the call is something else.
+priv fn registered_custom_element(w: Walk, a: fknip.syntax.Ast, s: str, n: u32) -> view str from { a, s, w } {
+    let callee = a.child(n, .Callee)
+    if !is_dot_member(a, callee) || !a.is_ident(s, a.child(callee, .Property), "define") {
+        return ""
+    }
+    let object = a.child(callee, .Object)
+    let is_registry = false
+    if is_id(a, object) {
+        let name: view str = a.name(s, object)
+        let id = name_find(w, name)
+        is_registry = (name == "customElements" || has_flag(w, id, NF_ELEMENT_REGISTRY)) && !is_shadowed(w, id, a.start(object))
+    } else {
+        is_registry = is_dot_member(a, object) && a.is_ident(s, a.child(object, .Property), "customElements")
+    }
+    if !is_registry {
+        return ""
+    }
+    let arg = a.list(n, .Arguments)[1]
+    if is_id(a, arg) {
+        let name: view str = a.name(s, arg)
+        if is_shadowed(w, name_find(w, name), a.start(arg)) {
+            return ""
+        }
+        return name
+    }
+    if a.nodes[arg].kind == .ThisExpression && w.static_block_depth > 0 && w.class_names.len() > 0 {
+        let class_name = w.class_names[w.class_names.len() - 1]
+        if class_name != NONE {
+            return name_text(w, class_name)
+        }
+    }
+    ""
+}
+
+/// knip's `trackCustomElementRegistry`: `const r = customElements`.
+priv fn track_element_registry(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32) {
+    let id = a.child(n, .Id)
+    let init = a.child(n, .Init)
+    if !is_id(a, id) || init == 0 {
+        return
+    }
+    let kind = a.nodes[init].kind
+    let found = false
+    if kind == .Identifier {
+        found = a.name(s, init) == "customElements" && !is_shadowed(w, name_find(w, "customElements"), a.start(init))
+    } else if kind == .MemberExpression {
+        found = !a.has_flag(init, fknip.syntax.FLAG_COMPUTED) && a.is_ident(s, a.child(init, .Property), "customElements")
+    } else if kind == .NewExpression {
+        found = a.is_ident(s, a.child(init, .Callee), "CustomElementRegistry")
+    }
+    if found {
+        let name = name_id(mut w, a.name(s, id))
+        set_flag(mut w, name, NF_ELEMENT_REGISTRY)
+    }
+}
+
+/// knip's `extractInlineDirnamePath`: the path of `path.join(__dirname, "a", "b")`;
+/// empty when `n` is not such a call.
+priv fn inline_dirname_path(w: Walk, a: fknip.syntax.Ast, s: str, n: u32) -> str {
+    if a.nodes[n].kind != .CallExpression {
+        return ""
+    }
+    let callee = a.child(n, .Callee)
+    let is_helper = false
+    if is_dot_member(a, callee) && a.is_ident(s, a.child(callee, .Object), "path") && is_id(a, a.child(callee, .Property)) {
+        let prop: view str = a.name(s, a.child(callee, .Property))
+        is_helper = prop == "join" || prop == "resolve"
+    } else if is_id(a, callee) {
+        let name: view str = a.name(s, callee)
+        is_helper = (name == "join" && w.has_path_join_import) || (name == "resolve" && w.has_path_resolve_import)
+    }
+    if !is_helper {
+        return ""
+    }
+    let args = a.list(n, .Arguments)
+    if args.len() < 2 || !a.is_ident(s, args[0], "__dirname") {
+        return ""
+    }
+    let joined = ""
+    for i in 1..args.len() {
+        if !is_text(a, args[i]) {
+            return ""
+        }
+        if i > 1 {
+            joined.push("/")
+        }
+        joined.push(text_of(a, s, args[i]))
+    }
+    // Runs of slashes become one.
+    let b: [u8] = joined
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '/' {
+            let j = i + 1
+            while j < b.len() && b[j] == '/' {
+                j += 1
+            }
+            out.push(joined[from..i + 1])
+            from = j
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    out.push(joined[from..])
+    if out.starts_with(".") || out.starts_with("/") {
+        return out
+    }
+    let relative = "./"
+    relative.push(out)
+    relative
+}
+
+/// knip's `isImportMetaUrl`.
+priv fn is_import_meta_url(a: fknip.syntax.Ast, s: str, n: u32) -> bool {
+    n != 0 && is_dot_member(a, n) && a.nodes[a.child(n, .Object)].kind == .MetaProperty && a.name(s, a.child(n, .Property)) == "url"
+}
+
+/// knip's `getNodeModuleMethod`: `register` for `register(...)` and `module.register(...)`.
+priv fn node_module_method(a: fknip.syntax.Ast, s: str, call: u32) -> view str from { a, s } {
+    let callee = a.child(call, .Callee)
+    if is_id(a, callee) {
+        return a.name(s, callee)
+    }
+    if is_dot_member(a, callee) && a.is_ident(s, a.child(callee, .Object), "module") && is_id(a, a.child(callee, .Property)) {
+        return a.name(s, a.child(callee, .Property))
+    }
+    ""
+}
+
+/// knip's `isInlineRequire`: `createRequire(import.meta.url)(...)`, also with `.resolve`.
+priv fn is_inline_require(a: fknip.syntax.Ast, s: str, callee: u32) -> bool {
+    let is_resolve = is_dot_member(a, callee) && a.name(s, a.child(callee, .Property)) == "resolve"
+    let call = if is_resolve { a.child(callee, .Object) } else { callee }
+    if a.nodes[call].kind != .CallExpression || node_module_method(a, s, call) != "createRequire" {
+        return false
+    }
+    let args = a.list(call, .Arguments)
+    args.len() > 0 && is_import_meta_url(a, s, args[0])
+}
+
+/// What `URL.canParse(text)` answers for a text that starts like a package name: it
+/// parses when it starts with a scheme (`name:`).
+priv fn can_parse_as_url(text: str) -> bool {
+    let b: [u8] = text
+    if b.len() == 0 || !((b[0] >= 'a' && b[0] <= 'z') || (b[0] >= 'A' && b[0] <= 'Z')) {
+        return false
+    }
+    for i in 1..b.len() {
+        let c = b[i]
+        if c == ':' {
+            return true
+        }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+            return false
+        }
+    }
+    false
+}
+
+priv fn add_script(mut w: Walk, script: str) {
+    for known in w.facts.scripts {
+        if known == script {
+            return
+        }
+    }
+    w.facts.scripts.push(own(script))
+}
+
+/// `markRefIfNs` inside knip's `handleCallExpression`: a namespace passed as an argument.
+priv fn mark_ref_if_namespace(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32) {
+    let name: view str = a.name(s, n)
+    let id = name_find(w, name)
+    let .Some(import) = local_of(w, id) else { return }
+    if !import.is_namespace {
+        return
+    }
+    let uses = uses_of_import(w, import)
+    if uses == NONE {
+        return
+    }
+    if !import.is_dynamic {
+        use_ref(mut w, uses, name)
+    } else if !is_shadowed(w, id, a.start(n)) {
+        use_opaque(mut w, uses)
+    }
+}
+
+/// knip's `handleCallExpression`.
+priv fn call_expression(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    let args = a.list(n, .Arguments)
+    let callee = a.child(n, .Callee)
+    let callee_kind = a.nodes[callee].kind
+    let argc = args.len()
+    if argc >= 2 {
+        let registered = own(registered_custom_element(w, a, s, n))
+        if registered.len() > 0 {
+            let id = name_id(mut w, registered)
+            set_flag(mut w, id, NF_REGISTERED_ELEMENT)
+            return
+        }
+    }
+
+    let first_is_text = argc >= 1 && is_text(a, args[0])
+
+    if callee_kind == .Identifier {
+        if argc == 1 && first_is_text && a.name(s, callee) == "require" {
+            let tags = if w.current_var_decl != NONE { tags_at(w, w.current_var_decl) } else { NONE }
+            let _ = add_import(mut w, s, text_of(a, s, args[0]), "default", "", "", a.start(args[0]), fknip.model.IMPORT_NONE, NONE, tags, resolve)
+            return
+        }
+    } else if callee_kind == .MemberExpression && first_is_text && !a.has_flag(callee, fknip.syntax.FLAG_COMPUTED) {
+        let object = a.child(callee, .Object)
+        let ok = a.nodes[object].kind
+        if (ok == .MetaProperty || (ok == .Identifier && a.name(s, object) == "require")) && a.name(s, a.child(callee, .Property)) == "resolve" {
+            add_bare_import(mut w, s, text_of(a, s, args[0]), a.start(args[0]), fknip.model.IMPORT_ENTRY, resolve)
+            return
+        }
+    }
+
+    if w.has_node_module_import && first_is_text {
+        let method: view str = node_module_method(a, s, n)
+        let specifier: view str = text_of(a, s, args[0])
+        let second = if argc > 1 { args[1] } else { 0u32 }
+        if (method == "register" && specifier.len() > 0 && (!specifier.starts_with(".") || is_import_meta_url(a, s, second))) || (method == "findPackageJSON" && fknip.resolve.starts_like_package_name(specifier) && !can_parse_as_url(specifier)) || is_inline_require(a, s, callee) {
+            add_bare_import(mut w, s, specifier, a.start(args[0]), fknip.model.IMPORT_ENTRY, resolve)
+            return
+        }
+    }
+
+    if w.has_child_process_import && argc >= 1 {
+        let method = ""
+        if callee_kind == .Identifier {
+            let id = name_find(w, a.name(s, callee))
+            if id != NONE && w.info[id].cp_method != NONE {
+                method.push(name_text(w, w.info[id].cp_method))
+            }
+        } else if is_dot_member(a, callee) && is_id(a, a.child(callee, .Object)) && is_id(a, a.child(callee, .Property)) {
+            if has_flag(w, name_find(w, a.name(s, a.child(callee, .Object))), NF_CHILD_PROCESS_NS) {
+                method.push(a.name(s, a.child(callee, .Property)))
+            }
+        }
+        if method.len() > 0 {
+            let arg = args[0]
+            if method == "exec" || method == "execSync" {
+                let command = script_from_arg(a, s, arg)
+                if command.len() > 0 {
+                    add_script(mut w, command)
+                }
+                return
+            }
+            if method == "fork" || method == "spawn" || method == "spawnSync" || method == "execFile" || method == "execFileSync" {
+                let specifier = inline_dirname_path(w, a, s, arg)
+                if specifier.len() > 0 {
+                    add_bare_import(mut w, s, specifier, a.start(arg), fknip.model.IMPORT_ENTRY, resolve)
+                    return
+                }
+                if method != "fork" {
+                    let script = safe_script_from_args(a, s, arg, if argc > 1 { args[1] } else { 0u32 })
+                    if script.len() > 0 {
+                        add_script(mut w, script)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    if is_dot_member(a, callee) && is_id(a, a.child(callee, .Property)) && a.is_ident(s, a.child(callee, .Object), "Object") {
+        let prop: view str = a.name(s, a.child(callee, .Property))
+        if prop == "keys" || prop == "values" || prop == "entries" || prop == "getOwnPropertyNames" {
+            for arg in args {
+                if !is_id(a, arg) {
+                    continue
+                }
+                let name: view str = a.name(s, arg)
+                if local_of(w, name_find(w, name)) is .Some(import) {
+                    let uses = uses_of_import(w, import)
+                    if uses != NONE {
+                        if import.is_namespace {
+                            use_opaque(mut w, uses)
+                        } else {
+                            use_ref(mut w, uses, name)
+                            mark_whole_read(mut w, uses, import.imported)
+                        }
+                    }
+                }
+            }
+            return
+        }
+    }
+
+    for arg in args {
+        let kind = a.nodes[arg].kind
+        if kind == .Identifier {
+            mark_ref_if_namespace(mut w, a, s, arg)
+        } else if kind == .ArrowFunctionExpression {
+            if a.has_flag(arg, fknip.syntax.FLAG_EXPRESSION) {
+                let arrow_body = a.child(arg, .Body)
+                let body = if a.nodes[arrow_body].kind == .AwaitExpression { a.child(arrow_body, .Argument) } else { arrow_body }
+                if a.nodes[body].kind == .ImportExpression && is_text(a, a.child(body, .Source)) {
+                    let _ = w.handled_imports.insert(a.start(body))
+                    let source = a.child(body, .Source)
+                    add_bare_import(mut w, s, text_of(a, s, source), a.start(source), fknip.model.IMPORT_DYNAMIC | fknip.model.IMPORT_LOADER, resolve)
+                }
+            }
+        } else if kind == .ArrayExpression {
+            for el in a.list(arg, .Elements) {
+                if el != 0 && is_id(a, el) {
+                    mark_ref_if_namespace(mut w, a, s, el)
+                }
+            }
+        }
+    }
+}
+
+/// knip's `handleNewExpression`: `new URL("./file", import.meta.url)` and
+/// `new Worker(path.join(__dirname, "file"))`.
+priv fn new_expression(mut w: Walk, a: fknip.syntax.Ast, s: str, n: u32, resolve: (view str, view str) -> fknip.model.Resolved) needs { std.sys.Fs } {
+    let callee = a.child(n, .Callee)
+    if !is_id(a, callee) {
+        return
+    }
+    let args = a.list(n, .Arguments)
+    let name: view str = a.name(s, callee)
+    if name == "URL" && args.len() >= 2 && is_text(a, args[0]) && is_import_meta_url(a, s, args[1]) {
+        let specifier: view str = text_of(a, s, args[0])
+        if specifier.len() > 0 {
+            let _ = add_import(mut w, s, specifier, "", "", "", a.start(args[0]), fknip.model.IMPORT_ENTRY | fknip.model.IMPORT_OPTIONAL, NONE, tags_at(w, a.start(n)), resolve)
+        }
+        return
+    }
+    if w.has_worker_threads_import && name == "Worker" && args.len() >= 1 {
+        let specifier = inline_dirname_path(w, a, s, args[0])
+        if specifier.len() > 0 {
+            add_bare_import(mut w, s, specifier, a.start(args[0]), fknip.model.IMPORT_ENTRY, resolve)
+        }
+    }
+}

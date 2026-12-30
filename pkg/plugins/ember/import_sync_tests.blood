@@ -1,0 +1,45 @@
+namespace fknip.plugins.ember
+
+/// The per-file analysis with this visitor only.
+priv struct ImportSyncHost {}
+
+impl fknip.extract.Host for ImportSyncHost {
+    fn wants(_h: Self, kind: fknip.syntax.Kind) -> bool {
+        visitor_kinds().contains(kind)
+    }
+    fn visit(_h: Self, ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut ctx: fknip.extract.VisitContext) {
+        visit(ast, src, path, n, mut ctx)
+    }
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// What `source` imports, as `<specifier> <modifiers>`, in recorded order.
+priv fn imported(source: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let scratch = fknip.extract.Scratch.new()
+        let facts = fknip.extract.analyze(mut scratch, ImportSyncHost {}, "/p/a.js", source, fknip.extract.Params {}) { _specifier, _from =>
+            fknip.model.Resolved { found: true, path: "/p/x.ts" }
+        }
+        let out: Vec<str> = []
+        for i in facts.imports {
+            out.push("${i.specifier} ${i.modifiers}")
+        }
+        out
+    }
+}
+
+// The expected values are the real knip's for the same text: 64 is OPAQUE.
+
+test "visit: importSync of @embroider/macros imports, under any name" {
+    assert imported("import { importSync, importSync as sync } from '@embroider/macros'\nimportSync('./b.js')\nsync(\"./c.js\").default\nimportSync(`./d.js`)\nimportSync(name)\n") == ["@embroider/macros 0", "@embroider/macros 0", "./b.js 64", "./c.js 64", "./d.js 64"]
+}
+
+test "visit: a local binding or an import from elsewhere is not importSync" {
+    assert imported("import { importSync } from '@embroider/macros'\nfunction f(importSync) { return importSync('./e.js') }\n") == ["@embroider/macros 0"]
+    assert imported("import { importSync } from 'other'\nimportSync('./b.js')\n") == ["other 0"]
+}

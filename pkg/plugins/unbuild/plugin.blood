@@ -1,0 +1,72 @@
+namespace fknip.plugins.unbuild
+
+/// knip's `prependDirToPattern`: `pattern` below `dir`; a `!` in front stays in front.
+priv fn below(dir: str, pattern: str) -> str {
+    if pattern.starts_with("!") {
+        return "!${fknip.vfs.join(dir, pattern[1..])}"
+    }
+    fknip.vfs.join(dir, pattern)
+}
+
+/// knip's `getInputs`: the files of one item of `entries`, a path or `{ input, ... }`.
+/// The `mkdist` builder copies a directory; it is the default for an input that ends
+/// with a slash.
+priv fn add_entry(ctx: fknip.plugins.Ctx, entry: u32, mut out: fknip.plugins.Inputs) fails { fknip.plugins.LoadFailure } {
+    let input = if ctx.is_str(entry) { ctx.str(entry) } else { ctx.str(ctx.get(entry, "input")) }
+    let builder = ctx.get(entry, "builder")
+    if !ctx.truthy(builder) && !ctx.is_str(entry) && ctx.is_undefined(ctx.get(entry, "input")) {
+        fail fknip.plugins.LoadFailure { message: "Cannot read properties of undefined (reading 'endsWith')" }
+    }
+    let is_mkdist = if ctx.truthy(builder) { ctx.str(builder) == "mkdist" } else { input.ends_with("/") }
+    if !is_mkdist {
+        out.push(fknip.model.Input { production: true, dir: ctx.cwd.clone(), allow_include_exports: true, ..fknip.model.to_entry_path(input) })
+        return
+    }
+    let pattern = ctx.get(entry, "pattern")
+    let patterns: Vec<str> = if ctx.is_nullish(pattern) { ["**"] } else { ctx.strs(pattern) }
+    for ignored in ctx.strs(ctx.get_path(entry, ["globOptions", "ignore"])) {
+        patterns.push("!$ignored")
+    }
+    for p in patterns {
+        out.push(fknip.model.Input { production: true, allow_include_exports: true, ..fknip.model.to_entry(below(input, p)) })
+    }
+}
+
+/// knip: `resolveConfig`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) fails { fknip.plugins.LoadFailure } {
+    for item in ctx.one_or_many(config) {
+        let entries = ctx.get(item, "entries")
+        if !ctx.is_nullish(entries) && !ctx.is_array(entries) {
+            fail fknip.plugins.LoadFailure { message: "entries?.flatMap is not a function" }
+        }
+        for entry in ctx.items(entries) {
+            add_entry(ctx, entry, mut out)?
+        }
+    }
+}
+
+/// knip's `hasEntryLists`: every `entries` of the configuration is a list or missing.
+priv fn has_entry_lists(ctx: fknip.plugins.Ctx, config: u32) -> bool {
+    for item in ctx.one_or_many(config) {
+        let entries = ctx.get(item, "entries")
+        if !ctx.is_undefined(entries) && !ctx.is_array(entries) {
+            return false
+        }
+    }
+    true
+}
+
+/// knip: `resolveFromAST`: a configuration written as a literal is not loaded.
+pub fn resolve_from_ast(mut ctx: fknip.plugins.Ctx, file: fknip.plugins.ConfigSource, mut out: fknip.plugins.Inputs) -> fknip.plugins.AstOutcome {
+    let shape = ctx.json("{\"entries\":{\"input\":true,\"builder\":true,\"pattern\":true,\"globOptions\":{\"ignore\":true}}}")
+    let .Some(config) = fknip.plugins.static_config(mut ctx, file, shape, "unbuild", "defineBuildConfig") else {
+        return .Object { is_load_config: true }
+    }
+    if !has_entry_lists(ctx, config) {
+        return .Object { is_load_config: true }
+    }
+    if (try resolve_config(mut ctx, config, mut out)) is .Err(_) {
+        return .Object { is_load_config: true }
+    }
+    .Object { is_load_config: false }
+}

@@ -1,0 +1,412 @@
+namespace fknip.glob
+
+// A port of the behaviour of `picomatch.scan`: a quick look at a glob that splits it into
+// a static base and the dynamic rest and says what kinds of glob syntax it holds.
+
+/// One slash-separated piece of a scanned glob (`scan(pattern, { tokens: true }).tokens`).
+pub struct ScanToken {
+    pub value: str = ""
+    pub is_glob: bool = false
+    pub is_brace: bool = false
+    pub is_bracket: bool = false
+    pub is_extglob: bool = false
+    pub is_globstar: bool = false
+    pub backslashes: bool = false
+    pub negated: bool = false
+    /// The piece is the `./` or `!` prefix of the glob.
+    pub is_prefix: bool = false
+}
+
+/// What `picomatch.scan` returns.
+pub struct Scan {
+    /// A leading `!` and/or `./`.
+    pub prefix: str = ""
+    /// The length of the prefix in bytes.
+    pub start: u64 = 0
+    /// The leading path without glob syntax (`src` for `src/**/*.ts`).
+    pub base: str = ""
+    /// The rest (`**/*.ts`); empty when the pattern holds no glob syntax.
+    pub glob: str = ""
+    pub is_brace: bool = false
+    pub is_bracket: bool = false
+    pub is_glob: bool = false
+    pub is_extglob: bool = false
+    pub is_globstar: bool = false
+    /// The pattern starts with `!` (but not `!(`).
+    pub negated: bool = false
+    pub negated_extglob: bool = false
+    /// The pieces between slashes; filled by `scan_tokens` only.
+    pub parts: Vec<str> = []
+    /// One token per piece; filled by `scan_tokens` only.
+    pub tokens: Vec<ScanToken> = []
+}
+
+/// `picomatch.scan(pattern)`: stops at the first glob syntax it meets.
+pub fn scan(pattern: str) -> Scan {
+    scan_with(pattern, false)
+}
+
+/// `picomatch.scan(pattern, { tokens: true })`: reads the whole pattern and also returns
+/// its `parts` and `tokens`.
+pub fn scan_tokens(pattern: str) -> Scan {
+    scan_with(pattern, true)
+}
+
+@derive(Copy)
+priv struct Scanner {
+    index: i64 = -1
+    prev: i64 = -1
+    code: i64 = -1
+}
+
+/// The byte at `i`, or -1 outside the text (JavaScript's `NaN` from `charCodeAt`).
+priv fn code_at(b: [u8], i: i64) -> i64 {
+    if i < 0 || i >= b.len().to_i64() {
+        return -1
+    }
+    b[i.to_u64()].to_i64()
+}
+
+priv fn scan_advance(mut sc: Scanner, b: [u8]) -> i64 {
+    sc.prev = sc.code
+    sc.index += 1
+    code_at(b, sc.index)
+}
+
+priv fn scan_with(input: str, to_end: bool) -> Scan {
+    let b: [u8] = input
+    let length = b.len().to_i64() - 1
+    let slashes: Vec<i64> = []
+    let tokens: Vec<ScanToken> = []
+    let sc = Scanner {}
+    let start: i64 = 0
+    let last_index: i64 = 0
+    let out = Scan {}
+    let brace_escaped = false
+    let finished = false
+    let braces: i64 = 0
+    let token = ScanToken {}
+
+    while sc.index < length {
+        sc.code = scan_advance(mut sc, b)
+        let code = sc.code
+        if code == '\\' {
+            token.backslashes = true
+            sc.code = scan_advance(mut sc, b)
+            if sc.code == '{' {
+                brace_escaped = true
+            }
+            continue
+        }
+        if brace_escaped || code == '{' {
+            braces += 1
+            while sc.index < length {
+                sc.code = scan_advance(mut sc, b)
+                if sc.code <= 0 {
+                    break
+                }
+                if sc.code == '\\' {
+                    token.backslashes = true
+                    let _ = scan_advance(mut sc, b)
+                    continue
+                }
+                if sc.code == '{' {
+                    braces += 1
+                    continue
+                }
+                if !brace_escaped && sc.code == '.' {
+                    sc.code = scan_advance(mut sc, b)
+                    if sc.code == '.' {
+                        out.is_brace = true
+                        token.is_brace = true
+                        out.is_glob = true
+                        token.is_glob = true
+                        finished = true
+                        if to_end {
+                            continue
+                        }
+                        break
+                    }
+                }
+                if !brace_escaped && sc.code == ',' {
+                    out.is_brace = true
+                    token.is_brace = true
+                    out.is_glob = true
+                    token.is_glob = true
+                    finished = true
+                    if to_end {
+                        continue
+                    }
+                    break
+                }
+                if sc.code == '}' {
+                    braces -= 1
+                    if braces == 0 {
+                        brace_escaped = false
+                        out.is_brace = true
+                        token.is_brace = true
+                        finished = true
+                        break
+                    }
+                }
+            }
+            if to_end {
+                continue
+            }
+            break
+        }
+        if code == '/' {
+            slashes.push(sc.index)
+            tokens.push(token)
+            token = ScanToken {}
+            if finished {
+                continue
+            }
+            if sc.prev == '.' && sc.index == start + 1 {
+                start += 2
+                continue
+            }
+            last_index = sc.index + 1
+            continue
+        }
+        let extglob_char = code == '+' || code == '@' || code == '*' || code == '?' || code == '!'
+        if extglob_char && code_at(b, sc.index + 1) == '(' {
+            out.is_glob = true
+            token.is_glob = true
+            out.is_extglob = true
+            token.is_extglob = true
+            finished = true
+            if code == '!' && sc.index == start {
+                out.negated_extglob = true
+            }
+            if to_end {
+                let parens: i64 = 0
+                while sc.index < length {
+                    sc.code = scan_advance(mut sc, b)
+                    if sc.code <= 0 {
+                        break
+                    }
+                    if sc.code == '\\' {
+                            token.backslashes = true
+                        let _ = scan_advance(mut sc, b)
+                        continue
+                    }
+                    if sc.code == '(' {
+                        parens += 1
+                        continue
+                    }
+                    if sc.code == ')' {
+                        parens -= 1
+                        if parens == 0 {
+                            finished = true
+                            break
+                        }
+                    }
+                }
+                continue
+            }
+            break
+        }
+        if code == '*' {
+            if sc.prev == '*' {
+                out.is_globstar = true
+                token.is_globstar = true
+            }
+            out.is_glob = true
+            token.is_glob = true
+            finished = true
+            if to_end {
+                continue
+            }
+            break
+        }
+        if code == '?' {
+            out.is_glob = true
+            token.is_glob = true
+            finished = true
+            if to_end {
+                continue
+            }
+            break
+        }
+        if code == '[' {
+            while sc.index < length {
+                let next = scan_advance(mut sc, b)
+                if next <= 0 {
+                    break
+                }
+                if next == '\\' {
+                    token.backslashes = true
+                    let _ = scan_advance(mut sc, b)
+                    continue
+                }
+                if next == ']' {
+                    out.is_bracket = true
+                    token.is_bracket = true
+                    out.is_glob = true
+                    token.is_glob = true
+                    finished = true
+                    break
+                }
+            }
+            if to_end {
+                continue
+            }
+            break
+        }
+        if code == '!' && sc.index == start {
+            out.negated = true
+            token.negated = true
+            start += 1
+            continue
+        }
+        if code == '(' {
+            out.is_glob = true
+            token.is_glob = true
+            if to_end {
+                let parens: i64 = 1
+                while sc.index < length {
+                    sc.code = scan_advance(mut sc, b)
+                    if sc.code <= 0 {
+                        break
+                    }
+                    if sc.code == '\\' {
+                            token.backslashes = true
+                        let _ = scan_advance(mut sc, b)
+                        continue
+                    }
+                    if sc.code == '(' {
+                        parens += 1
+                        continue
+                    }
+                    if sc.code == ')' {
+                        parens -= 1
+                        if parens == 0 {
+                            finished = true
+                            break
+                        }
+                    }
+                }
+                continue
+            }
+            break
+        }
+        if out.is_glob {
+            finished = true
+            if to_end {
+                continue
+            }
+            break
+        }
+    }
+
+    let n = b.len().to_i64()
+    let rest_from = if start > 0 { if start > n { n } else { start } } else { 0 }
+    let rest: view str = input[rest_from.to_u64()..]
+    if start > 0 {
+        out.prefix = input[0..rest_from.to_u64()].clone()
+        last_index -= start
+    }
+    out.start = rest_from.to_u64()
+    let cut: u64 = if last_index > 0 { if last_index.to_u64() > rest.len() { rest.len() } else { last_index.to_u64() } } else { 0 }
+    if input.len() > 0 && out.is_glob && last_index > 0 {
+        out.base = rest[0..cut].clone()
+        out.glob = rest[cut..].clone()
+    } else if out.is_glob {
+        out.base = ""
+        out.glob = rest.to_owned()
+    } else {
+        out.base = rest.to_owned()
+    }
+    if out.base.len() > 0 && out.base != "/" && out.base != rest {
+        let bb: [u8] = out.base
+        let last = bb[bb.len() - 1]
+        if last == '/' || last == '\\' {
+            out.base = out.base[0..out.base.len() - 1].clone()
+        }
+    }
+    if !to_end {
+        return out
+    }
+
+    if !(sc.code == '/' || sc.code == '\\') {
+        tokens.push(token)
+    }
+    // -1 stands for JavaScript's `undefined`.
+    let prev_index: i64 = -1
+    for idx in 0..slashes.len() {
+        let from = if prev_index >= 0 { prev_index + 1 } else { start }
+        let i = slashes[idx]
+        let value: str = slice_js(input, from, i)
+        if idx < tokens.len() {
+            if idx == 0 && start != 0 {
+                tokens[idx].is_prefix = true
+                tokens[idx].value = out.prefix.clone()
+            } else {
+                tokens[idx].value = value.clone()
+            }
+        }
+        if i >= start {
+            out.parts.push(value)
+            prev_index = i
+        }
+    }
+    let from = if prev_index >= 0 { prev_index + 1 } else { start }
+    let value: str = slice_js(input, from, n)
+    // `prevIndex &&`: a slash at index 0 counts as none.
+    if prev_index > 0 && prev_index + 1 < n && tokens.len() > 0 {
+        let last = tokens.len() - 1
+        tokens[last].value = value.clone()
+    }
+    out.parts.push(value)
+    out.tokens = tokens
+    out
+}
+
+/// `text.slice(from, to)` for indexes that are not negative.
+priv fn slice_js(text: str, from: i64, to: i64) -> str {
+    let n = text.len().to_i64()
+    let a = if from > n { n } else { from }
+    let b = if to > n { n } else { to }
+    if b <= a {
+        return ""
+    }
+    text[a.to_u64()..b.to_u64()].clone()
+}
+
+/// globster's `isDynamicPattern`: the pattern holds glob syntax or is negated.
+pub fn is_dynamic(pattern: str) -> bool {
+    let s = scan(pattern)
+    s.is_glob || s.negated
+}
+
+/// globster's `escapePath`: puts a backslash before everything in `path` that a glob would
+/// read as syntax, so the result matches the path itself.
+pub fn escape(path: str) -> str {
+    let b: [u8] = path
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    for i in 0..b.len() {
+        let c = b[i]
+        let after_backslash = i > 0 && b[i - 1] == '\\'
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        let special = false
+        if !after_backslash {
+            if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '*' || c == '?' || c == '|' {
+                special = true
+            } else if c == '!' && (i == 0 || next == '(') {
+                special = true
+            } else if (c == '+' || c == '@') && next == '(' {
+                special = true
+            } else if c == '\\' {
+                // A backslash that does not already escape glob syntax.
+                let escapes = i + 1 < b.len() && (next == '(' || next == ')' || next == '[' || next == ']' || next == '{' || next == '}' || next == '!' || next == '*' || next == '+' || next == '?' || next == '@' || next == '|')
+                special = !escapes
+            }
+        }
+        if special {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

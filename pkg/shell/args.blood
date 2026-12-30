@@ -1,0 +1,891 @@
+namespace fknip.shell
+
+// Command line option parsing, as knip's `util/parse-args.ts` does it on top of Node's
+// `util.parseArgs` tokens: undeclared options take the next word as their value, short
+// options group, `--no-x` is false, repeated options collect into a list.
+
+/// Names that share one option: `name` and its other spellings (`require`: `r`, `import`).
+pub struct ArgAlias {
+    pub name: str
+    pub others: Vec<str> = []
+}
+
+/// How a program reads its command line.
+pub struct ArgOptions {
+    /// Options whose value is kept as text (never turned into a number or `true`).
+    pub strings: Vec<str> = []
+    /// Options that take no value.
+    pub booleans: Vec<str> = []
+    /// Every option that is not in `strings` takes no value (knip's `boolean: true`).
+    pub all_boolean: bool = false
+    pub aliases: Vec<ArgAlias> = []
+    /// Collect what follows `--` in `ParsedArgs.rest` (knip's `'--': true`).
+    pub rest: bool = false
+    /// Options end at the first positional; everything from there on is positional.
+    pub stop_early: bool = false
+    /// Record where each positional stood in the argument vector.
+    pub store_positions: bool = false
+}
+
+/// What kind of value an option or positional has, as in JavaScript.
+@derive(Copy, Eq)
+pub enum ArgKind {
+    Bool,
+    /// A word that reads as a decimal or `0x` number: knip turns it into a number.
+    Number,
+    Text,
+    /// A holder of nested options: `--a.b=1` makes `a` an object with the option `b`.
+    Object,
+}
+
+/// One value. `text` is what JavaScript's `String(value)` gives: the word itself for
+/// `Text`, the number written back for `Number` (`007` reads `7`), `true` or `false`.
+pub struct ArgValue {
+    pub kind: ArgKind
+    pub flag: bool = false
+    pub number: f64 = 0.0
+    pub text: str = ""
+}
+
+/// One option of the result. `list` says the option was given more than once (a
+/// JavaScript array); otherwise `values` has exactly one element. `parent` is 0 for an
+/// option of the result itself, else 1 + the index of the `Object` entry that holds it.
+pub struct ArgEntry {
+    pub name: str
+    pub parent: u32 = 0
+    pub list: bool = false
+    pub values: Vec<ArgValue> = []
+}
+
+/// The result of `parse_args`. `entries` are the options in the order knip's result
+/// object got them (an option and its aliases follow each other). `positionals` is `_`.
+pub struct ParsedArgs {
+    pub positionals: Vec<ArgValue> = []
+    /// Index in the argument vector of each positional; filled when `store_positions`.
+    pub positional_indices: Vec<u64> = []
+    /// The words after `--`; filled when `ArgOptions.rest`.
+    pub rest: Vec<str> = []
+    pub entries: Vec<ArgEntry> = []
+    pub has_rest: bool = false
+    pub has_positions: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ArgTokenKind {
+    Option,
+    Positional,
+    Terminator,
+}
+
+/// A token as Node's `util.parseArgs` reports it.
+priv struct ArgToken {
+    kind: ArgTokenKind
+    index: u64 = 0
+    name: str = ""
+    /// The option was spelled `--no-...` without a value.
+    negated: bool = false
+    has_value: bool = false
+    value: str = ""
+}
+
+/// A copy of the bytes `[from, to)` of `s`.
+priv fn span_text(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    if from < to {
+        out.push(s[from..to])
+    }
+    out
+}
+
+/// How many UTF-16 code units a string has (JavaScript's `length`).
+priv fn utf16_length(s: str) -> u64 {
+    let bytes: [u8] = s
+    let n: u64 = 0
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c < 0x80 || c >= 0xC0 {
+            n += if c >= 0xF0 { 2 } else { 1 }
+        }
+    }
+    n
+}
+
+/// Splits an argument vector into tokens the way Node's `util.parseArgs` does when no
+/// option is declared (`strict: false`).
+priv fn arg_tokens(args: Vec<str>) -> Vec<ArgToken> {
+    let tokens: Vec<ArgToken> = []
+    // Members of a short option group wait here to be read before the next argument.
+    let pending: Vec<str> = []
+    let next_pending: u64 = 0
+    let next_arg: u64 = 0
+    let group_count: u64 = 0
+    let index: u64 = 0
+    let first = true
+    loop {
+        let arg = ""
+        if next_pending < pending.len() {
+            arg = pending[next_pending].clone()
+            next_pending += 1
+        } else if next_arg < args.len() {
+            arg = args[next_arg].clone()
+            next_arg += 1
+        } else {
+            break
+        }
+        if group_count > 0 {
+            group_count -= 1
+        } else if first {
+            first = false
+        } else {
+            index += 1
+        }
+        first = false
+        let bytes: [u8] = arg
+        if arg == "--" {
+            tokens.push(ArgToken { kind: .Terminator, index })
+            while next_pending < pending.len() {
+                index += 1
+                tokens.push(ArgToken { kind: .Positional, index, has_value: true, value: pending[next_pending].clone() })
+                next_pending += 1
+            }
+            while next_arg < args.len() {
+                index += 1
+                tokens.push(ArgToken { kind: .Positional, index, has_value: true, value: args[next_arg].clone() })
+                next_arg += 1
+            }
+            break
+        }
+        let dash = bytes.len() > 1 && bytes[0] == '-'
+        if dash && bytes[1] != '-' {
+            if utf16_length(arg) == 2 || (bytes[1] >= 0xF0 && bytes.len() == 5) {
+                tokens.push(ArgToken { kind: .Option, index, name: span_text(arg, 1, bytes.len()) })
+                continue
+            }
+            // A group: `-abc` reads as `-a -b -c`.
+            let expanded: Vec<str> = []
+            let i: u64 = 1
+            while i < bytes.len() {
+                // A character outside the Basic Multilingual Plane is two option names
+                // for knip, one per surrogate half; here it stays whole, as one name.
+                let n: u64 = if bytes[i] >= 0xF0 { 4 } else { unit_len(bytes[i]) }
+                let stop = if i + n < bytes.len() { i + n } else { bytes.len() }
+                let member = "-"
+                member.push(arg[i..stop])
+                expanded.push(member)
+                i = stop
+            }
+            group_count = expanded.len()
+            while next_pending < pending.len() {
+                expanded.push(pending[next_pending].clone())
+                next_pending += 1
+            }
+            pending = expanded
+            next_pending = 0
+            continue
+        }
+        if dash && bytes.len() > 2 {
+            let equal = find_byte(bytes, 0, bytes.len(), '=')
+            let has_value = find_byte(bytes, 3, bytes.len(), '=') < bytes.len()
+            if !has_value {
+                let name = span_text(arg, 2, bytes.len())
+                tokens.push(ArgToken { kind: .Option, index, negated: name.starts_with("no-"), name })
+            } else {
+                tokens.push(ArgToken { kind: .Option, index, name: span_text(arg, 2, equal), has_value: true, value: span_text(arg, equal + 1, bytes.len()) })
+            }
+            continue
+        }
+        tokens.push(ArgToken { kind: .Positional, index, has_value: true, value: arg })
+    }
+    tokens
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Whether `value` reads as a number for knip: `0x` and hex digits, or a decimal with an
+/// optional sign, fraction and exponent.
+priv fn is_numeric(value: str) -> bool {
+    let b: [u8] = value
+    let n = b.len()
+    if n > 2 && b[0] == '0' && (b[1] == 'x' || b[1] == 'X') {
+        let hex = true
+        for i in 2..n {
+            if !is_hex(b[i]) {
+                hex = false
+                break
+            }
+        }
+        if hex {
+            return true
+        }
+    }
+    let i: u64 = 0
+    if i < n && (b[i] == '-' || b[i] == '+') {
+        i += 1
+    }
+    let digits = i
+    while i < n && is_ascii_digit(b[i]) {
+        i += 1
+    }
+    if i > digits {
+        if i < n && b[i] == '.' {
+            i += 1
+            while i < n && is_ascii_digit(b[i]) {
+                i += 1
+            }
+        }
+    } else {
+        if !(i < n && b[i] == '.') {
+            return false
+        }
+        i += 1
+        let fraction = i
+        while i < n && is_ascii_digit(b[i]) {
+            i += 1
+        }
+        if i == fraction {
+            return false
+        }
+    }
+    if i < n && b[i] == 'e' {
+        i += 1
+        if i < n && (b[i] == '-' || b[i] == '+') {
+            i += 1
+        }
+        let exponent = i
+        while i < n && is_ascii_digit(b[i]) {
+            i += 1
+        }
+        if i == exponent {
+            return false
+        }
+    }
+    i == n
+}
+
+/// JavaScript's `Number(text)` for a text `is_numeric` accepts.
+priv fn js_number(value: str) -> f64 {
+    let b: [u8] = value
+    if b.len() > 2 && b[0] == '0' && (b[1] == 'x' || b[1] == 'X') {
+        // Hex digits: the top 64 bits, the rest folded into a sticky bit so the
+        // conversion rounds as one exact value would.
+        let high: u64 = 0
+        let shift: u64 = 0
+        let sticky = false
+        for i in 2..b.len() {
+            let digit = hex_value(b[i])
+            if high >> 60 == 0 {
+                high = (high << 4) | digit
+            } else {
+                shift += 4
+                if digit != 0 {
+                    sticky = true
+                }
+            }
+        }
+        if sticky {
+            high = high | 1
+        }
+        let x = high.to_f64()
+        while shift > 0 {
+            x = x * 16.0
+            shift -= 4
+            if x > 1.0e308 * 10.0 {
+                break
+            }
+        }
+        return x
+    }
+    // `1.` and `.5` are numbers in JavaScript; give the parser the digits it wants.
+    let text = ""
+    let i: u64 = 0
+    if b[0] == '+' {
+        i = 1
+    } else if b[0] == '-' {
+        text.push("-")
+        i = 1
+    }
+    if i < b.len() && b[i] == '.' {
+        text.push("0")
+    }
+    while i < b.len() {
+        if b[i] == '.' && (i + 1 >= b.len() || !is_ascii_digit(b[i + 1])) {
+            i += 1
+            continue
+        }
+        std.text.push_byte(mut text, b[i])
+        i += 1
+    }
+    try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => 0.0 }
+}
+
+/// JavaScript's `String(x)` for a number.
+priv fn js_number_text(x: f64) -> str {
+    if x == 0.0 {
+        return "0"
+    }
+    let short = ""
+    std.text.push_f64_shortest_compact(mut short, x)
+    let b: [u8] = short
+    let out = ""
+    let i: u64 = 0
+    if b[0] == '-' {
+        out.push("-")
+        i = 1
+    }
+    if i < b.len() && !is_ascii_digit(b[i]) {
+        out.push("Infinity")
+        return out
+    }
+    // The shortest digits and the decimal exponent: value = 0.DIGITS x 10^point.
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let seen_point = false
+    while i < b.len() && b[i] != 'e' && b[i] != 'E' {
+        if b[i] == '.' {
+            seen_point = true
+        } else {
+            digits.push(b[i])
+            if !seen_point {
+                point += 1
+            }
+        }
+        i += 1
+    }
+    if i < b.len() {
+        i += 1
+        let negative = false
+        if i < b.len() && (b[i] == '-' || b[i] == '+') {
+            negative = b[i] == '-'
+            i += 1
+        }
+        let e: i64 = 0
+        while i < b.len() {
+            e = e * 10 + (b[i] - '0').to_i64()
+            i += 1
+        }
+        point += if negative { -e } else { e }
+    }
+    let lead: u64 = 0
+    while lead + 1 < digits.len() && digits[lead] == '0' {
+        lead += 1
+        point -= 1
+    }
+    let last = digits.len()
+    while last > lead + 1 && digits[last - 1] == '0' {
+        last -= 1
+    }
+    let k = (last - lead).to_i64()
+    let d: [u8] = digits
+    if k <= point && point <= 21 {
+        for j in lead..last {
+            std.text.push_byte(mut out, d[j])
+        }
+        for j in 0..(point - k).to_u64() {
+            out.push("0")
+        }
+    } else if 0 < point && point <= 21 {
+        for j in lead..last {
+            if (j - lead).to_i64() == point {
+                out.push(".")
+            }
+            std.text.push_byte(mut out, d[j])
+        }
+    } else if -6 < point && point <= 0 {
+        out.push("0.")
+        for j in 0..(0 - point).to_u64() {
+            out.push("0")
+        }
+        for j in lead..last {
+            std.text.push_byte(mut out, d[j])
+        }
+    } else {
+        std.text.push_byte(mut out, d[lead])
+        if k > 1 {
+            out.push(".")
+            for j in lead + 1..last {
+                std.text.push_byte(mut out, d[j])
+            }
+        }
+        let e = point - 1
+        if e < 0 {
+            out.push("e-${0 - e}")
+        } else {
+            out.push("e+${e}")
+        }
+    }
+    out
+}
+
+priv fn text_value(text: str) -> ArgValue {
+    ArgValue { kind: .Text, text: text.clone() }
+}
+
+priv fn bool_value(flag: bool) -> ArgValue {
+    ArgValue { kind: .Bool, flag, text: if flag { "true" } else { "false" } }
+}
+
+/// A word as knip keeps it: a number when it reads as one, else the word.
+priv fn coerced_value(text: str) -> ArgValue {
+    if is_numeric(text) {
+        let number = js_number(text)
+        return ArgValue { kind: .Number, number, text: js_number_text(number) }
+    }
+    text_value(text)
+}
+
+priv fn clone_value(v: ArgValue) -> ArgValue {
+    ArgValue { kind: v.kind, flag: v.flag, number: v.number, text: v.text.clone() }
+}
+
+priv fn contains(list: Vec<str>, name: str) -> bool {
+    for item in list {
+        if item == name {
+            return true
+        }
+    }
+    false
+}
+
+/// An option being collected: its canonical name and the values given so far.
+priv struct Stored {
+    key: str
+    list: bool = false
+    values: Vec<ArgValue> = []
+}
+
+/// Records a value for an option: a second value makes a list, except `true` twice.
+priv fn store_value(mut store: Vec<Stored>, canonical: Map<str, str>, name: str, move value: ArgValue) {
+    let key = canonical.lookup(name) ?? name.clone()
+    for i in 0..store.len() {
+        if store[i].key == key {
+            if !store[i].list && store[i].values[0].kind == .Bool && store[i].values[0].flag && value.kind == .Bool && value.flag {
+                return
+            }
+            store[i].list = true
+            store[i].values.push(value)
+            return
+        }
+    }
+    store.push(Stored { key, values: [value] })
+}
+
+/// Finds the entry `name` under `parent` (0: the result itself).
+priv fn find_entry(entries: Vec<ArgEntry>, parent: u32, name: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].parent == parent && entries[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Forgets what an entry held: the options nested under it.
+priv fn drop_children(mut entries: Vec<ArgEntry>, at: u64) {
+    let parent = at.to_u32() + 1
+    for i in 0..entries.len() {
+        if entries[i].parent == parent {
+            drop_children(mut entries, i)
+            // No name can match this one again.
+            entries[i].parent = 4294967295
+        }
+    }
+}
+
+/// Sets `name` in the result as knip's `setNested` does: a dotted name goes into nested
+/// objects. A `__proto__` step, or a step through a list, sets nothing visible.
+priv fn set_entry(mut entries: Vec<ArgEntry>, name: str, list: bool, values: Vec<ArgValue>) {
+    let parent: u32 = 0
+    let bytes: [u8] = name
+    let start: u64 = 0
+    loop {
+        let dot = find_byte(bytes, start, bytes.len(), '.')
+        let part = span_text(name, start, dot)
+        let found = find_entry(entries, parent, part)
+        if dot >= bytes.len() {
+            if part == "__proto__" {
+                return
+            }
+            let copy: Vec<ArgValue> = []
+            for v in values {
+                copy.push(clone_value(v))
+            }
+            if found is .Some(at) {
+                drop_children(mut entries, at)
+                entries[at].list = list
+                entries[at].values = copy
+            } else {
+                entries.push(ArgEntry { name: part, parent, list, values: copy })
+            }
+            return
+        }
+        if part == "__proto__" {
+            return
+        }
+        if found is .Some(at) {
+            if entries[at].list {
+                return
+            }
+            if entries[at].values[0].kind != .Object {
+                entries[at].values = [ArgValue { kind: .Object }]
+            }
+            parent = at.to_u32() + 1
+        } else {
+            entries.push(ArgEntry { name: part, parent, values: [ArgValue { kind: .Object }] })
+            parent = entries.len().to_u32()
+        }
+        start = dot + 1
+    }
+}
+
+/// Parses an argument vector (the values of a command's words) the way knip does for a
+/// program that reads its command line as `options` says.
+pub fn parse_args(argv: Vec<str>, options: ArgOptions) -> ParsedArgs {
+    let strings: Vec<str> = []
+    for name in options.strings {
+        if !contains(strings, name) {
+            strings.push(name.clone())
+        }
+    }
+    let booleans: Vec<str> = []
+    if !options.all_boolean {
+        for name in options.booleans {
+            if !contains(booleans, name) {
+                booleans.push(name.clone())
+            }
+        }
+    }
+    let canonical: Map<str, str> = Map.new()
+    let groups: Map<str, u64> = Map.new()
+    let group_names: Vec<Vec<str>> = []
+    for alias in options.aliases {
+        let names: Vec<str> = [alias.name.clone()]
+        for other in alias.others {
+            names.push(other.clone())
+        }
+        let is_string = false
+        let is_boolean = false
+        for name in names {
+            if contains(strings, name) {
+                is_string = true
+            }
+            if contains(booleans, name) {
+                is_boolean = true
+            }
+        }
+        for name in names {
+            let _ = canonical.put(name.clone(), alias.name.clone())
+            if is_string && !contains(strings, name) {
+                strings.push(name.clone())
+            }
+            if is_boolean && !contains(booleans, name) {
+                booleans.push(name.clone())
+            }
+        }
+        if groups.lookup(alias.name) is .Some(at) {
+            group_names[at] = names
+        } else {
+            let _ = groups.put(alias.name.clone(), group_names.len())
+            group_names.push(names)
+        }
+    }
+
+    // `-x=value` reads as `--x=value`.
+    let args: Vec<str> = []
+    for arg in argv {
+        let b: [u8] = arg
+        if b.len() > 2 && b[0] == '-' && b[2] == '=' && ((b[1] >= 'A' && b[1] <= 'Z') || (b[1] >= 'a' && b[1] <= 'z')) {
+            args.push("-${arg}")
+        } else {
+            args.push(arg.clone())
+        }
+    }
+    let tokens = arg_tokens(args)
+
+    let out = ParsedArgs { has_rest: options.rest, has_positions: options.store_positions }
+    let store: Vec<Stored> = []
+    let consumed: Vec<bool> = []
+    for i in 0..tokens.len() {
+        consumed.push(false)
+    }
+    let terminated = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        if token.kind == .Terminator {
+            terminated = true
+        } else if token.kind == .Positional {
+            if consumed[i] {
+                i += 1
+                continue
+            }
+            if options.stop_early {
+                out.positionals.push(coerced_value(token.value))
+                let j = token.index + 1
+                while j < args.len() {
+                    out.positionals.push(text_value(args[j]))
+                    j += 1
+                }
+                if options.store_positions {
+                    let at = token.index
+                    while at < args.len() {
+                        out.positional_indices.push(at)
+                        at += 1
+                    }
+                }
+                break
+            }
+            if terminated && options.rest {
+                out.rest.push(token.value.clone())
+            } else {
+                out.positionals.push(coerced_value(token.value))
+                if options.store_positions {
+                    out.positional_indices.push(token.index)
+                }
+            }
+        } else if token.negated {
+            store_value(mut store, canonical, span_text(token.name, 3, token.name.len()), bool_value(false))
+        } else if contains(booleans, token.name) {
+            store_value(mut store, canonical, token.name, bool_value(!(token.has_value && token.value == "false")))
+        } else {
+            let is_string = contains(strings, token.name)
+            if token.has_value {
+                store_value(mut store, canonical, token.name, if is_string { text_value(token.value) } else { coerced_value(token.value) })
+            } else {
+                let takes_value = !options.all_boolean || is_string
+                if takes_value && i + 1 < tokens.len() && tokens[i + 1].kind == .Positional && !consumed[i + 1] {
+                    consumed[i + 1] = true
+                    let next = tokens[i + 1]
+                    store_value(mut store, canonical, token.name, if is_string { text_value(next.value) } else { coerced_value(next.value) })
+                } else {
+                    store_value(mut store, canonical, token.name, if is_string { text_value("") } else { bool_value(true) })
+                }
+            }
+        }
+        i += 1
+    }
+    for name in booleans {
+        let key = canonical.lookup(name) ?? name.clone()
+        let present = false
+        for stored in store {
+            if stored.key == key {
+                present = true
+                break
+            }
+        }
+        if !present {
+            store.push(Stored { key, values: [bool_value(false)] })
+        }
+    }
+    for stored in store {
+        if groups.lookup(stored.key) is .Some(at) {
+            for name in group_names[at] {
+                set_entry(mut out.entries, name, stored.list, stored.values)
+            }
+        } else {
+            set_entry(mut out.entries, stored.key, stored.list, stored.values)
+        }
+    }
+    out
+}
+
+/// The values of option `name` of the result itself: one for an option given once,
+/// several for a repeated one, none when it is absent.
+pub fn ParsedArgs.get(p: ParsedArgs, name: str) -> [ArgValue] from { p } {
+    for i in 0..p.entries.len() {
+        if p.entries[i].parent == 0 && p.entries[i].name == name {
+            return p.entries[i].values
+        }
+    }
+    p.positionals[0..0]
+}
+
+/// Whether option `name` is in the result.
+pub fn ParsedArgs.has(p: ParsedArgs, name: str) -> bool {
+    p.get(name).len() > 0
+}
+
+/// Whether option `name` is truthy in JavaScript's sense: present and not `false`, `0`
+/// or an empty text. A repeated option is always truthy.
+pub fn ParsedArgs.truthy(p: ParsedArgs, name: str) -> bool {
+    let values = p.get(name)
+    if values.len() != 1 {
+        return values.len() > 1
+    }
+    match values[0].kind {
+        .Bool => values[0].flag,
+        .Number => values[0].number != 0.0,
+        .Text => values[0].text.len() > 0,
+        .Object => true,
+    }
+}
+
+/// The values of option `name` as texts (JavaScript's `String` of each).
+pub fn ParsedArgs.texts(p: ParsedArgs, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in p.get(name) {
+        out.push(v.text.clone())
+    }
+    out
+}
+
+// ---- the result as JSON, to compare with knip ----
+
+priv fn dump_arg_value(mut out: Vec<u8>, v: ArgValue) {
+    match v.kind {
+        .Bool => out.push_bytes(if v.flag { "true" } else { "false" }),
+        .Number => {
+            let finite = v.text != "Infinity" && v.text != "-Infinity"
+            out.push_bytes(if finite { v.text.clone() } else { "null" })
+        },
+        .Text | .Object => {
+            let bytes: [u8] = v.text
+            dump_string(mut out, bytes, 0, bytes.len())
+        },
+    }
+}
+
+priv fn dump_arg_values(mut out: Vec<u8>, list: bool, values: [ArgValue]) {
+    if !list && values.len() == 1 {
+        dump_arg_value(mut out, values[0])
+        return
+    }
+    out.push('[')
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(',')
+        }
+        dump_arg_value(mut out, values[i])
+    }
+    out.push(']')
+}
+
+/// Whether a key is an array index for JavaScript, which lists such keys first.
+priv fn index_key(name: str) -> Option<u64> {
+    let b: [u8] = name
+    if b.len() == 0 || b.len() > 10 || (b.len() > 1 && b[0] == '0') {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..b.len() {
+        if !is_ascii_digit(b[i]) {
+            return .None
+        }
+        value = value * 10 + (b[i] - '0').to_u64()
+    }
+    if value > 4294967294 {
+        return .None
+    }
+    .Some(value)
+}
+
+/// Writes members of the object `parent` in JavaScript's key order: the index keys by
+/// value when `indexes`, else the other keys as they were added.
+priv fn dump_arg_object(mut out: Vec<u8>, p: ParsedArgs, parent: u32, indexes: bool, mut first: bool) {
+    let order: Vec<u64> = []
+    if indexes {
+        let numeric: Vec<u64> = []
+        for i in 0..p.entries.len() {
+            if p.entries[i].parent == parent {
+                if index_key(p.entries[i].name) is .Some(n) {
+                    numeric.push((n << 24) | i)
+                }
+            }
+        }
+        std.slice.sort(mut numeric)
+        for key in numeric {
+            order.push(key & 0xFFFFFF)
+        }
+    } else {
+        for i in 0..p.entries.len() {
+            if p.entries[i].parent == parent && index_key(p.entries[i].name) is .None {
+                order.push(i)
+            }
+        }
+    }
+    for at in order {
+        let entry = p.entries[at]
+        if parent == 0 && entry.name == "_" {
+            continue
+        }
+        if !first {
+            out.push(',')
+        }
+        first = false
+        // An option with the name of a built-in key keeps its place and gets the built-in value.
+        if parent == 0 && entry.name == "--" && p.has_rest {
+            dump_rest(mut out, p)
+            continue
+        }
+        if parent == 0 && entry.name == "positionalIndices" && p.has_positions {
+            dump_positions(mut out, p)
+            continue
+        }
+        let name: [u8] = entry.name
+        dump_string(mut out, name, 0, name.len())
+        out.push(':')
+        if !entry.list && entry.values[0].kind == .Object {
+            out.push('{')
+            let inner_first = true
+            dump_arg_object(mut out, p, at.to_u32() + 1, true, mut inner_first)
+            dump_arg_object(mut out, p, at.to_u32() + 1, false, mut inner_first)
+            out.push('}')
+        } else {
+            dump_arg_values(mut out, entry.list, entry.values)
+        }
+    }
+}
+
+priv fn dump_rest(mut out: Vec<u8>, p: ParsedArgs) {
+    out.push_bytes("\"--\":[")
+    for i in 0..p.rest.len() {
+        if i > 0 {
+            out.push(',')
+        }
+        let bytes: [u8] = p.rest[i]
+        dump_string(mut out, bytes, 0, bytes.len())
+    }
+    out.push(']')
+}
+
+priv fn dump_positions(mut out: Vec<u8>, p: ParsedArgs) {
+    out.push_bytes("\"positionalIndices\":[")
+    for i in 0..p.positional_indices.len() {
+        if i > 0 {
+            out.push(',')
+        }
+        out.push_bytes("${p.positional_indices[i]}")
+    }
+    out.push(']')
+}
+
+/// Appends the result as the JSON of knip's result object (keys of the result itself in
+/// JavaScript's order, with `_`, `--` and `positionalIndices`), to compare both.
+pub fn ParsedArgs.dump(p: ParsedArgs, mut out: Vec<u8>) {
+    out.push('{')
+    let first = true
+    dump_arg_object(mut out, p, 0, true, mut first)
+    if !first {
+        out.push(',')
+    }
+    out.push_bytes("\"_\":")
+    let underscore = p.get("_")
+    if underscore.len() > 0 {
+        let list = find_entry(p.entries, 0, "_") is .Some(at) && p.entries[at].list
+        dump_arg_values(mut out, list, underscore)
+    } else {
+        dump_arg_values(mut out, true, p.positionals)
+    }
+    first = false
+    dump_arg_object(mut out, p, 0, false, mut first)
+    if p.has_rest && !p.has("--") {
+        out.push(',')
+        dump_rest(mut out, p)
+    }
+    if p.has_positions && !p.has("positionalIndices") {
+        out.push(',')
+        dump_positions(mut out, p)
+    }
+    out.push('}')
+}

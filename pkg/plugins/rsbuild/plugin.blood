@@ -1,0 +1,181 @@
+namespace fknip.plugins.rsbuild
+
+/// The arguments Rsbuild calls a configuration function with, one per command (knip's
+/// `configParams`), as JSON. The rspress plugin uses them too.
+pub const CONFIG_PARAMS: [str; 2] = ["{\"env\":\"development\",\"command\":\"dev\",\"envMode\":\"development\"}", "{\"env\":\"production\",\"command\":\"build\",\"envMode\":\"production\"}"]
+
+/// The entry points found below one `root`.
+priv struct RootEntries {
+    /// The directory; empty when the configuration has no `root`.
+    dir: str
+    items: Vec<str> = []
+}
+
+/// Adds the strings of `value` (one, or a list) that are not in `entries` yet.
+priv fn add_entries(ctx: fknip.plugins.Ctx, value: u32, mut entries: Vec<str>) {
+    for id in ctx.strs(value) {
+        if !fknip.plugins.is_one_of(id, entries) {
+            entries.push(id.clone())
+        }
+    }
+}
+
+/// knip's `checkSource`: `source.entry` and `source.preEntry`.
+priv fn source_entries(ctx: fknip.plugins.Ctx, source: u32, mut entries: Vec<str>) {
+    for entry in ctx.values(ctx.get(source, "entry")) {
+        add_entries(ctx, if ctx.is_object(entry) { ctx.get(entry, "import") } else { entry }, mut entries)
+    }
+    add_entries(ctx, ctx.get(source, "preEntry"), mut entries)
+}
+
+/// knip's `getAliases`: the objects of an alias option that may be a list of objects and
+/// functions, as one object of lists.
+priv fn merged_aliases(mut ctx: fknip.plugins.Ctx, chain: u32) -> u32 {
+    let names: Vec<str> = []
+    let targets: Vec<u32> = []
+    for item in ctx.one_or_many(chain) {
+        for name in ctx.keys(item) {
+            let values: Vec<u32> = []
+            for text in ctx.strs(ctx.get(item, name)) {
+                values.push(ctx.add_str(text))
+            }
+            if values.len() == 0 {
+                continue
+            }
+            let list = ctx.add_array(values)
+            let known = false
+            for i in 0..names.len() {
+                if names[i] == name {
+                    targets[i] = list
+                    known = true
+                }
+            }
+            if !known {
+                names.push(name.clone())
+                targets.push(list)
+            }
+        }
+    }
+    ctx.add_object(names, targets)
+}
+
+/// `a.key`, or `b.key` when the first is `undefined` or `null`.
+priv fn either(ctx: fknip.plugins.Ctx, a: u32, b: u32, path: [str]) -> u32 {
+    let v = ctx.get_path(a, path)
+    if ctx.is_nullish(v) { ctx.get_path(b, path) } else { v }
+}
+
+/// `tools.rspack`: Rspack configurations, or functions that change the one Rsbuild made.
+/// A function is called for each mode the project may be built in.
+priv fn rspack_inputs(mut ctx: fknip.plugins.Ctx, options: u32, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let target = ctx.str_or(either(ctx, options, config, ["output", "target"]), "web")
+    let mode = ctx.str(either(ctx, options, config, ["mode"]))
+    let run_production = ctx.is_production
+    let passes: Vec<bool> = if mode.len() > 0 { [mode == "production"] } else if run_production { [true] } else { [false, true] }
+    for item in ctx.one_or_many(ctx.get_path(options, ["tools", "rspack"])) {
+        let is_func = ctx.is_func(item)
+        let runs: Vec<bool> = if is_func { passes.clone() } else { [run_production] }
+        for is_production in runs {
+            let resolved = item
+            if is_func {
+                let run_mode = if mode.len() > 0 { mode.clone() } else if is_production { "production" } else { "development" }
+                let base = ctx.json("{\"mode\":\"$run_mode\",\"entry\":{},\"resolve\":{\"alias\":{}},\"module\":{\"rules\":[]},\"plugins\":[]}")
+                let env = ctx.add_str(ctx.env_var("NODE_ENV"))
+                let target_value = ctx.add_str(target)
+                let truth = [run_mode == "development", run_mode == "production", target == "node", target == "web-worker"]
+                let values: Vec<u32> = [env, target_value]
+                for t in truth {
+                    values.push(if t { fknip.data.TRUE } else { fknip.data.FALSE })
+                }
+                let utils = ctx.add_object(["env", "target", "isDev", "isProd", "isServer", "isWebWorker"], values)
+                resolved = ctx.call(item, [base, utils])
+                if ctx.is_nullish(resolved) {
+                    resolved = base
+                }
+            }
+            ctx.is_production = run_production || is_production
+            fknip.plugins.rspack.resolve_config(mut ctx, resolved, mut out)
+            ctx.is_production = run_production
+        }
+    }
+}
+
+/// knip's `checkConfig`: what a configuration, or one of its `environments`, uses.
+/// `config` is the whole configuration, for what an environment does not say.
+priv fn options_inputs(mut ctx: fknip.plugins.Ctx, options: u32, config: u32, mut entries: Vec<str>, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    source_entries(ctx, ctx.get(options, "source"), mut entries)
+    let alias = ctx.get_path(options, ["resolve", "alias"])
+    if ctx.truthy(alias) {
+        let merged = merged_aliases(mut ctx, alias)
+        let resolve_options = ctx.add_object(["alias"], [merged])
+        let rspack_config = ctx.add_object(["resolve"], [resolve_options])
+        fknip.plugins.rspack.resolve_config(mut ctx, rspack_config, mut out)
+    }
+    let swc = ctx.get_path(options, ["tools", "swc"])
+    if ctx.is_object_like(swc) {
+        for specifier in fknip.plugins.webpack.swc_plugin_specifiers(ctx, swc) {
+            out.module(specifier)
+        }
+    }
+    if ctx.truthy(ctx.get_path(options, ["tools", "rspack"])) {
+        rspack_inputs(mut ctx, options, config, mut out)
+    }
+}
+
+/// knip: `resolveConfig`: the entry points, the aliases, the SWC plugins and the Rspack
+/// configuration of a Rsbuild configuration. The rspress plugin calls it for
+/// `builderConfig`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    let configs: Vec<u32> = []
+    if ctx.is_func(config) {
+        for text in CONFIG_PARAMS {
+            let params = ctx.json(text)
+            match ctx.ev.try_call(config, 0, [params]) {
+                .Ok(value) => configs.push(value),
+                .Err(e) => fail fknip.plugins.LoadFailure { message: e.message },
+            }
+        }
+    } else {
+        configs.push(config)
+    }
+    let roots: Vec<RootEntries> = []
+    for options in configs {
+        if ctx.is_nullish(options) {
+            let kind = if ctx.is_undefined(options) { "undefined" } else { "null" }
+            fail fknip.plugins.LoadFailure { message: "Cannot read properties of $kind (reading 'root')" }
+        }
+        let root = ctx.str(ctx.get(options, "root"))
+        let dir = if root.len() > 0 { fknip.vfs.to_absolute(root, ctx.cwd) } else { "" }
+        let at = roots.len()
+        for i in 0..roots.len() {
+            if roots[i].dir == dir {
+                at = i
+            }
+        }
+        if at == roots.len() {
+            roots.push(RootEntries { dir })
+        }
+        options_inputs(mut ctx, options, options, mut roots[at].items, mut out)
+        for environment in ctx.values(ctx.get(options, "environments")) {
+            options_inputs(mut ctx, environment, options, mut roots[at].items, mut out)
+        }
+    }
+    for group in roots {
+        for entry in group.items {
+            out.push(fknip.plugins.in_dir(fknip.model.to_production_entry(entry), group.dir))
+        }
+    }
+}
+
+/// knip: `args.resolveInputs`: the file `--config` names; not looked for when `--root`
+/// changes the directory.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    if fknip.plugins.arg_is_undefined(parsed, "config") || fknip.plugins.arg_is_list(parsed, "config") || parsed.truthy("root") {
+        return []
+    }
+    let files = fknip.plugins.arg_texts(parsed, "config")
+    if files.len() != 1 {
+        return []
+    }
+    [fknip.plugins.in_dir(fknip.model.to_config("rsbuild", files[0]), cwd)]
+}

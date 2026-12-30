@@ -1,0 +1,1760 @@
+namespace fknip.glob
+
+// The glob parser: a port of the behaviour of picomatch 4.0.7 (`lib/parse.js`, POSIX
+// flavour). A glob becomes a list of tokens and the text of the regular expression that
+// picomatch would build from it. That text is the exact definition of what the glob
+// matches, quirks included, so `Pattern` compiles it instead of reading the glob a second
+// way. Nothing here runs when a path is matched.
+
+/// What a token of a parsed glob is. The names are picomatch's token types.
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Bos
+    Text
+    Slash
+    Dot
+    Dots
+    Star
+    Globstar
+    Qmark
+    Plus
+    At
+    Negate
+    Paren
+    Brace
+    Comma
+    Bracket
+    MaybeSlash
+}
+
+/// The picomatch name of a token kind (`"maybe_slash"` for `MaybeSlash`).
+pub fn TokenKind.name(k: TokenKind) -> str {
+    match k {
+        .Bos => "bos",
+        .Text => "text",
+        .Slash => "slash",
+        .Dot => "dot",
+        .Dots => "dots",
+        .Star => "star",
+        .Globstar => "globstar",
+        .Qmark => "qmark",
+        .Plus => "plus",
+        .At => "at",
+        .Negate => "negate",
+        .Paren => "paren",
+        .Brace => "brace",
+        .Comma => "comma",
+        .Bracket => "bracket",
+        .MaybeSlash => "maybe_slash",
+    }
+}
+
+/// One token of a parsed glob: its kind and the glob text it stands for.
+pub struct Token {
+    pub kind: TokenKind
+    pub value: str
+    priv output: str = ""
+    priv has_output: bool = false
+    priv prev: u32 = 0
+    priv extglob: bool = false
+    priv posix: bool = false
+    priv star: bool = false
+    priv comma: bool = false
+    priv dots: bool = false
+    priv output_index: u64 = 0
+    priv tokens_index: u64 = 0
+}
+
+/// A parsed glob: the regular expression text between `^(?:` and `)$`, whether a leading
+/// `!` negates it, and its tokens.
+pub struct Parsed {
+    pub output: str
+    pub negated: bool
+    pub tokens: Vec<Token>
+}
+
+priv const DOT_LITERAL: str = r"\."
+priv const PLUS_LITERAL: str = r"\+"
+priv const SLASH_LITERAL: str = r"\/"
+priv const ONE_CHAR: str = r"(?=.)"
+priv const QMARK: str = r"[^/]"
+priv const QMARK_NO_DOT: str = r"[^.\/]"
+priv const STAR: str = r"[^/]*?"
+priv const NO_DOT: str = r"(?!\.)"
+priv const NO_DOTS: str = r"(?!(?:^|\/)\.{1,2}(?:\/|$))"
+priv const NO_DOT_SLASH: str = r"(?!\.{0,1}(?:\/|$))"
+priv const NO_DOTS_SLASH: str = r"(?!\.{1,2}(?:\/|$))"
+priv const GLOBSTAR_NO_DOT: str = r"(?:(?:(?!(?:^|\/)\.).)*?)"
+priv const GLOBSTAR_DOT: str = r"(?:(?:(?!(?:^|\/)\.{1,2}(?:\/|$)).)*?)"
+
+/// picomatch refuses longer patterns.
+priv const MAX_LENGTH: u64 = 65536
+
+priv const STACK_BRACES: u8 = 0
+priv const STACK_PARENS: u8 = 1
+priv const STACK_BRACKETS: u8 = 2
+
+/// An extglob that is open while its body is read (`!(`, `?(`, `+(`, `*(`).
+priv struct Extglob {
+    kind: TokenKind
+    open: str
+    close: str
+    inner: str
+    parens: i64
+    output: str
+    start_index: i64
+    tokens_index: u64
+    prev: u32
+}
+
+priv struct Parser {
+    options: Options
+    len: i64
+    index: i64
+    start: i64
+    output: str
+    backtrack: bool
+    negated: bool
+    brackets: i64
+    braces: i64
+    parens: i64
+    quotes: i64
+    /// Every token ever made. `list` is picomatch's `tokens` array: tokens can be popped
+    /// from it and still be reached through `prev` links.
+    toks: Vec<Token>
+    list: Vec<u32>
+    prev: u32
+    extglobs: Vec<Extglob>
+    brace_stack: Vec<u32>
+    stack: Vec<u8>
+}
+
+/// The text of the globstar expression for these options.
+priv fn globstar_source(dot: bool) -> str {
+    if dot { GLOBSTAR_DOT } else { GLOBSTAR_NO_DOT }
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// True for the characters picomatch escapes in literal text: `-*+?.^${}(|)[]`.
+priv fn is_regex_special(c: u8) -> bool {
+    c == '-' || c == '*' || c == '+' || c == '?' || c == '.' || c == '^' || c == '$' || c == '{' || c == '}' || c == '(' || c == '|' || c == ')' || c == '[' || c == ']'
+}
+
+priv fn has_regex_chars(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if is_regex_special(c) {
+            return true
+        }
+    }
+    false
+}
+
+/// `s` with a backslash before every regex special character (`utils.escapeRegex`).
+priv fn escape_regex(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    for c in b {
+        if is_regex_special(c) {
+            out.push_byte('\\')
+        }
+        out.push_byte(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// `s` without its last `n` bytes, with JavaScript's `slice(0, -n)` rule that `n == 0`
+/// leaves nothing.
+priv fn slice_off(s: str, n: u64) -> str {
+    if n == 0 || n >= s.len() {
+        return ""
+    }
+    s[0..s.len() - n].clone()
+}
+
+/// Puts a backslash before the last unescaped `ch` in `input` (`utils.escapeLast`).
+priv fn escape_last(input: str, ch: u8) -> str {
+    let b: [u8] = input
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == ch {
+            if i > 0 && b[i - 1] == '\\' {
+                continue
+            }
+            let out: str = input[0..i].clone()
+            out.push("\\")
+            out.push(input[i..])
+            return out
+        }
+    }
+    input.clone()
+}
+
+/// The byte at `i`, or 0 outside the input.
+priv fn byte_at(src: [u8], i: i64) -> u8 {
+    if i < 0 || i >= src.len().to_i64() {
+        return 0
+    }
+    src[i.to_u64()]
+}
+
+priv fn in_range(src: [u8], i: i64) -> bool {
+    i >= 0 && i < src.len().to_i64()
+}
+
+priv fn text_of(src: [u8], from: i64, to: i64) -> str {
+    let n = src.len().to_i64()
+    let a = if from < 0 { 0 } else if from > n { n } else { from }
+    let b = if to < a { a } else if to > n { n } else { to }
+    std.text.from_utf8_lossy(src[a.to_u64()..b.to_u64()])
+}
+
+/// The length of the UTF-8 sequence that starts with `lead`.
+priv fn utf8_len(lead: u8) -> u64 {
+    if lead < 0x80 {
+        1
+    } else if lead < 0xE0 {
+        2
+    } else if lead < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn new_token(kind: TokenKind, value: str) -> Token {
+    Token { kind, value: value.clone() }
+}
+
+priv fn new_token_out(kind: TokenKind, value: str, output: str) -> Token {
+    Token { kind, value: value.clone(), output: output.clone(), has_output: true }
+}
+
+/// What a token adds to the expression: its `output` when it has one, else its text.
+priv fn emitted(t: Token) -> view str from { t } {
+    if t.has_output { t.output } else { t.value }
+}
+
+priv fn peek(p: Parser, src: [u8], n: i64) -> u8 {
+    byte_at(src, p.index + n)
+}
+
+/// Reads the next byte and returns it (0 past the end, like `advance()` giving `''`).
+priv fn advance(mut p: Parser, src: [u8]) -> u8 {
+    p.index += 1
+    byte_at(src, p.index)
+}
+
+priv fn increment(mut p: Parser, what: u8) {
+    if what == STACK_BRACES {
+        p.braces += 1
+    } else if what == STACK_PARENS {
+        p.parens += 1
+    } else {
+        p.brackets += 1
+    }
+    p.stack.push(what)
+}
+
+priv fn decrement(mut p: Parser, what: u8) {
+    if what == STACK_BRACES {
+        p.braces -= 1
+    } else if what == STACK_PARENS {
+        p.parens -= 1
+    } else {
+        p.brackets -= 1
+    }
+    if p.stack.len() > 0 {
+        p.stack.truncate(p.stack.len() - 1)
+    }
+}
+
+/// picomatch's `push`: adds a token, or merges it into the previous text token.
+priv fn push(mut p: Parser, move tok: Token) {
+    let prev = p.prev.to_u64()
+    if p.toks[prev].kind == TokenKind.Globstar {
+        let is_brace = p.braces > 0 && (tok.kind == TokenKind.Comma || tok.kind == TokenKind.Brace)
+        let is_extglob = tok.extglob || (p.extglobs.len() > 0 && tok.kind == TokenKind.Paren)
+        if tok.kind != TokenKind.Slash && tok.kind != TokenKind.Paren && !is_brace && !is_extglob {
+            let cut = p.toks[prev].output.len()
+            p.output = slice_off(p.output, cut)
+            p.toks[prev].kind = .Star
+            p.toks[prev].value = "*"
+            p.toks[prev].output = STAR
+            p.toks[prev].has_output = true
+            p.output.push(STAR)
+        }
+    }
+    if p.extglobs.len() > 0 && tok.kind != TokenKind.Paren {
+        let last = p.extglobs.len() - 1
+        p.extglobs[last].inner.push(tok.value)
+    }
+    if tok.value.len() > 0 || tok.output.len() > 0 {
+        p.output.push(emitted(tok))
+    }
+    if p.toks[prev].kind == TokenKind.Text && tok.kind == TokenKind.Text {
+        let merged: str = if p.toks[prev].output.len() > 0 { p.toks[prev].output.clone() } else { p.toks[prev].value.clone() }
+        merged.push(tok.value)
+        p.toks[prev].output = merged
+        p.toks[prev].has_output = true
+        p.toks[prev].value.push(tok.value)
+        return
+    }
+    let t = tok
+    t.prev = p.prev
+    let id = p.toks.len().to_u32()
+    p.toks.push(move t)
+    p.list.push(id)
+    p.prev = id
+}
+
+/// Adds text to the previous token and to the expression (`prev.value += value; append`).
+priv fn extend_prev(mut p: Parser, value: str) {
+    let prev = p.prev.to_u64()
+    p.toks[prev].value.push(value)
+    p.output.push(value)
+}
+
+priv fn extglob_open(mut p: Parser, src: [u8], kind: TokenKind, value: str) {
+    let open: str = if kind == TokenKind.Negate { "(?:(?!(?:" } else { "(?:" }
+    let close: str = match kind {
+        .Negate => "))[^/]*?)",
+        .Qmark => ")?",
+        .Plus => ")+",
+        _ => ")*",
+    }
+    let ext = Extglob {
+        kind,
+        open: open.clone(),
+        close,
+        inner: "",
+        parens: p.parens,
+        output: p.output.clone(),
+        start_index: p.index,
+        tokens_index: p.list.len(),
+        prev: p.prev,
+    }
+    increment(mut p, STACK_PARENS)
+    let lead: str = if p.output.len() > 0 { "" } else { ONE_CHAR }
+    push(mut p, new_token_out(kind, value, lead))
+    let c = advance(mut p, src)
+    let paren = new_token_out(.Paren, byte_text(c), open)
+    paren.extglob = true
+    push(mut p, move paren)
+    p.extglobs.push(move ext)
+}
+
+priv fn byte_text(c: u8) -> str {
+    if c == 0 {
+        return ""
+    }
+    let one: [u8; 1] = [c]
+    std.text.from_utf8_lossy(one)
+}
+
+/// True when `s` is one or more `)` and nothing else.
+priv fn only_close_parens(s: [u8]) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for c in s {
+        if c != ')' {
+            return false
+        }
+    }
+    true
+}
+
+/// True for `.` followed by one or more characters other than `\`, `/` and `.`.
+priv fn is_plain_extension(s: [u8]) -> bool {
+    if s.len() < 2 || s[0] != '.' {
+        return false
+    }
+    for i in 1..s.len() {
+        let c = s[i]
+        if c == '\\' || c == '/' || c == '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn extglob_close(mut p: Parser, src: [u8], input: str, move token: Extglob, value: str) {
+    let literal = text_of(src, token.start_index, p.index + 1)
+    let body = text_of(src, token.start_index + 2, p.index)
+    if token.kind == TokenKind.Plus || token.kind == TokenKind.Star {
+        let analysis = analyze_repeated_extglob(body)
+        if analysis.risky {
+            let open_id = p.list[token.tokens_index].to_u64()
+            let safe: str = if analysis.safe.len() > 0 {
+                let s: str = if token.output.len() > 0 { "" } else { ONE_CHAR }
+                s.push(analysis.safe)
+                s
+            } else {
+                escape_regex(literal)
+            }
+            p.toks[open_id].kind = .Text
+            p.toks[open_id].value = literal.clone()
+            p.toks[open_id].output = safe.clone()
+            p.toks[open_id].has_output = true
+            for i in (token.tokens_index + 1)..p.list.len() {
+                let id = p.list[i].to_u64()
+                p.toks[id].value = ""
+                p.toks[id].output = ""
+                p.toks[id].has_output = true
+            }
+            let out: str = token.output.clone()
+            out.push(safe)
+            p.output = out
+            p.backtrack = true
+            let close = new_token_out(.Paren, value, "")
+            close.extglob = true
+            push(mut p, move close)
+            decrement(mut p, STACK_PARENS)
+            return
+        }
+    }
+    let output: str = token.close.clone()
+    if token.kind == TokenKind.Negate {
+        let glob_star = token.inner.len() > 1 && token.inner.contains("/")
+        let rest_start = (p.index + 1).to_u64()
+        let rest: [u8] = src[rest_start..]
+        let at_end = p.index >= p.len - 1
+        if glob_star || at_end || only_close_parens(rest) {
+            output = ")$))"
+            output.push(if glob_star { globstar_source(p.options.dot) } else { STAR })
+        }
+        if token.inner.contains("*") && rest.len() > 0 && is_plain_extension(rest) {
+            let sub = parse(input[rest_start..], p.options, false)
+            output = ")"
+            output.push(sub.output)
+            output.push(")")
+            output.push(if glob_star { globstar_source(p.options.dot) } else { STAR })
+            output.push(")")
+        }
+    }
+    let close = new_token_out(.Paren, value, output)
+    close.extglob = true
+    push(mut p, move close)
+    decrement(mut p, STACK_PARENS)
+}
+
+/// Handles a leading run of `!`. Returns nothing: the state says whether it negates.
+priv fn negate(mut p: Parser, src: [u8]) {
+    let count: u64 = 1
+    while peek(p, src, 1) == '!' && (peek(p, src, 2) != '(' || peek(p, src, 3) == '?') {
+        p.index += 1
+        p.start += 1
+        count += 1
+    }
+    if count % 2 == 0 {
+        return
+    }
+    p.negated = true
+    p.start += 1
+}
+
+/// The number of bytes at the start of `rest` that are not special to picomatch
+/// (`REGEX_NON_SPECIAL_CHARS`).
+priv fn plain_run(rest: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < rest.len() {
+        let c = rest[i]
+        if c == '@' || c == '!' || c == '[' || c == ']' || c == '.' || c == ',' || c == '$' || c == '*' || c == '+' || c == '?' || c == '^' || c == '{' || c == '}' || c == '(' || c == ')' || c == '|' || c == '\\' || c == '/' {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn posix_class(name: str) -> str {
+    if name == "alnum" {
+        return "a-zA-Z0-9"
+    }
+    if name == "alpha" {
+        return "a-zA-Z"
+    }
+    if name == "ascii" {
+        return r"\x00-\x7F"
+    }
+    if name == "blank" {
+        return r" \t"
+    }
+    if name == "cntrl" {
+        return r"\x00-\x1F\x7F"
+    }
+    if name == "digit" {
+        return "0-9"
+    }
+    if name == "graph" {
+        return r"\x21-\x7E"
+    }
+    if name == "lower" {
+        return "a-z"
+    }
+    if name == "print" {
+        return r"\x20-\x7E "
+    }
+    if name == "punct" {
+        return r##"\-!"#$%&'()\*+,./:;<=>?@[\]^_`{|}~"##
+    }
+    if name == "space" {
+        return r" \t\r\n\v\f"
+    }
+    if name == "upper" {
+        return "A-Z"
+    }
+    if name == "word" {
+        return "A-Za-z0-9_"
+    }
+    if name == "xdigit" {
+        return "A-Fa-f0-9"
+    }
+    ""
+}
+
+/// The answer of `parse` for globs picomatch reads without tokenizing: no `/`, brackets,
+/// braces, parentheses or quotes, and no leading `*` or `!`.
+priv fn parse_plain(input: str, options: Options) -> str {
+    let b: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2 + 16)
+    let backslashes = false
+    let i: u64 = 0
+    while i < b.len() {
+        let at = i
+        let c = b[i]
+        if is_word_byte(c) {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        // `(\\?)((\W)(\3*))`: an optional backslash, then a run of one non-word character.
+        let esc = false
+        let first_at = i
+        if c == '\\' && i + 1 < b.len() && !is_word_byte(b[i + 1]) {
+            esc = true
+            first_at = i + 1
+        }
+        let first = b[first_at]
+        let first_len = utf8_len(first)
+        let run_end = first_at + first_len
+        if first_len < 4 {
+            while run_end + first_len <= b.len() && std.bytes.eq(b[run_end..run_end + first_len], b[first_at..first_at + first_len]) {
+                run_end += first_len
+            }
+        }
+        let count = (run_end - first_at) / first_len
+        i = run_end
+        if first == '\\' {
+            backslashes = true
+            out.push_bytes(b[at..run_end])
+            continue
+        }
+        if first == '?' {
+            if esc {
+                out.push_str(r"\?")
+                for _ in 1..count {
+                    out.push_str(QMARK)
+                }
+            } else if at == 0 {
+                out.push_str(if options.dot { QMARK } else { QMARK_NO_DOT })
+                for _ in 1..count {
+                    out.push_str(QMARK)
+                }
+            } else {
+                for _ in 0..count {
+                    out.push_str(QMARK)
+                }
+            }
+            continue
+        }
+        if first == '.' {
+            for _ in 0..count {
+                out.push_str(DOT_LITERAL)
+            }
+            continue
+        }
+        if first == '*' {
+            if esc {
+                out.push_str(r"\*")
+                if count > 1 {
+                    out.push_str(STAR)
+                }
+            } else {
+                out.push_str(STAR)
+            }
+            continue
+        }
+        if !esc {
+            out.push_byte('\\')
+        }
+        out.push_bytes(b[at..run_end])
+    }
+    let text = std.bytes.Bytes.into_str_lossy(move out)
+    if !backslashes {
+        return text
+    }
+    // Every run of backslashes shrinks to one (odd length) or two (even length).
+    let t: [u8] = text
+    let fixed = std.bytes.Bytes.with_capacity(t.len())
+    let j: u64 = 0
+    while j < t.len() {
+        if t[j] != '\\' {
+            fixed.push_byte(t[j])
+            j += 1
+            continue
+        }
+        let k = j
+        while k < t.len() && t[k] == '\\' {
+            k += 1
+        }
+        fixed.push_byte('\\')
+        if (k - j) % 2 == 0 {
+            fixed.push_byte('\\')
+        }
+        j = k
+    }
+    std.bytes.Bytes.into_str_lossy(move fixed)
+}
+
+/// True when picomatch tokenizes `input`: it starts with `*` or `!`, or holds one of
+/// `/()[]{}"`.
+priv fn needs_tokenizer(input: str) -> bool {
+    let b: [u8] = input
+    if b.len() > 0 && (b[0] == '*' || b[0] == '!') {
+        return true
+    }
+    for c in b {
+        if c == '/' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '"' {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses `glob` the way `picomatch.parse` does. `fastpaths` is picomatch's option of
+/// that name: `picomatch.makeRe` leaves it on, `picomatch.parse` turns it off.
+///
+/// A pattern that picomatch refuses (empty, or longer than 65536 bytes) gives the
+/// expression `$^`, which matches nothing.
+pub fn parse(glob: str, options: Options, fastpaths: bool) -> Parsed {
+    if glob.len() == 0 || glob.len() > MAX_LENGTH {
+        return Parsed { output: "$^", negated: false, tokens: [] }
+    }
+    let replaced: view str = if glob == "***" { "*" } else if glob == "**/**" || glob == "**/**/**" { "**" } else { glob }
+    let input: view str = if replaced.starts_with("./") { replaced[2..] } else { replaced }
+    if fastpaths && !needs_tokenizer(input) {
+        let out: str = "^(?:"
+        out.push(parse_plain(input, options))
+        out.push(")$")
+        return Parsed { output: out, negated: false, tokens: [] }
+    }
+    let src: [u8] = input
+    let p = Parser {
+        options,
+        len: src.len().to_i64(),
+        index: -1,
+        start: 0,
+        output: "",
+        backtrack: false,
+        negated: false,
+        brackets: 0,
+        braces: 0,
+        parens: 0,
+        quotes: 0,
+        toks: [],
+        list: [],
+        prev: 0,
+        extglobs: [],
+        brace_stack: [],
+        stack: [],
+    }
+    p.toks.push(new_token_out(.Bos, "", ""))
+    p.list.push(0)
+    tokenize(mut p, src, input)
+    finish(mut p)
+    let tokens: Vec<Token> = []
+    for id in p.list {
+        let t = p.toks[id.to_u64()]
+        tokens.push(Token { kind: t.kind, value: t.value.clone() })
+    }
+    Parsed { output: p.output, negated: p.negated, tokens }
+}
+
+priv fn finish(mut p: Parser) {
+    while p.brackets > 0 {
+        p.output = escape_last(p.output, '[')
+        decrement(mut p, STACK_BRACKETS)
+    }
+    while p.parens > 0 {
+        p.output = escape_last(p.output, '(')
+        decrement(mut p, STACK_PARENS)
+    }
+    while p.braces > 0 {
+        p.output = escape_last(p.output, '{')
+        decrement(mut p, STACK_BRACES)
+    }
+    let last = p.toks[p.prev.to_u64()].kind
+    if last == TokenKind.Star || last == TokenKind.Bracket {
+        push(mut p, new_token_out(.MaybeSlash, "", r"\/?"))
+    }
+    if p.backtrack {
+        let out: str = ""
+        for id in p.list {
+            out.push(emitted(p.toks[id.to_u64()]))
+        }
+        p.output = out
+    }
+}
+
+priv fn tokenize(mut p: Parser, src: [u8], input: str) {
+    let dot = p.options.dot
+    // picomatch stops when the index is exactly the last one; a pattern ending in four
+    // backslashes steps over it and never returns. Here that pattern ends the loop.
+    while p.index < p.len - 1 {
+        let c = advance(mut p, src)
+        if c == 0 {
+            continue
+        }
+        let value: str = byte_text(c)
+        if c >= 0x80 {
+            // A character of several bytes is read whole.
+            let n = utf8_len(c).to_i64()
+            value = text_of(src, p.index, p.index + n)
+            p.index += n - 1
+        }
+
+        // --- escaped characters
+        if c == '\\' {
+            let next = peek(p, src, 1)
+            let has_next = in_range(src, p.index + 1)
+            if next == '/' {
+                continue
+            }
+            if next == '.' || next == ';' {
+                continue
+            }
+            if !has_next {
+                value.push("\\")
+                push(mut p, new_token(.Text, value))
+                continue
+            }
+            // Three or more backslashes after this one collapse.
+            let run: i64 = 0
+            while byte_at(src, p.index + 1 + run) == '\\' {
+                run += 1
+            }
+            if run > 2 {
+                p.index += run
+                if run % 2 != 0 {
+                    value.push("\\")
+                }
+            }
+            p.index += 1
+            if in_range(src, p.index) {
+                // The escaped character, whole when it is a multi-byte sequence.
+                let lead = src[p.index.to_u64()]
+                let n = utf8_len(lead).to_i64()
+                value.push(text_of(src, p.index, p.index + n))
+                p.index += n - 1
+            }
+            if p.brackets == 0 {
+                push(mut p, new_token(.Text, value))
+                continue
+            }
+        }
+
+        // --- inside a character class, up to the closing bracket
+        let prev_value_is_open = p.toks[p.prev.to_u64()].value == "[" || p.toks[p.prev.to_u64()].value == "[^"
+        if p.brackets > 0 && (value != "]" || prev_value_is_open) {
+            if value == ":" {
+                let pv: str = p.toks[p.prev.to_u64()].value.clone()
+                let inner: view str = pv[1..]
+                if inner.contains("[") {
+                    p.toks[p.prev.to_u64()].posix = true
+                    if inner.contains(":") {
+                        let idx = last_index_of(pv, '[')
+                        let name: view str = if idx + 2 <= pv.len() { pv[idx + 2..] } else { "" }
+                        let class = posix_class(name)
+                        if class.len() > 0 {
+                            let replaced: str = pv[0..idx].clone()
+                            replaced.push(class)
+                            p.toks[p.prev.to_u64()].value = replaced
+                            p.backtrack = true
+                            p.index += 1
+                            let bos_empty = p.toks[0].output.len() == 0
+                            if bos_empty && p.list.len() > 1 && p.list[1] == p.prev {
+                                p.toks[0].output = ONE_CHAR
+                                p.toks[0].has_output = true
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+            if (value == "[" && peek(p, src, 1) != ':') || (value == "-" && peek(p, src, 1) == ']') {
+                value = if value == "[" { r"\[" } else { r"\-" }
+            }
+            if value == "]" && prev_value_is_open {
+                value = r"\]"
+            }
+            if p.options.posix && value == "!" && p.toks[p.prev.to_u64()].value == "[" {
+                value = "^"
+            }
+            extend_prev(mut p, value)
+            continue
+        }
+
+        // --- inside double quotes
+        if p.quotes == 1 && c != '"' {
+            value = escape_regex(value)
+            extend_prev(mut p, value)
+            continue
+        }
+        if c == '"' {
+            p.quotes = if p.quotes == 1 { 0 } else { 1 }
+            continue
+        }
+
+        // --- parentheses
+        if c == '(' {
+            increment(mut p, STACK_PARENS)
+            push(mut p, new_token(.Paren, value))
+            continue
+        }
+        if c == ')' {
+            if p.extglobs.len() > 0 && p.parens == p.extglobs[p.extglobs.len() - 1].parens + 1 {
+                let ext = p.extglobs.pop() ?? Extglob { kind: .Star, open: "", close: "", inner: "", parens: 0, output: "", start_index: 0, tokens_index: 0, prev: 0 }
+                extglob_close(mut p, src, input, move ext, value)
+                continue
+            }
+            let out: str = if p.parens != 0 { ")" } else { r"\)" }
+            push(mut p, new_token_out(.Paren, value, out))
+            decrement(mut p, STACK_PARENS)
+            continue
+        }
+
+        // --- square brackets
+        if c == '[' {
+            let rest: [u8] = src[(p.index + 1).to_u64()..]
+            let closes = std.bytes.find_byte(rest, 0, rest.len(), ']') < rest.len()
+            if !closes {
+                value = r"\["
+            } else {
+                increment(mut p, STACK_BRACKETS)
+            }
+            push(mut p, new_token(.Bracket, value))
+            continue
+        }
+        if c == ']' {
+            let pk = p.toks[p.prev.to_u64()].kind
+            if pk == TokenKind.Bracket && p.toks[p.prev.to_u64()].value.len() == 1 {
+                push(mut p, new_token_out(.Text, value, r"\]"))
+                continue
+            }
+            if p.brackets == 0 {
+                push(mut p, new_token_out(.Text, value, r"\]"))
+                continue
+            }
+            decrement(mut p, STACK_BRACKETS)
+            let prev = p.prev.to_u64()
+            let prev_value: str = p.toks[prev].value[1..].clone()
+            if !p.toks[prev].posix && prev_value.starts_with("^") && !prev_value.contains("/") {
+                value = "/]"
+            }
+            extend_prev(mut p, value)
+            if has_regex_chars(prev_value) {
+                continue
+            }
+            // A class of plain characters also matches itself as literal text.
+            let whole: str = p.toks[prev].value.clone()
+            let escaped = escape_regex(whole)
+            p.output = slice_off(p.output, whole.len())
+            let both: str = "(?:"
+            both.push(escaped)
+            both.push("|")
+            both.push(whole)
+            both.push(")")
+            p.output.push(both)
+            p.toks[prev].value = both
+            continue
+        }
+
+        // --- braces
+        if c == '{' {
+            increment(mut p, STACK_BRACES)
+            let open = new_token_out(.Brace, value, "(")
+            open.output_index = p.output.len()
+            open.tokens_index = p.list.len()
+            p.brace_stack.push(p.toks.len().to_u32())
+            let before = p.toks.len()
+            push(mut p, move open)
+            if p.toks.len() == before {
+                // Cannot happen: a brace token never merges into text.
+                p.brace_stack.truncate(p.brace_stack.len() - 1)
+            }
+            continue
+        }
+        if c == '}' {
+            if p.brace_stack.len() == 0 {
+                push(mut p, new_token_out(.Text, value, value))
+                continue
+            }
+            let brace = p.brace_stack[p.brace_stack.len() - 1].to_u64()
+            let output: str = ")"
+            if p.toks[brace].dots {
+                // `{a..b}`: the tokens back to the opening brace become one range.
+                let range: Vec<str> = []
+                let i = p.list.len()
+                while i > 0 {
+                    i -= 1
+                    let id = p.list[i].to_u64()
+                    p.list.truncate(i)
+                    if p.toks[id].kind == TokenKind.Brace {
+                        break
+                    }
+                    if p.toks[id].kind != TokenKind.Dots {
+                        range.push(p.toks[id].value.clone())
+                    }
+                }
+                range.reverse()
+                output = expand_range(mut range)
+                p.backtrack = true
+            }
+            if !p.toks[brace].comma && !p.toks[brace].dots {
+                let out: str = p.output[0..p.toks[brace].output_index].clone()
+                p.toks[brace].value = r"\{"
+                p.toks[brace].output = r"\{"
+                p.toks[brace].has_output = true
+                value = r"\}"
+                output = r"\}"
+                for i in p.toks[brace].tokens_index..p.list.len() {
+                    let t = p.toks[p.list[i].to_u64()]
+                    out.push(if t.output.len() > 0 { t.output } else { t.value })
+                }
+                p.output = out
+            }
+            push(mut p, new_token_out(.Brace, value, output))
+            decrement(mut p, STACK_BRACES)
+            p.brace_stack.truncate(p.brace_stack.len() - 1)
+            continue
+        }
+
+        // --- pipes and commas
+        if c == '|' {
+            push(mut p, new_token(.Text, value))
+            continue
+        }
+        if c == ',' {
+            let output: str = ","
+            if p.brace_stack.len() > 0 && p.stack.len() > 0 && p.stack[p.stack.len() - 1] == STACK_BRACES {
+                let brace = p.brace_stack[p.brace_stack.len() - 1].to_u64()
+                p.toks[brace].comma = true
+                output = "|"
+            }
+            push(mut p, new_token_out(.Comma, value, output))
+            continue
+        }
+
+        // --- slashes
+        if c == '/' {
+            // A leading `./` is dropped and the pattern starts after it.
+            if p.toks[p.prev.to_u64()].kind == TokenKind.Dot && p.index == p.start + 1 {
+                p.start = p.index + 1
+                p.output = ""
+                p.list.truncate(p.list.len() - 1)
+                p.prev = 0
+                continue
+            }
+            push(mut p, new_token_out(.Slash, value, SLASH_LITERAL))
+            continue
+        }
+
+        // --- dots
+        if c == '.' {
+            let prev = p.prev.to_u64()
+            let pk = p.toks[prev].kind
+            if p.braces > 0 && pk == TokenKind.Dot {
+                if p.toks[prev].value == "." {
+                    p.toks[prev].output = DOT_LITERAL
+                    p.toks[prev].has_output = true
+                }
+                p.toks[prev].kind = .Dots
+                p.toks[prev].output.push(value)
+                p.toks[prev].value.push(value)
+                if p.brace_stack.len() > 0 {
+                    let brace = p.brace_stack[p.brace_stack.len() - 1].to_u64()
+                    p.toks[brace].dots = true
+                }
+                continue
+            }
+            if p.braces + p.parens == 0 && pk != TokenKind.Bos && pk != TokenKind.Slash {
+                push(mut p, new_token_out(.Text, value, DOT_LITERAL))
+                continue
+            }
+            push(mut p, new_token_out(.Dot, value, DOT_LITERAL))
+            continue
+        }
+
+        // --- question marks
+        if c == '?' {
+            let prev = p.prev.to_u64()
+            let is_group = p.toks[prev].value == "("
+            if !is_group && peek(p, src, 1) == '(' && peek(p, src, 2) != '?' {
+                extglob_open(mut p, src, .Qmark, value)
+                continue
+            }
+            if p.toks[prev].kind == TokenKind.Paren {
+                let next = peek(p, src, 1)
+                let output: str = value.clone()
+                let group_char = next == '!' || next == '=' || next == '<' || next == ':'
+                if (p.toks[prev].value == "(" && !group_char) || (next == '<' && !is_lookbehind_or_name(src[(p.index + 1).to_u64()..])) {
+                    output = r"\?"
+                }
+                push(mut p, new_token_out(.Text, value, output))
+                continue
+            }
+            let pk = p.toks[prev].kind
+            if !dot && (pk == TokenKind.Slash || pk == TokenKind.Bos) {
+                push(mut p, new_token_out(.Qmark, value, QMARK_NO_DOT))
+                continue
+            }
+            push(mut p, new_token_out(.Qmark, value, QMARK))
+            continue
+        }
+
+        // --- exclamation marks
+        if c == '!' {
+            if peek(p, src, 1) == '(' {
+                let n3 = peek(p, src, 3)
+                if peek(p, src, 2) != '?' || !(n3 == '!' || n3 == '=' || n3 == '<' || n3 == ':') {
+                    extglob_open(mut p, src, .Negate, value)
+                    continue
+                }
+            }
+            if !p.options.nonegate && p.index == 0 {
+                negate(mut p, src)
+                continue
+            }
+        }
+
+        // --- plus
+        if c == '+' {
+            if peek(p, src, 1) == '(' && peek(p, src, 2) != '?' {
+                extglob_open(mut p, src, .Plus, value)
+                continue
+            }
+            let prev = p.prev.to_u64()
+            if p.toks[prev].value == "(" {
+                push(mut p, new_token_out(.Plus, value, PLUS_LITERAL))
+                continue
+            }
+            let pk = p.toks[prev].kind
+            if pk == TokenKind.Bracket || pk == TokenKind.Paren || pk == TokenKind.Brace || p.parens > 0 {
+                push(mut p, new_token(.Plus, value))
+                continue
+            }
+            push(mut p, new_token(.Plus, PLUS_LITERAL))
+            continue
+        }
+
+        // --- at
+        if c == '@' {
+            if peek(p, src, 1) == '(' && peek(p, src, 2) != '?' {
+                let at = new_token_out(.At, value, "")
+                at.extglob = true
+                push(mut p, move at)
+                continue
+            }
+            push(mut p, new_token(.Text, value))
+            continue
+        }
+
+        // --- plain text
+        if c != '*' {
+            if c == '$' || c == '^' {
+                value = if c == '$' { r"\$" } else { r"\^" }
+            }
+            let rest: [u8] = src[(p.index + 1).to_u64()..]
+            let n = plain_run(rest)
+            if n > 0 {
+                value.push(text_of(src, p.index + 1, p.index + 1 + n.to_i64()))
+                p.index += n.to_i64()
+            }
+            push(mut p, new_token(.Text, value))
+            continue
+        }
+
+        // --- stars
+        let prev = p.prev.to_u64()
+        if p.toks[prev].kind == TokenKind.Globstar || p.toks[prev].star {
+            p.toks[prev].kind = .Star
+            p.toks[prev].star = true
+            p.toks[prev].value.push(value)
+            p.toks[prev].output = STAR
+            p.toks[prev].has_output = true
+            p.backtrack = true
+            continue
+        }
+        let rest_at = p.index + 1
+        if byte_at(src, rest_at) == '(' && in_range(src, rest_at + 1) && byte_at(src, rest_at + 1) != '?' {
+            extglob_open(mut p, src, .Star, value)
+            continue
+        }
+        if p.toks[prev].kind == TokenKind.Star {
+            let prior = p.toks[prev].prev.to_u64()
+            let before = p.toks[prior].prev.to_u64()
+            let prior_kind = p.toks[prior].kind
+            let is_start = prior_kind == TokenKind.Slash || prior_kind == TokenKind.Bos
+            // `bos` has no token before it.
+            let after_star = prior != 0 && (p.toks[before].kind == TokenKind.Star || p.toks[before].kind == TokenKind.Globstar)
+            let is_brace = p.braces > 0 && (prior_kind == TokenKind.Comma || prior_kind == TokenKind.Brace)
+            let is_extglob = p.extglobs.len() > 0 && prior_kind == TokenKind.Paren
+            if !is_start && prior_kind != TokenKind.Paren && !is_brace && !is_extglob {
+                push(mut p, new_token_out(.Star, value, ""))
+                continue
+            }
+            // Consecutive `/**/` collapse into one.
+            while byte_at(src, p.index + 1) == '/' && byte_at(src, p.index + 2) == '*' && byte_at(src, p.index + 3) == '*' {
+                let after = byte_at(src, p.index + 4)
+                if in_range(src, p.index + 4) && after != '/' {
+                    break
+                }
+                p.index += 3
+            }
+            let rest: [u8] = src[(p.index + 1).to_u64()..]
+            let eos = p.index >= p.len - 1
+            let negate_open = false
+            for e in p.extglobs {
+                if e.kind == TokenKind.Negate {
+                    negate_open = true
+                }
+            }
+            let is_end = eos || (p.parens > 0 && rest.len().to_i64() == p.parens && only_close_parens(rest) && !negate_open)
+            let gs = globstar_source(dot)
+            if prior_kind == TokenKind.Bos && eos {
+                p.toks[prev].kind = .Globstar
+                p.toks[prev].value.push(value)
+                p.toks[prev].output = gs.clone()
+                p.toks[prev].has_output = true
+                p.output = gs
+                continue
+            }
+            let prior_prev_is_bos = p.toks[p.toks[prior].prev.to_u64()].kind == TokenKind.Bos
+            if prior_kind == TokenKind.Slash && !prior_prev_is_bos && !after_star && is_end {
+                let cut = p.toks[prior].output.len() + p.toks[prev].output.len()
+                p.output = slice_off(p.output, cut)
+                let po: str = "(?:"
+                po.push(p.toks[prior].output)
+                p.toks[prior].output = po.clone()
+                p.toks[prior].has_output = true
+                let go: str = gs.clone()
+                go.push("|$)")
+                p.toks[prev].kind = .Globstar
+                p.toks[prev].output = go.clone()
+                p.toks[prev].has_output = true
+                p.toks[prev].value.push(value)
+                p.output.push(po)
+                p.output.push(go)
+                continue
+            }
+            if prior_kind == TokenKind.Slash && !prior_prev_is_bos && rest.len() > 0 && rest[0] == '/' {
+                let end: str = if rest.len() > 1 { "|$" } else { "" }
+                let cut = p.toks[prior].output.len() + p.toks[prev].output.len()
+                p.output = slice_off(p.output, cut)
+                let po: str = "(?:"
+                po.push(p.toks[prior].output)
+                p.toks[prior].output = po.clone()
+                p.toks[prior].has_output = true
+                let go: str = gs.clone()
+                go.push(SLASH_LITERAL)
+                go.push("|")
+                go.push(SLASH_LITERAL)
+                go.push(end)
+                go.push(")")
+                p.toks[prev].kind = .Globstar
+                p.toks[prev].output = go.clone()
+                p.toks[prev].has_output = true
+                p.toks[prev].value.push(value)
+                p.output.push(po)
+                p.output.push(go)
+                p.index += 1
+                push(mut p, new_token_out(.Slash, "/", ""))
+                continue
+            }
+            if prior_kind == TokenKind.Bos && rest.len() > 0 && rest[0] == '/' {
+                let go: str = r"(?:^|\/|"
+                go.push(gs)
+                go.push(SLASH_LITERAL)
+                go.push(")")
+                p.toks[prev].kind = .Globstar
+                p.toks[prev].value.push(value)
+                p.toks[prev].output = go.clone()
+                p.toks[prev].has_output = true
+                p.output = go
+                p.index += 1
+                push(mut p, new_token_out(.Slash, "/", ""))
+                continue
+            }
+            // The single star before this one becomes a globstar.
+            p.output = slice_off(p.output, p.toks[prev].output.len())
+            p.toks[prev].kind = .Globstar
+            p.toks[prev].output = gs.clone()
+            p.toks[prev].has_output = true
+            p.toks[prev].value.push(value)
+            p.output.push(gs)
+            continue
+        }
+        let pk = p.toks[prev].kind
+        if p.index == p.start || pk == TokenKind.Slash || pk == TokenKind.Dot {
+            let guard: str = if pk == TokenKind.Dot {
+                NO_DOT_SLASH
+            } else if dot {
+                NO_DOTS_SLASH
+            } else {
+                NO_DOT
+            }
+            p.output.push(guard)
+            p.toks[prev].output.push(guard)
+            p.toks[prev].has_output = true
+            if peek(p, src, 1) != '*' {
+                p.output.push(ONE_CHAR)
+                p.toks[prev].output.push(ONE_CHAR)
+            }
+        }
+        push(mut p, new_token_out(.Star, value, STAR))
+    }
+}
+
+/// True when `rest` starts with `<=`, `<!` or `<name>`: what may follow `(?` in a
+/// lookbehind or a named group.
+priv fn is_lookbehind_or_name(rest: [u8]) -> bool {
+    // picomatch tests `/<([!=]|\w+>)/` anywhere in the rest of the pattern.
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest[i] == '<' {
+            if i + 1 < rest.len() && (rest[i + 1] == '!' || rest[i + 1] == '=') {
+                return true
+            }
+            let j = i + 1
+            while j < rest.len() && is_word_byte(rest[j]) {
+                j += 1
+            }
+            if j > i + 1 && j < rest.len() && rest[j] == '>' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn last_index_of(s: str, c: u8) -> u64 {
+    let b: [u8] = s
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == c {
+            return i
+        }
+    }
+    0
+}
+
+/// picomatch's `expandRange` for `{a..b}`: the sorted values joined into one character
+/// class, or, when that is no valid class, the values joined by `..`.
+priv fn expand_range(mut args: Vec<str>) -> str {
+    args.sort_by { a, b => utf16_cmp(a, b) }
+    let class: str = "["
+    let first = true
+    for a in args {
+        if !first {
+            class.push("-")
+        }
+        first = false
+        class.push(a)
+    }
+    class.push("]")
+    if regex_is_valid(class) {
+        return class
+    }
+    let out: str = ""
+    first = true
+    for a in args {
+        if !first {
+            out.push("..")
+        }
+        first = false
+        out.push(escape_regex(a))
+    }
+    out
+}
+
+/// Orders two strings the way JavaScript's default `sort` does: by UTF-16 code unit.
+priv fn utf16_cmp(a: str, b: str) -> Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let i: u64 = 0
+    while i < x.len() && i < y.len() {
+        if x[i] != y[i] {
+            // Bytes order like code points, and code points like UTF-16 units except that
+            // a 4-byte sequence (a surrogate pair, 0xD800..) sorts before U+E000..U+FFFF.
+            let xs = x[i] >= 0xF0
+            let ys = y[i] >= 0xF0
+            if xs != ys {
+                let other = if xs { y[i] } else { x[i] }
+                let other_high = other == 0xEE || other == 0xEF
+                if other_high {
+                    return if xs { .Less } else { .Greater }
+                }
+            }
+            return if x[i] < y[i] { .Less } else { .Greater }
+        }
+        i += 1
+    }
+    if x.len() == y.len() {
+        .Equal
+    } else if x.len() < y.len() {
+        .Less
+    } else {
+        .Greater
+    }
+}
+
+/// What picomatch learns about the body of `+(...)` or `*(...)` before trusting it.
+priv struct ExtglobRisk {
+    risky: bool
+    safe: str
+}
+
+priv fn analyze_repeated_extglob(body: str) -> ExtglobRisk {
+    let raw = split_top_level(body)
+    let branches: Vec<str> = []
+    for r in raw {
+        branches.push(js_trim(r))
+    }
+    if branches.len() > 1 {
+        for br in branches {
+            if br.len() == 0 || only_stars_and_qmarks(br) {
+                return ExtglobRisk { risky: true, safe: "" }
+            }
+        }
+        if has_repeated_char_prefix_overlap(branches) {
+            return ExtglobRisk { risky: true, safe: "" }
+        }
+    }
+    let safe_chars: Vec<str> = []
+    let saw_star_sequence = false
+    let combinable = true
+    for br in branches {
+        let chars = star_extglob_sequence_chars(br)
+        if chars.len() > 0 {
+            saw_star_sequence = true
+            for ch in chars {
+                safe_chars.push(ch.clone())
+            }
+            continue
+        }
+        let literal = normalize_simple_branch(br)
+        if literal.ok && js_length(literal.text) == 1 {
+            safe_chars.push(literal.text.clone())
+            continue
+        }
+        combinable = false
+        if repeated_extglob_recursion(br) > 0 {
+            return ExtglobRisk { risky: true, safe: "" }
+        }
+    }
+    if saw_star_sequence {
+        if !combinable {
+            return ExtglobRisk { risky: true, safe: "" }
+        }
+        let unique: Vec<str> = []
+        for ch in safe_chars {
+            if !unique.contains(ch) {
+                unique.push(ch.clone())
+            }
+        }
+        let source: str = ""
+        if unique.len() == 1 {
+            source.push(escape_regex(unique[0]))
+        } else {
+            source.push("[")
+            for ch in unique {
+                source.push(escape_regex(ch))
+            }
+            source.push("]")
+        }
+        source.push("*")
+        return ExtglobRisk { risky: true, safe: source }
+    }
+    ExtglobRisk { risky: false, safe: "" }
+}
+
+/// The number of UTF-16 code units of `s`.
+priv fn js_length(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for c in b {
+        if c < 0x80 || c >= 0xC0 {
+            n += 1
+        }
+        if c >= 0xF0 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn is_js_space(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c == ' ' || (c >= 9 && c <= 13) {
+        return 1
+    }
+    if c == 0xC2 && i + 1 < b.len() && b[i + 1] == 0xA0 {
+        return 2
+    }
+    if c == 0xEF && i + 2 < b.len() && b[i + 1] == 0xBB && b[i + 2] == 0xBF {
+        return 3
+    }
+    if c == 0xE2 && i + 2 < b.len() {
+        let d = b[i + 1]
+        let e = b[i + 2]
+        if d == 0x80 && ((e >= 0x80 && e <= 0x8A) || e == 0xA8 || e == 0xA9 || e == 0xAF) {
+            return 3
+        }
+        if d == 0x81 && e == 0x9F {
+            return 3
+        }
+    }
+    if c == 0xE1 && i + 2 < b.len() && b[i + 1] == 0x9A && b[i + 2] == 0x80 {
+        return 3
+    }
+    if c == 0xE3 && i + 2 < b.len() && b[i + 1] == 0x80 && b[i + 2] == 0x80 {
+        return 3
+    }
+    0
+}
+
+/// `String.prototype.trim`.
+priv fn js_trim(s: str) -> str {
+    let b: [u8] = s
+    let from: u64 = 0
+    while from < b.len() {
+        let n = is_js_space(b, from)
+        if n == 0 {
+            break
+        }
+        from += n
+    }
+    let to = b.len()
+    while to > from {
+        // Step back one character and test it.
+        let k = to - 1
+        while k > from && b[k] >= 0x80 && b[k] < 0xC0 {
+            k -= 1
+        }
+        let n = is_js_space(b, k)
+        if n == 0 || k + n != to {
+            break
+        }
+        to = k
+    }
+    s[from..to].clone()
+}
+
+priv fn only_stars_and_qmarks(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return false
+    }
+    for c in b {
+        if c != '*' && c != '?' {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits `input` at the `|` that are outside brackets, parentheses and quotes.
+priv fn split_top_level(input: str) -> Vec<str> {
+    let b: [u8] = input
+    let parts: Vec<str> = []
+    let bracket: u64 = 0
+    let paren: u64 = 0
+    let quote = false
+    let escaped = false
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let ch = b[i]
+        if escaped {
+            escaped = false
+            continue
+        }
+        if ch == '\\' {
+            escaped = true
+            continue
+        }
+        if ch == '"' {
+            quote = !quote
+            continue
+        }
+        if !quote {
+            if ch == '[' {
+                bracket += 1
+            } else if ch == ']' && bracket > 0 {
+                bracket -= 1
+            } else if bracket == 0 {
+                if ch == '(' {
+                    paren += 1
+                } else if ch == ')' && paren > 0 {
+                    paren -= 1
+                } else if ch == '|' && paren == 0 {
+                    parts.push(input[from..i].clone())
+                    from = i + 1
+                }
+            }
+        }
+    }
+    parts.push(input[from..].clone())
+    parts
+}
+
+priv fn is_plain_branch(branch: str) -> bool {
+    let b: [u8] = branch
+    let escaped = false
+    for ch in b {
+        if escaped {
+            escaped = false
+            continue
+        }
+        if ch == '\\' {
+            escaped = true
+            continue
+        }
+        if ch == '?' || ch == '*' || ch == '+' || ch == '@' || ch == '!' || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}' {
+            return false
+        }
+    }
+    true
+}
+
+priv struct Branch {
+    ok: bool
+    text: str
+}
+
+/// A branch without `@( )` wrappers and escapes, when plain text is all that is left.
+priv fn normalize_simple_branch(branch: str) -> Branch {
+    let value = js_trim(branch)
+    while true {
+        let b: [u8] = value
+        // `/^@\([^\\()[\]{}|]+\)$/`
+        if b.len() < 4 || b[0] != '@' || b[1] != '(' || b[b.len() - 1] != ')' {
+            break
+        }
+        let simple = true
+        for i in 2..(b.len() - 1) {
+            let c = b[i]
+            if c == '\\' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '|' {
+                simple = false
+            }
+        }
+        if !simple {
+            break
+        }
+        value = value[2..value.len() - 1].clone()
+    }
+    if !is_plain_branch(value) || value.len() == 0 {
+        return Branch { ok: false, text: "" }
+    }
+    // `value.replace(/\\(.)/g, '$1')`: `.` does not match a line terminator.
+    let b: [u8] = value
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() && !is_line_terminator_at(b, i + 1) {
+            let n = utf8_len(b[i + 1])
+            let end = if i + 1 + n > b.len() { b.len() } else { i + 1 + n }
+            out.push_bytes(b[i + 1..end])
+            i = end
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    let text = std.bytes.Bytes.into_str_lossy(move out)
+    Branch { ok: text.len() > 0, text }
+}
+
+/// True when a JavaScript line terminator (LF, CR, U+2028, U+2029) starts at `i`.
+priv fn is_line_terminator_at(b: [u8], i: u64) -> bool {
+    let c = b[i]
+    if c == '\n' || c == '\r' {
+        return true
+    }
+    c == 0xE2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] == 0xA8 || b[i + 2] == 0xA9)
+}
+
+/// True when `s` is one character repeated (`a === char.repeat(a.length)`), the
+/// character being its first UTF-16 code unit.
+priv fn is_repeated_char(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return false
+    }
+    let n = utf8_len(b[0])
+    if n == 4 {
+        // A surrogate pair repeats only as half of itself, never.
+        return false
+    }
+    if b.len() % n != 0 {
+        return false
+    }
+    let i = n
+    while i < b.len() {
+        if !std.bytes.eq(b[i..i + n], b[0..n]) {
+            return false
+        }
+        i += n
+    }
+    true
+}
+
+priv fn has_repeated_char_prefix_overlap(branches: Vec<str>) -> bool {
+    let values: Vec<str> = []
+    for br in branches {
+        let v = normalize_simple_branch(br)
+        if v.ok {
+            values.push(v.text.clone())
+        }
+    }
+    for i in 0..values.len() {
+        for j in (i + 1)..values.len() {
+            let a = values[i]
+            let b = values[j]
+            if !is_repeated_char(a) || !is_repeated_char(b) {
+                continue
+            }
+            let ab: [u8] = a
+            let bb: [u8] = b
+            let n = utf8_len(ab[0])
+            if bb.len() < n || !std.bytes.eq(ab[0..n], bb[0..n]) {
+                continue
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv struct Repeated {
+    ok: bool
+    star: bool
+    body: str
+    end: u64
+}
+
+/// Reads `+(...)` or `*(...)` at the start of `pattern`. `require_end` asks for the
+/// closing parenthesis to be the last character.
+priv fn parse_repeated_extglob(pattern: str, require_end: bool) -> Repeated {
+    let none = Repeated { ok: false, star: false, body: "", end: 0 }
+    let b: [u8] = pattern
+    if b.len() < 2 || (b[0] != '+' && b[0] != '*') || b[1] != '(' {
+        return none
+    }
+    let bracket: u64 = 0
+    let paren: u64 = 0
+    let quote = false
+    let escaped = false
+    for i in 1..b.len() {
+        let ch = b[i]
+        if escaped {
+            escaped = false
+            continue
+        }
+        if ch == '\\' {
+            escaped = true
+            continue
+        }
+        if ch == '"' {
+            quote = !quote
+            continue
+        }
+        if quote {
+            continue
+        }
+        if ch == '[' {
+            bracket += 1
+            continue
+        }
+        if ch == ']' && bracket > 0 {
+            bracket -= 1
+            continue
+        }
+        if bracket > 0 {
+            continue
+        }
+        if ch == '(' {
+            paren += 1
+            continue
+        }
+        if ch == ')' {
+            // An unmatched `)` makes the count negative in picomatch and never zero again.
+            if paren == 0 {
+                return none
+            }
+            paren -= 1
+            if paren == 0 {
+                if require_end && i != b.len() - 1 {
+                    return none
+                }
+                return Repeated { ok: true, star: b[0] == '*', body: pattern[2..i].clone(), end: i }
+            }
+        }
+    }
+    none
+}
+
+/// The characters of a branch made only of `*(x)` groups of one character each.
+priv fn star_extglob_sequence_chars(pattern: str) -> Vec<str> {
+    let chars: Vec<str> = []
+    let index: u64 = 0
+    while index < pattern.len() {
+        let m = parse_repeated_extglob(pattern[index..], false)
+        if !m.ok || !m.star {
+            return []
+        }
+        let parts = split_top_level(m.body)
+        if parts.len() != 1 {
+            return []
+        }
+        let branch = normalize_simple_branch(js_trim(parts[0]))
+        if !branch.ok || js_length(branch.text) != 1 {
+            return []
+        }
+        chars.push(branch.text.clone())
+        index += m.end + 1
+    }
+    chars
+}
+
+/// How deep `+(...)`/`*(...)` groups nest when each holds nothing but the next one.
+priv fn repeated_extglob_recursion(pattern: str) -> u64 {
+    let depth: u64 = 0
+    let value = js_trim(pattern)
+    while true {
+        let m = parse_repeated_extglob(value, true)
+        if !m.ok {
+            break
+        }
+        depth += 1
+        value = js_trim(m.body)
+    }
+    depth
+}

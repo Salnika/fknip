@@ -1,0 +1,44 @@
+namespace fknip.config
+
+/// The JSDoc tags of `--tags` or the `tags` setting, sorted into the two lists of
+/// `fknip.model.Options` (knip's `splitTags`).
+pub struct Tags {
+    /// Tags an export must carry to be reported, each with its `@`.
+    pub include: Vec<str> = []
+    /// Tags that keep an export from being reported.
+    pub exclude: Vec<str> = []
+}
+
+/// Splits tag settings: every value may hold several tags separated by commas, a tag that
+/// starts with `-` excludes, any other includes. The name of a tag is its first run of
+/// ASCII letters (`-@lint-ignore` is `@lint`); a value without letters is dropped.
+pub fn split_tags(raw: [str]) -> Tags {
+    let tags = Tags {}
+    for value in raw {
+        for tag in value.split(",") {
+            let b: [u8] = tag
+            let from: u64 = 0
+            while from < b.len() && !is_ascii_letter(b[from]) {
+                from += 1
+            }
+            if from == b.len() {
+                continue
+            }
+            let to = from
+            while to < b.len() && is_ascii_letter(b[to]) {
+                to += 1
+            }
+            let name = "@${tag[from..to]}"
+            if tag.starts_with("-") {
+                tags.exclude.push(name)
+            } else {
+                tags.include.push(name)
+            }
+        }
+    }
+    tags
+}
+
+priv fn is_ascii_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}

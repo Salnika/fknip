@@ -1,0 +1,340 @@
+namespace fknip.plugins.webpack
+
+/// How deep nested rules (`oneOf`, `rules`) are followed.
+priv const MAX_RULE_DEPTH: u32 = 64
+
+/// The `info` argument webpack passes to a `use` function, as knip fakes it.
+priv const RULE_INFO: str = "{\"compiler\":\"\",\"issuer\":\"\",\"realResource\":\"\",\"resource\":\"\",\"resourceQuery\":\"\",\"dependency\":\"\",\"descriptionData\":{},\"issuerLayer\":\"\"}"
+
+/// A loader as a module input: what follows a `?` is a query, not part of the name
+/// (knip: `loader.replace(/\?.*/, '')`).
+priv fn loader_input(loader: str) -> fknip.model.Input {
+    match try loader.find("?") {
+        .Ok(at) => fknip.model.to_module("${loader[0..at]}"),
+        .Err(_) => fknip.model.to_module(loader),
+    }
+}
+
+/// JavaScript's `typeof v === 'object'` for a value that is then read as an options
+/// object: an object or an array.
+priv fn is_options_object(ctx: fknip.plugins.Ctx, v: u32) -> bool {
+    ctx.is_object_like(v)
+}
+
+/// knip's `isSwcLoader`.
+priv fn is_swc_loader(loader: str) -> bool {
+    loader == "builtin:swc-loader" || loader.ends_with("/swc-loader") || loader == "swc-loader"
+}
+
+/// knip's `getSwcPluginSpecifiers`: the names of `jsc.experimental.plugins` of SWC
+/// options. The rspack and rsbuild plugins read their loader options with it too.
+pub fn swc_plugin_specifiers(ctx: fknip.plugins.Ctx, options: u32) -> Vec<str> {
+    let plugins = ctx.get_path(options, ["jsc", "experimental", "plugins"])
+    if !ctx.is_array(plugins) {
+        return []
+    }
+    ctx.specifiers(plugins)
+}
+
+/// What one loader with its options stands for: the loader, the SWC plugins of an SWC
+/// loader (knip's `resolveUseItem`), and the presets and plugins of `babel-loader`
+/// options (knip's `hasBabelOptions` branch).
+priv fn loader_inputs(ctx: fknip.plugins.Ctx, loader: str, options: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    out.push(loader_input(loader))
+    if is_options_object(ctx, options) && is_swc_loader(loader) {
+        for name in swc_plugin_specifiers(ctx, options) {
+            out.push(loader_input(name))
+        }
+    }
+    if loader == "babel-loader" && is_options_object(ctx, options) {
+        fknip.plugins.babel.config_inputs(ctx, options, true, mut out)
+    }
+}
+
+/// One item of a `use` list: a loader name, or `{ loader, options }`.
+priv fn use_item_inputs(ctx: fknip.plugins.Ctx, item: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if !ctx.truthy(item) {
+        return
+    }
+    if ctx.is_str(item) {
+        out.push(loader_input(ctx.str(item)))
+        return
+    }
+    let loader = ctx.get(item, "loader")
+    if ctx.is_str(loader) {
+        loader_inputs(ctx, ctx.str(loader), ctx.get(item, "options"), mut out)
+    }
+}
+
+/// knip's `resolveOwnRuleDependencies`: the loaders one rule names itself, in `use`,
+/// in `loader`, or returned by a function.
+priv fn own_rule_inputs(mut ctx: fknip.plugins.Ctx, rule: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let use_value = ctx.get(rule, "use")
+    if ctx.is_str(use_value) {
+        out.push(loader_input(ctx.str(use_value)))
+        return
+    }
+    let loader = ctx.get(rule, "loader")
+    let item = if !ctx.is_nullish(use_value) { use_value } else if !ctx.is_nullish(loader) { loader } else { rule }
+    if ctx.is_func(item) {
+        let info = ctx.json(RULE_INFO)
+        item = ctx.call(item, [info])
+    }
+    if ctx.is_str(item) {
+        let name = ctx.str(item)
+        let options = ctx.get(rule, "options")
+        // The rule itself is `{ loader: 'babel-loader', options }`.
+        if ctx.is_str(loader) && ctx.str(loader) == "babel-loader" && is_options_object(ctx, options) {
+            out.push(loader_input(name))
+            fknip.plugins.babel.config_inputs(ctx, options, true, mut out)
+            return
+        }
+        if name.len() > 0 && ctx.truthy(options) && ctx.is_nullish(use_value) {
+            loader_inputs(ctx, name, options, mut out)
+            return
+        }
+    }
+    for one in ctx.one_or_many(item) {
+        use_item_inputs(ctx, one, mut out)
+    }
+}
+
+/// knip's `resolveRuleSetDependencies`: a rule and the rules nested in it.
+priv fn rule_inputs(mut ctx: fknip.plugins.Ctx, rule: u32, depth: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if !ctx.truthy(rule) || ctx.is_str(rule) || depth > MAX_RULE_DEPTH {
+        return
+    }
+    own_rule_inputs(mut ctx, rule, mut out)
+    for nested in ctx.items(ctx.get(rule, "oneOf")) {
+        rule_inputs(mut ctx, nested, depth + 1, mut out)
+    }
+    for nested in ctx.items(ctx.get(rule, "rules")) {
+        rule_inputs(mut ctx, nested, depth + 1, mut out)
+    }
+}
+
+/// The name of the class a plugin object was made from (JavaScript:
+/// `plugin.constructor.name`); empty for a plain object.
+priv fn class_name(mut ctx: fknip.plugins.Ctx, value: u32) -> str needs { std.sys.Fs } {
+    if !ctx.is_object(value) {
+        return ""
+    }
+    let class = ctx.ev.get(value, "constructor")
+    if class == 0 {
+        return ""
+    }
+    let name = ctx.ev.get(class, "name")
+    ctx.str(name)
+}
+
+/// The modules a `ProvidePlugin` makes available: `{ $: 'jquery', map: ['lodash', 'map'] }`.
+priv fn provide_plugin_inputs(mut ctx: fknip.plugins.Ctx, plugins: u32, is_production: bool, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for plugin in ctx.items(plugins) {
+        if !ctx.truthy(plugin) || class_name(mut ctx, plugin) != "ProvidePlugin" {
+            continue
+        }
+        let definitions = ctx.get(plugin, "definitions")
+        if !ctx.truthy(definitions) {
+            continue
+        }
+        for value in ctx.values(definitions) {
+            let specifier = if ctx.is_str(value) { ctx.str(value) } else { ctx.str(ctx.item(value, 0)) }
+            out.push(fknip.model.Input { production: is_production, ..fknip.model.to_module(specifier) })
+        }
+    }
+}
+
+/// The entry points of a configuration: a path, a list, or an object whose values are
+/// paths, lists, functions or `{ import }` descriptors.
+priv fn entry_specifiers(mut ctx: fknip.plugins.Ctx, options: u32) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Vec<str> = []
+    let entry = ctx.get(options, "entry")
+    if ctx.is_func(entry) {
+        entry = ctx.call(entry, [])
+    }
+    if ctx.is_str(entry) {
+        entries.push(ctx.str(entry))
+    } else if ctx.is_array(entry) {
+        for item in ctx.strs(entry) {
+            entries.push(item.clone())
+        }
+    } else if ctx.is_object(entry) {
+        for item in ctx.values(entry) {
+            if ctx.is_str(item) {
+                entries.push(ctx.str(item))
+            } else if ctx.is_array(item) {
+                for one in ctx.strs(item) {
+                    entries.push(one.clone())
+                }
+            } else if ctx.is_func(item) {
+                let result = ctx.call(item, [])
+                entries.push(ctx.string_of(result))
+            } else if ctx.is_object(item) && ctx.has(item, "import") {
+                for one in ctx.strs(ctx.get(item, "import")) {
+                    entries.push(one.clone())
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// knip's `addStar`: the pattern for everything below a path.
+priv fn add_star(value: str) -> str {
+    if value.ends_with("*") {
+        return value.clone()
+    }
+    let joined = fknip.vfs.join(value, "*")
+    if joined.ends_with("/**") {
+        return "${joined[0..joined.len() - 1]}"
+    }
+    joined
+}
+
+/// knip's `addAlias`: one alias of `resolve.alias`. `only_module` is webpack's exact
+/// match (`name$`): no alias for what is below the name.
+priv fn alias_inputs(ctx: fknip.plugins.Ctx, name: str, value: u32, only_module: bool, mut out: fknip.plugins.Inputs) {
+    if !ctx.truthy(value) {
+        return
+    }
+    let prefixes: Vec<str> = if ctx.is_array(value) { ctx.strs(value) } else { [ctx.string_of(value)] }
+    if only_module || name.len() > 1 {
+        out.alias(name, prefixes)
+    }
+    if !only_module {
+        let starred: Vec<str> = []
+        for prefix in prefixes {
+            starred.push(add_star(prefix))
+        }
+        out.push(fknip.plugins.in_dir(fknip.model.to_alias(add_star(name), starred), ctx.config_file_dir))
+    }
+}
+
+/// knip's `processAlias`: `resolve.alias` as an object (`{ '@': './src', 'vue$': ... }`)
+/// or as a list of `{ name, alias, onlyModule }`.
+priv fn aliases_inputs(ctx: fknip.plugins.Ctx, aliases: u32, mut out: fknip.plugins.Inputs) {
+    if ctx.is_array(aliases) {
+        for item in ctx.items(aliases) {
+            alias_inputs(ctx, ctx.str(ctx.get(item, "name")), ctx.get(item, "alias"), ctx.truthy(ctx.get(item, "onlyModule")), mut out)
+        }
+        return
+    }
+    for name in ctx.keys(aliases) {
+        let exact = name.ends_with("$")
+        let plain = if exact { "${name[0..name.len() - 1]}" } else { name.clone() }
+        alias_inputs(ctx, plain, ctx.get(aliases, name), exact, mut out)
+    }
+}
+
+/// What one configuration object uses: loaders, provided modules, entry points and
+/// aliases.
+priv fn options_inputs(mut ctx: fknip.plugins.Ctx, options: u32, is_production: bool, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    for rule in ctx.items(ctx.get_path(options, ["module", "rules"])) {
+        rule_inputs(mut ctx, rule, 0, mut out)
+    }
+    provide_plugin_inputs(mut ctx, ctx.get(options, "plugins"), is_production, mut out)
+
+    let entries = entry_specifiers(mut ctx, options)
+    let context = ctx.get(options, "context")
+    if entries.len() == 0 && ctx.truthy(context) {
+        entries.push("./src/index")
+    }
+    let dir = if ctx.truthy(context) { ctx.string_of(context) } else { ctx.cwd.clone() }
+    let has_html = false
+    for entry in entries {
+        if fknip.vfs.is_internal(entry) || entry.starts_with("#") {
+            out.push(fknip.model.Input { production: is_production, dir: dir.clone(), ..fknip.model.to_entry_path(entry) })
+        } else {
+            out.push(fknip.model.Input { production: is_production, ..fknip.model.to_module(entry) })
+        }
+        if entry.ends_with(".html") {
+            has_html = true
+        }
+    }
+    // An HTML entry point refers to files by paths from the roots.
+    if has_html {
+        let configured = ctx.get_path(options, ["resolve", "roots"])
+        let roots: Vec<str> = if ctx.is_nullish(configured) { [dir.clone()] } else { ctx.strs(configured) }
+        let prefixes: Vec<str> = []
+        for root in roots {
+            prefixes.push(fknip.vfs.join(root, "*"))
+        }
+        out.push(fknip.plugins.in_dir(fknip.model.to_alias("/*", prefixes), dir))
+    }
+    let aliases = ctx.get_path(options, ["resolve", "alias"])
+    if ctx.truthy(aliases) {
+        aliases_inputs(ctx, aliases, mut out)
+    }
+    let loader_aliases = ctx.get_path(options, ["resolveLoader", "alias"])
+    if ctx.truthy(loader_aliases) {
+        aliases_inputs(ctx, loader_aliases, mut out)
+    }
+}
+
+/// knip's `findWebpackDependenciesFromConfig`: what a webpack configuration uses. A
+/// configuration that is a function is called twice, for development and for
+/// production, because projects use one function for both. The vue plugin calls it for
+/// `configureWebpack`.
+pub fn config_inputs(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let passes: Vec<bool> = if ctx.is_func(config) { [false, true] } else { [ctx.is_production] }
+    for is_production in passes {
+        let resolved = config
+        if ctx.is_func(config) {
+            let mode = ctx.add_str(if is_production { "production" } else { "development" })
+            let env = ctx.add_object(["production", "mode"], [if is_production { fknip.data.TRUE } else { fknip.data.FALSE }, mode])
+            let argv = ctx.add_object(["mode"], [mode])
+            resolved = ctx.call(config, [env, argv])
+        }
+        for options in ctx.one_or_many(resolved) {
+            options_inputs(mut ctx, options, is_production, mut out)
+        }
+    }
+}
+
+/// knip: `resolveConfig`: the configuration's inputs, the command line package, and the
+/// loaders webpack tries for a configuration file written in TypeScript.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    config_inputs(mut ctx, config, mut out)
+    out.optional_dependency("webpack-cli")
+    let ext = fknip.vfs.extname(ctx.config_file_path)
+    if ext == ".ts" {
+        for loader in ["ts-node", "sucrase", "@babel/register", "esbuild-register", "@swc/register"] {
+            out.optional_dependency(loader)
+        }
+    } else if ext == ".cts" {
+        out.optional_dependency("ts-node")
+    }
+}
+
+/// knip: `registerCompilers` (`registerHtmlEntryCompiler`): an HTML file that is an
+/// entry point is read for the scripts and style sheets it loads.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    setup.register_entry(".html", 0)
+}
+
+/// The HTML entry compiler.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_html(source)
+}
+
+/// knip: `args.resolveInputs`: `webpack` needs its command line package, `webpack serve`
+/// the dev server; paths on the command line and `--entry` values are entry points.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = [fknip.model.to_dependency("webpack-cli")]
+    if fknip.plugins.positional_is(parsed, 0, "serve") {
+        out.push(fknip.model.to_dependency("webpack-dev-server"))
+    }
+    let ids: Vec<str> = []
+    for v in parsed.positionals {
+        if fknip.vfs.is_internal(v.text) {
+            ids.push(v.text.clone())
+        }
+    }
+    for id in fknip.plugins.arg_texts(parsed, "entry") {
+        ids.push(id.clone())
+    }
+    for id in ids {
+        out.push(fknip.model.Input { production: true, dir: cwd.clone(), ..fknip.model.to_entry_path(id) })
+    }
+    out
+}

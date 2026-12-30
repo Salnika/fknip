@@ -1,0 +1,36 @@
+namespace fknip.resolve
+
+/// Why a resolution stopped without a path. Callers of knip's resolvers only see "no path";
+/// inside the resolver the reason decides whether the search goes on (a missing file lets
+/// the next candidate have a try, a broken `package.json` does not).
+@derive(Copy, Eq, Show)
+pub enum Failure {
+    /// Nothing was found for the specifier.
+    NotFound
+    /// The specifier is empty.
+    EmptySpecifier
+    /// A `package.json` on the way is not valid JSON.
+    BadManifest
+    /// `exports` mixes subpath keys and condition keys.
+    InvalidPackageConfig
+    /// A folder mapping (`"./dist/"`) whose key or target does not end with a slash.
+    InvalidPackageConfigDirectory
+    /// A target in `exports` or `imports` that may not be used (`../x`, `node_modules`).
+    InvalidPackageTarget
+    /// The package has `exports` and none of them is for the subpath.
+    PackagePathNotExported
+    /// The package has `imports` and none of them is for the specifier.
+    PackageImportNotDefined
+    /// The specifier is `#` alone.
+    InvalidModuleSpecifier
+    /// The file exists and none of its extension aliases does.
+    ExtensionAlias
+    /// The resolution went in circles.
+    Recursion
+    /// A symbolic link could not be followed.
+    BrokenLink
+    /// The tsconfig that governs the importing file cannot be read as one.
+    BadTsconfig
+    /// A `file://` specifier that names no local path.
+    PathNotSupported
+}

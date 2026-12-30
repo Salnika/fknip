@@ -1,0 +1,32 @@
+name: Different result
+description: fknip and knip do not report the same thing
+labels: [parity]
+body:
+  - type: textarea
+    id: project
+    attributes:
+      label: Project
+      description: A small project that shows the difference (its files, or a link to a repository).
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command line
+      placeholder: fknip --production --reporter json
+    validations:
+      required: true
+  - type: textarea
+    id: knip
+    attributes:
+      label: What knip 6.59.0 prints
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: fknip
+    attributes:
+      label: What fknip prints
+      render: text
+    validations:
+      required: true

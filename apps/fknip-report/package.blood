@@ -1,0 +1,15 @@
+/// Dev tool: feeds what the real knip handed to its reporters (the `report` event recorded
+/// by `tools/probe`) to the reporters, the suppressions and the fixer of `fknip.report`, so
+/// `tools/layers/report/diff.cjs` and `tools/layers/report/fix-diff.cjs` can compare the results with
+/// knip's. Not part of the fknip tool.
+Package {
+    name: "fknip-report"
+    version: "0.1.0"
+    entry: "fknip_report.main"
+    deps: [
+        Dep { name: "fknip.report", caps: [.Fs, .Process] },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+    ]
+}

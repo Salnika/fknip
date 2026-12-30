@@ -1,0 +1,137 @@
+namespace fknip.plugins.postcss
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("postcss ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let manifests = fknip.shell.ManifestTable.new()
+    let text = fknip.vfs.read_text("/p/package.json") ?? ""
+    manifests.add("/p", fknip.model.Manifest.of(fknip.data.parse_json_or_jsonc(text) ?? fknip.data.Doc.new(), "/p/package.json"))
+    let ctx = fknip.plugins.Ctx.new(move manifests)
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: a list of plugins and the syntax modules" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"postcss":"8"},"postcss":{"plugins":["autoprefixer",["postcss-nested",{}],{"postcssPlugin":"x"}],"parser":"sugarss","syntax":"postcss-scss","stringifier":"midas"}}"#)?
+        assert found()? == [
+            "postcss deferResolve:autoprefixer",
+            "postcss deferResolve:postcss-nested",
+            "postcss deferResolve:sugarss",
+            "postcss deferResolve:postcss-scss",
+            "postcss deferResolve:midas",
+        ]
+    }
+}
+
+test "resolve_config: an object of plugins, one switched off, with tailwindcss" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"postcss":"8"}}"#)?
+        fknip.plugins.fixture_put("/p/postcss.config.cjs", "module.exports = { plugins: { tailwindcss: {}, autoprefixer: false, '@tailwindcss/postcss': {} }, parser: require('fs') }\n")?
+        assert found()? == [
+            "postcss deferResolve:tailwindcss",
+            "postcss deferResolve:@tailwindcss/postcss",
+            "postcss dependency:postcss",
+            "postcss entry:/p/postcss.config.cjs",
+        ]
+    }
+}
+
+test "resolve_config: @tailwindcss/postcss wants postcss, which may be missing" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"postcss":"8"}}"#)?
+        fknip.plugins.fixture_put("/p/postcss.config.mjs", "export default { plugins: { '@tailwindcss/postcss': {} } }\n")?
+        assert found()? == [
+            "postcss deferResolve:@tailwindcss/postcss",
+            "postcss dependency:postcss optional",
+            "postcss entry:/p/postcss.config.mjs",
+        ]
+    }
+}
+
+test "resolve_config: a function is called for each environment" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"postcss":"8"}}"#)?
+        fknip.plugins.fixture_put("/p/postcss.config.cjs", "module.exports = ({ env, cwd }) => ({ plugins: env === 'production' ? { cssnano: {} } : env ? { b: {} } : { c: {} } })\n")?
+        assert found()? == [
+            "postcss deferResolve:c",
+            "postcss deferResolve:b",
+            "postcss deferResolve:cssnano",
+            "postcss entry:/p/postcss.config.cjs",
+        ]
+    }
+}
+
+test "resolve_config: the result of an async function is not read" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"postcss":"8"}}"#)?
+        fknip.plugins.fixture_put("/p/postcss.config.cjs", "const config = async () => ({ plugins: { cssnano: {} } })\nmodule.exports = config\n")?
+        assert found()? == [
+            "postcss entry:/p/postcss.config.cjs",
+        ]
+    }
+}
+
+test "resolve_config: an exported async function declaration" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"postcss":"8"}}"#)?
+        fknip.plugins.fixture_put("/p/postcss.config.mjs", "export default async function config() { return { plugins: { cssnano: {} } } }\n")?
+        assert found()? == [
+            "postcss entry:/p/postcss.config.mjs",
+        ]
+    }
+}
+
+test "resolve_config: a function that throws is an error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"postcss":"8"}}"#)?
+        fknip.plugins.fixture_put("/p/postcss.config.cjs", "module.exports = () => { throw new Error('no') }\n")?
+        assert found()? == [
+            "postcss entry:/p/postcss.config.cjs",
+            "error Error loading postcss.config.cjs (no)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: an async function that throws is an error" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"postcss":"8"}}"#)?
+        fknip.plugins.fixture_put("/p/postcss.config.cjs", "module.exports = async () => { throw new Error('no') }\n")?
+        assert found()? == [
+            "postcss entry:/p/postcss.config.cjs",
+            "error Error loading postcss.config.cjs (no)",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "filter_args: every plugin of a --use list" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"postcss":"8","postcss-cli":"11"}}"#)?
+        assert used_by("postcss in.css -u autoprefixer cssnano x.css -o out.css --parser sugarss") == [
+            "binary:postcss",
+            "deferResolve:autoprefixer",
+            "deferResolve:cssnano",
+            "deferResolve:sugarss",
+        ]
+        assert used_by("postcss --use a -o b") == [
+            "binary:postcss",
+            "deferResolve:a",
+        ]
+    }
+}

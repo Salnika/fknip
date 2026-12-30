@@ -1,0 +1,875 @@
+namespace fknip.eval
+
+// Properties: reading, writing and calling them on every kind of value.
+
+/// `obj[key]` for a key that is a symbol number.
+priv fn get_member(mut ev: Evaluator, obj: u32, key: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    match ev.doc.kind(obj) {
+        .Object => {
+            if ev.doc.len(obj) > 64 {
+                // Finding a key is a walk over the entries.
+                ev.steps += ev.doc.len(obj) / 64
+            }
+            if ev.doc.is_marked(obj) {
+                return get_exotic(mut ev, obj, key, obj)?
+            }
+            let v = ev.doc.get(obj, ev.sym_names[key])
+            if v != 0 {
+                return v
+            }
+            if (is_object_method(key) || (key == S_CONSTRUCTOR && ev.is_script)) && !ev.doc.has(obj, ev.sym_names[key]) && !(ev.is_script && ev.bare_objects.contains(obj)) {
+                return if key == S_CONSTRUCTOR { constructor_of(mut ev, obj) } else { method_value(mut ev, obj, key) }
+            }
+            0
+        },
+        .Array => {
+            if key == S_LENGTH {
+                return num_u(mut ev, ev.doc.len(obj))
+            }
+            if index_of_text(ev.sym_names[key]) is .Some(i) {
+                return ev.doc.item(obj, i)
+            }
+            if ev.doc.is_marked(obj) {
+                let own = own_or_inherited(mut ev, ev.match_info.lookup(obj) ?? obj, key, obj)?
+                if own != 0 {
+                    return own
+                }
+            }
+            if is_array_method(key) || is_object_method(key) || key == S_KEY_SYMBOL_ITERATOR {
+                return method_value(mut ev, obj, key)
+            }
+            if key == S_RAW {
+                return ev.raw_strings.lookup(obj) ?? 0
+            }
+            if ev.match_info.lookup(obj) is .Some(info) {
+                if has_own(mut ev, info, key) {
+                    return get_member(mut ev, info, key)?
+                }
+            }
+            if key == S_CONSTRUCTOR && ev.is_script { constructor_of(mut ev, obj) } else { 0 }
+        },
+        .Str => {
+            if key == S_LENGTH {
+                return num_u(mut ev, length_in_units(mut ev, obj))
+            }
+            if index_of_text(ev.sym_names[key]) is .Some(i) {
+                return string_at(mut ev, obj, i)
+            }
+            if is_string_method(key) || is_object_method(key) || key == S_KEY_SYMBOL_ITERATOR {
+                return method_value(mut ev, obj, key)
+            }
+            if key == S_CONSTRUCTOR && ev.is_script { constructor_of(mut ev, obj) } else { 0 }
+        },
+        .Num => if is_number_method(key) || is_object_method(key) { method_value(mut ev, obj, key) } else if key == S_CONSTRUCTOR && ev.is_script { constructor_of(mut ev, obj) } else { 0 },
+        .Bool => if is_object_method(key) { method_value(mut ev, obj, key) } else if key == S_CONSTRUCTOR && ev.is_script { constructor_of(mut ev, obj) } else { 0 },
+        .Func => {
+            let getter = static_getter(ev, obj, key)
+            if getter != 0 {
+                return call_value(mut ev, getter, obj, [])?
+            }
+            let props = func_rec(ev, obj).props
+            if props != 0 && ev.doc.is_marked(props) {
+                let own = own_or_inherited(mut ev, props, key, obj)?
+                if own != 0 {
+                    return own
+                }
+            }
+            let v = func_member(mut ev, obj, key)
+            if v == 0 && key == S_CONSTRUCTOR && ev.is_script { constructor_of(mut ev, obj) } else { v }
+        },
+        .Opaque => opaque_member(mut ev, obj, key)?,
+        .Undefined => {
+            throw_cannot_read(mut ev, "undefined", key)?
+            0
+        },
+        .Null => {
+            throw_cannot_read(mut ev, "null", key)?
+            0
+        },
+    }
+}
+
+/// The getter of the static property `key` that a read of it on the class `class` runs: its
+/// own or an inherited one. 0 for a plain property, and for a name nobody has.
+priv fn static_getter(ev: Evaluator, class: u32, key: u32) -> u32 {
+    let at = class
+    let name = ev.sym_names[key]
+    for _ in 0..64 {
+        if ev.doc.kind(at) != .Func {
+            return 0
+        }
+        let rec = func_rec(ev, at)
+        if rec.kind != F_CLASS {
+            return 0
+        }
+        let c = ev.classes[rec.extra]
+        if c.static_getters != 0 && ev.doc.has(c.static_getters, name) {
+            return ev.doc.get(c.static_getters, name)
+        }
+        if rec.props != 0 && ev.doc.has(rec.props, name) {
+            return 0
+        }
+        at = c.parent
+    }
+    0
+}
+
+priv fn throw_cannot_read(mut ev: Evaluator, what: str, key: u32) fails { Signal } {
+    let message: str = "Cannot read properties of "
+    message.push(what)
+    message.push(" (reading '")
+    message.push(ev.sym_names[key])
+    message.push("')")
+    throw_error(mut ev, S_TYPE_ERROR, message)?
+}
+
+/// A built-in method taken off a value without calling it.
+priv fn method_value(mut ev: Evaluator, obj: u32, key: u32) -> u32 {
+    let ns = prototype_namespace(ev, obj)
+    let module = if ns == NS_COUNT || !ev.is_script { NS_NONE } else { ns }
+    new_func(mut ev, FuncRec { kind: F_METHOD, arrow: false, module, node: key, scope: 0, this_val: obj, name: key, props: 0, extra: 0, home: 0 })
+}
+
+/// `obj[key]` for an object that has more to it than its entries. `receiver` is the value
+/// the program reads the property of: `obj` may be one of its prototypes.
+priv fn get_exotic(mut ev: Evaluator, obj: u32, key: u32, receiver: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let found = own_or_inherited(mut ev, obj, key, receiver)?
+    if found == 0 && (is_object_method(key) || (key == S_CONSTRUCTOR && ev.is_script)) && !(ev.is_script && ev.bare_objects.contains(obj)) && !ev.doc.has(obj, ev.sym_names[key]) {
+        return if key == S_CONSTRUCTOR { constructor_of(mut ev, receiver) } else { method_value(mut ev, receiver, key) }
+    }
+    found
+}
+
+/// Property `key` of `obj` or of its prototypes, `undefined` when none has it. The methods
+/// every object has do not count.
+priv fn own_or_inherited(mut ev: Evaluator, obj: u32, key: u32, receiver: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let k = ev.doc.kind(obj)
+    if k == .Func {
+        let props = func_rec(ev, obj).props
+        return if props == 0 { 0 } else { own_or_inherited(mut ev, props, key, receiver)? }
+    }
+    if k == .Opaque && ev.doc.tag(obj) == TAG_NAMESPACE && ev.doc.tag_b(obj) == NS_PROTOTYPE {
+        return prototype_member(mut ev, ev.doc.tag_a(obj), key)
+    }
+    if k != .Object {
+        return 0
+    }
+    if !ev.doc.is_marked(obj) {
+        return ev.doc.get(obj, ev.sym_names[key])
+    }
+    let extra = ev.extras.lookup(obj) ?? Extra { class: 0, getters: 0, fallback: false }
+    if extra.getters != 0 && ev.doc.has(extra.getters, ev.sym_names[key]) {
+        let getter = ev.doc.get(extra.getters, ev.sym_names[key])
+        return call_value(mut ev, getter, receiver, [])?
+    }
+    if ev.doc.has(obj, ev.sym_names[key]) {
+        return ev.doc.get(obj, ev.sym_names[key])
+    }
+    if extra.hidden != 0 && ev.doc.has(extra.hidden, ev.sym_names[key]) {
+        return ev.doc.get(extra.hidden, ev.sym_names[key])
+    }
+    if extra.proto != 0 && extra.proto != obj {
+        enter(mut ev)?
+        let inherited = own_or_inherited(mut ev, extra.proto, key, receiver)?
+        ev.depth -= 1
+        if inherited != 0 {
+            return inherited
+        }
+    }
+    if extra.class != 0 {
+        let getter = class_lookup(ev, extra.class, key, 1)
+        if getter != 0 {
+            return call_value(mut ev, getter, receiver, [])?
+        }
+        let method = class_lookup(ev, extra.class, key, 0)
+        if method != 0 {
+            return method
+        }
+        if key == S_CONSTRUCTOR {
+            return extra.class
+        }
+    }
+    if extra.fallback {
+        if key == S_UU_ES_MODULE {
+            return fknip.data.TRUE
+        }
+        let def = ev.doc.get(obj, "default")
+        if def != obj && is_object_like(ev, def) && !is_unknown(ev, def) {
+            return get_member(mut ev, def, key)?
+        }
+        return 0
+    }
+    0
+}
+
+/// A property of a function: what the program stored on it, else the built-in ones.
+priv fn func_member(mut ev: Evaluator, f: u32, key: u32) -> u32 {
+    let rec = func_rec(ev, f)
+    if rec.props != 0 && ev.doc.has(rec.props, ev.sym_names[key]) {
+        return ev.doc.get(rec.props, ev.sym_names[key])
+    }
+    if key == S_NAME {
+        return sym_text(mut ev, rec.name)
+    }
+    if key == S_LENGTH {
+        if rec.kind == F_JS {
+            let saved = ev.cur
+            ev.cur = rec.module
+            // The parameters before the first one with a default value or `...`.
+            let params = run(ev, rec.node, .Params)
+            let count: u64 = 0
+            for i in 0..params.len {
+                let p = at(ev, params, i)
+                let pk = kind_at(ev, p)
+                if pk == .AssignmentPattern || pk == .RestElement {
+                    break
+                }
+                if pk == .Identifier && node_sym(mut ev, p) == S_THIS {
+                    continue
+                }
+                count += 1
+            }
+            ev.cur = saved
+            return num_u(mut ev, count)
+        }
+        return num_u(mut ev, 0)
+    }
+    if key == S_PROTOTYPE && (rec.kind == F_JS || rec.kind == F_CLASS) {
+        let proto = if rec.kind == F_CLASS { ev.classes[rec.extra].methods } else { new_object(mut ev) }
+        set_func_prop(mut ev, f, key, proto)
+        if ev.is_script && rec.kind == F_JS && !rec.arrow {
+            hide_property(mut ev, proto, S_CONSTRUCTOR, f)
+        }
+        return proto
+    }
+    if rec.kind == F_NS && rec.module == NS_GLOBAL && rec.node == S_REQUIRE {
+        if key == S_RESOLVE {
+            return new_func(mut ev, FuncRec { kind: F_NS, arrow: false, module: NS_REQUIRE, node: S_RESOLVE, scope: 0, this_val: rec.this_val, name: S_RESOLVE, props: 0, extra: 0, home: 0 })
+        }
+        if key == S_CACHE {
+            return new_object(mut ev)
+        }
+        return 0
+    }
+    if rec.kind == F_CLASS {
+        // Static members are inherited.
+        let parent = ev.classes[rec.extra].parent
+        if ev.doc.kind(parent) == .Func {
+            let inherited = func_member(mut ev, parent, key)
+            if inherited != 0 {
+                return inherited
+            }
+        }
+    }
+    if key == S_CALL || key == S_APPLY || key == S_BIND || key == S_TO_STRING {
+        return method_value(mut ev, f, key)
+    }
+    0
+}
+
+/// `obj[key]` for a key that is a value.
+priv fn get_index(mut ev: Evaluator, obj: u32, key: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if ev.doc.kind(key) == .Num {
+        let k = ev.doc.kind(obj)
+        if k == .Array {
+            if index_of_num(ev.doc.as_num(key)) is .Some(i) {
+                return ev.doc.item(obj, i)
+            }
+            return 0
+        }
+        if k == .Str {
+            if index_of_num(ev.doc.as_num(key)) is .Some(i) {
+                return string_at(mut ev, obj, i)
+            }
+            return 0
+        }
+    }
+    if is_unknown(ev, obj) {
+        return obj
+    }
+    let sym = to_key(mut ev, key)
+    if sym == NO_KEY {
+        if ev.doc.is_nullish(obj) {
+            throw_error(mut ev, S_TYPE_ERROR, "Cannot read properties of undefined")?
+        }
+        return key
+    }
+    get_member(mut ev, obj, sym)?
+}
+
+/// `obj[key] = value`.
+priv fn set_member(mut ev: Evaluator, obj: u32, key: u32, value: u32) needs { std.sys.Fs } fails { Signal } {
+    if ev.is_script && ev.frozen.len() > 0 && ev.frozen.contains(obj) {
+        refuse_change(mut ev, obj, key)?
+        return
+    }
+    match ev.doc.kind(obj) {
+        .Object => {
+            if ev.doc.len(obj) > 64 {
+                ev.steps += ev.doc.len(obj) / 64
+            }
+            if ev.is_script && ev.doc.is_marked(obj) && !ev.doc.has(obj, ev.sym_names[key]) {
+                let setter = inherited_setter(ev, obj, key)
+                if setter != 0 {
+                    call_value(mut ev, setter, obj, [value])?
+                    return
+                }
+            }
+            if ev.doc.is_marked(obj) {
+                let class = instance_class(ev, obj)
+                if class != 0 {
+                    let reader = if ev.is_script { reading_class(ev, class, key) } else { 0 }
+                    if reader != 0 {
+                        refuse_setting(mut ev, reader, key)?
+                        return
+                    }
+                    let setter = class_lookup(ev, class, key, 2)
+                    if setter != 0 {
+                        call_value(mut ev, setter, obj, [value])?
+                        return
+                    }
+                }
+                let extra = ev.extras.lookup(obj) ?? Extra {}
+                if extra.setters != 0 && ev.doc.has(extra.setters, ev.sym_names[key]) {
+                    call_value(mut ev, ev.doc.get(extra.setters, ev.sym_names[key]), obj, [value])?
+                    return
+                }
+                if extra.getters != 0 && ev.doc.has(extra.getters, ev.sym_names[key]) {
+                    // A getter without a setter: the assignment does nothing, or is an error.
+                    if ev.is_script {
+                        refuse_setting(mut ev, 0, key)?
+                    }
+                    return
+                }
+                if extra.hidden != 0 && ev.doc.has(extra.hidden, ev.sym_names[key]) {
+                    ev.doc.set(extra.hidden, ev.sym_names[key], value)
+                    return
+                }
+            }
+            if is_hidden_name(ev.sym_names[key]) {
+                hide_property(mut ev, obj, key, value)
+                return
+            }
+            ev.doc.set(obj, ev.sym_names[key], value)
+        },
+        .Array => {
+            if key == S_LENGTH {
+                if ev.doc.kind(value) == .Num {
+                    if index_of_num(ev.doc.as_num(value)) is .Some(len) {
+                        ev.doc.truncate(obj, len)
+                    }
+                }
+                return
+            }
+            if index_of_text(ev.sym_names[key]) is .Some(i) {
+                if i > ev.doc.len(obj) + 100_000 {
+                    abort(mut ev, "sparse array")?
+                }
+                ev.doc.set_item(obj, i, value)
+                return
+            }
+            if ev.is_script {
+                set_member(mut ev, array_fields(mut ev, obj), key, value)?
+            }
+        },
+        .Func => {
+            let props = func_rec(ev, obj).props
+            if props != 0 && ev.doc.is_marked(props) {
+                let setter = inherited_setter(ev, props, key)
+                if setter != 0 {
+                    call_value(mut ev, setter, obj, [value])?
+                    return
+                }
+            }
+            set_func_prop(mut ev, obj, key, value)
+        },
+        .Undefined => {
+            throw_error(mut ev, S_TYPE_ERROR, "Cannot set properties of undefined (setting '${ev.sym_names[key]}')")?
+        },
+        .Null => {
+            throw_error(mut ev, S_TYPE_ERROR, "Cannot set properties of null (setting '${ev.sym_names[key]}')")?
+        },
+        .Opaque => {
+            let tag = ev.doc.tag(obj)
+            if tag == TAG_ERROR {
+                ev.doc.set(ev.doc.tag_a(obj), ev.sym_names[key], value)
+            } else if tag == TAG_REGEXP && key == S_LAST_INDEX {
+                ev.doc.set(ev.doc.tag_a(obj), "lastIndex", value)
+            } else if tag == TAG_NAMESPACE && ev.doc.tag_b(obj) == NS_GLOBAL_THIS {
+                ev.host_globals.insert(key, value)
+            } else if tag == TAG_NAMESPACE && key != S_EXIT_CODE {
+                doubt_why(mut ev, "a change of ${unknown_words(ev, obj)}")
+            } else if ev.is_script && tag != TAG_NONE {
+                set_member(mut ev, array_fields(mut ev, obj), key, value)?
+            }
+        },
+        _ => {},
+    }
+}
+
+/// `key in obj`, and `Object.hasOwn` for plain objects.
+priv fn has_member(mut ev: Evaluator, obj: u32, key: u32) -> bool {
+    let k = ev.doc.kind(obj)
+    if k == .Object {
+        if ev.doc.has(obj, ev.sym_names[key]) {
+            return true
+        }
+        if ev.doc.is_marked(obj) {
+            let extra = ev.extras.lookup(obj) ?? Extra {}
+            if extra.hidden != 0 && ev.doc.has(extra.hidden, ev.sym_names[key]) {
+                return true
+            }
+            if extra.class != 0 && (class_lookup(ev, extra.class, key, 0) != 0 || class_lookup(ev, extra.class, key, 1) != 0) {
+                return true
+            }
+            if extra.proto != 0 && extra.proto != obj && ev.doc.kind(extra.proto) == .Object && ev.doc.has(extra.proto, ev.sym_names[key]) {
+                return true
+            }
+        }
+        return is_object_method(key)
+    }
+    if k == .Array {
+        if key == S_LENGTH {
+            return true
+        }
+        if index_of_text(ev.sym_names[key]) is .Some(i) {
+            return i < ev.doc.len(obj)
+        }
+        if ev.is_script && ev.match_info.lookup(obj) is .Some(fields) {
+            if has_own(mut ev, fields, key) {
+                return true
+            }
+        }
+        return is_array_method(key) || is_object_method(key) || key == S_KEY_SYMBOL_ITERATOR
+    }
+    if k == .Func {
+        let rec = func_rec(ev, obj)
+        return (rec.props != 0 && ev.doc.has(rec.props, ev.sym_names[key])) || is_object_method(key) || key == S_NAME || key == S_LENGTH
+    }
+    if k == .Opaque {
+        let tag = ev.doc.tag(obj)
+        if tag == TAG_ERROR {
+            return ev.doc.has(ev.doc.tag_a(obj), ev.sym_names[key])
+        }
+        if (tag == TAG_MAP || tag == TAG_SET) && key == S_KEY_SYMBOL_ITERATOR {
+            return true
+        }
+    }
+    false
+}
+
+priv fn delete_member(mut ev: Evaluator, obj: u32, key: u32) {
+    let k = ev.doc.kind(obj)
+    if k == .Object {
+        forget_accessor(mut ev, obj, key)
+        ev.doc.remove(obj, ev.sym_names[key])
+        let extra = ev.extras.lookup(obj) ?? Extra {}
+        if ev.is_script && extra.hidden != 0 {
+            ev.doc.remove(extra.hidden, ev.sym_names[key])
+        }
+    } else if k == .Func {
+        let rec = func_rec(ev, obj)
+        if rec.props != 0 {
+            ev.doc.remove(rec.props, ev.sym_names[key])
+        }
+    } else if k == .Array {
+        if index_of_text(ev.sym_names[key]) is .Some(i) {
+            if i < ev.doc.len(obj) {
+                ev.doc.set_item(obj, i, 0)
+            }
+            return
+        }
+    }
+    if ev.is_script && (k == .Array || k == .Opaque) {
+        if ev.match_info.lookup(obj) is .Some(fields) {
+            delete_member(mut ev, fields, key)
+        }
+    }
+}
+
+/// The names of the properties of `v` that `for...in` and `Object.keys` list, as string
+/// values added to `out`.
+priv fn own_keys(mut ev: Evaluator, v: u32, mut out: Vec<u32>) {
+    let k = ev.doc.kind(v)
+    if k == .Object {
+        for i in 0..ev.doc.len(v) {
+            out.push(ev.doc.add_key(v, i))
+        }
+    } else if k == .Array {
+        for i in 0..ev.doc.len(v) {
+            let t = fknip.data.js_number_text(i.to_f64())
+            out.push(ev.doc.add_str(t))
+        }
+    } else if k == .Func {
+        let rec = func_rec(ev, v)
+        if rec.props != 0 {
+            own_keys(mut ev, rec.props, mut out)
+        }
+    } else if k == .Str {
+        let n = length_in_units(mut ev, v)
+        for i in 0..n {
+            let t = fknip.data.js_number_text(i.to_f64())
+            out.push(ev.doc.add_str(t))
+        }
+    }
+}
+
+/// `obj[key](...args)`.
+priv fn call_member(mut ev: Evaluator, obj: u32, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let k = ev.doc.kind(obj)
+    let done: u32 = NO_METHOD
+    if key == S_KEY_SYMBOL_ITERATOR && (k == .Array || k == .Str || (k == .Opaque && (ev.doc.tag(obj) == TAG_MAP || ev.doc.tag(obj) == TAG_SET))) {
+        // An iterator is the array of what it gives: `next` takes the first item away.
+        let items: Vec<u32> = []
+        spread_into(mut ev, obj, mut items)?
+        return new_array(mut ev, items)
+    }
+    if k == .Array && ev.doc.is_marked(obj) {
+        let own = own_or_inherited(mut ev, ev.match_info.lookup(obj) ?? obj, key, obj)?
+        if own != 0 {
+            return call_value(mut ev, own, obj, args)?
+        }
+    }
+    if k == .Object {
+        let f = get_member(mut ev, obj, key)?
+        if ev.doc.kind(f) == .Func {
+            let rec = func_rec(ev, f)
+            if !(rec.kind == F_METHOD && rec.this_val == obj) {
+                return call_value(mut ev, f, obj, args)?
+            }
+        } else if f != 0 || ev.doc.has(obj, ev.sym_names[key]) {
+            if ev.doc.is_nullish(f) || !is_object_like(ev, f) {
+                not_a_function(mut ev, key)?
+            }
+            return call_value(mut ev, f, obj, args)?
+        }
+    } else if k == .Array {
+        charge(mut ev, ev.doc.len(obj) / 16)?
+        done = array_method(mut ev, obj, key, args)?
+        if done != NO_METHOD && ev.doc.kind(done) == .Array {
+            charge(mut ev, ev.doc.len(done) / 16)?
+        }
+    } else if k == .Str {
+        charge(mut ev, ev.doc.as_str(obj).len() / 256)?
+        done = string_method(mut ev, obj, key, args)?
+        if done != NO_METHOD && ev.doc.kind(done) == .Array {
+            charge(mut ev, ev.doc.len(done) / 16)?
+        }
+    } else if k == .Num {
+        done = number_method(mut ev, obj, key, args)
+    } else if k == .Func {
+        let rec = func_rec(ev, obj)
+        let prop = if rec.props != 0 && ev.doc.is_marked(rec.props) { get_member(mut ev, obj, key)? } else { func_member(mut ev, obj, key) }
+        if prop != 0 && !(ev.doc.kind(prop) == .Func && func_rec(ev, prop).kind == F_METHOD) {
+            return call_value(mut ev, prop, obj, args)?
+        }
+        done = function_method(mut ev, obj, rec, key, args)?
+    } else if k == .Opaque {
+        let tag = ev.doc.tag(obj)
+        if tag == TAG_NAMESPACE {
+            return ns_call(mut ev, ev.doc.tag_b(obj), key, obj, args)?
+        }
+        if tag == TAG_PROMISE && (key == S_THEN || key == S_CATCH || key == S_FINALLY) {
+            return generic_method(mut ev, obj, key, args)?
+        }
+        if tag == TAG_NONE || tag == TAG_PROMISE {
+            let named = opaque(mut ev, key, ev.doc.tag_b(obj))
+            return unknown_call(mut ev, named, args)
+        }
+        done = tagged_method(mut ev, obj, tag, key, args)?
+    } else if ev.is_script && (k == .Undefined || k == .Null) && (key == S_THEN || key == S_CATCH || key == S_FINALLY) {
+        // The promise of a function that returns nothing: a promise is its value here.
+        return generic_method(mut ev, obj, key, args)?
+    } else if k == .Undefined {
+        throw_cannot_read(mut ev, "undefined", key)?
+    } else if k == .Null {
+        throw_cannot_read(mut ev, "null", key)?
+    }
+    if done != NO_METHOD {
+        return done
+    }
+    generic_method(mut ev, obj, key, args)?
+}
+
+/// "No such built-in method": the answer of the `*_method` functions for a name they do
+/// not know.
+priv const NO_METHOD: u32 = 0xffff_ffff
+
+priv fn not_a_function(mut ev: Evaluator, key: u32) fails { Signal } {
+    let message = ev.sym_names[key].clone()
+    if ev.is_script && ev.callee != 0 && ev.callee_module == ev.cur && kind_at(ev, ev.callee) == .MemberExpression {
+        let prop = kid(ev, ev.callee, .Property)
+        if (nd(ev, ev.callee).flags & fknip.syntax.FLAG_COMPUTED) != 0 || node_sym(mut ev, prop) == key {
+            message = callee_text(mut ev, ev.callee, 0)
+        }
+    }
+    message.push(" is not a function")
+    throw_error(mut ev, S_TYPE_ERROR, message)?
+}
+
+/// The methods every value has, and the promise methods: promises are their values here,
+/// so `x.then(f)` is `f(x)`.
+priv fn generic_method(mut ev: Evaluator, given: u32, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let first = if args.len() > 0 { args[0] } else { 0 }
+    let obj = if key == S_THEN || key == S_CATCH || key == S_FINALLY { settled(mut ev, given)? } else { given }
+    if key == S_THEN || key == S_CATCH {
+        // A promise is its value: `x.then(f)` is `f(x)`. A rejected one goes to the
+        // handler for errors.
+        if is_rejected(ev, obj) {
+            let handler = if key == S_CATCH { first } else if args.len() > 1 { args[1] } else { 0 }
+            if is_callable(ev, handler) {
+                handle_promise(mut ev, obj)
+                return call_promise_handler(mut ev, handler, ev.doc.tag_a(obj))?
+            }
+            return obj
+        }
+        if key == S_THEN && is_callable(ev, first) {
+            let v = settle(mut ev, obj)
+            return call_promise_handler(mut ev, first, v)?
+        }
+        return obj
+    }
+    if key == S_FINALLY {
+        if is_callable(ev, first) {
+            let before = ev.printed
+            call_value(mut ev, first, 0, [])?
+            ev.printed_early = ev.printed_early || ev.printed > before
+        }
+        return obj
+    }
+    if key == S_TO_STRING && ev.doc.kind(obj) == .Object {
+        return to_text(mut ev, obj)?
+    }
+    if key == S_TO_LOCALE_STRING && ev.doc.kind(obj) == .Num {
+        return number_words(mut ev, obj, args)
+    }
+    if key == S_TO_STRING || key == S_TO_LOCALE_STRING {
+        if key == S_TO_STRING && ev.doc.kind(obj) == .Num && !ev.doc.is_undefined(first) {
+            let radix = to_number(mut ev, first)
+            return number_text(mut ev, obj, if radix.is_finite() { radix.to_i64() } else { 0 })
+        }
+        return to_str(mut ev, obj)
+    }
+    if key == S_VALUE_OF {
+        return obj
+    }
+    if key == S_HAS_OWN_PROPERTY || key == S_PROPERTY_IS_ENUMERABLE {
+        let name = to_key(mut ev, first)
+        if name == NO_KEY {
+            return first
+        }
+        if key == S_HAS_OWN_PROPERTY && ev.is_script {
+            return boolean(has_own(mut ev, obj, name))
+        }
+        if ev.doc.kind(obj) == .Object {
+            return boolean(ev.doc.has(obj, ev.sym_names[name]))
+        }
+        return boolean(has_member(mut ev, obj, name))
+    }
+    if key == S_IS_PROTOTYPE_OF {
+        doubt_why(mut ev, "isPrototypeOf")
+        return fknip.data.FALSE
+    }
+    if key == S_TO_JSON {
+        return obj
+    }
+    if (ev.doc.kind(obj) == .Opaque && ev.doc.tag(obj) != TAG_ERROR) || key == S_IS_WELL_FORMED || key == S_TO_WELL_FORMED || key == S_TO_EXPONENTIAL {
+        // Node may have it.
+        doubt_why(mut ev, "the method \"${ev.sym_names[key]}\"")
+    }
+    not_a_function(mut ev, key)?
+    0
+}
+
+/// `f.call`, `f.apply`, `f.bind`, `f.toString`.
+priv fn function_method(mut ev: Evaluator, f: u32, rec: FuncRec, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let this_val = if args.len() > 0 { args[0] } else { 0 }
+    if key == S_CALL {
+        let rest: Vec<u32> = []
+        for i in 1..args.len() {
+            rest.push(args[i])
+        }
+        return call_value(mut ev, f, this_val, rest)?
+    }
+    if key == S_APPLY {
+        let rest: Vec<u32> = []
+        if args.len() > 1 {
+            rest = argument_list(mut ev, args[1])?
+        }
+        return call_value(mut ev, f, this_val, rest)?
+    }
+    if key == S_BIND {
+        let rest: Vec<u32> = []
+        for i in 1..args.len() {
+            rest.push(args[i])
+        }
+        let bound = new_array(mut ev, rest)
+        let name: str = "bound "
+        name.push(ev.sym_names[rec.name])
+        let name_sym = intern(mut ev, name)
+        return new_func(mut ev, FuncRec { kind: F_BOUND, arrow: false, module: 0, node: f, scope: 0, this_val, name: name_sym, props: 0, extra: bound, home: 0 })
+    }
+    if key == S_TO_STRING && (rec.kind == F_JS || ev.is_script) {
+        let text = function_text(mut ev, f)
+        return ev.doc.add_str(text)
+    }
+    NO_METHOD
+}
+
+priv fn is_object_method(key: u32) -> bool {
+    key == S_HAS_OWN_PROPERTY || key == S_TO_STRING || key == S_VALUE_OF || key == S_TO_LOCALE_STRING || key == S_PROPERTY_IS_ENUMERABLE || key == S_IS_PROTOTYPE_OF
+}
+
+/// Calls a `then` or `catch` handler with `value`: a handler that throws gives a rejected
+/// promise.
+priv fn call_promise_handler(mut ev: Evaluator, handler: u32, value: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let start = mark(ev)
+    let was_early = ev.printed_early
+    let before = ev.printed
+    ev.printed_early = false
+    let r = try call_value(mut ev, handler, 0, [value])
+    ev.printed_early = was_early || ev.printed > before
+    match r {
+        .Ok(v) => v,
+        .Err(signal) => {
+            rewind(mut ev, start)
+            if signal == Signal.Throw {
+                return rejected(mut ev, ev.thrown, ev.thrown_certain)
+            }
+            if ev.is_script {
+                fail signal
+            }
+            let why = ev.abort_reason.clone()
+            opaque_why(mut ev, why)
+        },
+    }
+}
+
+/// Puts the entries of object `obj` in the order JavaScript lists them: the keys that are
+/// array indices first, ascending, then the others as they were added.
+priv fn order_index_keys(mut ev: Evaluator, obj: u32) {
+    let n = ev.doc.len(obj)
+    let indices: Vec<u64> = []
+    let sorted = true
+    let seen_other = false
+    for i in 0..n {
+        if index_of_text(ev.doc.key(obj, i)) is .Some(x) {
+            if seen_other || (indices.len() > 0 && indices[indices.len() - 1] > x) {
+                sorted = false
+            }
+            indices.push(x)
+        } else {
+            seen_other = true
+        }
+    }
+    if sorted {
+        return
+    }
+    let keys: Vec<str> = []
+    let values: Vec<u32> = []
+    let order: Vec<u64> = []
+    let numbers: Vec<u64> = []
+    for i in 0..n {
+        keys.push(owned_key(ev, obj, i))
+        values.push(ev.doc.value(obj, i))
+        if index_of_text(keys[i]) is .Some(x) {
+            order.push(i)
+            numbers.push(x)
+            let j = order.len() - 1
+            while j > 0 && numbers[j - 1] > numbers[j] {
+                let t = order[j]
+                order[j] = order[j - 1]
+                order[j - 1] = t
+                let u = numbers[j]
+                numbers[j] = numbers[j - 1]
+                numbers[j - 1] = u
+                j -= 1
+            }
+        }
+    }
+    for i in 0..n {
+        if !(index_of_text(keys[i]) is .Some(_)) {
+            order.push(i)
+        }
+    }
+    for i in 0..n {
+        ev.doc.remove(obj, keys[i])
+    }
+    for i in 0..n {
+        ev.doc.set(obj, keys[order[i]], values[order[i]])
+    }
+}
+
+/// What an assignment to property `key` of frozen object `obj` does: an error in strict
+/// code, nothing elsewhere.
+priv fn refuse_change(mut ev: Evaluator, obj: u32, key: u32) fails { Signal } {
+    if !ev.modules[ev.cur].esm {
+        return
+    }
+    let name = ev.sym_names[key].clone()
+    let what = if ev.doc.kind(obj) == .Array { "[object Array]" } else { "#<Object>" }
+    if has_own(mut ev, obj, key) {
+        throw_error(mut ev, S_TYPE_ERROR, "Cannot assign to read only property '$name' of object '$what'")?
+    }
+    throw_error(mut ev, S_TYPE_ERROR, "Cannot add property $name, object is not extensible")?
+}
+
+/// An assignment to property `key`, for which class `class` (0: an object of its own) has a
+/// getter and no setter: an error in strict code, nothing elsewhere.
+priv fn refuse_setting(mut ev: Evaluator, class: u32, key: u32) fails { Signal } {
+    if !ev.modules[ev.cur].esm {
+        return
+    }
+    let name = ev.sym_names[key].clone()
+    let what = "#<Object>"
+    if class != 0 {
+        // Named by the prototype that holds the getter, printed with its own `toString`.
+        what = if class_lookup(ev, class, S_TO_STRING, 0) != 0 { "[object Object]" } else { "#<${ev.sym_names[func_rec(ev, class).name]}>" }
+    }
+    throw_error(mut ev, S_TYPE_ERROR, "Cannot set property $name of $what which has only a getter")?
+}
+
+/// The setter that an assignment to property `key` of marked object `obj` runs because one
+/// of its prototypes has it; 0 for none.
+priv fn inherited_setter(ev: Evaluator, obj: u32, key: u32) -> u32 {
+    let at = obj
+    let name = ev.sym_names[key]
+    for _ in 0..64 {
+        if ev.doc.kind(at) == .Func {
+            at = func_rec(ev, at).props
+        }
+        if at == 0 || ev.doc.kind(at) != .Object || !ev.doc.is_marked(at) {
+            return 0
+        }
+        let extra = ev.extras.lookup(at) ?? Extra {}
+        if extra.setters != 0 && ev.doc.has(extra.setters, name) {
+            return ev.doc.get(extra.setters, name)
+        }
+        at = extra.proto
+    }
+    0
+}
+
+/// The object that holds the properties of array `arr` other than its items, or what the
+/// program stored on a value of a built-in class.
+priv fn array_fields(mut ev: Evaluator, arr: u32) -> u32 {
+    if ev.match_info.lookup(arr) is .Some(fields) {
+        return fields
+    }
+    let fields = new_object(mut ev)
+    ev.match_info.insert(arr, fields)
+    fields
+}
+
+/// The arguments in `list`, the second argument of `apply`: an array, or an object with a
+/// `length`.
+priv fn argument_list(mut ev: Evaluator, list: u32) -> Vec<u32> needs { std.sys.Fs } fails { Signal } {
+    let out: Vec<u32> = []
+    if ev.doc.kind(list) == .Object {
+        let items = array_static(mut ev, S_FROM, [list])?
+        spread_into(mut ev, items, mut out)?
+    } else {
+        spread_into(mut ev, list, mut out)?
+    }
+    out
+}

@@ -1,0 +1,592 @@
+namespace fknip.syntax
+
+/// The state of one `parse` call: where the lexer is, the current token, the tree
+/// being built and the grammar context. Every `parse_*` function takes it as `mut p`.
+priv struct Parser {
+    /// The source, as bytes and as text.
+    src: [u8]
+    text: view str
+    /// TypeScript syntax is part of the grammar.
+    ts: bool
+    /// JSX elements are part of the grammar.
+    jsx: bool
+    /// The file is a declaration file: an ambient context.
+    dts: bool
+
+    // --- The lexer: the current token, and where the next one starts.
+    /// Offset just past the current token.
+    pos: u64
+    tok: Tok
+    /// `TF_*` facts about the current token.
+    tok_flags: u8
+    /// Span of the current token.
+    start: u32
+    end: u32
+    /// End of the token before the current one: where a node that was just parsed ends.
+    prev_end: u32
+
+    // --- The tree.
+    ast: Ast
+    /// Child lists under construction: a stack, see `take_list`.
+    scratch: Vec<u32>
+
+    // --- Grammar context.
+    /// `CTX_*` bits.
+    ctx: u32
+    /// Nesting depth of the constructs being parsed, to stop before the stack runs out.
+    depth: u32
+    /// An error the parser cannot continue after was reported. The lexer then only
+    /// produces `Eof`, so every loop ends.
+    failed: bool
+    /// Number of speculative parses in progress.
+    speculating: u32
+    /// Start offsets of `(` and `<` that are known not to start an arrow function, so a
+    /// failed attempt is never repeated when an enclosing construct is parsed again.
+    not_arrow: Set<u32>
+    /// Top-level `await` is being read as a keyword (the file is known to be a module).
+    module_await: bool
+    /// An `await` at the top level was read as an identifier: if the file turns out to
+    /// be a module, it has to be parsed again with `module_await`.
+    saw_await_ident: bool
+    /// Offset + 1 of the first HTML-like comment (`<!--`, `-->`), which a module may not
+    /// have; 0 when there is none.
+    html_comment: u32
+    /// Offset + 1 of the first `for await` at the top level, which only a module may
+    /// have; 0 when there is none.
+    for_await_top: u32
+    /// The `{ a = 1 }` properties parsed so far: each is an error unless its object
+    /// literal turns out to be a pattern (see `resolve_cover_inits`).
+    cover_inits: Vec<u32>
+    /// Number of default exports seen at the top level: a module may have one.
+    default_exports: u32
+}
+
+// --- Parser.ctx bits.
+/// `await` is a keyword here: an async function, or the top level of a module.
+priv const CTX_AWAIT: u32 = 1
+/// `yield` is a keyword here: a generator.
+priv const CTX_YIELD: u32 = 2
+/// The `in` operator is not allowed here: the head of a `for` statement.
+priv const CTX_NO_IN: u32 = 4
+/// Inside a function body: `return` is allowed.
+priv const CTX_RETURN: u32 = 8
+/// Not inside any function: the top level of the file, where an `await` expression
+/// marks the file as a module.
+priv const CTX_TOP_LEVEL: u32 = 16
+/// Inside a decorator: `@a [b]` does not index `a`.
+priv const CTX_DECORATOR: u32 = 32
+/// An ambient context: `declare ...`, or anywhere in a declaration file.
+priv const CTX_AMBIENT: u32 = 64
+/// Conditional types are not allowed here: the constraint of `infer X extends Y`.
+priv const CTX_NO_CONDITIONAL: u32 = 128
+/// The consequent of `a ? b : c`: an arrow function with a return type must be
+/// followed by `:`, or it was no arrow function.
+priv const CTX_TERNARY_ARROW: u32 = 256
+/// Inside a function, a class field initializer or a static block, where `new.target`
+/// is allowed.
+priv const CTX_FUNCTION: u32 = 512
+/// Inside the block of a TypeScript namespace: `export` there says nothing about the
+/// file being a module.
+priv const CTX_NAMESPACE: u32 = 1024
+/// Directly inside a class static block.
+priv const CTX_STATIC_BLOCK: u32 = 2048
+
+/// Deepest nesting the parser follows; past it the file is reported as a syntax error.
+/// One level takes a few hundred bytes of stack per function on the way down.
+priv const MAX_DEPTH: u32 = 1200
+
+/// Reports `what` at `at` when the file is not TypeScript. oxc reads a few TypeScript
+/// constructs in JavaScript files too and only complains about them; `what` is the
+/// complaint.
+priv fn typescript_only(mut p: Parser, at: u32, what: str) {
+    if !p.ts {
+        error_at(mut p, at, what.clone())
+    }
+}
+
+/// Everything that a speculative parse may change, to go back to where it started.
+@derive(Copy)
+priv struct Checkpoint {
+    pos: u64
+    tok: Tok
+    tok_flags: u8
+    start: u32
+    end: u32
+    prev_end: u32
+    nodes: u64
+    extra: u64
+    comments: u64
+    errors: u64
+    scratch: u64
+    ctx: u32
+    depth: u32
+    failed: bool
+    has_module_syntax: bool
+    saw_await_ident: bool
+    html_comment: u32
+    for_await_top: u32
+    cover_inits: u64
+}
+
+/// Parses `src` into `out` (which is reset first). Never fails and never traps on any
+/// input: a syntax error is recorded in `out.errors`. After an error the parser cannot
+/// recover from, the tree is, like oxc's, an empty `Program` spanning 0..0 (the
+/// comments read so far are still reported); after one it can recover from (`return`
+/// outside a function, a misplaced decorator...) the tree is complete.
+pub fn parse(src: str, lang: Lang, mut out: Ast) {
+    let p = Parser {
+        src: src,
+        text: src,
+        ts: lang.is_ts(),
+        jsx: lang.is_jsx(),
+        dts: lang == .Dts,
+        pos: 0,
+        tok: .Eof,
+        tok_flags: 0,
+        start: 0,
+        end: 0,
+        prev_end: 0,
+        ast: Ast { nodes: [], extra: [], cooked: "", comments: [], errors: [], root: 0, has_module_syntax: false },
+        scratch: [],
+        ctx: 0,
+        depth: 0,
+        failed: false,
+        speculating: 0,
+        not_arrow: [],
+        module_await: false,
+        saw_await_ident: false,
+        html_comment: 0,
+        for_await_top: 0,
+        cover_inits: [],
+        default_exports: 0,
+    }
+    std.mem.swap(mut p.ast, mut out)
+    parse_file(mut p)
+    if !p.failed && p.ast.has_module_syntax && p.saw_await_ident {
+        // The file is a module, and an `await` at its top level was read as an
+        // identifier: read the file again with `await` as a keyword there.
+        p.module_await = true
+        parse_file(mut p)
+    }
+    std.mem.swap(mut p.ast, mut out)
+}
+
+/// One pass over the whole source: fills `p.ast` from scratch.
+priv fn parse_file(mut p: Parser) {
+    p.ast.reset()
+    p.scratch.clear()
+    p.not_arrow.clear()
+    p.pos = 0
+    p.tok = .Eof
+    p.tok_flags = 0
+    p.start = 0
+    p.end = 0
+    p.prev_end = 0
+    p.depth = 0
+    p.failed = false
+    p.speculating = 0
+    p.saw_await_ident = false
+    p.html_comment = 0
+    p.for_await_top = 0
+    p.cover_inits.clear()
+    p.default_exports = 0
+    p.ctx = CTX_TOP_LEVEL
+    if p.module_await {
+        p.ctx = p.ctx | CTX_AWAIT
+        p.ast.has_module_syntax = true
+    }
+    if p.dts {
+        p.ctx = p.ctx | CTX_AMBIENT
+    }
+    if p.src.len() >= 0xffff_fff0 {
+        fail_at(mut p, 0, "File is too long")
+    } else {
+        skip_hashbang(mut p)
+        next(mut p)
+    }
+    let root = parse_program(mut p)
+    if p.failed {
+        // Like oxc: the tree is dropped, the comments and what was learned about the
+        // module stay.
+        // The statements before the failing one (the last of the body) stay readable
+        // through `salvaged`; every node made after them is dropped.
+        let salvaged: Vec<u32> = []
+        let body = p.ast.list(root, .Body)
+        if body.len() > 1 {
+            for i in 0..body.len() - 1 {
+                salvaged.push(body[i])
+            }
+        }
+        if salvaged.len() == 0 {
+            let comments = std.mem.take(mut p.ast.comments)
+            let errors = std.mem.take(mut p.ast.errors)
+            let module = p.ast.has_module_syntax
+            p.ast.reset()
+            p.ast.comments = comments
+            p.ast.errors = errors
+            p.ast.has_module_syntax = module
+        } else {
+            let last: u32 = 0
+            let todo: Vec<u32> = salvaged.clone()
+            loop {
+                let n = todo.pop() ?? 0
+                if n == 0 {
+                    break
+                }
+                if n > last {
+                    last = n
+                }
+                p.ast.each_child(n, { c => todo.push(c) })
+            }
+            p.ast.nodes.truncate(last.to_u64() + 1)
+            p.ast.salvaged = salvaged
+        }
+        let empty = p.ast.add(.Program, 0, 0)
+        p.ast.root = empty
+        return
+    }
+    p.ast.root = root
+    resolve_cover_inits(mut p)
+    if p.html_comment != 0 && p.ast.has_module_syntax {
+        error_at(mut p, p.html_comment - 1, "HTML comments are not allowed in modules")
+    }
+    if p.for_await_top != 0 && !p.ast.has_module_syntax {
+        error_at(mut p, p.for_await_top - 1, "`for await` loops are only allowed within async functions and at the top levels of modules")
+    }
+}
+
+// --- Errors.
+
+/// Reports an error the parser cannot continue after: the rest of the file is skipped
+/// and the tree is dropped. Inside a speculative parse it only ends the attempt.
+@cold
+priv fn fail_at(mut p: Parser, at: u32, move message: str) {
+    if p.failed {
+        return
+    }
+    p.failed = true
+    p.ast.errors.push(SyntaxError { at, message })
+    p.tok = .Eof
+    p.tok_flags = 0
+    let n = p.src.len()
+    p.pos = n
+    p.start = n.to_u32()
+    p.end = n.to_u32()
+}
+
+/// Reports an error of the lexer: no token can be read at `at`. Like oxc, the token
+/// stream ends there: what was parsed so far stays if the parser can stop at this
+/// point, and the parser fails for good if it needed something more.
+@cold
+priv fn lex_fail(mut p: Parser, at: u32, move message: str) {
+    if p.failed {
+        return
+    }
+    p.ast.errors.push(SyntaxError { at, message })
+    p.tok = .Eof
+    p.tok_flags = 0
+    let n = p.src.len()
+    p.pos = n
+    p.start = n.to_u32()
+    p.end = n.to_u32()
+}
+
+/// Reports "unexpected token" at the current token, as an error of the `fail_at` sort.
+@cold
+priv fn unexpected(mut p: Parser) {
+    fail_at(mut p, p.start, "Unexpected token")
+}
+
+/// Reports an error the parser carries on after: the tree stays complete.
+@cold
+priv fn error_at(mut p: Parser, at: u32, move message: str) {
+    if p.failed {
+        return
+    }
+    p.ast.errors.push(SyntaxError { at, message })
+}
+
+// --- Speculation.
+
+/// Remembers where the parser is, for `rewind`.
+priv fn checkpoint(p: Parser) -> Checkpoint {
+    Checkpoint {
+        pos: p.pos,
+        tok: p.tok,
+        tok_flags: p.tok_flags,
+        start: p.start,
+        end: p.end,
+        prev_end: p.prev_end,
+        nodes: p.ast.nodes.len(),
+        extra: p.ast.extra.len(),
+        comments: p.ast.comments.len(),
+        errors: p.ast.errors.len(),
+        scratch: p.scratch.len(),
+        ctx: p.ctx,
+        depth: p.depth,
+        failed: p.failed,
+        has_module_syntax: p.ast.has_module_syntax,
+        saw_await_ident: p.saw_await_ident,
+        html_comment: p.html_comment,
+        for_await_top: p.for_await_top,
+        cover_inits: p.cover_inits.len(),
+    }
+}
+
+/// Goes back to checkpoint `c`: forgets the tokens read, the nodes built and the errors
+/// reported since.
+priv fn rewind(mut p: Parser, c: Checkpoint) {
+    p.pos = c.pos
+    p.tok = c.tok
+    p.tok_flags = c.tok_flags
+    p.start = c.start
+    p.end = c.end
+    p.prev_end = c.prev_end
+    p.ast.nodes.truncate(c.nodes)
+    p.ast.extra.truncate(c.extra)
+    p.ast.comments.truncate(c.comments)
+    p.ast.errors.truncate(c.errors)
+    p.scratch.truncate(c.scratch)
+    p.ctx = c.ctx
+    p.depth = c.depth
+    p.failed = c.failed
+    p.ast.has_module_syntax = c.has_module_syntax
+    p.saw_await_ident = c.saw_await_ident
+    p.html_comment = c.html_comment
+    p.for_await_top = c.for_await_top
+    p.cover_inits.truncate(c.cover_inits)
+}
+
+/// The lexer's part of a checkpoint: enough to look at the next tokens and come back
+/// when no node is built in between.
+@derive(Copy)
+priv struct LexState {
+    pos: u64
+    tok: Tok
+    tok_flags: u8
+    start: u32
+    end: u32
+    prev_end: u32
+    comments: u64
+    errors: u64
+    failed: bool
+    html_comment: u32
+}
+
+priv fn lex_state(p: Parser) -> LexState {
+    LexState {
+        pos: p.pos,
+        tok: p.tok,
+        tok_flags: p.tok_flags,
+        start: p.start,
+        end: p.end,
+        prev_end: p.prev_end,
+        comments: p.ast.comments.len(),
+        errors: p.ast.errors.len(),
+        failed: p.failed,
+        html_comment: p.html_comment,
+    }
+}
+
+priv fn lex_restore(mut p: Parser, s: LexState) {
+    p.pos = s.pos
+    p.tok = s.tok
+    p.tok_flags = s.tok_flags
+    p.start = s.start
+    p.end = s.end
+    p.prev_end = s.prev_end
+    p.ast.comments.truncate(s.comments)
+    p.ast.errors.truncate(s.errors)
+    p.failed = s.failed
+    p.html_comment = s.html_comment
+}
+
+/// Kind of the token after the current one, without consuming anything.
+priv fn peek(mut p: Parser) -> Tok {
+    let s = lex_state(p)
+    next(mut p)
+    let t = p.tok
+    lex_restore(mut p, s)
+    t
+}
+
+/// True when the token after the current one is `t` and on the same line.
+priv fn peek_same_line_is(mut p: Parser, t: Tok) -> bool {
+    let s = lex_state(p)
+    next(mut p)
+    let ok = p.tok == t && (p.tok_flags & TF_NEWLINE) == 0
+    lex_restore(mut p, s)
+    ok
+}
+
+// --- Token helpers.
+
+/// True when a line terminator comes before the current token.
+@inline
+priv fn nl_before(p: Parser) -> bool {
+    (p.tok_flags & TF_NEWLINE) != 0
+}
+
+/// Consumes the current token if it is `t`.
+@inline
+priv fn eat(mut p: Parser, t: Tok) -> bool {
+    if p.tok == t {
+        next(mut p)
+        return true
+    }
+    false
+}
+
+/// Consumes the current token, which must be `t`; anything else is a syntax error.
+@inline
+priv fn expect(mut p: Parser, t: Tok) {
+    if p.tok == t {
+        next(mut p)
+    } else {
+        unexpected(mut p)
+    }
+}
+
+/// Ends a statement: consumes a `;`, or accepts a line break, a `}` or the end of the
+/// file in its place (automatic semicolon insertion).
+priv fn semicolon(mut p: Parser) {
+    if p.tok == .Semi {
+        next(mut p)
+        return
+    }
+    if p.tok == .RBrace || p.tok == .Eof || nl_before(p) {
+        return
+    }
+    fail_at(mut p, p.prev_end, "Expected a semicolon or an implicit semicolon after a statement, but found none")
+}
+
+/// True when a statement may end here without a `;`.
+@inline
+priv fn can_insert_semicolon(p: Parser) -> bool {
+    p.tok == .Semi || p.tok == .RBrace || p.tok == .Eof || nl_before(p)
+}
+
+/// Goes one nesting level down; reports an error when the source nests too deep.
+@inline
+priv fn enter(mut p: Parser) {
+    p.depth += 1
+    if p.depth > MAX_DEPTH {
+        fail_at(mut p, p.start, "Maximum nesting depth exceeded")
+    }
+}
+
+@inline
+priv fn leave(mut p: Parser) {
+    p.depth -= 1
+}
+
+// --- Node helpers. A node is created once its children exist; it ends where the last
+// consumed token ends unless said otherwise.
+
+/// Moves the node ids pushed on `scratch` since `mark` into the tree, as one list.
+priv fn take_list(mut p: Parser, mark: u64) -> List {
+    let to = p.scratch.len()
+    if to == mark {
+        return List { from: 0, len: 0 }
+    }
+    let from = p.ast.extra.len().to_u32()
+    for i in mark..to {
+        p.ast.extra.push(p.scratch[i])
+    }
+    p.scratch.truncate(mark)
+    List { from, len: (to - mark).to_u32() }
+}
+
+/// A node with no slots.
+@inline
+priv fn node0(mut p: Parser, kind: Kind, start: u32, end: u32) -> u32 {
+    p.ast.add(kind, start, end)
+}
+
+/// A node whose kind has one single-node field.
+@inline
+priv fn node1(mut p: Parser, kind: Kind, start: u32, end: u32, c0: u32) -> u32 {
+    let n = p.ast.begin(kind, start, end, 0, 0)
+    p.ast.extra.push(c0)
+    n
+}
+
+/// A node whose kind has two single-node fields.
+@inline
+priv fn node2(mut p: Parser, kind: Kind, start: u32, end: u32, c0: u32, c1: u32) -> u32 {
+    let n = p.ast.begin(kind, start, end, 0, 0)
+    p.ast.extra.push(c0)
+    p.ast.extra.push(c1)
+    n
+}
+
+/// A node whose kind has three single-node fields.
+@inline
+priv fn node3(mut p: Parser, kind: Kind, start: u32, end: u32, c0: u32, c1: u32, c2: u32) -> u32 {
+    let n = p.ast.begin(kind, start, end, 0, 0)
+    p.ast.extra.push(c0)
+    p.ast.extra.push(c1)
+    p.ast.extra.push(c2)
+    n
+}
+
+/// A node whose kind has four single-node fields.
+@inline
+priv fn node4(mut p: Parser, kind: Kind, start: u32, end: u32, c0: u32, c1: u32, c2: u32, c3: u32) -> u32 {
+    let n = p.ast.begin(kind, start, end, 0, 0)
+    p.ast.extra.push(c0)
+    p.ast.extra.push(c1)
+    p.ast.extra.push(c2)
+    p.ast.extra.push(c3)
+    n
+}
+
+/// A node whose kind has one list field.
+@inline
+priv fn node_list(mut p: Parser, kind: Kind, start: u32, end: u32, items: List) -> u32 {
+    let n = p.ast.begin(kind, start, end, 0, 0)
+    p.ast.extra.push(items.from)
+    p.ast.extra.push(items.len)
+    n
+}
+
+/// Sets the operator/sub-kind and the flags of a node that was just created.
+@inline
+priv fn set_op_flags(mut p: Parser, n: u32, op: u8, flags: u16) {
+    p.ast.nodes[n].op = op
+    p.ast.nodes[n].flags = flags
+}
+
+/// The source bytes of the current token.
+@inline
+priv fn tok_bytes(p: Parser) -> [u8] from { p } {
+    p.src[p.start.to_u64()..p.end.to_u64()]
+}
+
+/// True when the source bytes `start..end` spell `word`.
+priv fn src_is(p: Parser, start: u32, end: u32, word: str) -> bool {
+    let w: [u8] = word
+    let len = (end - start).to_u64()
+    if len != w.len() {
+        return false
+    }
+    let from = start.to_u64()
+    for i in 0..len {
+        if p.src[from + i] != w[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Notes a default export at offset `at`; the second one at the top level of a file is
+/// an error.
+priv fn note_default_export(mut p: Parser, at: u32) {
+    if p.depth != 1 || p.ts {
+        return
+    }
+    p.default_exports += 1
+    if p.default_exports == 2 {
+        error_at(mut p, at, "A module cannot have multiple default exports.")
+    }
+}

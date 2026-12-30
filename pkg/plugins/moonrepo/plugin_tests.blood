@@ -1,0 +1,38 @@
+namespace fknip.plugins.moonrepo
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("moonrepo ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: scripts, commands and their arguments" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","workspaces":["packages/*"],"devDependencies":{"@moonrepo/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/packages/a/package.json", r#"{"name":"a","devDependencies":{"@moonrepo/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/packages/a/moon.yml", "tasks:\n  one:\n    script: 'tsc -p $$projectRoot && eslint $$workspaceRoot/packages'\n    command: ignored\n  two:\n    command: 'jest --config $$workspaceRoot/jest.js'\n    args: '--ci'\n  three:\n    command: ['prettier', '--config', \"it's $$workspaceRoot/x.js\"]\n    args: ['--write', '$$projectRoot/src']\n  four:\n    args: '--no-command'\n")?
+        fknip.plugins.fixture_put("/p/packages/a/src/x.ts", "")?
+        assert found()? == []
+    }
+}
+
+test "resolve_config: tasks shared by all projects" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@moonrepo/cli":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.moon/tasks.yml", "tasks:\n  lint:\n    command: 'eslint $$workspaceRoot $$projectRoot'\n")?
+        fknip.plugins.fixture_put("/p/.moon/tasks/node.yml", "tasks:\n  t:\n    command: vitest\n    args: ['run']\n")?
+        assert found()? == [
+            "moonrepo binary:eslint dir=/p",
+            "moonrepo entry:/p/.moon/tasks.yml",
+            "moonrepo binary:vitest dir=/p",
+            "moonrepo entry:/p/.moon/tasks/node.yml",
+        ]
+    }
+}

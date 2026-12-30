@@ -1,0 +1,29 @@
+namespace fknip.model
+
+/// What a `DebugEvent` has to show below its heading.
+@derive(Copy, Eq)
+pub enum DebugShape {
+    /// Nothing: the heading says it all.
+    Line,
+    /// A search for files: `patterns` and the `paths` found.
+    Search,
+    /// A list of texts, in `paths`.
+    List,
+}
+
+/// One thing a layer did that `--debug` prints (knip: a call of `debugLog` and the like).
+pub struct DebugEvent {
+    pub shape: DebugShape
+    /// What it was done for: the name of a workspace, or `*` for the whole run.
+    pub context: str
+    pub heading: str
+    pub patterns: Vec<str> = []
+    pub paths: Vec<str> = []
+}
+
+/// The events of a run with `--debug`, in the order they happened. In a normal run `on`
+/// is false and nothing is kept: a layer asks before it builds an event.
+pub struct DebugLog {
+    pub on: bool = false
+    pub events: Vec<DebugEvent> = []
+}

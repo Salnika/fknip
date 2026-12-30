@@ -1,0 +1,92 @@
+namespace fknip.eval
+
+// The prototypes of the built-in classes, for programs that borrow their methods:
+// `Object.prototype.hasOwnProperty.call(object, key)`.
+
+/// The value of `prototype` of built-in `ns`: one per evaluator.
+priv fn prototype_of(mut ev: Evaluator, ns: u32) -> u32 {
+    let key = (NS_PROTOTYPE.to_u64() << 32) | ns.to_u64()
+    if ev.ns_funcs.lookup(key) is .Some(known) {
+        return known
+    }
+    let value = ev.doc.add_tagged(TAG_NAMESPACE, ns, NS_PROTOTYPE)
+    ev.ns_funcs.insert(key, value)
+    value
+}
+
+/// Property `key` of the prototype of built-in `ns`: a method, which takes the value it
+/// works on from the call.
+priv fn prototype_member(mut ev: Evaluator, ns: u32, key: u32) -> u32 {
+    if key == S_CONSTRUCTOR {
+        return ns_value(mut ev, ns)
+    }
+    if ns == NS_ARRAY && key == S_LENGTH {
+        return num(mut ev, 0.0)
+    }
+    let has = match ns {
+        NS_OBJECT => is_object_method(key),
+        NS_ARRAY => is_array_method(key) || is_object_method(key),
+        NS_STRING => is_string_method(key) || is_object_method(key),
+        NS_FUNCTION => key == S_CALL || key == S_APPLY || key == S_BIND || is_object_method(key),
+        _ => true,
+    }
+    if !has {
+        return 0
+    }
+    new_func(mut ev, FuncRec { kind: F_METHOD, arrow: false, module: ns, node: key, scope: 0, this_val: 0, name: key, props: 0, extra: 0, home: 0 })
+}
+
+/// Calls method `key` of the prototype of built-in `ns` on `this_val`.
+priv fn call_prototype_method(mut ev: Evaluator, ns: u32, key: u32, this_val: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    if is_unknown(ev, this_val) {
+        return this_val
+    }
+    if ns == NS_OBJECT {
+        if key == S_TO_STRING {
+            let word = class_word(ev, this_val)
+            return ev.doc.add_str("[object $word]")
+        }
+        return generic_method(mut ev, this_val, key, args)?
+    }
+    if ns == NS_FUNCTION && key == S_TO_STRING && ev.doc.kind(this_val) == .Opaque && is_callable(ev, this_val) {
+        let name = ev.doc.as_str(get_member(mut ev, this_val, S_NAME)?)
+        let text = "function $name() { [native code] }"
+        return ev.doc.add_str(text)
+    }
+    if ns == NS_STRING && ev.doc.kind(this_val) != .Str {
+        return call_member(mut ev, to_text(mut ev, this_val)?, key, args)?
+    }
+    let k = ev.doc.kind(this_val)
+    if ns == NS_ARRAY && k != .Array && k != .Undefined && k != .Null {
+        // Something with a length: the method works on a copy.
+        let copy = array_static(mut ev, S_FROM, [this_val])?
+        return call_member(mut ev, copy, key, args)?
+    }
+    call_member(mut ev, this_val, key, args)?
+}
+
+/// The word `Object.prototype.toString` gives for a value: `Array` in `[object Array]`.
+priv fn class_word(ev: Evaluator, v: u32) -> str {
+    match ev.doc.kind(v) {
+        .Undefined => "Undefined",
+        .Null => "Null",
+        .Bool => "Boolean",
+        .Num => "Number",
+        .Str => "String",
+        .Array => "Array",
+        .Func => "Function",
+        .Object => if ns_instance(ev, NS_ERROR, v) { "Error" } else { "Object" },
+        .Opaque => match ev.doc.tag(v) {
+            TAG_REGEXP => "RegExp",
+            TAG_DATE => "Date",
+            TAG_MAP => "Map",
+            TAG_SET => "Set",
+            TAG_ERROR => "Error",
+            TAG_URL => "URL",
+            TAG_BYTES => "Uint8Array",
+            TAG_SYMBOL => "Symbol",
+            TAG_BIGINT => "BigInt",
+            _ => if is_callable(ev, v) { "Function" } else { "Object" },
+        },
+    }
+}

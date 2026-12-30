@@ -1,0 +1,28 @@
+namespace fknip.plugins.rspack
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: built-in loaders are nobody's package" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@rspack/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rspack.config.js", r#"module.exports = [{ entry: "./a.js", module: { rules: [{ test: /x/, loader: "builtin:swc-loader", options: { jsc: { experimental: { plugins: [["@swc/p", {}]] } } } }, { use: ["sass-loader"] }] } }];"#)?
+        assert found("rspack", [])? == [
+            "deferResolve:@swc/p",
+            "deferResolve:sass-loader",
+            "deferResolveEntry:./a.js dir=/p",
+            "entry:/p/rspack.config.js",
+        ]
+    }
+}

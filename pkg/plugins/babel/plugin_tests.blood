@@ -1,0 +1,23 @@
+namespace fknip.plugins.babel
+
+test "resolve_name: Babel's short names" {
+    assert resolve_name("env", "preset") == "babel-preset-env"
+    assert resolve_name("@babel/env", "preset") == "@babel/preset-env"
+    assert resolve_name("@babel/preset-env", "preset") == "@babel/preset-env"
+    assert resolve_name("@scope", "plugin") == "@scope/babel-plugin"
+    assert resolve_name("@scope/name", "plugin") == "@scope/babel-plugin-name"
+    assert resolve_name("module:my-plugin", "plugin") == "my-plugin"
+    assert resolve_name("./local.js", "plugin") == "./local.js"
+    assert resolve_name("babel-plugin-macros", "plugin") == "babel-plugin-macros"
+    assert resolve_name("pkg/sub", "plugin") == "pkg/sub"
+}
+
+test "resolve_config: env sections and overrides count too" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", "{\"name\":\"p\",\"devDependencies\":{\"@babel/core\":\"7\"}}")?
+        fknip.plugins.fixture_put("/p/babel.config.json", "{\"env\":{\"test\":{\"plugins\":[[\"istanbul\",{}]]}},\"overrides\":[{\"presets\":[\"@babel/typescript\"]}]}")?
+        let lines = fknip.plugins.fixture_run([])?
+        assert lines.contains("babel deferResolve:babel-plugin-istanbul")
+        assert lines.contains("babel deferResolve:@babel/preset-typescript")
+    }
+}

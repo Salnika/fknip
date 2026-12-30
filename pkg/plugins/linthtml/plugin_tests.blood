@@ -1,0 +1,39 @@
+namespace fknip.plugins.linthtml
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("linthtml ") {
+            out.push(line[9..].clone())
+        }
+    }
+    out
+}
+
+test "linthtml: lists and single names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@linthtml/linthtml":"1"},"linthtmlConfig":{"extends":["a","./b"],"plugins":"c"}}"#)?
+        fknip.plugins.fixture_put("/p/.linthtmlrc.json", r#"{"extends":"d","plugins":["e"]}"#)?
+        assert inputs_found([])? == [
+            "deferResolve:d",
+            "deferResolve:e",
+            "entry:/p/.linthtmlrc.json",
+            "deferResolve:a",
+            "deferResolve:./b",
+            "deferResolve:c",
+        ]
+    }
+}
+
+test "linthtml: nothing" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@linthtml/linthtml":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.linthtmlrc.json", r#"{"rules":{}}"#)?
+        assert inputs_found([])? == [
+            "entry:/p/.linthtmlrc.json",
+        ]
+    }
+}

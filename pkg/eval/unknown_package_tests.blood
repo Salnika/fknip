@@ -1,0 +1,86 @@
+namespace fknip.eval
+
+/// Installs, in memory, the package `big` 6.4.2, too large to be evaluated.
+priv fn install_big() needs { std.sys.Fs } {
+    write_file("/p/package.json", "{\"name\":\"case\"}")
+    write_file("/p/node_modules/big/package.json", "{\"name\":\"big\",\"version\":\"6.4.2\",\"main\":\"index.js\"}")
+    let source = "exports.version = '6.4.2'\nexports.versionMajorMinor = '6.4'\nexports.size = 12\n//"
+    for _ in 0..MAX_PACKAGE_BYTES / 64 + 1 {
+        source.push("................................................................")
+    }
+    write_file("/p/node_modules/big/index.js", source)
+}
+
+test "unknown package: its version is known" {
+    provide { std.sys.MemFs } {
+        install_big()
+        write_file("/p/config.js", "const big = require('big')\nconst [major] = big.versionMajorMinor.split('.').map(Number)\nif (major >= 7) throw new Error('too new')\nmodule.exports = { major, version: big.version }")
+        assert check_case("/p/config.js", "") == "{\"major\":6,\"version\":\"6.4.2\"}"
+    }
+}
+
+test "unknown package: a comparison with an unknown number goes the ordinary way" {
+    provide { std.sys.MemFs } {
+        install_big()
+        write_file("/p/config.js", "const { size } = require('big')\nconst out = []\nif (size > 10) { console.log('large'); out.push('if') } else out.push('else')\nif (!(size > 10)) out.push('not')\nout.push(size < 3 ? 'small' : 'other')\nif (size > 10 && size < 20) out.push('and')\nif (size <= 1) throw new Error('unusable')\nmodule.exports = out")
+        assert check_case("/p/config.js", "") == "[\"else\",\"not\",\"other\"]"
+    }
+}
+
+test "unknown package: what is printed under an unknown condition is left out" {
+    provide { std.sys.MemFs } {
+        install_big()
+        write_file("/p/config.js", "const { isNew } = require('big')\nif (isNew) console.log('new')\nconsole.log('always')\nmodule.exports = 1")
+        let ev = Evaluator.new()
+        assert ev.load("/p/config.js") is .Ok(_)
+        let lines = ev.take_console()
+        assert lines.len() == 1
+        assert lines[0].text == "always"
+    }
+}
+
+test "require: what a createRequire function loads resolves from its own files" {
+    provide { std.sys.MemFs } {
+        write_file("/p/package.json", "{\"name\":\"case\"}")
+        write_file("/p/node_modules/outer/package.json", "{\"name\":\"outer\",\"main\":\"index.js\"}")
+        write_file("/p/node_modules/outer/index.js", "module.exports = { part: require('./lib/part'), inner: require('inner') }")
+        write_file("/p/node_modules/outer/lib/part/index.js", "module.exports = 'part'")
+        write_file("/p/node_modules/outer/node_modules/inner/package.json", "{\"name\":\"inner\",\"main\":\"index.js\"}")
+        write_file("/p/node_modules/outer/node_modules/inner/index.js", "module.exports = 'inner'")
+        write_file("/p/config.mjs", "import { createRequire } from 'node:module'\nconst require = createRequire(import.meta.url)\nexport default require('outer')")
+        assert check_case("/p/config.mjs", "") == "{\"part\":\"part\",\"inner\":\"inner\"}"
+    }
+}
+
+test "unknown package: detect-libc answers for the machine" {
+    provide { std.sys.MemFs } {
+        write_file("/p/package.json", "{\"name\":\"case\"}")
+        write_file("/lib/ld-linux.so.2", "")
+        write_file("/p/node_modules/detect-libc/package.json", "{\"name\":\"detect-libc\",\"main\":\"lib/detect-libc.js\"}")
+        write_file("/p/node_modules/detect-libc/lib/detect-libc.js", "module.exports = null")
+        write_file("/p/config.js", "const { MUSL, GLIBC, familySync } = require('detect-libc')\nmodule.exports = { musl: familySync() === MUSL, glibc: familySync() === GLIBC }")
+        assert check_case("/p/config.js", "") == "{\"musl\":false,\"glibc\":true}"
+    }
+}
+
+test "require.resolve: the paths option says where to look from" {
+    provide { std.sys.MemFs } {
+        write_file("/p/package.json", "{\"name\":\"case\"}")
+        write_file("/p/node_modules/outer/package.json", "{\"name\":\"outer\",\"main\":\"index.js\"}")
+        write_file("/p/node_modules/outer/node_modules/inner/package.json", "{\"name\":\"inner\",\"main\":\"index.js\"}")
+        write_file("/p/node_modules/outer/node_modules/inner/index.js", "module.exports = 'inner'")
+        write_file("/p/config.js", "const path = require('path')\nconst dir = path.dirname(require.resolve('outer/package.json'))\nmodule.exports = require(require.resolve('inner', { paths: ['/nowhere', dir] }))")
+        assert check_case("/p/config.js", "") == "\"inner\""
+    }
+}
+
+test "unknown package: options are taken to be valid" {
+    provide { std.sys.MemFs } {
+        write_file("/p/package.json", "{\"name\":\"case\"}")
+        write_file("/p/node_modules/schema-utils/package.json", "{\"name\":\"schema-utils\",\"main\":\"dist/index.js\"}")
+        write_file("/p/node_modules/schema-utils/dist/index.js", "const { validate, ValidationError } = require('./validate')\nmodule.exports = { validate, ValidationError }")
+        write_file("/p/node_modules/schema-utils/dist/validate.js", "exports.validate = () => { throw new Error('evaluated') }")
+        write_file("/p/config.js", "const { validate } = require('schema-utils')\nclass Plugin { constructor(options) { validate({ type: 'object' }, options); this.options = options } }\nmodule.exports = new Plugin({ a: 1 })")
+        assert check_case("/p/config.js", "") == "{\"options\":{\"a\":1}}"
+    }
+}

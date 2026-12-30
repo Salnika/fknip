@@ -1,0 +1,26 @@
+namespace fknip.cli
+
+priv const MS: u64 = 1_000_000
+
+// The expectations are what knip's `prettyMilliseconds` answers.
+test "pretty_duration: as knip" {
+    assert pretty_duration(0) == "0ms"
+    assert pretty_duration(400_000) == "0ms"
+    assert pretty_duration(12_300_000) == "12ms"
+    assert pretty_duration(1000 * MS) == "1000ms"
+    assert pretty_duration(1001 * MS) == "1.0s"
+    assert pretty_duration(3449 * MS) == "3.4s"
+    assert pretty_duration(10_000 * MS) == "10.0s"
+    assert pretty_duration(10_001 * MS) == "10s"
+    assert pretty_duration(59_999 * MS) == "60s"
+    assert pretty_duration(60_000 * MS) == "1m 0s"
+    assert pretty_duration(125_000 * MS) == "2m 5s"
+    assert pretty_duration(3_723_000 * MS) == "1h 2m 3s"
+}
+
+test "precise_duration: milliseconds, or microseconds when it is short" {
+    assert precise_duration(0) == "0.00µs"
+    assert precise_duration(9_990) == "9.99µs"
+    assert precise_duration(10_000) == "0.01ms"
+    assert precise_duration(12_345_678) == "12.35ms"
+}

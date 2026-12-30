@@ -1,0 +1,49 @@
+namespace fknip.plugins.release_it
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: plugins, hooks and release notes of `package.json`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"release-it":"1.0.0"},"release-it":{"plugins":{"@release-it/conventional":{},"./local.js":{},"../up.mjs":{}},"hooks":{"before:init":["node scripts/x.js","eslint ."],"after:bump":"npx tsc"},"git":{"changelog":"auto-changelog --stdout"},"github":{"releaseNotes":"node notes.js"},"gitlab":{"releaseNotes":"node gl.js"}}}"#)?
+        fknip.plugins.fixture_put("/p/scripts/x.js", "")?
+        assert found("release-it", [])? == [
+            "release-it dependency:@release-it/conventional",
+            "release-it deferResolve:./local.js dir=/p",
+            "release-it deferResolve:../up.mjs dir=/p",
+            "release-it binary:node dir=/p",
+            "release-it deferResolveEntry:scripts/x.js optional dir=/p",
+            "release-it binary:eslint dir=/p",
+            "release-it binary:tsc optional dir=/p",
+            "release-it binary:auto-changelog dir=/p",
+            "release-it binary:node dir=/p",
+            "release-it deferResolveEntry:notes.js optional dir=/p",
+            "release-it binary:node dir=/p",
+            "release-it deferResolveEntry:gl.js optional dir=/p",
+        ]
+    }
+}
+
+test "resolve_config: hooks run in the working directory" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"release-it":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/.release-it.toml", "[git]\nchangelog = false\n")?
+        fknip.plugins.fixture_put("/p/.release-it.ts", "export default { github: { releaseNotes: c => 'x' }, hooks: { a: 'cd sub && node y.js' } }")?
+        assert found("release-it", [])? == [
+            "release-it entry:/p/.release-it.toml",
+            "release-it binary:cd dir=/p",
+            "release-it binary:node dir=/p",
+            "release-it deferResolveEntry:y.js optional dir=/p/sub",
+            "release-it entry:/p/.release-it.ts",
+        ]
+    }
+}

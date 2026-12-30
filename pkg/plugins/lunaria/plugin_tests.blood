@@ -1,0 +1,42 @@
+namespace fknip.plugins.lunaria
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("lunaria ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: dashboard" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@lunariajs/core":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/lunaria.config.json", r#"{"files":[{"location":"docs/**/*.md"},{"location":"/abs/x.md"},{"pattern":"x","location":"./a.md"}],"renderer":"./renderer.config.tsx","dashboard":{"customCss":["./a.css","b.css"],"favicon":{"inline":"./icon.svg"}}}"#)?
+        assert found()? == [
+            "lunaria entry:/p/docs/**/*.md production",
+            "lunaria entry:/abs/x.md production",
+            "lunaria entry:/p/a.md production",
+            "lunaria deferResolveEntry:/p/renderer.config.tsx production",
+            "lunaria deferResolveEntry:/p/a.css production",
+            "lunaria deferResolveEntry:/p/b.css production",
+            "lunaria deferResolveEntry:/p/icon.svg production",
+            "lunaria entry:/p/lunaria.config.json",
+        ]
+    }
+}
+
+test "resolve_config: handed over by a script" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@lunariajs/core":"1"},"scripts":{"build":"lunaria build --config ./conf/lunaria.json"}}"#)?
+        fknip.plugins.fixture_put("/p/conf/lunaria.json", r#"{"files":[{"location":"docs/*.md"}],"dashboard":{"favicon":{"link":"x"}}}"#)?
+        assert found()? == [
+            "lunaria entry:/p/conf/docs/*.md production",
+            "lunaria entry:/p/conf/lunaria.json",
+        ]
+    }
+}

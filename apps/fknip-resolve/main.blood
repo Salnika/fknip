@@ -1,0 +1,353 @@
+namespace fknip_resolve
+
+priv const USAGE: str = "usage: fknip-resolve QUERIES\nQUERIES holds one JSON object per line; one answer line is printed for each.\n  {\"op\":\"sync\",\"fn\":\"module|declaration|dir|packageFile\",\"from\":PATH,\"specifier\":S,\"extensions\":[..],\"tsConfigFile\":PATH}\n    answers the path, or an empty line; `declaration` adds a tab and the package.json path.\n  {\"op\":\"setup\",...} then {\"op\":\"resolve\",\"from\":PATH,\"specifier\":S}: knip's module resolver (tools/layers/resolve/queries.cjs writes these)\n  {\"op\":\"tsconfig\",\"path\":PATH}: what knip's loadTSConfig gives, as JSON\n  {\"op\":\"tsconfigOf\",\"from\":PATH}: the tsconfig that governs a file\nfknip-resolve --bench ROUNDS QUERIES measures the queries of one case.\n"
+
+/// The resolvers of one run: one store of disk knowledge, and the option sets of knip.
+priv struct Session {
+    priv resolver: fknip.resolve.Resolver
+    priv module: fknip.resolve.Options
+    priv module_fallback: fknip.resolve.Options
+    priv declaration: fknip.resolve.Options
+    priv package_file: fknip.resolve.Options
+    priv directory: fknip.resolve.Options
+    /// knip's module resolver, as the last `setup` line described it.
+    priv modules: fknip.resolve.ModuleResolver
+    priv setup: fknip.resolve.ModuleSetup
+}
+
+priv fn Session.new() -> Session {
+    Session {
+        resolver: fknip.resolve.Resolver.new(),
+        module: fknip.resolve.module_options(fknip.resolve.module_extensions([]), ""),
+        module_fallback: fknip.resolve.module_fallback_options(fknip.resolve.module_extensions([])),
+        declaration: fknip.resolve.declaration_options(),
+        package_file: fknip.resolve.package_file_options(),
+        directory: fknip.resolve.directory_options(),
+        modules: fknip.resolve.ModuleResolver.new(),
+        setup: fknip.resolve.ModuleSetup.new(fknip.resolve.WorkspaceTable.new(), [], "", []),
+    }
+}
+
+/// knip's `resolveSync` of a module resolver: the resolver with the tsconfig, then the
+/// fallback without it.
+priv fn module_sync(mut r: fknip.resolve.Resolver, primary: fknip.resolve.Options, fallback: fknip.resolve.Options, from: str, specifier: str, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    match try r.resolve_from_file(primary, from, specifier) {
+        .Ok(id) => out.push_str(r.full_path(id)),
+        .Err(_) => {
+            match try r.resolve_from_file(fallback, from, specifier) {
+                .Ok(id) => out.push_str(r.full_path(id)),
+                .Err(_) => {},
+            }
+        },
+    }
+}
+
+priv fn sync(mut s: Session, q: fknip.data.Doc, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let root = q.root
+    let kind: str = q.as_str(q.get(root, "fn")).to_owned()
+    let from: str = q.as_str(q.get(root, "from")).to_owned()
+    let specifier: str = q.as_str(q.get(root, "specifier")).to_owned()
+    if kind == "module" {
+        let extensions = q.get(root, "extensions")
+        let tsconfig: str = q.as_str(q.get(root, "tsConfigFile")).to_owned()
+        if q.is_array(extensions) || tsconfig.len() > 0 {
+            let list = if q.is_array(extensions) { q.str_items(extensions) } else { fknip.resolve.module_extensions([]) }
+            let primary = fknip.resolve.module_options(list.clone(), tsconfig)
+            let fallback = fknip.resolve.module_fallback_options(move list)
+            module_sync(mut s.resolver, primary, fallback, from, specifier, mut out)
+        } else {
+            module_sync(mut s.resolver, s.module, s.module_fallback, from, specifier, mut out)
+        }
+    } else if kind == "declaration" {
+        match try s.resolver.resolve_from_file(s.declaration, from, specifier) {
+            .Ok(id) => {
+                out.push_str(s.resolver.full_path(id))
+                out.push_byte('\t')
+                out.push_str(s.resolver.answer_manifest())
+            },
+            .Err(_) => {},
+        }
+    } else if kind == "packageFile" {
+        match try s.resolver.resolve_from_dir(s.package_file, from, specifier) {
+            .Ok(id) => out.push_str(s.resolver.full_path(id)),
+            .Err(_) => {},
+        }
+    } else {
+        match try s.resolver.resolve_from_dir(s.directory, from, specifier) {
+            .Ok(id) => out.push_str(s.resolver.full_path(id)),
+            .Err(_) => {},
+        }
+    }
+}
+
+priv fn text_field(q: fknip.data.Doc, v: u32, name: str) -> str {
+    q.as_str(q.get(v, name)).to_owned()
+}
+
+/// Builds the module resolver of a knip run from a `setup` line: the workspaces with
+/// their manifests, path mappings and output directories.
+priv fn setup(mut s: Session, q: fknip.data.Doc) needs { std.sys.Fs } {
+    let root = q.root
+    s.modules = fknip.resolve.ModuleResolver.new()
+    let table = fknip.resolve.WorkspaceTable.new()
+    let scoped: Vec<fknip.resolve.ScopedPaths> = []
+    let workspaces = q.get(root, "workspaces")
+    for i in 0..q.len(workspaces) {
+        let w = q.item(workspaces, i)
+        let entry = fknip.resolve.WorkspaceEntry {
+            name: text_field(q, w, "name"),
+            dir: text_field(q, w, "dir"),
+            pkg_name: text_field(q, w, "pkgName"),
+            included: q.as_bool(q.get(w, "included")),
+        }
+        let manifest = q.get(w, "manifest")
+        if q.is_object(manifest) {
+            match try fknip.data.parse_json(fknip.data.to_json(q, manifest)) {
+                .Ok(doc) => {
+                    entry.manifest = doc
+                    entry.has_manifest = true
+                },
+                .Err(_) => {},
+            }
+        }
+        let aliases = q.get(w, "aliases")
+        for a in 0..q.len(aliases) {
+            entry.alias_names.push(q.as_str(q.item(q.item(aliases, a), 0)).to_owned())
+            entry.alias_targets.push(q.as_str(q.item(q.item(aliases, a), 1)).to_owned())
+        }
+        if entry.included {
+            let loaded = fknip.resolve.load_tsconfig_for_knip(mut s.modules.resolver, text_field(q, w, "tsconfig"))
+            let maps: Vec<fknip.resolve.OutDirMap> = []
+            let plugin_maps = q.get(w, "pluginMaps")
+            for m in 0..q.len(plugin_maps) {
+                let pair = q.item(plugin_maps, m)
+                maps.push(fknip.resolve.OutDirMap { src_dir: text_field(q, pair, "srcDir"), out_dir: text_field(q, pair, "outDir") })
+            }
+            for m in 0..loaded.source_map_pairs.len() {
+                maps.push(fknip.resolve.OutDirMap { src_dir: loaded.source_map_pairs[m].src_dir.clone(), out_dir: loaded.source_map_pairs[m].out_dir.clone() })
+            }
+            fknip.resolve.augment_workspace(mut entry, loaded.is_file, loaded.root_dir, loaded.out_dir, maps)
+            let paths = q.get(w, "paths")
+            let keys: Vec<str> = []
+            let values: Vec<Vec<str>> = []
+            for k in 0..q.len(paths) {
+                keys.push(q.key(paths, k).to_owned())
+                values.push(q.str_items(q.value(paths, k)))
+            }
+            fknip.resolve.add_scoped_paths(mut scoped, keys, values, entry.dir, entry.dir)
+            fknip.resolve.add_scoped_paths(mut scoped, loaded.path_keys, loaded.path_values, entry.dir, entry.dir)
+            let alias_inputs = q.get(w, "aliasInputs")
+            for a in 0..q.len(alias_inputs) {
+                let input = q.item(alias_inputs, a)
+                let base: str = if q.is_str(q.get(input, "dir")) { text_field(q, input, "dir") } else { entry.dir.clone() }
+                fknip.resolve.add_scoped_paths(mut scoped, [text_field(q, input, "specifier")], [q.str_items(q.get(input, "prefixes"))], base, entry.dir)
+            }
+        }
+        table.add(move entry)
+    }
+    let alias_names = q.get(root, "aliasNames")
+    for i in 0..q.len(alias_names) {
+        table.add_alias_name(q.as_str(q.item(alias_names, i)).to_owned())
+    }
+    s.setup = fknip.resolve.ModuleSetup.new(move table, q.str_items(q.get(root, "compilerExtensions")), text_field(q, root, "tsConfigFile"), scoped)
+}
+
+/// Answers a `resolve` line: path, external (0/1), package name, declaration only (0/1),
+/// separated by tabs; nothing when unresolved.
+priv fn resolve(mut s: Session, q: fknip.data.Doc, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let specifier = text_field(q, q.root, "specifier")
+    let from = text_field(q, q.root, "from")
+    let answer: view fknip.model.Resolved = s.modules.resolve(s.setup, specifier, from)
+    if !answer.found {
+        return
+    }
+    out.push_str(answer.path)
+    out.push_str(if answer.is_external { "\t1\t" } else { "\t0\t" })
+    out.push_str(answer.package_name)
+    out.push_str(if answer.is_declaration_only { "\t1" } else { "\t0" })
+}
+
+priv fn write_strings(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        fknip.data.write_json_string(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+/// Answers a `tsconfig` line with what knip's `loadTSConfig` would return, as JSON.
+priv fn tsconfig(mut s: Session, q: fknip.data.Doc, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let loaded = fknip.resolve.load_tsconfig_for_knip(mut s.resolver, text_field(q, q.root, "path"))
+    out.push_str(if loaded.is_file { "{\"isFile\":true,\"compilerOptions\":" } else { "{\"isFile\":false,\"compilerOptions\":" })
+    fknip.data.write_json(loaded.doc, loaded.compiler_options, mut out)
+    out.push_str(",\"fileNames\":")
+    let path: str = text_field(q, q.root, "path")
+    let dir: str = fknip.vfs.dirname(path).to_owned()
+    let walker = fknip.glob.Walker.new()
+    let tree = fknip.vfs.Tree.new()
+    write_strings(mut out, loaded.file_names(mut walker, mut tree, dir))
+    if loaded.has_include {
+        out.push_str(",\"include\":")
+        write_strings(mut out, loaded.include)
+    }
+    if loaded.has_exclude {
+        out.push_str(",\"exclude\":")
+        write_strings(mut out, loaded.exclude)
+    }
+    out.push_str(",\"globPatterns\":")
+    write_strings(mut out, loaded.glob_patterns)
+    out.push_str(",\"sourceMapPairs\":[")
+    for i in 0..loaded.source_map_pairs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"srcDir\":")
+        fknip.data.write_json_string(mut out, loaded.source_map_pairs[i].src_dir)
+        out.push_str(",\"outDir\":")
+        fknip.data.write_json_string(mut out, loaded.source_map_pairs[i].out_dir)
+        out.push_byte('}')
+    }
+    out.push_str("],\"paths\":{")
+    for i in 0..loaded.path_keys.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        fknip.data.write_json_string(mut out, loaded.path_keys[i])
+        out.push_byte(':')
+        write_strings(mut out, loaded.path_values[i])
+    }
+    out.push_str("},\"referencesBelow\":")
+    write_strings(mut out, loaded.references_below)
+    out.push_byte('}')
+}
+
+/// Answers one query line into `out`.
+priv fn answer(mut session: Session, q: fknip.data.Doc, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let op: str = q.as_str(q.get(q.root, "op")).to_owned()
+    if op == "sync" {
+        sync(mut session, q, mut out)
+    } else if op == "setup" {
+        setup(mut session, q)
+        out.push_str("ok")
+    } else if op == "resolve" {
+        resolve(mut session, q, mut out)
+    } else if op == "tsconfig" {
+        tsconfig(mut session, q, mut out)
+    } else if op == "tsconfigOf" {
+        let file: str = q.as_str(q.get(q.root, "from")).to_owned()
+        out.push_str(session.resolver.tsconfig_of(session.module, file))
+    } else {
+        out.push_str("?")
+    }
+}
+
+priv fn per_second(count: u64, ns: u64) -> u64 {
+    if ns == 0 { 0 } else { count * 1000000000 / ns }
+}
+
+/// Measures the queries of one case (one `setup` line at most): the first pass on a new
+/// process, then `rounds` more passes over the `module` and `resolve` queries.
+priv fn bench(text: str, rounds: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let session = Session.new()
+    let out = std.bytes.Bytes.new()
+    let sync_from: Vec<str> = []
+    let sync_specifier: Vec<str> = []
+    let resolve_from: Vec<str> = []
+    let resolve_specifier: Vec<str> = []
+    let primary = fknip.resolve.module_options(fknip.resolve.module_extensions([]), "")
+    let fallback = fknip.resolve.module_fallback_options(fknip.resolve.module_extensions([]))
+    let cold: u64 = 0
+    for line in text.lines() {
+        let .Ok(q) = try fknip.data.parse_json(line) else {
+            continue
+        }
+        let op: str = q.as_str(q.get(q.root, "op")).to_owned()
+        let from: str = q.as_str(q.get(q.root, "from")).to_owned()
+        let specifier: str = q.as_str(q.get(q.root, "specifier")).to_owned()
+        if op == "sync" && q.as_str(q.get(q.root, "fn")) == "module" {
+            let extensions = q.get(q.root, "extensions")
+            if q.is_array(extensions) {
+                let tsconfig: str = q.as_str(q.get(q.root, "tsConfigFile")).to_owned()
+                primary = fknip.resolve.module_options(q.str_items(extensions), tsconfig)
+                fallback = fknip.resolve.module_fallback_options(q.str_items(extensions))
+            }
+            sync_from.push(from)
+            sync_specifier.push(specifier)
+        } else if op == "resolve" {
+            resolve_from.push(from)
+            resolve_specifier.push(specifier)
+        }
+        let start = std.perf.now_ns()
+        answer(mut session, q, mut out)
+        cold += std.perf.now_ns() - start
+        out.clear()
+    }
+    let found: u64 = 0
+    let start = std.perf.now_ns()
+    for _ in 0..rounds {
+        for i in 0..sync_from.len() {
+            match try session.resolver.resolve_from_file(primary, sync_from[i], sync_specifier[i]) {
+                .Ok(_) => {
+                    found += 1
+                },
+                .Err(_) => {
+                    if (try session.resolver.resolve_from_file(fallback, sync_from[i], sync_specifier[i])) is .Ok(_) {
+                        found += 1
+                    }
+                },
+            }
+        }
+    }
+    let sync_ns = std.perf.now_ns() - start
+    start = std.perf.now_ns()
+    for _ in 0..rounds {
+        for i in 0..resolve_from.len() {
+            if session.modules.resolve(session.setup, resolve_specifier[i], resolve_from[i]).found {
+                found += 1
+            }
+        }
+    }
+    let resolve_ns = std.perf.now_ns() - start
+    let report: str = "first pass (cold, all queries): ${cold / 1000} us\n"
+    report.push("module resolveSync, warm resolver, no answer cache: ${sync_from.len()} queries x $rounds rounds, ${per_second(sync_from.len() * rounds, sync_ns)} per second\n")
+    report.push("resolve_module, answer cache: ${resolve_from.len()} queries x $rounds rounds, ${per_second(resolve_from.len() * rounds, resolve_ns)} per second\n")
+    report.push("found: $found\n")
+    std.sys.Stdio.write_out(report) ?? ()
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 2
+    }
+    let .Some(text) = fknip.vfs.read_text(args[args.len() - 1]) else {
+        std.sys.Stdio.write_err_bytes("fknip-resolve: cannot read the query file\n") ?? ()
+        return 2
+    }
+    if args.len() >= 3 && args[args.len() - 3] == "--bench" {
+        bench(text, std.num.parse_u64(args[args.len() - 2]) ?? 100)
+        return 0
+    }
+    let session = Session.new()
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        if line.len() == 0 {
+            continue
+        }
+        match try fknip.data.parse_json(line) {
+            .Ok(q) => answer(mut session, q, mut out),
+            .Err(_) => out.push_str("?"),
+        }
+        out.push_byte('\n')
+        if out.len() > 65536 {
+            std.sys.Stdio.write_out(out) ?? ()
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}

@@ -1,0 +1,166 @@
+namespace fknip.plugins.graphql_codegen
+
+/// knip: `packageJsonPath`: the `codegen` section of `package.json`, else `graphql`.
+pub fn package_json_path(mut ctx: fknip.plugins.Ctx) -> u32 {
+    let codegen = ctx.get(ctx.manifest, "codegen")
+    if ctx.is_nullish(codegen) { ctx.get(ctx.manifest, "graphql") } else { codegen }
+}
+
+/// knip's `getPluginPackageName`: the package of a plugin: the first name codegen tries
+/// that the workspace lists.
+priv fn plugin_package(ctx: fknip.plugins.Ctx, name: str) -> str {
+    if name.starts_with("@") || name.contains("codegen-") {
+        return name.clone()
+    }
+    for prefix in ["@graphql-codegen/", "graphql-codegen-"] {
+        for suffix in ["", "-template", "-plugin"] {
+            if ctx.has_dependency("$prefix$name$suffix") {
+                return "$prefix$name$suffix"
+            }
+        }
+    }
+    for candidate in ["codegen-$name", "codegen-$name-template", name.clone()] {
+        if candidate != "typescript" && ctx.has_dependency(candidate) {
+            return candidate.clone()
+        }
+    }
+    "@graphql-codegen/$name"
+}
+
+/// A text option of a preset, or `fallback` when it is not set.
+priv fn preset_text(ctx: fknip.plugins.Ctx, preset_config: u32, key: str, fallback: str) -> str {
+    let value = ctx.get(preset_config, key)
+    if ctx.is_undefined(value) { fallback.clone() } else { ctx.string_of(value) }
+}
+
+/// The files the `near-operation-file` preset writes next to the documents: anywhere
+/// below the output directory, `folder` being relative to each document.
+priv fn near_operation_file_entry(ctx: fknip.plugins.Ctx, output: str, preset_config: u32) -> fknip.model.Input {
+    let path = fknip.vfs.join3(ctx.config_file_dir, output, "**")
+    for segment in fknip.vfs.normalize(preset_text(ctx, preset_config, "folder", "")).split("/") {
+        if segment != "" && segment != "." && segment != ".." {
+            path = fknip.vfs.join(path, segment)
+        }
+    }
+    let name = if ctx.truthy(ctx.get(preset_config, "filePerOperation")) { "*" } else { preset_text(ctx, preset_config, "fileName", "*") }
+    let extension = preset_text(ctx, preset_config, "extension", ".generated.ts")
+    fknip.model.to_production_entry(fknip.vfs.join(path, "$name$extension"))
+}
+
+/// knip's `getOutputInput`: the generated file or directory `output` stands for.
+priv fn output_input(ctx: fknip.plugins.Ctx, output: str, config: u32) -> fknip.model.Input {
+    let preset = ctx.get(config, "preset")
+    if ctx.is_str(preset) && fknip.plugins.is_one_of(ctx.str(preset), ["near-operation-file", "near-operation-file-preset", "@graphql-codegen/near-operation-file-preset"]) {
+        return near_operation_file_entry(ctx, output, ctx.get(config, "presetConfig"))
+    }
+    if output.ends_with("/") {
+        return fknip.model.to_production_entry(fknip.vfs.join(ctx.config_file_dir, "$output**"))
+    }
+    fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_entry_path(output), ctx.config_file_dir))
+}
+
+/// The codegen configurations of a file: of each project of a graphql-config file, of its
+/// `extensions`, or the file itself. Only those that generate something.
+priv fn codegen_configs(ctx: fknip.plugins.Ctx, config: u32) -> Vec<u32> {
+    let candidates: Vec<u32> = []
+    if ctx.has(config, "projects") {
+        for project in ctx.values(ctx.get(config, "projects")) {
+            for codegen in ctx.one_or_many(ctx.get_path(project, ["extensions", "codegen"])) {
+                candidates.push(codegen)
+            }
+        }
+    } else if ctx.has(config, "extensions") {
+        candidates.push(ctx.get_path(config, ["extensions", "codegen"]))
+    } else {
+        candidates.push(config)
+    }
+    let out: Vec<u32> = []
+    for codegen in candidates {
+        if ctx.truthy(ctx.get(codegen, "generates")) {
+            out.push(codegen)
+        }
+    }
+    out
+}
+
+/// Adds the shell commands of a hook: one, or a list; functions are left out.
+priv fn add_hook(ctx: fknip.plugins.Ctx, hook: u32, mut scripts: Vec<str>) {
+    for command in ctx.one_or_many(hook) {
+        if ctx.is_str(command) {
+            scripts.push(ctx.str(command))
+        }
+    }
+}
+
+/// The preset of an output: a file of the project or a package.
+priv fn preset_input(ctx: fknip.plugins.Ctx, preset: str) -> fknip.model.Input {
+    if fknip.vfs.is_internal(preset) {
+        return fknip.plugins.in_dir(fknip.model.to_module(preset), ctx.cwd)
+    }
+    if preset.starts_with("@graphql-codegen/") {
+        return fknip.model.to_dependency(preset)
+    }
+    fknip.model.to_dependency(if preset.ends_with("-preset") { "@graphql-codegen/$preset" } else { "@graphql-codegen/$preset-preset" })
+}
+
+/// Adds the plugins of an output with `plugins`: names, or objects with a name as key.
+priv fn add_output_plugins(ctx: fknip.plugins.Ctx, plugins: u32, mut out: fknip.plugins.Inputs) {
+    for plugin in ctx.one_or_many(plugins) {
+        let names: Vec<str> = if ctx.is_str(plugin) { [ctx.str(plugin)] } else { ctx.keys(plugin) }
+        for name in names {
+            if fknip.vfs.is_internal(name) {
+                out.push(fknip.plugins.in_dir(fknip.model.to_entry_path(name), ctx.cwd))
+            } else {
+                out.dependency(plugin_package(ctx, name))
+            }
+        }
+    }
+}
+
+/// knip: `resolveConfig`: presets, plugins, generated files, and what the hooks run.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let configs = codegen_configs(ctx, config)
+    let presets = fknip.plugins.Inputs.new()
+    let flat_plugins = fknip.plugins.Inputs.new()
+    let nested_plugins = fknip.plugins.Inputs.new()
+    let outputs = fknip.plugins.Inputs.new()
+    let scripts: Vec<str> = []
+    let output_hooks: Vec<u32> = []
+    for codegen in configs {
+        for hook in ctx.values(ctx.get(codegen, "hooks")) {
+            add_hook(ctx, hook, mut scripts)
+        }
+        let generates = ctx.get(codegen, "generates")
+        for i in 0..ctx.len(generates) {
+            let output_config = ctx.value(generates, i)
+            outputs.push(output_input(ctx, ctx.key(generates, i), output_config))
+            if ctx.has(output_config, "preset") || ctx.has(output_config, "plugins") {
+                let preset = ctx.str(ctx.get(output_config, "preset"))
+                if preset.len() > 0 {
+                    presets.push(preset_input(ctx, preset))
+                }
+                add_output_plugins(ctx, ctx.get(output_config, "plugins"), mut nested_plugins)
+                output_hooks.push(ctx.get_path(output_config, ["hooks", "beforeOneFileWrite"]))
+                output_hooks.push(ctx.get_path(output_config, ["hooks", "afterOneFileWrite"]))
+                continue
+            }
+            // knip reads the keys of the value: for a list of plugins these are `0`, `1`.
+            for name in ctx.keys(output_config) {
+                flat_plugins.dependency(plugin_package(ctx, name))
+            }
+            if ctx.is_array(output_config) {
+                for at in 0..ctx.len(output_config) {
+                    flat_plugins.dependency(plugin_package(ctx, "$at"))
+                }
+            }
+        }
+    }
+    for hook in output_hooks {
+        add_hook(ctx, hook, mut scripts)
+    }
+    out.append(presets.items)
+    out.append(flat_plugins.items)
+    out.append(nested_plugins.items)
+    out.append(outputs.items)
+    fknip.plugins.nodemon.add_script_inputs(mut ctx, scripts, fknip.plugins.ScriptRun {}, ctx.cwd.clone(), mut out)
+}

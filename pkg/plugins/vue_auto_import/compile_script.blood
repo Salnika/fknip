@@ -1,0 +1,28 @@
+namespace fknip.plugins.vue_auto_import
+
+/// The compiler of `.ts` files (knip: `compileTs`): the file itself, then the imports of
+/// what it uses without importing it, a line each.
+pub fn compile_script(data: str, source: str, path: str) -> str {
+    if path.ends_with(".d.ts") || path.ends_with(".config.ts") {
+        return source.clone()
+    }
+    let .Some(section) = section_of(data, path) else {
+        return source.clone()
+    }
+    let ast = fknip.syntax.Ast.new()
+    let identifiers: Set<str> = Set.new()
+    let imported_components: Vec<str> = []
+    collect_identifiers(mut ast, source, path, mut identifiers, mut imported_components)
+    let imports: Vec<str> = []
+    push_synthetic_imports(data, section, identifiers, Set.new(), path, mut imports)
+    push_imported_components(data, section, imported_components, mut imports)
+    if imports.len() == 0 {
+        return source.clone()
+    }
+    let out = source.clone()
+    for line in imports {
+        out.push("\n")
+        out.push(line)
+    }
+    out
+}

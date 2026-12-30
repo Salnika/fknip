@@ -1,0 +1,83 @@
+namespace fknip.plugins.jasmine
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("jasmine ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: directories and modules" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jasmine":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/spec/support/jasmine.json", r#"{"spec_dir":"tests","spec_files":["**/*.js","!skip/**","/abs/x.js","!/abs/y.js"],"helpers":["helpers/*.js","!helpers/no.js"],"requires":["./setup.js","ts-node/register"],"loader":"tsx"}"#)?
+        assert found()? == [
+            "jasmine entry:tests/**/*.js",
+            "jasmine entry:!tests/skip/**",
+            "jasmine entry:/abs/x.js",
+            "jasmine entry:!/abs/y.js",
+            "jasmine entry:tests/helpers/*.js",
+            "jasmine entry:!tests/helpers/no.js",
+            "jasmine deferResolve:./setup.js dir=/p",
+            "jasmine deferResolve:ts-node/register dir=/p",
+            "jasmine deferResolve:tsx dir=/p",
+            "jasmine entry:/p/spec/support/jasmine.json",
+        ]
+    }
+}
+
+test "resolve_config: defaults" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jasmine":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/spec/support/jasmine.mjs", "export default { helpers: ['./helpers/a.js'] }")?
+        assert found()? == [
+            "jasmine entry:spec/**/*[sS]pec.{js,mjs}",
+            "jasmine entry:helpers/a.js",
+            "jasmine entry:/p/spec/support/jasmine.mjs",
+        ]
+    }
+}
+
+test "resolve_config: empty list" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"jasmine":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/spec/support/jasmine.json", r#"{"spec_files":[]}"#)?
+        assert found()? == [
+            "jasmine entry:/p/spec/support/jasmine.json",
+        ]
+    }
+}
+
+test "args: what the command line names" {
+    provide { std.sys.MemFs } {
+        assert used_by("jasmine --config=config/a.js random=true spec/c.js") == [
+            "binary:jasmine",
+            "config:config/a.js plugin=jasmine",
+            "entry:spec/c.js",
+        ]
+        assert used_by("jasmine init") == [
+            "binary:jasmine",
+        ]
+        assert used_by("jasmine --require=./x.js --reporter=jasmine-reporter spec/d.js") == [
+            "binary:jasmine",
+            "deferResolve:./x.js",
+            "deferResolve:jasmine-reporter",
+            "entry:spec/d.js",
+        ]
+    }
+}

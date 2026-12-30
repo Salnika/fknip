@@ -1,0 +1,120 @@
+namespace fknip.glob
+
+/// A small repository at `/repo` in the in-memory file system.
+priv fn seed_ignore_repo() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/repo/.git/info")?
+    std.sys.Fs.make_dir_all("/repo/src/gen")?
+    std.sys.Fs.make_dir_all("/repo/dist")?
+    std.sys.Fs.make_dir_all("/repo/packages/app/dist")?
+    std.sys.Fs.make_dir_all("/repo/node_modules/pkg")?
+    std.sys.write_text("/repo/.git/info/exclude", "local.txt\n")?
+    std.sys.write_text("/repo/.gitignore", "# build output\n/dist\n*.log\n!keep.log\ngen/\n")?
+    std.sys.write_text("/repo/packages/app/.gitignore", "!*.log\nsecret.*\n")?
+    std.sys.write_text("/repo/a.log", "")?
+    std.sys.write_text("/repo/keep.log", "")?
+    std.sys.write_text("/repo/local.txt", "")?
+    std.sys.write_text("/repo/dist/index.js", "")?
+    std.sys.write_text("/repo/src/index.ts", "")?
+    std.sys.write_text("/repo/src/gen/types.ts", "")?
+    std.sys.write_text("/repo/packages/app/b.log", "")?
+    std.sys.write_text("/repo/packages/app/secret.env", "")?
+    std.sys.write_text("/repo/packages/app/dist/index.js", "")?
+    std.sys.write_text("/repo/node_modules/pkg/index.js", "")?
+}
+
+test "gitignore: rules of the root file, of info/exclude and of nested files" {
+    provide { std.sys.MemFs } {
+        seed_ignore_repo()?
+        let g = Gitignore.create("/repo", .None)
+        assert g.root() == "/repo"
+        assert g.is_ignored("/repo/a.log", false)
+        assert !g.is_ignored("/repo/keep.log", false)
+        assert g.is_ignored("/repo/local.txt", false)
+        assert g.is_ignored("/repo/dist", true)
+        // Everything below an ignored directory is ignored.
+        assert g.is_ignored("/repo/dist/index.js", false)
+        // `/dist` is anchored to the directory of its file.
+        assert !g.is_ignored("/repo/packages/app/dist", true)
+        // `gen/` matches directories only, at any depth.
+        assert g.is_ignored("/repo/src/gen", true)
+        assert !g.is_ignored("/repo/src/gen", false)
+        assert g.is_ignored("/repo/src/gen/types.ts", false)
+        assert !g.is_ignored("/repo/src/index.ts", false)
+        // A nested file comes first: it takes `*.log` back and adds a rule of its own.
+        assert !g.is_ignored("/repo/packages/app/b.log", false)
+        assert g.is_ignored("/repo/packages/app/secret.env", false)
+        assert !g.is_ignored("/repo/node_modules", true)
+    }
+}
+
+test "gitignore: the exclude rule and the scope" {
+    provide { std.sys.MemFs } {
+        seed_ignore_repo()?
+        let g = Gitignore.create("/repo", .NodeModulesAndGit)
+        assert g.is_ignored("/repo/node_modules", true)
+        assert g.is_ignored("/repo/node_modules/pkg/index.js", false)
+        assert g.is_ignored("/repo/.git", true)
+        // The scope and its ancestors are never ignored, whatever the rules say.
+        let inner = Gitignore.create("/repo/dist", .None)
+        assert inner.root() == "/repo"
+        assert !inner.is_ignored("/repo/dist", true)
+        assert !inner.is_ignored("/repo", true)
+        assert !inner.is_ignored("/repo/dist/index.js", false)
+        assert inner.is_ignored("/repo/a.log", false)
+    }
+}
+
+test "gitignore: the git root is found without git" {
+    provide { std.sys.MemFs } {
+        seed_ignore_repo()?
+        assert git_root("/repo/src/gen") == "/repo"
+        assert git_root("/repo") == "/repo"
+        assert git_root("/elsewhere/deep") == "/"
+        // A worktree: `.git` is a file that names the git directory.
+        std.sys.Fs.make_dir_all("/main/.git/worktrees/w")?
+        std.sys.Fs.make_dir_all("/main/.git/info")?
+        std.sys.Fs.make_dir_all("/tree/src")?
+        std.sys.write_text("/main/.git/worktrees/w/commondir", "../..\n")?
+        std.sys.write_text("/main/.git/info/exclude", "*.tmp\n")?
+        std.sys.write_text("/tree/.git", "gitdir: /main/.git/worktrees/w\n")?
+        assert git_root("/tree/src") == "/tree"
+        let g = Gitignore.create("/tree", .None)
+        assert g.is_ignored("/tree/src/a.tmp", false)
+        assert !g.is_ignored("/tree/src/a.ts", false)
+    }
+}
+
+/// The verdicts of the rules in `content` on `names`, as a text of `1` and `0`.
+priv fn ignore_verdicts(content: str, names: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/r/.git")?
+    std.sys.write_text("/r/.gitignore", content)?
+    let g = Gitignore.create("/r", .None)
+    let out: str = ""
+    for name in names {
+        out.push(if g.is_ignored("/r/$name", false) { "1" } else { "0" })
+    }
+    out
+}
+
+test "gitignore: wildcards, brackets and escapes" {
+    provide { std.sys.MemFs } {
+        assert ignore_verdicts("*.[ch]\n", ["a.c", "a.h", "a.cc", "x/a.c"])? == "1101"
+    }
+    provide { std.sys.MemFs } {
+        assert ignore_verdicts("[[:digit:]]*.md\n[!a-c]x\n", ["1a.md", "a.md", "dx", "ax"])? == "1010"
+    }
+    provide { std.sys.MemFs } {
+        assert ignore_verdicts("\\!a\n\\#b\nc\\ \nd  \n", ["!a", "#b", "c ", "c", "d", "d  "])? == "111010"
+    }
+    provide { std.sys.MemFs } {
+        assert ignore_verdicts("a/**/z\ndoc/*.txt\n**/tmp\n", ["a/z", "a/b/c/z", "b/a/z", "doc/x.txt", "doc/s/x.txt", "q/tmp"])? == "110101"
+    }
+    provide { std.sys.MemFs } {
+        // An unclosed bracket matches nothing; `?` is one UTF-16 unit.
+        assert ignore_verdicts("x[\n?.txt\n", ["x[", "é.txt", "😀.txt", "ab.txt"])? == "0100"
+    }
+    provide { std.sys.MemFs } {
+        // The last matching rule wins; a re-included file below an ignored directory stays ignored.
+        assert ignore_verdicts("*\n!*.ts\nout/\n!out/keep.ts\n", ["a.js", "a.ts", "out/keep.ts"])? == "101"
+    }
+}

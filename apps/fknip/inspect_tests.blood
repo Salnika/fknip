@@ -1,0 +1,41 @@
+namespace fknip.cli
+
+// The expectations are what `util.inspect(value, { depth: null })` of Node answers.
+
+priv fn shown(json: str, colors: bool) -> str fails { fknip.data.Error } {
+    let doc = fknip.data.parse_json(json)?
+    inspect(doc, doc.root, colors)
+}
+
+test "inspect: short values on one line" {
+    assert shown("{\"a\":1,\"b\":\"it's\",\"c\":[],\"d\":{}}", false)? == "{ a: 1, b: \"it's\", c: [], d: {} }"
+    assert shown("[1,2.5,-3,true,null,\"x\\ny\"]", false)? == "[ 1, 2.5, -3, true, null, 'x\\ny' ]"
+    assert shown("{\"key-with-dash\":1,\"ok\":[[1,2],[3]]}", false)? == "{ 'key-with-dash': 1, ok: [ [ 1, 2 ], [ 3 ] ] }"
+}
+
+test "inspect: more than three levels break the line" {
+    assert shown("{\"a\":{\"b\":{\"c\":{\"d\":1}}}}", false)? == "{\n  a: { b: { c: { d: 1 } } }\n}"
+}
+
+test "inspect: arrays of more than six items in columns" {
+    assert shown("[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\"]", false)? == "[\n  'a', 'b', 'c',\n  'd', 'e', 'f',\n  'g'\n]"
+}
+
+test "inspect: long arrays one item a line" {
+    let json = "{\"patterns\":[\"index.ts\",\"src/**/*.{js,ts}\",\"!**/node_modules/**\"],\"paths\":[\"/some/long/path/to/a/project/index.ts\",\"/some/long/path/to/a/project/other.ts\"]}"
+    assert shown(json, false)? == "{\n  patterns: [ 'index.ts', 'src/**/*.{js,ts}', '!**/node_modules/**' ],\n  paths: [\n    '/some/long/path/to/a/project/index.ts',\n    '/some/long/path/to/a/project/other.ts'\n  ]\n}"
+}
+
+test "inspect: colours" {
+    assert shown("{\"a\":1,\"b\":\"it's\",\"c\":[],\"d\":{}}", true)? == "{ a: \u{1b}[33m1\u{1b}[39m, b: \u{1b}[32m\"it's\"\u{1b}[39m, c: [], d: {} }"
+}
+
+test "inspect: a set of paths" {
+    let doc = fknip.data.Doc.new()
+    let none = doc.add_str_array([])
+    let empty = doc.add_tagged(fknip.eval.TAG_SET, none, fknip.data.UNDEFINED)
+    assert inspect(doc, empty, false) == "Set(0) {}"
+    let two = doc.add_str_array(["a", "b"])
+    let filled = doc.add_tagged(fknip.eval.TAG_SET, two, fknip.data.UNDEFINED)
+    assert inspect(doc, filled, false) == "Set(2) { 'a', 'b' }"
+}

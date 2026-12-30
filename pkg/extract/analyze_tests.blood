@@ -1,0 +1,311 @@
+namespace fknip.extract
+
+/// Analyses `source` as the file `path`, resolving `./name` to `/p/name.ts`, `pkg...` to
+/// the package `pkg` and nothing else.
+priv fn facts_with(path: str, source: str, params: Params) -> fknip.model.FileFacts {
+    provide { std.sys.MemFs } {
+        let scratch = Scratch.new()
+        let host = NoHost {}
+        analyze(mut scratch, host, path, source, params) { specifier, _from =>
+            if specifier.starts_with("./") {
+                fknip.model.Resolved { found: true, path: "/p/${specifier[2..]}.ts" }
+            } else if specifier.starts_with("pkg") {
+                fknip.model.Resolved { found: true, path: "/p/node_modules/pkg/index.js", is_external: true, package_name: "pkg" }
+            } else {
+                fknip.model.Resolved {}
+            }
+        }
+    }
+}
+
+priv fn facts_of(source: str) -> fknip.model.FileFacts {
+    facts_with("/p/a.ts", source, Params {})
+}
+
+/// The entry of `facts.internal` for the file `/p/NAME.ts`.
+priv fn internal_of(facts: fknip.model.FileFacts, name: str) -> u64 {
+    for i in 0..facts.internal.len() {
+        if facts.internal[i].path == "/p/$name.ts" {
+            return i
+        }
+    }
+    assert false
+    0
+}
+
+test "analyze: static imports are recorded with knip's positions" {
+    let f = facts_of("import d, { a as b, type T } from './x';\nimport * as ns from './y';")
+    assert f.imports.len() == 4
+    assert f.imports[0].specifier == "./x"
+    assert f.imports[0].file_path == "/p/x.ts"
+    assert f.imports[0].identifier == "default"
+    assert f.imports[0].alias == "d"
+    assert f.imports[0].at.pos == 7
+    assert f.imports[0].at.line == 1
+    assert f.imports[0].at.col == 8
+    assert f.imports[1].identifier == "a"
+    assert f.imports[1].alias == "b"
+    assert f.imports[2].identifier == "T"
+    assert f.imports[2].is_type_only
+    assert f.imports[2].modifiers == fknip.model.IMPORT_TYPE_ONLY
+    assert f.imports[3].identifier == "*"
+    assert f.imports[3].alias == "ns"
+    assert f.imports[3].at.line == 2
+    assert f.imports[3].at.col == 13
+    let x = internal_of(f, "x")
+    assert f.internal[x].import.len() == 1
+    assert f.internal[x].import[0] == "T"
+    assert f.internal[x].import_as.len() == 2
+    assert f.internal[x].import_as[0].id == "default"
+    assert f.internal[x].import_as[0].alias == "d"
+    let y = internal_of(f, "y")
+    assert f.internal[y].import_ns.len() == 1
+    assert f.internal[y].import_ns[0] == "ns"
+}
+
+test "analyze: a side-effect import of a package is external" {
+    let f = facts_of("import 'pkg/register';")
+    assert f.imports.len() == 0
+    assert f.external.len() == 1
+    assert f.external[0].specifier == "pkg/register"
+    assert f.external[0].identifier == "__side-effects"
+    assert f.external[0].modifiers == fknip.model.IMPORT_SIDE_EFFECTS
+    assert f.external[0].at.pos == 7
+}
+
+test "analyze: an import that does not resolve is unresolved" {
+    let f = facts_of("import gone from '../gone';")
+    assert f.unresolved.len() == 1
+    assert f.unresolved[0].specifier == "../gone"
+    assert f.unresolved[0].at.pos == 17
+    assert f.unresolved[0].at.col == 18
+    assert f.imports.len() == 0
+}
+
+test "analyze: positions count UTF-16 code units" {
+    // "😀" is 4 bytes and 2 UTF-16 units, "é" is 2 bytes and 1 unit.
+    let f = facts_of("const s = '😀é';\nexport const value = s;")
+    assert f.exports.len() == 1
+    assert f.exports[0].identifier == "value"
+    assert f.exports[0].at.pos == 30
+    assert f.exports[0].at.line == 2
+    assert f.exports[0].at.col == 14
+    let g = facts_of("/* 😀 */ export const v = 1;")
+    assert g.exports[0].at.pos == 22
+    assert g.exports[0].at.col == 23
+}
+
+test "analyze: member accesses on a namespace import are refs" {
+    let f = facts_of("import * as ns from './y';\nns.used; ns['quoted']; const { picked } = ns;")
+    let y = internal_of(f, "y")
+    assert f.internal[y].refs.contains("ns.used")
+    assert f.internal[y].refs.contains("ns.quoted")
+    assert f.internal[y].refs.contains("ns.picked")
+}
+
+test "analyze: dynamic imports and require calls" {
+    let f = facts_of("const lazy = await import('./z');\nconst r = require('./w');\nconst { one, two: renamed } = require('./v');\nimport('./side');")
+    let z = internal_of(f, "z")
+    assert f.internal[z].import_as.len() == 1
+    assert f.internal[z].import_as[0].id == "default"
+    assert f.internal[z].import_as[0].alias == "lazy"
+    let v = internal_of(f, "v")
+    // The `require` call itself counts as a default import, like in knip.
+    assert f.internal[v].import.len() == 2
+    assert f.internal[v].import[0] == "one"
+    assert f.internal[v].import[1] == "default"
+    assert f.internal[v].import_as.len() == 1
+    assert f.internal[v].import_as[0].id == "two"
+    let found = false
+    for i in f.imports {
+        if i.specifier == "./z" {
+            found = true
+            assert (i.modifiers & fknip.model.IMPORT_DYNAMIC) != 0
+        }
+    }
+    assert found
+    let side = internal_of(f, "side")
+    assert f.internal[side].import.len() == 1
+}
+
+test "analyze: export forms and their types" {
+    let f = facts_of("export const one = 1, two = 2;\nexport default function main() {}\nexport class K {}\nexport enum E { A, B = 'b' }\nexport interface I {}\nexport type T = string;\nexport namespace N { export const inner = 1 }\nexport function fn() {}")
+    assert f.exports.len() == 9
+    assert f.exports[0].identifier == "one"
+    assert f.exports[0].kind == fknip.model.SymbolType.Unknown
+    assert f.exports[1].identifier == "two"
+    assert f.exports[2].identifier == "default"
+    assert f.exports[2].binding == "main"
+    assert f.exports[2].kind == fknip.model.SymbolType.Function
+    assert f.exports[3].identifier == "K"
+    assert f.exports[3].kind == fknip.model.SymbolType.Class
+    assert f.exports[4].identifier == "E"
+    assert f.exports[4].kind == fknip.model.SymbolType.Enum
+    assert f.exports[4].members.len() == 2
+    assert f.exports[4].members[0].identifier == "A"
+    assert f.exports[4].members[1].identifier == "B"
+    assert f.exports[5].kind == fknip.model.SymbolType.Interface
+    assert f.exports[6].kind == fknip.model.SymbolType.Type
+    assert f.exports[7].identifier == "N"
+    assert f.exports[7].kind == fknip.model.SymbolType.Namespace
+    assert f.exports[7].members.len() == 1
+    assert f.exports[7].members[0].identifier == "inner"
+    assert f.exports[8].kind == fknip.model.SymbolType.Function
+}
+
+test "analyze: fixes are UTF-16 ranges of what --fix removes" {
+    let params = Params { is_fix_exports: true, is_fix_types: true }
+    let f = facts_with("/p/a.ts", "export default function main() {}\nexport class K {}\nconst b = 1;\nexport { b as c };", params)
+    assert f.exports[0].fixes.len() == 1
+    assert f.exports[0].fixes[0].start == 0
+    assert f.exports[0].fixes[0].end == 15
+    assert f.exports[1].fixes.len() == 1
+    assert f.exports[1].fixes[0].start == 34
+    assert f.exports[1].fixes[0].end == 41
+    assert f.exports[2].identifier == "c"
+    assert f.exports[2].fixes.len() == 1
+    assert f.exports[2].fixes[0].start == 74
+    assert f.exports[2].fixes[0].end == 80
+    let none = facts_of("export class K {}")
+    assert none.exports[0].fixes.len() == 0
+}
+
+test "analyze: export from is an import with the re-export modifier" {
+    let f = facts_of("export * from './all';\nexport * as star from './star';\nexport { a, b as c, default as d } from './x';\nexport type { T } from './t';")
+    // The named re-exports are exports of this file too.
+    assert f.exports.len() == 4
+    assert f.exports[0].identifier == "a"
+    assert f.exports[0].is_re_export
+    assert f.exports[1].identifier == "c"
+    assert f.imports.len() == 6
+    assert f.imports[0].identifier == "*"
+    assert f.imports[0].modifiers == fknip.model.IMPORT_RE_EXPORT
+    assert f.imports[0].at.pos == 14
+    assert f.imports[1].identifier == "star"
+    assert f.imports[1].at.pos == 23
+    assert f.imports[3].identifier == "b"
+    assert f.imports[3].alias == "c"
+    assert f.imports[5].modifiers == (fknip.model.IMPORT_RE_EXPORT | fknip.model.IMPORT_TYPE_ONLY)
+    let all = internal_of(f, "all")
+    assert f.internal[all].re_export.len() == 1
+    assert f.internal[all].re_export[0] == "*"
+    let star = internal_of(f, "star")
+    assert f.internal[star].re_export_ns[0] == "star"
+    let x = internal_of(f, "x")
+    assert f.internal[x].re_export[0] == "a"
+    assert f.internal[x].re_export_as.len() == 2
+    assert f.internal[x].re_export_as[0].id == "b"
+    assert f.internal[x].re_export_as[0].alias == "c"
+}
+
+test "analyze: exporting an imported name is a re-export of the import" {
+    let f = facts_of("import { a, b } from './x';\nimport * as NS from './y';\nexport { a, b as c, NS };")
+    // The two imports, then oxc's indirect export entries, grouped by import statement.
+    assert f.imports.len() == 6
+    assert f.imports[3].identifier == "a"
+    assert f.imports[3].alias == ""
+    assert f.imports[3].modifiers == fknip.model.IMPORT_RE_EXPORT
+    assert f.imports[3].at.pos == 64
+    assert f.imports[4].identifier == "b"
+    assert f.imports[4].alias == "c"
+    assert f.imports[5].specifier == "./y"
+    assert f.imports[5].identifier == "NS"
+    assert f.exports.len() == 3
+    assert f.exports[0].is_re_export
+    let x = internal_of(f, "x")
+    assert f.internal[x].re_export.len() == 1
+    assert f.internal[x].re_export_as.len() == 1
+}
+
+test "analyze: two names for one value are duplicates" {
+    let f = facts_of("export const x = 1;\nexport const y = x;")
+    assert f.duplicates.len() == 1
+    assert f.duplicates[0].len() == 2
+    assert f.duplicates[0][0].symbol == "x"
+    assert f.duplicates[0][0].at.pos == 13
+    assert f.duplicates[0][1].symbol == "y"
+    assert f.duplicates[0][1].at.line == 2
+    assert f.duplicates[0][1].at.col == 14
+}
+
+test "analyze: skipped exports leave only the imports" {
+    let f = facts_with("/p/a.ts", "import { a } from './x';\nexport const one = a;", Params { skip_exports_for_file: true })
+    assert f.skip_exports
+    assert f.exports.len() == 0
+    assert f.imports.len() == 1
+    let g = facts_with("/p/a.ts", "export const one = 1;", Params { is_report_exports: false })
+    assert g.skip_exports
+    assert g.exports.len() == 0
+}
+
+test "analyze: ignoreExportsUsedInFile marks exports referenced in their file" {
+    let on = Params { used_in_file: UsedInFile { on: true, all: true } }
+    let f = facts_with("/p/a.ts", "export const used = 1;\nexport const unused = 2;\nexport type T = number;\nconst x: T = used;", on)
+    assert f.exports[0].has_refs_in_file
+    assert !f.exports[1].has_refs_in_file
+    assert f.exports[2].has_refs_in_file
+    let off = facts_of("export const used = 1;\nconst x = used;")
+    assert !off.exports[0].has_refs_in_file
+}
+
+test "analyze: JSDoc tags of exports and the tag filter" {
+    let f = facts_of("/** @public */\nexport const a = 1;\n/** @internal @custom */\nexport const b = 2;\nexport const c = 3;")
+    assert f.exports[0].tags.len() == 1
+    assert f.exports[0].tags[0] == "@public"
+    assert f.exports[1].tags.len() == 2
+    assert f.exports[2].tags.len() == 0
+}
+
+test "analyze: imports of a file that fails to parse still count" {
+    // oxc drops the tree after a syntax error and keeps the module record of the
+    // statements before it.
+    let f = facts_of("import a from './x';\nexport const one = 1;\nconst broken = ;\nimport b from './y';")
+    assert f.imports.len() == 1
+    assert f.imports[0].specifier == "./x"
+    assert f.exports.len() == 0
+    let jsx = facts_with("/p/a.js", "import Head from 'pkg/head';\nconst page = <div/>;", Params {})
+    assert jsx.external.len() == 1
+    assert jsx.external[0].alias == "Head"
+}
+
+test "analyze: the Bun shell template is a script, unless plugins are off" {
+    let source = "import { $$ } from 'bun';\nawait $$`eslint .`;"
+    let f = facts_of(source)
+    assert f.scripts.len() == 1
+    assert f.scripts[0] == "eslint ."
+    let off = facts_with("/p/a.ts", source, Params { plugins: false })
+    assert off.scripts.len() == 0
+}
+
+test "analyze: a scratch is reusable from file to file" {
+    provide { std.sys.MemFs } {
+        let scratch = Scratch.new()
+        let host = NoHost {}
+        for round in 0..3 {
+            let table = ResolutionTable.new()
+            table.add("./x", "/p/x.ts")
+            let f = analyze(mut scratch, host, "/p/a.ts", "import { a } from './x';\nexport const one = a;", Params {}) { specifier, _from =>
+                table.resolve("$specifier")
+            }
+            assert f.imports.len() == 1
+            assert f.exports.len() == 1
+            assert f.internal.len() == 1
+            assert table.missing.len() == 0
+            assert round < 3
+        }
+    }
+}
+
+test "analyze: a resolution is asked once per specifier" {
+    provide { std.sys.MemFs } {
+        let scratch = Scratch.new()
+        let host = NoHost {}
+        let asked: Vec<str> = []
+        let f = analyze(mut scratch, host, "/p/a.ts", "import a from './x';\nimport { b } from './x';\nexport { c } from './x';\nimport('./x');", Params {}) { specifier, _from =>
+            asked.push("$specifier")
+            fknip.model.Resolved { found: true, path: "/p/x.ts" }
+        }
+        assert asked.len() == 1
+        assert f.internal.len() == 1
+    }
+}

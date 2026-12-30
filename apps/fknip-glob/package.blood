@@ -1,0 +1,9 @@
+/// `fknip-glob`: a developer tool that runs the glob walker and the gitignore engine of
+/// `fknip.glob` from the command line, so `tools/layers/glob/diff.cjs` can compare them with
+/// globster. Not part of the fknip tool.
+Package {
+    name: "fknip-glob"
+    version: "0.1.0"
+    entry: "fknip_glob.main"
+    deps: [Dep { name: "fknip.glob", caps: [.Fs] }, Dep { name: "fknip.vfs", caps: [.Fs] }]
+}

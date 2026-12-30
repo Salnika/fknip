@@ -1,0 +1,98 @@
+namespace fknip.model
+
+test "issue types: keys and titles line up with knip" {
+    assert IssueType.Files.key() == "files"
+    assert IssueType.Cycles.key() == "cycles"
+    assert IssueType.NsExports.title() == "Exports in used namespace"
+    assert IssueType.of_key("devDependencies") == .Some(IssueType.DevDependencies)
+    assert IssueType.of_key("nope") == .None
+    assert SymbolType.Interface.name() == "interface"
+}
+
+test "inputs: constructors and predicates" {
+    let e = to_entry("src/index.ts")
+    assert e.is_entry() && !e.is_production_entry()
+    let p = to_production_entry("src/index.ts")
+    assert p.is_production_entry() && !p.is_entry()
+    let c = to_config("eslint", ".eslintrc.json")
+    assert c.kind == InputKind.Config && c.plugin_name == "eslint"
+    assert c.skip_exports_analysis == Tri.Unset
+    assert is_dts("a/b.d.mts") && !is_dts("a/b.ts")
+    assert is_default_extension(".tsx") && !is_default_extension(".vue")
+}
+
+test "facts: defaults are empty" {
+    let f = FileFacts {}
+    assert f.exports.len() == 0 && !f.skip_exports
+    let u = Uses { path: "/a.ts" }
+    u.refs.insert("x.y")
+    assert u.refs.contains("x.y") && u.import.len() == 0
+}
+
+test "options answer per issue type" {
+    let o = Options {}
+    assert !o.includes(IssueType.Files)
+    assert o.rule(IssueType.Files) == Severity.Error
+    let i: u64 = 0
+    while i < ISSUE_TYPE_COUNT {
+        o.included.push(i != 1)
+        o.rules.push(if i == 2 { Severity.Warn } else { Severity.Error })
+        i += 1
+    }
+    assert o.includes(IssueType.Files)
+    assert !o.includes(IssueType.Subpaths)
+    assert o.rule(IssueType.Dependencies) == Severity.Warn
+}
+
+test "probe keeps the kinds it was asked for" {
+    let p = Probe {}
+    assert !p.wants("load")
+    p.on = true
+    assert p.wants("load")
+    p.kinds.push("file")
+    assert !p.wants("load")
+    assert p.wants("file")
+    p.emit("{\"t\":\"file\"}")
+    assert p.lines.len() == 1
+}
+
+test "manifest answers what plugins ask" {
+    let doc = fknip.data.parse_json("{\"name\":\"@scope/app\",\"scripts\":{\"build\":\"tsc -p .\",\"test\":\"vitest\"},\"dependencies\":{\"react\":\"^18.2.0\"},\"devDependencies\":{\"vite\":\"~5.0.1\",\"typescript\":\"latest\"},\"peerDependencies\":{\"react-dom\":\"*\"},\"jest\":{\"preset\":\"ts-jest\"}}") ?? fknip.data.Doc.new()
+    let m = Manifest.of(move doc, "/repo/package.json")
+    assert m.name() == "@scope/app"
+    assert m.script_names.len() == 2
+    assert m.script_names[0] == "build"
+    assert m.script("test") == "vitest"
+    assert m.has_script("build")
+    assert !m.has_script("lint")
+    assert m.has_dependency("react-dom")
+    assert !m.has_dependency("lodash")
+    assert m.major("react") == .Some(18)
+    assert m.major("vite") == .Some(5)
+    assert m.major("typescript") == .None
+    assert m.major("lodash") == .None
+    assert m.range("devDependencies", "vite") == "~5.0.1"
+    assert m.doc.as_str(m.doc.get(m.get("jest"), "preset")) == "ts-jest"
+    let e = Manifest.empty()
+    assert e.name() == ""
+    assert e.script_names.len() == 0
+}
+
+test "timings: turns by part, nothing without --performance" {
+    let off = Timings {}
+    let start = off.start()
+    off.stop("graph", start)
+    assert start == 0 && off.parts.len() == 0
+    let t = Timings { on: true }
+    t.add("graph", 5)
+    t.add("setup", 1)
+    t.add("graph", 7)
+    let other = Timings { on: true }
+    other.add("setup", 2)
+    other.add("parsing", 3)
+    t.take_over(other)
+    assert t.parts.len() == 3
+    assert t.parts[0].name == "graph" && t.parts[0].turns == [5, 7]
+    assert t.parts[1].name == "setup" && t.parts[1].turns == [1, 2]
+    assert t.parts[2].name == "parsing"
+}

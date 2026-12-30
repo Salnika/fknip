@@ -1,0 +1,42 @@
+namespace fknip.report
+
+/// The default reporter (knip: `reporters/symbols.ts`): per kind of issue a title and a
+/// table; then, on standard error, the configuration and tag hints.
+pub fn report_symbols(mut results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) {
+    let lines: Vec<str> = []
+    let total: u64 = 0
+    for kind in included_kinds(options) {
+        let k = results.issues.of(kind)
+        let refs = k.flatten()
+        if refs.len() == 0 {
+            continue
+        }
+        lines.push(colored_title(env.style, kind.title(), refs.len()))
+        let shown = refs.len()
+        if options.max_show_issues is .Some(max) && max < shown {
+            shown = max
+        }
+        if shown > 0 {
+            lines.push(table_for_type(k, refs[0..shown], options.cwd, env, true).to_text())
+        }
+        if shown != refs.len() {
+            lines.push(env.style.gray("…${refs.len() - shown} more items"))
+        }
+        total += refs.len()
+    }
+    sink.write(std.text.join(lines, "\n"))
+    if !options.is_disable_config_hints {
+        print_configuration_hints(mut results, options, env, mut sink)
+    }
+    if !options.is_disable_tag_hints {
+        print_tag_hints(results, options, env, mut sink)
+    }
+    if total == 0 && options.is_show_progress
+        && (!options.is_treat_config_hints_as_errors || results.configuration_hints.len() == 0)
+        && (!options.is_treat_tag_hints_as_errors || results.tag_hints.len() == 0) {
+        sink.write(NO_ISSUES_MESSAGE)
+    }
+    if results.suppressed_count > 0 {
+        sink.write(env.style.gray("(${results.suppressed_count} suppressed)"))
+    }
+}

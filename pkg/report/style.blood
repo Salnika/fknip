@@ -1,0 +1,105 @@
+namespace fknip.report
+
+/// Colours for the terminal, as knip's `util/colors.ts` applies them with Node's
+/// `styleText`. When `on` is false every function gives its text back unchanged.
+///
+/// knip turns colours on when the environment has no `NO_COLOR` and either `FORCE_COLOR`
+/// is `1` or standard output is a terminal: see `Style.detect`.
+@derive(Copy, Eq)
+pub struct Style {
+    pub on: bool = false
+}
+
+/// knip's rule: no `NO_COLOR` (an empty value counts as absent), and `FORCE_COLOR=1` or a
+/// terminal on standard output.
+pub fn Style.detect(no_color: Option<str>, force_color: Option<str>, stdout_is_tty: bool) -> Style {
+    if (no_color ?? "") != "" {
+        return Style { on: false }
+    }
+    Style { on: (force_color ?? "") == "1" || stdout_is_tty }
+}
+
+pub fn Style.red(s: Style, text: str) -> str { s.paint(text, "31", "39", false) }
+pub fn Style.green(s: Style, text: str) -> str { s.paint(text, "32", "39", false) }
+pub fn Style.yellow(s: Style, text: str) -> str { s.paint(text, "33", "39", false) }
+pub fn Style.cyan(s: Style, text: str) -> str { s.paint(text, "36", "39", false) }
+pub fn Style.white(s: Style, text: str) -> str { s.paint(text, "37", "39", false) }
+pub fn Style.gray(s: Style, text: str) -> str { s.paint(text, "90", "39", false) }
+pub fn Style.dim(s: Style, text: str) -> str { s.paint(text, "2", "22", true) }
+pub fn Style.underline(s: Style, text: str) -> str { s.paint(text, "4", "24", false) }
+pub fn Style.cyan_bright(s: Style, text: str) -> str { s.paint(text, "96", "39", false) }
+pub fn Style.white_bright(s: Style, text: str) -> str { s.paint(text, "97", "39", false) }
+pub fn Style.yellow_bright(s: Style, text: str) -> str { s.paint(text, "93", "39", false) }
+
+/// `styleText(['yellowBright', 'underline'], text)`: the style of an issue title.
+pub fn Style.yellow_bright_underline(s: Style, text: str) -> str {
+    if !s.on {
+        return owned(text)
+    }
+    let inner = reopen_after_close(text, "\x1b[39m", "\x1b[93m", false)
+    let body = reopen_after_close(inner, "\x1b[24m", "\x1b[4m", false)
+    "\x1b[93m\x1b[4m${body}\x1b[24m\x1b[39m"
+}
+
+/// One style around `text`: the escape sequence `open` before it and `close` after it.
+/// Where `text` already ends that style inside (a nested style with the same closing
+/// code), the style is switched on again right there, as `styleText` does; `keep_close`
+/// keeps the inner closing code in front of it (for `dim`, whose closing code also ends
+/// bold).
+priv fn Style.paint(s: Style, text: str, open: str, close: str, keep_close: bool) -> str {
+    if !s.on {
+        return owned(text)
+    }
+    let open_seq = "\x1b[${open}m"
+    let close_seq = "\x1b[${close}m"
+    let body = reopen_after_close(text, close_seq, open_seq, keep_close)
+    "${open_seq}${body}${close_seq}"
+}
+
+/// Node's `replaceCloseCode`: every `close_seq` in `text`, except one at the very end,
+/// becomes `open_seq` (after the `close_seq` itself when `keep_close`).
+priv fn reopen_after_close(text: str, close_seq: str, open_seq: str, keep_close: bool) -> str {
+    let .Ok(first) = try text.find(close_seq) else {
+        return owned(text)
+    }
+    let out = ""
+    let last: u64 = 0
+    let index = first
+    loop {
+        let after = index + close_seq.len()
+        if after >= text.len() {
+            break
+        }
+        out.push(text[last..index])
+        if keep_close {
+            out.push(close_seq)
+        }
+        out.push(open_seq)
+        last = after
+        let .Ok(next) = try text.find_from(close_seq, last) else {
+            break
+        }
+        index = next
+    }
+    out.push(text[last..])
+    out
+}
+
+/// A copy of `text` that owns its bytes, also when `text` is a view of another text.
+priv fn owned(text: str) -> str {
+    let copy = ""
+    copy.push(text)
+    copy
+}
+
+/// The texts of `items` with `separator` between them.
+priv fn join_list(items: [str], separator: str) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(separator)
+        }
+        out.push(items[i])
+    }
+    out
+}

@@ -1,0 +1,91 @@
+namespace fknip.plugins.parcel
+
+/// knip: `packageJsonPath`: Parcel reads the whole `package.json`.
+pub fn package_json_path(mut ctx: fknip.plugins.Ctx) -> u32 {
+    ctx.manifest
+}
+
+/// knip: `args.resolveInputs`: the entry files, the configuration and the reporters.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    let has_command = fknip.plugins.is_one_of(fknip.plugins.positional_text(parsed, 0), ["build", "serve", "watch"])
+    let from: u64 = if has_command { 1 } else { 0 }
+    for i in from..parsed.positionals.len() {
+        out.push(fknip.model.to_production_entry(parsed.positionals[i].text))
+    }
+    let configs = fknip.plugins.arg_texts(parsed, "config")
+    if configs.len() > 0 {
+        let config = configs[configs.len() - 1].clone()
+        if config.len() > 0 && !fknip.vfs.is_internal(config) {
+            out.push(fknip.model.to_dependency(config))
+        } else if config.ends_with("rc") {
+            out.push(fknip.plugins.in_dir(fknip.model.to_config("parcel", config), cwd))
+        }
+    }
+    for reporter in fknip.plugins.arg_texts(parsed, "reporter") {
+        out.push(fknip.plugins.in_dir(fknip.model.to_module(reporter), cwd))
+    }
+    out
+}
+
+/// The sources `package.json` names: its own `source` and those of its `targets`.
+priv fn manifest_inputs(ctx: fknip.plugins.Ctx, manifest: u32, mut out: fknip.plugins.Inputs) {
+    out.push(fknip.plugins.in_dir(fknip.model.to_alias("/*", ["./*"]), ctx.root_cwd))
+    let sources: Vec<u32> = [ctx.get(manifest, "source")]
+    for target in ctx.values(ctx.get(manifest, "targets")) {
+        sources.push(ctx.get(target, "source"))
+    }
+    for source in sources {
+        out.production_entries(ctx.strs(source))
+    }
+}
+
+/// The names of `value`, one or a list; with `is_map`, those of each of its values.
+priv fn add_plugins(ctx: fknip.plugins.Ctx, value: u32, is_map: bool, mut names: Vec<str>) {
+    if is_map {
+        for item in ctx.values(value) {
+            if ctx.truthy(item) {
+                add_plugins(ctx, item, false, mut names)
+            }
+        }
+        return
+    }
+    for name in ctx.strs(value) {
+        names.push(name.clone())
+    }
+}
+
+/// The sections of `.parcelrc` that name plugins, in knip's order, and whether each one
+/// is an object from patterns to plugins.
+priv const PLUGIN_SECTIONS: [(str, bool); 11] = [("extends", false), ("resolvers", false), ("transformers", true), ("bundler", false), ("namers", false), ("runtimes", true), ("packagers", true), ("optimizers", true), ("compressors", true), ("reporters", false), ("validators", true)]
+
+/// knip: `resolveConfig`: the sources in `package.json`, or the plugins `.parcelrc`
+/// names; `...` in a list stands for the ones of the configuration it extends.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    if ctx.config_file_name == "package.json" {
+        manifest_inputs(ctx, config, mut out)
+        return
+    }
+    let names: Vec<str> = []
+    for (section, is_map) in PLUGIN_SECTIONS {
+        let value = ctx.get(config, section)
+        // An empty text names nothing, but knip keeps an empty `extends`.
+        if ctx.truthy(value) || section == "extends" {
+            add_plugins(ctx, value, is_map, mut names)
+        }
+    }
+    for name in names {
+        if name != "..." {
+            out.module(name)
+        }
+    }
+}
+
+/// knip: `registerCompilers`: Parcel bundles HTML entry files.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    setup.register_entry(".html", 0)
+}
+
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    fknip.extract.compile_html(source)
+}

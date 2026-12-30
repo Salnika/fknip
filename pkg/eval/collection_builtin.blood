@@ -1,0 +1,240 @@
+namespace fknip.eval
+
+// `Map` and `Set`. A map holds an array of `[key, value]` pairs, a set an array of its
+// items; lookups read the array from its start, which is right for the handful of entries
+// a configuration file makes.
+
+/// `new Map(entries)`.
+priv fn make_map(mut ev: Evaluator, init: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let given: Vec<u32> = []
+    spread_into(mut ev, init, mut given)?
+    let list = new_array(mut ev, [])
+    for pair in given {
+        if ev.doc.kind(pair) != .Array {
+            continue
+        }
+        let key = ev.doc.item(pair, 0)
+        let at = place_of(mut ev, list, key, true)
+        let copy = new_array(mut ev, [key, ev.doc.item(pair, 1)])
+        if at < ev.doc.len(list) {
+            ev.doc.set_item(list, at, copy)
+        } else {
+            ev.doc.append(list, copy)
+        }
+    }
+    ev.doc.add_tagged(TAG_MAP, list, 0)
+}
+
+/// `new Set(items)`.
+priv fn make_set(mut ev: Evaluator, init: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let given: Vec<u32> = []
+    spread_into(mut ev, init, mut given)?
+    let list = new_array(mut ev, [])
+    for item in given {
+        if place_of(mut ev, list, item, false) == ev.doc.len(list) {
+            ev.doc.append(list, item)
+        }
+    }
+    ev.doc.add_tagged(TAG_SET, list, 0)
+}
+
+/// The position in `entries` of the entry for `key`; `entries.len()` when there is none.
+/// `pairs` says the entries are `[key, value]` arrays.
+priv fn find_entry(ev: Evaluator, entries: [u32], key: u32, pairs: bool) -> u64 {
+    for i in 0..entries.len() {
+        let have = if pairs { ev.doc.item(entries[i], 0) } else { entries[i] }
+        if same_value_zero(ev, have, key) {
+            return i
+        }
+    }
+    entries.len()
+}
+
+priv fn map_method(mut ev: Evaluator, map: u32, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let list = ev.doc.tag_a(map)
+    let first = arg(args, 0)
+    let at = place_of(mut ev, list, first, true)
+    let n = ev.doc.len(list)
+    match key {
+        S_GET => if at < n { ev.doc.item(ev.doc.item(list, at), 1) } else { 0 },
+        S_HAS => boolean(at < n),
+        S_SET => {
+            let pair = new_array(mut ev, [first, arg(args, 1)])
+            if at < n {
+                ev.doc.set_item(list, at, pair)
+            } else {
+                ev.doc.append(list, pair)
+                check_memory(mut ev)?
+            }
+            map
+        },
+        S_DELETE => {
+            if at < n {
+                remove_item(mut ev, list, at)
+                forget_places(mut ev, list)
+            }
+            boolean(at < n)
+        },
+        S_CLEAR => {
+            ev.doc.truncate(list, 0)
+            forget_places(mut ev, list)
+            0
+        },
+        S_KEYS => {
+            let out: Vec<u32> = []
+            for i in 0..n {
+                out.push(ev.doc.item(ev.doc.item(list, i), 0))
+            }
+            new_array(mut ev, out)
+        },
+        S_VALUES => {
+            let out: Vec<u32> = []
+            for i in 0..n {
+                out.push(ev.doc.item(ev.doc.item(list, i), 1))
+            }
+            new_array(mut ev, out)
+        },
+        S_ENTRIES => {
+            let out = items_of(ev, list)
+            new_array(mut ev, out)
+        },
+        S_FOR_EACH => {
+            let pairs = items_of(ev, list)
+            for pair in pairs {
+                call_value(mut ev, first, arg(args, 1), [ev.doc.item(pair, 1), ev.doc.item(pair, 0), map])?
+            }
+            0
+        },
+        _ => NO_METHOD,
+    }
+}
+
+priv fn set_method(mut ev: Evaluator, set: u32, key: u32, args: [u32]) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let list = ev.doc.tag_a(set)
+    let first = arg(args, 0)
+    let at = place_of(mut ev, list, first, false)
+    let n = ev.doc.len(list)
+    match key {
+        S_HAS => boolean(at < n),
+        S_ADD => {
+            if at == n {
+                ev.doc.append(list, first)
+                check_memory(mut ev)?
+            }
+            set
+        },
+        S_DELETE => {
+            if at < n {
+                remove_item(mut ev, list, at)
+                forget_places(mut ev, list)
+            }
+            boolean(at < n)
+        },
+        S_CLEAR => {
+            ev.doc.truncate(list, 0)
+            forget_places(mut ev, list)
+            0
+        },
+        S_KEYS => new_array(mut ev, items_of(ev, list)),
+        S_VALUES => new_array(mut ev, items_of(ev, list)),
+        S_ENTRIES => {
+            let out: Vec<u32> = []
+            for i in 0..n {
+                let item = ev.doc.item(list, i)
+                out.push(new_array(mut ev, [item, item]))
+            }
+            new_array(mut ev, out)
+        },
+        S_FOR_EACH => {
+            let items = items_of(ev, list)
+            for item in items {
+                call_value(mut ev, first, arg(args, 1), [item, item, set])?
+            }
+            0
+        },
+        _ => {
+            if key < S_UNION || key > S_IS_DISJOINT_FROM {
+                return NO_METHOD
+            }
+            compare_sets(mut ev, items_of(ev, list), first, key)
+        },
+    }
+}
+
+/// `set.union(other)` and the like: `mine` are the items of the set, `other` is a set or a
+/// map (its keys count).
+priv fn compare_sets(mut ev: Evaluator, mine: [u32], other: u32, key: u32) -> u32 {
+    if ev.doc.kind(other) != .Opaque || (ev.doc.tag(other) != TAG_SET && ev.doc.tag(other) != TAG_MAP) {
+        return NO_METHOD
+    }
+    let theirs = items_of(ev, ev.doc.tag_a(other))
+    if ev.doc.tag(other) == TAG_MAP {
+        for i in 0..theirs.len() {
+            theirs[i] = ev.doc.item(theirs[i], 0)
+        }
+    }
+    let common: Vec<u32> = []
+    let only_mine: Vec<u32> = []
+    for item in mine {
+        if find_entry(ev, theirs, item, false) < theirs.len() {
+            common.push(item)
+        } else {
+            only_mine.push(item)
+        }
+    }
+    let only_theirs: Vec<u32> = []
+    for item in theirs {
+        if find_entry(ev, mine, item, false) == mine.len() {
+            only_theirs.push(item)
+        }
+    }
+    if key == S_IS_SUBSET_OF {
+        return boolean(only_mine.len() == 0)
+    }
+    if key == S_IS_SUPERSET_OF {
+        return boolean(only_theirs.len() == 0)
+    }
+    if key == S_IS_DISJOINT_FROM {
+        return boolean(common.len() == 0)
+    }
+    let answer: Vec<u32> = if key == S_INTERSECTION { common } else if key == S_UNION { mine.to_vec() } else { only_mine }
+    if key == S_UNION || key == S_SYMMETRIC_DIFFERENCE {
+        for item in only_theirs {
+            answer.push(item)
+        }
+    }
+    let made = new_array(mut ev, answer)
+    ev.doc.add_tagged(TAG_SET, made, 0)
+}
+
+/// Takes item `at` out of array `list`.
+priv fn remove_item(mut ev: Evaluator, list: u32, at: u64) {
+    let items = items_of(ev, list)
+    let kept: Vec<u32> = []
+    for i in 0..items.len() {
+        if i != at {
+            kept.push(items[i])
+        }
+    }
+    ev.doc.replace_items(list, kept)
+}
+
+/// `Map.groupBy(items, f)`.
+priv fn map_groups(mut ev: Evaluator, given: u32, f: u32) -> u32 needs { std.sys.Fs } fails { Signal } {
+    let items: Vec<u32> = []
+    spread_into(mut ev, given, mut items)?
+    let pairs: Vec<u32> = []
+    for i in 0..items.len() {
+        let index = num_u(mut ev, i)
+        let key = call_value(mut ev, f, 0, [items[i], index])?
+        let at = find_entry(ev, pairs, key, true)
+        if at < pairs.len() {
+            ev.doc.append(ev.doc.item(pairs[at], 1), items[i])
+        } else {
+            let group = new_array(mut ev, [items[i]])
+            pairs.push(new_array(mut ev, [key, group]))
+        }
+    }
+    let list = new_array(mut ev, pairs)
+    ev.doc.add_tagged(TAG_MAP, list, 0)
+}

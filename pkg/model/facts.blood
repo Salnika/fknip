@@ -1,0 +1,118 @@
+namespace fknip.model
+
+/// One import, re-export or other reference to a module found in a file (knip: Import).
+pub struct Import {
+    pub specifier: str
+    /// Absolute path the specifier resolved to; empty when it did not resolve (or is a builtin).
+    pub file_path: str = ""
+    /// The imported name ("default", "*", a named export); empty when there is none.
+    pub identifier: str = ""
+    /// The local name when it differs from `identifier`; empty when there is none.
+    pub alias: str = ""
+    pub at: Pos = Pos {}
+    pub is_type_only: bool = false
+    /// `IMPORT_*` bits.
+    pub modifiers: u32 = 0
+    /// JSDoc tags on the statement, each with its `@`.
+    pub tags: Vec<str> = []
+}
+
+/// A pair of names: an imported or re-exported name and the alias or namespace it gets.
+pub struct Renamed {
+    pub id: str
+    pub alias: str
+}
+
+/// What one file takes from one other file of the project (knip: ImportMaps, as it is
+/// before files are folded together: every set there holds only the importing file).
+/// Every list is a set: no value twice, in first-seen order.
+pub struct Uses {
+    /// Absolute path of the file that is imported.
+    pub path: str
+    /// Reference patterns on what is imported: "name", "ns.member", "alias.sub.member".
+    pub refs: Set<str> = Set.new()
+    /// Names fully consumed with `Object.keys(x)`, `for (k in x)` and the like.
+    pub enumerated: Vec<str> = []
+    /// Names imported as they are.
+    pub import: Vec<str> = []
+    /// Names imported under another local name.
+    pub import_as: Vec<Renamed> = []
+    /// Local names of namespace imports (`import * as ns`).
+    pub import_ns: Vec<str> = []
+    /// Names re-exported as they are (`export { a } from`, `export *` is "*").
+    pub re_export: Vec<str> = []
+    /// Names re-exported under another name.
+    pub re_export_as: Vec<Renamed> = []
+    /// Names under which the whole module is re-exported (`export * as ns from`).
+    pub re_export_ns: Vec<str> = []
+}
+
+/// A member of an exported enum or namespace.
+pub struct ExportMember {
+    pub identifier: str
+    pub kind: SymbolType
+    pub at: Pos
+    pub fix: Option<Fix> = Option.None
+    pub tags: Vec<str> = []
+    pub flags: u32 = 0
+    pub has_refs_in_file: bool = false
+}
+
+/// One exported name of a file (knip: Export).
+pub struct Export {
+    pub identifier: str
+    /// The local name behind the export (`export { local as identifier }`); "default" for
+    /// an anonymous default export.
+    pub binding: str
+    pub kind: SymbolType
+    pub at: Pos
+    pub members: Vec<ExportMember> = []
+    pub tags: Vec<str> = []
+    /// The name is also used inside its own file (only counted when the configuration asks).
+    pub has_refs_in_file: bool = false
+    /// Kept alive by a runtime registration in the module (`customElements.define`).
+    pub is_registered: bool = false
+    /// Exports of the same file whose signature mentions this one: it is used when one of them is.
+    pub referenced_in: Vec<str> = []
+    pub fixes: Vec<Fix> = []
+    pub is_re_export: bool = false
+    pub is_binding_re_export: bool = false
+}
+
+/// A glob import (`import.meta.glob`, `require.context`) to expand into files.
+pub struct ImportGlob {
+    pub patterns: Vec<str>
+    pub base: str = ""
+    pub cwd: str = ""
+    /// Source text of a filter regular expression; empty when there is none.
+    pub filter: str = ""
+    pub analyze_exports: bool = false
+}
+
+/// Everything fknip learns from one source file (knip: FileNode without `importedBy`).
+pub struct FileFacts {
+    /// Exports were not collected (entry files and the like).
+    pub skip_exports: bool = false
+    /// Imports that resolved to files of the project, grouped by target, in first-seen order.
+    pub internal: Vec<Uses> = []
+    /// Imports that resolved to packages.
+    pub external: Vec<Import> = []
+    /// Imports that did not resolve.
+    pub unresolved: Vec<Import> = []
+    /// Every import that resolved to a file of the project, in source order.
+    pub imports: Vec<Import> = []
+    /// Files to add to the program without being entries.
+    pub program_files: Vec<str> = []
+    /// Files to treat as entries (their exports are not analyzed).
+    pub entry_files: Vec<str> = []
+    /// Subpath imports (`#name`) with the file each resolved to (empty when unresolved).
+    pub subpath_imports: Vec<Renamed> = []
+    pub has_subpath_imports: bool = false
+    /// Exports in source order; names are unique.
+    pub exports: Vec<Export> = []
+    /// Groups of names that export the same thing.
+    pub duplicates: Vec<Vec<IssueSymbol>> = []
+    /// Shell scripts found in the file (`execa`, `$` templates, `child_process`).
+    pub scripts: Vec<str> = []
+    pub import_globs: Vec<ImportGlob> = []
+}

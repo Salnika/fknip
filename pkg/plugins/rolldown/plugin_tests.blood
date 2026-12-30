@@ -1,0 +1,59 @@
+namespace fknip.plugins.rolldown
+
+// The expected inputs are what the real knip records for these projects (tools/probe).
+
+/// The inputs of the plugin for the project in `/p`, a line each.
+priv fn inputs_found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("rolldown ") {
+            out.push(line[9..].clone())
+        }
+    }
+    out
+}
+
+test "rolldown: every input" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"rolldown":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/rolldown.config.js", "export default [{ input: 'a.js' }, { input: ['b.js'] }, { input: { c: 'c.js' } }]")?
+        assert inputs_found([])? == [
+            "entry:a.js production",
+            "entry:b.js production",
+            "entry:c.js production",
+            "entry:/p/rolldown.config.js",
+        ]
+    }
+}
+
+/// What a package script uses. The expected values are the real knip's.
+priv fn script_uses(script: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(r#"{"name":"p","devDependencies":{"simple-git-hooks":"2","rolldown":"1"}}"#)?, "/p/package.json")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "rolldown: command lines" {
+    provide { std.sys.MemFs } {
+        assert script_uses("rolldown src/a.js src/b.js")? == [
+            "binary:rolldown",
+            "deferResolveEntry:src/a.js production dir=/p",
+            "deferResolveEntry:src/b.js production dir=/p",
+        ]
+        assert script_uses("rolldown --input src/c.js --input d.js")? == [
+            "binary:rolldown",
+            "deferResolveEntry:src/c.js production dir=/p",
+            "deferResolveEntry:d.js production dir=/p",
+        ]
+        assert script_uses("rolldown -c")? == [
+            "binary:rolldown",
+        ]
+        assert script_uses("rolldown -c r.js")? == [
+            "binary:rolldown",
+            "config:r.js plugin=rolldown",
+        ]
+    }
+}

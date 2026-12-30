@@ -1,0 +1,27 @@
+namespace fknip.glob
+
+/// How a glob is read and matched: the picomatch options fknip needs.
+@derive(Copy, Eq)
+pub struct Options {
+    /// `*`, `?` and `**` also match names that start with a dot (picomatch `dot`).
+    pub dot: bool = false
+    /// Letters match in either case (picomatch `nocase`).
+    pub nocase: bool = false
+    /// A leading `!` is an ordinary character, not a negation (picomatch `nonegate`).
+    pub nonegate: bool = false
+    /// `[!a]` negates the class, as `[^a]` does (picomatch `posix: true`).
+    pub posix: bool = false
+    /// The pattern is tested against the last segment of the path only
+    /// (picomatch `matchBase`, also spelled `basename`).
+    pub match_base: bool = false
+}
+
+/// The default options: no dotfiles, case-sensitive, `!` negates.
+pub fn Options.new() -> Options {
+    Options {}
+}
+
+/// The options knip matches paths with: `{ dot: true }`.
+pub fn Options.dot() -> Options {
+    Options { dot: true }
+}

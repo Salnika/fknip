@@ -1,0 +1,57 @@
+namespace fknip.report
+
+priv fn markdown_location(issue: fknip.model.Issue, cwd: str) -> str {
+    let path = fknip.vfs.relative(cwd, issue.file_path)
+    if !issue.at.is_set() || issue.at.col == 0 {
+        return path
+    }
+    "${path}:${issue.at.line}:${issue.at.col}"
+}
+
+priv fn markdown_symbol(issue: fknip.model.Issue) -> str {
+    issue.symbol.replace("|", "\\|")
+}
+
+/// knip's name for a severity.
+pub fn severity_name(severity: fknip.model.Severity) -> str {
+    match severity {
+        .Error => "error",
+        .Warn => "warn",
+        .Off => "off",
+    }
+}
+
+/// The markdown reporter (knip: `reporters/markdown.ts`): per kind a heading and a table
+/// with name, location and severity, the longest locations first.
+pub fn report_markdown(results: Results, options: fknip.model.Options, env: Env, mut sink: Sink) {
+    let cwd = options.cwd
+    let lines: Vec<str> = ["# Knip report\n"]
+    for kind in included_kinds(options) {
+        let k = results.issues.of(kind)
+        let refs = k.flatten()
+        if refs.len() == 0 {
+            continue
+        }
+        lines.push("## ${kind.title()} (${refs.len()})\n")
+        sort_refs(k, mut refs) { a, b => fknip.text.utf16_len(markdown_symbol(b)).cmp(fknip.text.utf16_len(markdown_symbol(a))) }
+        let name_width = fknip.text.utf16_len(markdown_symbol(k.at(refs[0])))
+        sort_refs(k, mut refs) { a, b => fknip.text.utf16_len(markdown_location(b, cwd)).cmp(fknip.text.utf16_len(markdown_location(a, cwd))) }
+        let location_width = fknip.text.utf16_len(markdown_location(k.at(refs[0]), cwd))
+        if name_width < 4 {
+            name_width = 4
+        }
+        if location_width < 8 {
+            location_width = 8
+        }
+        lines.push("| ${fknip.text.pad_end("Name", name_width, " ")} | ${fknip.text.pad_end("Location", location_width, " ")} | Severity |")
+        lines.push("| :${std.text.repeat("-", name_width - 1)} | :${std.text.repeat("-", location_width - 1)} | :------- |")
+        for r in refs {
+            let issue = k.at(r)
+            let name = fknip.text.pad_end(markdown_symbol(issue), name_width, " ")
+            let location = fknip.text.pad_end(markdown_location(issue, cwd), location_width, " ")
+            lines.push("| ${name} | ${location} | ${fknip.text.pad_end(severity_name(issue.severity), 8, " ")} |")
+        }
+        lines.push("")
+    }
+    sink.write(std.text.join(lines, "\n"))
+}

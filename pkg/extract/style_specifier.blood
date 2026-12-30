@@ -1,0 +1,86 @@
+namespace fknip.extract
+
+// What the style sheet compilers share (knip's `compilers/shared.ts`): reading the
+// specifier of an `@import`, `@use` or `url()`.
+
+/// True for `@scope/pkg` (and not for the `@/` path alias).
+priv fn is_scoped_package(s: str) -> bool {
+    let b: [u8] = s
+    b.len() > 0 && b[0] == '@' && !(b.len() > 1 && b[1] == '/')
+}
+
+/// True for `~pkg`, the webpack way to name a package (and not for `~/`).
+priv fn is_tilde_package(s: str) -> bool {
+    let b: [u8] = s
+    b.len() > 0 && b[0] == '~' && !(b.len() > 1 && b[1] == '/')
+}
+
+/// True when `s` starts with an alias prefix: `@/`, `~` or `#`.
+priv fn is_style_alias(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return false
+    }
+    (b[0] == '@' && b.len() > 1 && b[1] == '/') || b[0] == '~' || b[0] == '#'
+}
+
+/// knip's `hasUrlScheme`: `s` starts like `https:` or `data:`.
+priv fn has_url_scheme(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || !((b[0] | 0x20) >= 'a' && (b[0] | 0x20) <= 'z') {
+        return false
+    }
+    for i in 1..b.len() {
+        let c = b[i]
+        if c == ':' {
+            return true
+        }
+        let letter = (c | 0x20) >= 'a' && (c | 0x20) <= 'z'
+        if !(letter || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-') {
+            return false
+        }
+    }
+    false
+}
+
+/// `spec` as a relative path: `./` is put before a bare name, unless `spec` is already
+/// relative or starts with an alias prefix.
+priv fn ensure_relative(spec: str) -> str {
+    if spec.starts_with(".") || is_style_alias(spec) {
+        return spec.clone()
+    }
+    "./$spec"
+}
+
+/// knip's `getUrlSpecifier`: the path of a `url(...)` that names a file of the project
+/// or a scoped package; empty for remote, absolute, fragment and computed URLs.
+priv fn url_specifier(url: str) -> str {
+    if url.len() == 0 || url.starts_with("/") || url.starts_with("#") || has_url_scheme(url) || std.text.contains(url, "$$") || std.text.contains(url, "#{") || std.text.contains(url, "(") {
+        return ""
+    }
+    let b: [u8] = url
+    let end = b.len()
+    for i in 0..b.len() {
+        if b[i] == '?' || b[i] == '#' {
+            end = i
+            break
+        }
+    }
+    if end == 0 {
+        return ""
+    }
+    let path = own(url[0..end])
+    if is_scoped_package(path) {
+        return path
+    }
+    ensure_relative(path)
+}
+
+/// Appends `import _$N from 'spec';` to `out`, on a new line; `N` counts from `count`.
+priv fn push_style_import(mut out: str, mut count: u64, spec: str) {
+    if out.len() > 0 {
+        out.push("\n")
+    }
+    out.push("import _$$${count} from '$spec';")
+    count += 1
+}

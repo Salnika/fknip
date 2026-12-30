@@ -1,0 +1,70 @@
+namespace fknip.plugins.ember
+
+/// knip: `isEnabled`: an Ember dependency, or `ember-source` as a peer dependency.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool {
+    o.has_enabler() || o.manifest.doc.truthy(o.manifest.doc.get(o.manifest.get("peerDependencies"), "ember-source"))
+}
+
+/// Adds the alias `specifier` for `prefix`, relative to the workspace.
+priv fn add_alias(ctx: fknip.plugins.Ctx, specifier: str, prefix: str, mut out: fknip.plugins.Inputs) {
+    out.push(fknip.plugins.in_dir(fknip.model.to_alias(specifier, [prefix.clone()]), ctx.cwd))
+}
+
+/// knip: `resolveConfig`: the `ember-addon` section of `package.json`: the main file and
+/// the addons kept inside the project (`paths`), which are imported by their name.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let main = ctx.str(ctx.get(config, "main"))
+    if main.len() > 0 {
+        out.push(fknip.plugins.in_production(fknip.model.to_entry_path(fknip.vfs.join(ctx.cwd, main))))
+    }
+    for path in ctx.strs(ctx.get(config, "paths")) {
+        out.entry(fknip.vfs.join(path, "index.js"))
+        out.production_entry(fknip.vfs.join(path, "{addon,app}/**/*.{js,ts,gjs,gts}"))
+        let manifest = read_manifest(mut ctx, fknip.vfs.join3(ctx.cwd, path, "package.json"))
+        let name = ctx.str(ctx.get(manifest, "name"))
+        if name.len() > 0 {
+            add_alias(ctx, name, fknip.vfs.join3(ctx.cwd, path, "addon"), mut out)
+            add_alias(ctx, "$name/*", fknip.vfs.join3(ctx.cwd, path, "addon/*"), mut out)
+        }
+    }
+}
+
+/// knip: `resolve`: the names an application or an addon is imported by, and what the
+/// installed addons bring.
+pub fn resolve(mut ctx: fknip.plugins.Ctx, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    out.ignore("^@embroider/virtual($$|/)", .Dependencies)
+    out.project("!blueprints/*/files/**")
+    let name = ctx.str(ctx.get(ctx.manifest, "name"))
+    if ctx.truthy(ctx.get(ctx.manifest, "exports")) {
+        // A package with `exports` is a v2 one, imported through them.
+    } else if is_addon(ctx, ctx.manifest) {
+        add_alias(ctx, "dummy/tests/*", "./tests/*", mut out)
+        add_alias(ctx, "dummy/*", "./tests/dummy/app/*", mut out)
+        out.ignore("dummy", .Dependencies)
+        out.production_entry("app/**/*.{js,ts,gjs,gts}")
+    } else if name.len() > 0 {
+        add_alias(ctx, "$name/tests/*", "./tests/*", mut out)
+        add_alias(ctx, "$name/*", "./app/*", mut out)
+    }
+    add_addon_inputs(mut ctx, mut out)
+}
+
+/// knip: `resolveOutDirs`: a v2 addon is built from `src` to `dist`.
+pub fn resolve_out_dirs(o: fknip.plugins.EnableOptions, mut out: Vec<fknip.resolve.OutDirMap>) {
+    if o.has_dependency("@embroider/addon-dev") {
+        out.push(fknip.resolve.OutDirMap { src_dir: fknip.vfs.join(o.cwd, "src"), out_dir: fknip.vfs.join(o.cwd, "dist") })
+    }
+}
+
+/// knip: `registerCompilers`: files with `<template>` tags.
+pub fn register_compilers(mut setup: fknip.plugins.CompilerSetup) {
+    if setup.has_dependency("ember-cli") || setup.has_dependency("ember-source") || setup.all_dependencies.contains("ember-source") {
+        setup.register(".gjs", 0)
+        setup.register(".gts", 0)
+    }
+}
+
+/// The compiler of `.gjs` and `.gts` files.
+pub fn compile(local: u32, data: str, source: str, path: str) -> str {
+    compile_template_tag(source)
+}

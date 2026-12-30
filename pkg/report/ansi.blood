@@ -1,0 +1,253 @@
+namespace fknip.report
+
+/// The character knip puts where it cut a cell.
+pub const ELLIPSIS: str = "…"
+
+/// The expression Node's `stripVTControlCharacters` removes.
+priv const ANSI_PATTERN: str = r"[\u001B\u009B][[\]()#;?]*(?:(?:(?:(?:;[-a-zA-Z\d\/\#&.:=?%@~_]+)*|[a-zA-Z\d]+(?:;[-a-zA-Z\d\/\#&.:=?%@~_]*)*)?(?:\u0007|\u001B\u005C|\u009C))|(?:(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))"
+
+/// True when `text` may hold a terminal escape sequence: it has an ESC or a CSI character.
+priv fn has_escape(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if b[i] == 0x1b {
+            return true
+        }
+        if b[i] == 0xc2 && i + 1 < b.len() && b[i + 1] == 0x9b {
+            return true
+        }
+    }
+    false
+}
+
+/// The end of the colour sequence (`ESC [ digits and semicolons m`) that starts at byte
+/// `at` of `b`, or `at` when there is none. This is knip's `CONTROL_CHARACTERS`.
+priv fn color_sequence_end(b: [u8], at: u64) -> u64 {
+    if at + 2 >= b.len() || b[at] != 0x1b || b[at + 1] != '[' {
+        return at
+    }
+    let i = at + 2
+    while i < b.len() && ((b[i] >= '0' && b[i] <= '9') || b[i] == ';') {
+        i += 1
+    }
+    if i == at + 2 || i >= b.len() || b[i] != 'm' {
+        return at
+    }
+    i + 1
+}
+
+/// `stripVTControlCharacters(text)`: the text without terminal escape sequences.
+pub fn strip_ansi(text: str) -> str {
+    if !has_escape(text) {
+        return owned(text)
+    }
+    // The sequences fknip writes itself are colours; anything else goes the long way.
+    let b: [u8] = text
+    let out = ""
+    let simple = true
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < b.len() {
+        if b[i] == 0x1b {
+            let end = color_sequence_end(b, i)
+            if end == i {
+                simple = false
+                break
+            }
+            out.push(text[from..i])
+            i = end
+            from = end
+            continue
+        }
+        if b[i] == 0xc2 && i + 1 < b.len() && b[i + 1] == 0x9b {
+            simple = false
+            break
+        }
+        i += 1
+    }
+    if simple {
+        out.push(text[from..])
+        return out
+    }
+    let .Ok(re) = try fknip.text.JsRegex.compile(ANSI_PATTERN, "g") else {
+        return owned(text)
+    }
+    re.replace_all(text, "")
+}
+
+/// The width of `text` as knip measures it: its length in UTF-16 units once the escape
+/// sequences are gone.
+pub fn visible_len(text: str) -> u64 {
+    if !has_escape(text) {
+        return fknip.text.utf16_len(text)
+    }
+    fknip.text.utf16_len(strip_ansi(text))
+}
+
+/// A piece of a text being cut: one character, or one colour sequence.
+@derive(Copy)
+priv struct Part {
+    priv start: u32
+    priv end: u32
+    priv is_sequence: bool
+    /// Only one of the two UTF-16 units of the character is kept.
+    priv half: bool = false
+}
+
+/// What half a character comes out as. JavaScript cuts texts between UTF-16 units; the
+/// half of a pair that is left is written to a stream as U+FFFD.
+priv const HALF_CHARACTER: str = "\u{FFFD}"
+
+/// Adds the text of part `p` to `out`.
+priv fn push_part(mut out: str, text: str, p: Part) {
+    if p.half {
+        out.push(HALF_CHARACTER)
+    } else {
+        out.push(text[p.start.to_u64()..p.end.to_u64()])
+    }
+}
+
+/// Splits `text` into characters and colour sequences.
+priv fn parts_of(text: str) -> Vec<Part> {
+    let b: [u8] = text
+    let parts: Vec<Part> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let end = color_sequence_end(b, i)
+        if end > i {
+            parts.push(Part { start: i.to_u32(), end: end.to_u32(), is_sequence: true })
+            i = end
+            continue
+        }
+        let next = i + 1
+        while next < b.len() && (b[next] & 0xc0) == 0x80 {
+            next += 1
+        }
+        parts.push(Part { start: i.to_u32(), end: next.to_u32(), is_sequence: false })
+        i = next
+    }
+    parts
+}
+
+/// The UTF-16 length of the character `p` of `text` (2 outside the basic plane).
+priv fn part_units(p: Part) -> u64 {
+    if p.end - p.start == 4 { 2 } else { 1 }
+}
+
+/// knip's `truncate`: `text` cut at its end to `width` visible characters, the last one
+/// being an ellipsis. Colour sequences are kept, also those after the cut. A text that
+/// fits comes back unchanged.
+///
+/// Widths count UTF-16 units; a character outside the basic plane counts 2, and when the
+/// cut falls in its middle U+FFFD stands for the half that is kept.
+pub fn truncate(text: str, width: u64) -> str {
+    if visible_len(text) <= width {
+        return owned(text)
+    }
+    let limit = if width > 0 { width - 1 } else { 0 }
+    let parts = parts_of(text)
+    let kept: Vec<Part> = []
+    let seen: u64 = 0
+    let truncated = false
+    for p in parts {
+        if p.is_sequence {
+            kept.push(p)
+            continue
+        }
+        if seen >= limit {
+            truncated = true
+        } else if seen + part_units(p) > limit {
+            truncated = true
+            kept.push(Part { start: p.start, end: p.end, is_sequence: false, half: true })
+        } else {
+            kept.push(p)
+        }
+        seen += part_units(p)
+    }
+    if !truncated {
+        return owned(text)
+    }
+    let out = ""
+    let n = kept.len()
+    let tail_is_sequence = n == 0 || kept[n - 1].is_sequence
+    let body_end = if tail_is_sequence && n > 0 { n - 1 } else { n }
+    for i in 0..body_end {
+        push_part(mut out, text, kept[i])
+    }
+    out.push(ELLIPSIS)
+    if tail_is_sequence && n > 0 {
+        push_part(mut out, text, kept[n - 1])
+    }
+    out
+}
+
+/// knip's `truncateStart`: `text` cut at its start to `width` visible characters, the first
+/// one being an ellipsis. Colour sequences are kept, also those before the cut.
+pub fn truncate_start(text: str, width: u64) -> str {
+    if visible_len(text) <= width {
+        return owned(text)
+    }
+    let limit = if width > 0 { width - 1 } else { 0 }
+    let parts = parts_of(text)
+    // From the end: keep every sequence and the last `limit` characters.
+    let keep: Vec<bool> = Vec.filled(parts.len(), false)
+    let seen: u64 = 0
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if parts[i].is_sequence {
+            keep[i] = true
+            continue
+        }
+        if seen < limit {
+            keep[i] = true
+            if seen + part_units(parts[i]) > limit {
+                parts[i].half = true
+            }
+        }
+        seen += part_units(parts[i])
+    }
+    if seen <= limit {
+        return owned(text)
+    }
+    let out = ""
+    let first = true
+    for j in 0..parts.len() {
+        if !keep[j] {
+            continue
+        }
+        if first {
+            first = false
+            if parts[j].is_sequence {
+                push_part(mut out, text, parts[j])
+                out.push(ELLIPSIS)
+            } else {
+                out.push(ELLIPSIS)
+                push_part(mut out, text, parts[j])
+            }
+            continue
+        }
+        push_part(mut out, text, parts[j])
+    }
+    out
+}
+
+/// How a cell is placed in its column.
+@derive(Copy, Eq)
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// knip's `pad`: `text` filled up with `fill` to `width` visible characters. Escape
+/// sequences in `text` do not count.
+pub fn pad(text: str, width: u64, fill: str, align: Align) -> str {
+    let length = fknip.text.utf16_len(text)
+    let target = width + (length - visible_len(text))
+    match align {
+        .Right => fknip.text.pad_start(text, target, fill),
+        .Center => fknip.text.pad_end(fknip.text.pad_start(text, (length + target) / 2, fill), target, fill),
+        .Left => fknip.text.pad_end(text, target, fill),
+    }
+}

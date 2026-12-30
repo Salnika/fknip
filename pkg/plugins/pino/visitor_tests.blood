@@ -1,0 +1,88 @@
+namespace fknip.plugins.pino
+
+/// The per-file analysis with this visitor only.
+priv struct TransportVisitor {}
+
+impl fknip.extract.Host for TransportVisitor {
+    fn wants(_h: Self, kind: fknip.syntax.Kind) -> bool {
+        visitor_kinds().contains(kind)
+    }
+    fn visit(_h: Self, ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut ctx: fknip.extract.VisitContext) {
+        visit(ast, src, path, n, mut ctx)
+    }
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// The targets of transports in `source`, as `<specifier> <position> <modifiers>`: what
+/// it imports, the packages `pino` and `other` left out.
+priv fn targets(path: str, source: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let scratch = fknip.extract.Scratch.new()
+        let facts = fknip.extract.analyze(mut scratch, TransportVisitor {}, path, source, fknip.extract.Params {}) { _specifier, _from =>
+            fknip.model.Resolved { found: true, path: "/p/x.ts" }
+        }
+        let out: Vec<str> = []
+        for i in facts.imports {
+            if i.specifier != "pino" && i.specifier != "other" {
+                out.push("${i.specifier} ${i.at.pos} ${i.modifiers}")
+            }
+        }
+        out
+    }
+}
+
+// The expected values are the real knip's for the same files: 4 is ENTRY.
+
+test "visit: every way to name the target of a transport" {
+    let source = r#"import pino, { transport as t, type Logger } from 'pino';
+import { transport } from 'other';
+const dev = true, base = {};
+pino({ transport: { target: 'pino-pretty', options: {} }, level: 'x' });
+pino({ transport: dev ? { target: './a.js' } : { targets: [{ target: 'pino-x' }, { level: 'y' }, ...base, { target: `pino-t` }] } });
+pino({ ...(dev && { transport: { target: 'spread-and' } }), ...(dev ? { transport: { target: 'spread-a' } } : { transport: { target: 'spread-b' } }), ...({ transport: { target: 'cast' } } as any) });
+pino({ ['transport']: { target: 'computed' }, 'transport': { target: 'quoted' } });
+pino({ transport: { ['target']: 'computed2', 'target': 'quoted2', pipeline: [{ target: 'pipe-1' }, { target: 'pipe-2' }] } });
+pino.transport({ target: './w.js', targets: [{ target: 'multi' }] });
+pino['transport']({ target: 'no-computed' });
+pino.child({ target: 'no-child', transport: { target: 'no-child2' } });
+t({ target: 'named', pipeline: [{ target: './p/q.js' }] });
+transport({ target: 'not-ours' });
+pino(base, { transport: { target: 'second-arg' } });
+pino(dev ? { transport: { target: 'cond-arg' } } : {});
+new pino({ transport: { target: 'new-expr' } });
+"#
+    assert targets("/p/a.ts", source) == [
+        "pino-pretty 150 0",
+        "./a.js 229 4",
+        "pino-x 264 0",
+        "pino-t 311 0",
+        "spread-and 370 0",
+        "spread-a 422 0",
+        "spread-b 462 0",
+        "cast 506 0",
+        "pipe-1 700 0",
+        "pipe-2 722 0",
+        "./w.js 765 4",
+        "multi 795 0",
+        "named 940 0",
+        "./p/q.js 970 4",
+    ]
+}
+
+test "visit: a required module, the first name counts" {
+    let source = r#"const log = require('pino'); const p2 = require(`pino`); const { transport } = require('pino');
+log({ transport: { target: 'from-require' } }); p2({ transport: { target: 'second-name' } }); log.transport({ target: 'log-t' }); transport({ target: 'destructured' });
+"#
+    assert targets("/p/b.cjs", source) == ["from-require 123 0", "log-t 214 0"]
+}
+
+test "visit: neither another package nor a namespace import" {
+    let source = r#"pino({ transport: { target: 'before' } }); import pino from 'other'; import * as ns from 'pino'; ns.pino({ transport: { target: 'ns' } }); ns({transport:{target:'ns2'}});
+"#
+    assert targets("/p/c.js", source) == []
+}

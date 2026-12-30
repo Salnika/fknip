@@ -1,0 +1,124 @@
+namespace fknip.plugins.node
+
+// knip's `createFsPromisesGlobVisitor`: `glob("src/**/*.ts")` of `node:fs/promises`
+// counts as an import of the files it matches.
+
+/// The node kinds the visitor looks at.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    [.ImportDeclaration, .VariableDeclarator, .CallExpression]
+}
+
+priv fn is_fs_promises(module: str) -> bool {
+    module == "node:fs/promises" || module == "fs/promises"
+}
+
+/// The text of a string literal or of a template literal without `${}`.
+priv fn literal_text(ast: fknip.syntax.Ast, src: str, n: u32) -> Option<str> {
+    fknip.plugins.string_value(fknip.plugins.ConfigSource { ast, src, path: "" }, n)
+}
+
+/// knip: the visitor's handlers. What a file imports from `fs/promises` is remembered
+/// in the notes of the file: `glob` for local names of the `glob` function, `fs` for
+/// names of the whole module.
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    let kind = ast.kind(n)
+    if kind == .ImportDeclaration {
+        if !is_fs_promises(ast.string_value(src, ast.child(n, .Source))) {
+            return
+        }
+        for specifier in ast.list(n, .Specifiers) {
+            let local = ast.name(src, ast.child(specifier, .Local))
+            if ast.kind(specifier) == .ImportNamespaceSpecifier {
+                fknip.plugins.note(mut vc, "node.fs", local)
+            } else if ast.kind(specifier) == .ImportSpecifier && ast.is_ident(src, ast.child(specifier, .Imported), "glob") {
+                fknip.plugins.note(mut vc, "node.glob", local)
+            }
+        }
+    } else if kind == .VariableDeclarator {
+        let init = ast.child(n, .Init)
+        if ast.kind(init) != .CallExpression || !ast.is_ident(src, ast.child(init, .Callee), "require") {
+            return
+        }
+        let args = ast.list(init, .Arguments)
+        if args.len() == 0 || !is_fs_promises(literal_text(ast, src, args[0]) ?? "") {
+            return
+        }
+        let id = ast.child(n, .Id)
+        if ast.kind(id) == .Identifier {
+            fknip.plugins.note(mut vc, "node.fs", ast.name(src, id))
+        } else if ast.kind(id) == .ObjectPattern {
+            let file = fknip.plugins.ConfigSource { ast, src, path }
+            for property in ast.list(id, .Properties) {
+                let value = ast.child(property, .Value)
+                if ast.kind(property) == .Property && fknip.plugins.property_is(file, property, "glob") && ast.kind(value) == .Identifier {
+                    fknip.plugins.note(mut vc, "node.glob", ast.name(src, value))
+                }
+            }
+        }
+    } else if kind == .CallExpression {
+        glob_call(ast, src, path, n, mut vc)
+    }
+}
+
+/// A call of `glob` with patterns that can be read: a string or an array of strings,
+/// none negated, and no option but a literal `cwd`.
+priv fn glob_call(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    let callee = ast.child(n, .Callee)
+    let is_glob = ast.kind(callee) == .Identifier && fknip.plugins.noted(vc, "node.glob", ast.name(src, callee))
+    if !is_glob && ast.kind(callee) == .MemberExpression && !ast.has_flag(callee, fknip.syntax.FLAG_COMPUTED) {
+        let object = ast.child(callee, .Object)
+        let property = ast.child(callee, .Property)
+        is_glob = ast.kind(object) == .Identifier && fknip.plugins.noted(vc, "node.fs", ast.name(src, object)) && ast.is_ident(src, property, "glob")
+    }
+    if !is_glob {
+        return
+    }
+    let args = ast.list(n, .Arguments)
+    if args.len() == 0 {
+        return
+    }
+    let patterns: Vec<str> = []
+    if literal_text(ast, src, args[0]) is .Some(text) {
+        patterns.push(text)
+    } else if ast.kind(args[0]) == .ArrayExpression {
+        for element in ast.list(args[0], .Elements) {
+            let .Some(text) = literal_text(ast, src, element) else {
+                return
+            }
+            patterns.push(text)
+        }
+    }
+    if patterns.len() == 0 {
+        return
+    }
+    for pattern in patterns {
+        if pattern.starts_with("!") {
+            return
+        }
+    }
+    let cwd = "."
+    if args.len() > 1 {
+        let options = args[1]
+        if ast.kind(options) != .ObjectExpression {
+            return
+        }
+        let file = fknip.plugins.ConfigSource { ast, src, path }
+        let properties = ast.list(options, .Properties)
+        if properties.len() > 1 {
+            return
+        }
+        for property in properties {
+            if ast.kind(property) != .Property || ast.has_flag(property, fknip.syntax.FLAG_COMPUTED) || !fknip.plugins.property_is(file, property, "cwd") {
+                return
+            }
+        }
+        let cwd_node = fknip.plugins.find_property(file, options, "cwd")
+        if cwd_node != 0 {
+            let .Some(text) = literal_text(ast, src, cwd_node) else {
+                return
+            }
+            cwd = text
+        }
+    }
+    vc.add_import_glob(fknip.model.ImportGlob { patterns, cwd })
+}

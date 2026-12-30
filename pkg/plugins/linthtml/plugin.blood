@@ -1,0 +1,12 @@
+namespace fknip.plugins.linthtml
+
+/// knip: `resolveConfig`: the configurations it extends and the plugins.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for key in ["extends", "plugins"] {
+        for id in ctx.one_or_many(ctx.get(config, key)) {
+            if ctx.is_str(id) {
+                out.module(ctx.str(id))
+            }
+        }
+    }
+}

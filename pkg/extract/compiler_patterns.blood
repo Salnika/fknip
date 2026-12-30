@@ -1,0 +1,107 @@
+namespace fknip.extract
+
+// The regular expressions of the compilers (knip's `compilers/*.ts`), as source and
+// flags for `fknip.text.JsRegex.compile`.
+
+/// A regular expression that is not compiled yet.
+priv struct Pattern {
+    source: str
+    flags: str
+}
+
+/// Compiles `p`. `None` does not happen: the tests compile every pattern of this file.
+priv fn compiled(p: Pattern) -> Option<fknip.text.JsRegex> {
+    if (try fknip.text.JsRegex.compile(p.source, p.flags)) is .Ok(re) {
+        return .Some(re)
+    }
+    .None
+}
+
+/// Markdown: a fenced code block. The closing fence is at least as long as the opening one; a block without one runs to the end.
+priv const FENCED_CODE_BLOCK: Pattern = Pattern { source: "^[^`~\\n]*(`{3,}|~{3,})[^`\\n]*\\n[\\s\\S]*?(?:^[ \\t>]*\\1[`~]*[ \\t]*$$|(?![\\s\\S]))", flags: "gm" }
+
+/// Markdown: inline code.
+priv const INLINE_CODE: Pattern = Pattern { source: "(`+)[^`]+\\1", flags: "g" }
+
+/// A `<script>` block: group 1 is the attributes, group 2 the body. A `>` inside a quoted attribute value does not end the tag.
+priv const SCRIPT_BLOCK: Pattern = Pattern { source: "<script(?=[\\s/>])((?:[^>\"']|\"[^\"]*\"|'[^']*')*)(?<!\\/)>([\\s\\S]*?)<\\/script>", flags: "gi" }
+
+/// A `<style>` block: group 1 is the attributes, group 2 the body.
+priv const STYLE_BLOCK: Pattern = Pattern { source: "<style(?![\\w-])((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>([\\s\\S]*?)<\\/style>", flags: "gi" }
+
+/// An HTML comment, or a `<script>`/`<style>` element (group 1) with its attributes (group 2).
+priv const SRC_BLOCK: Pattern = Pattern { source: "<!--[\\s\\S]*?-->|<(script|style)(?=[\\s/>])((?:[^>\"']|\"[^\"]*\"|'[^']*')*?)(?:\\/>|>[\\s\\S]*?<\\/\\1\\s*>)", flags: "g" }
+
+/// The `lang="..."` attribute of a tag.
+priv const LANG_ATTRIBUTE: Pattern = Pattern { source: "\\blang\\s*=\\s*[\"']([^\"']+)[\"']", flags: "i" }
+
+/// A `/* */` comment.
+priv const BLOCK_COMMENT: Pattern = Pattern { source: "\\/\\*[\\s\\S]*?\\*\\/", flags: "g" }
+
+/// A line that is a `//` comment.
+priv const LINE_COMMENT: Pattern = Pattern { source: "^[ \\t]*\\/\\/.*$$", flags: "gm" }
+
+/// An `import ... "x"` declaration or an `import("x")` call, up to the closing quote or parenthesis.
+priv const IMPORT_STATEMENT: Pattern = Pattern { source: "(?<![.\\w$$#])import\\b(?!\\s*\\.)(?:\\s*\\(\\s*['\"][^'\"]+['\"][^)]*\\)|(?!\\s*\\()[^'\"]+['\"][^'\"]+['\"])", flags: "g" }
+
+/// The front matter at the start of a document: group 1 is what is between the `---` lines.
+priv const FRONTMATTER: Pattern = Pattern { source: "^---\\r?\\n([\\s\\S]*?)\\r?\\n---", flags: "" }
+
+/// MDX: an import at the start of a line.
+priv const MDX_IMPORT: Pattern = Pattern { source: "^import[^'\"]+['\"][^'\"]+['\"]", flags: "gm" }
+
+/// MDX: `export { names } from "x"` at the start of a line.
+priv const MDX_RE_EXPORT: Pattern = Pattern { source: "^export\\s*\\{([^}]*)\\}\\s*from\\s*(['\"][^'\"]+['\"])", flags: "gm" }
+
+/// The ` as alias` part of an export specifier.
+priv const MDX_AS_ALIAS: Pattern = Pattern { source: "\\s+as\\s+[\\w$$]+", flags: "g" }
+
+/// The word `default`.
+priv const MDX_DEFAULT: Pattern = Pattern { source: "\\bdefault\\b", flags: "" }
+
+/// Less: a string or a comment (skipped), or `@import (options) url(x)` (group 1) or `@import "x"` (group 2).
+priv const LESS_IMPORT: Pattern = Pattern { source: "\"(?:\\\\(?:\\r\\n|[\\s\\S]|$$)|[^\"\\\\\\r\\n\\f])*(?:\"|[\\r\\n\\f]|$$)|'(?:\\\\(?:\\r\\n|[\\s\\S]|$$)|[^'\\\\\\r\\n\\f])*(?:'|[\\r\\n\\f]|$$)|\\/\\*[\\s\\S]*?(?:\\*\\/|$$)|\\/\\/[^\\r\\n]*|@import\\s+(?:\\([^)]*\\)\\s+)?(?:url\\(\\s*['\"]?([^'\")\\s]+)['\"]?\\s*\\)|['\"]([^'\"]+)['\"])", flags: "g" }
+
+/// Stylus: a string or a comment (skipped), or `@import "x"` / `@require "x"` (group 1).
+priv const STYLUS_IMPORT: Pattern = Pattern { source: "\"(?:\\\\(?:\\r\\n|[\\s\\S]|$$)|[^\"\\\\\\r\\n\\f])*(?:\"|[\\r\\n\\f]|$$)|'(?:\\\\(?:\\r\\n|[\\s\\S]|$$)|[^'\\\\\\r\\n\\f])*(?:'|[\\r\\n\\f]|$$)|\\/\\*[\\s\\S]*?(?:\\*\\/|$$)|\\/\\/[^\\r\\n]*|@(?:import|require)\\s+['\"]([^'\"]+)['\"]", flags: "g" }
+
+/// Sass: a string or a comment, or `@use`/`@import`/`@forward`/`load-css(` with its URL (group 1 is a `pkg:` prefix, group 2 the URL), or `url(x)` (group 3 quoted, group 4 bare).
+priv const SCSS_DEPENDENCY: Pattern = Pattern { source: "\"(?:\\\\(?:\\r\\n|[\\s\\S]|$$)|[^\"\\\\\\r\\n\\f])*(?:\"|[\\r\\n\\f]|$$)|'(?:\\\\(?:\\r\\n|[\\s\\S]|$$)|[^'\\\\\\r\\n\\f])*(?:'|[\\r\\n\\f]|$$)|\\/\\*[\\s\\S]*?(?:\\*\\/|$$)|\\/\\/[^\\r\\n]*(?:[\\r\\n]|$$)|(?:@(?:use|import|forward)\\s+|@include\\s+(?:[\\w-]+\\.)?load-css\\(\\s*)['\"](pkg:)?([^'\"]+)['\"](?!\\s*\\+)|url\\(\\s*(?:[\"']([^\"'\\r\\n]*)[\"']|([^'\")\\s]+))\\s*\\)", flags: "g" }
+
+/// Anything but white space and commas.
+priv const NOT_SPACE_OR_COMMA: Pattern = Pattern { source: "[^\\s,]", flags: "" }
+
+/// A URL scheme at the start (`https:`, `data:`).
+priv const URL_SCHEME: Pattern = Pattern { source: "^[a-z][a-z\\d+.-]*:", flags: "i" }
+
+/// HTML: a comment, an element whose content is raw text (group 1 name, 2 attributes, 3 content), or any other start tag (group 4 name, 5 attributes).
+priv const HTML_TAG: Pattern = Pattern { source: "<!--(?:>|.*?-->)|<(script|style|title|textarea|iframe|xmp|noembed|noframes)(?=[\\s/>])((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>(.*?)(?:<\\/\\1\\s*>|$$)|<([a-z][^\\s/>]*)(?=[\\s/>])((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>", flags: "gis" }
+
+/// HTML: one attribute: group 1 the name, then the value in double quotes (2), single quotes (3) or bare (4).
+priv const HTML_ATTRIBUTE: Pattern = Pattern { source: "([^\\s=/>]+)(?:\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+)))?", flags: "g" }
+
+/// HTML: a character reference: decimal (1), hexadecimal (2) or one of five names (3).
+priv const HTML_REFERENCE: Pattern = Pattern { source: "&(?:#(\\d+);?|#[xX]([\\da-fA-F]+);?|(amp|lt|gt|quot|apos);)", flags: "g" }
+
+/// A path that ends like a style sheet.
+priv const STYLESHEET_PATH: Pattern = Pattern { source: "\\.(?:css|less|sass|scss|styl|stylus|pcss|postcss|sss)(?:$$|[?#])", flags: "i" }
+
+/// An HTML comment.
+priv const HTML_COMMENT: Pattern = Pattern { source: "<!--[\\s\\S]*?-->", flags: "g" }
+
+/// An `import("x")` call, comments allowed around the parenthesis.
+priv const DYNAMIC_IMPORT: Pattern = Pattern { source: "(?<![.\\w$$#])import(?:\\s|\\/\\/[^\\r\\n\\u2028\\u2029]*(?:[\\r\\n\\u2028\\u2029]|$$)|\\/\\*[\\s\\S]*?(?:\\*\\/|$$))*\\((?:\\s|\\/\\/[^\\r\\n\\u2028\\u2029]*(?:[\\r\\n\\u2028\\u2029]|$$)|\\/\\*[\\s\\S]*?(?:\\*\\/|$$))*(?:\"(?:\\\\[\\s\\S]|[^\"\\\\])*\"|'(?:\\\\[\\s\\S]|[^'\\\\])*'|`(?:\\\\[\\s\\S]|[^`\\\\$$]|\\$$(?!\\{))*`)[^)]*\\)", flags: "g" }
+
+/// Svelte: a `{...}` expression of the template, braces nested up to three deep.
+priv const SVELTE_EXPRESSION: Pattern = Pattern { source: "{(?:[^{}]|{(?:[^{}]|{[^{}]*})*})*}", flags: "g" }
+
+/// JavaScript: a string, a template without `${}` or a comment.
+priv const JS_NON_CODE: Pattern = Pattern { source: "\"(?:\\\\[\\s\\S]|[^\"\\\\])*\"|'(?:\\\\[\\s\\S]|[^'\\\\])*'|`(?:\\\\[\\s\\S]|[^`\\\\$$]|\\$$(?!\\{))*`|\\/\\/[^\\r\\n\\u2028\\u2029]*|\\/\\*[\\s\\S]*?(?:\\*\\/|$$)", flags: "g" }
+
+/// An `import("x")` type in a comment: group 1 is the specifier.
+priv const COMMENT_IMPORT_CALL: Pattern = Pattern { source: "import\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)", flags: "g" }
+
+/// Every pattern of this file, for the tests.
+priv fn all_patterns() -> Vec<Pattern> {
+    [FENCED_CODE_BLOCK, INLINE_CODE, SCRIPT_BLOCK, STYLE_BLOCK, SRC_BLOCK, LANG_ATTRIBUTE, BLOCK_COMMENT, LINE_COMMENT, IMPORT_STATEMENT, FRONTMATTER, MDX_IMPORT, MDX_RE_EXPORT, MDX_AS_ALIAS, MDX_DEFAULT, LESS_IMPORT, STYLUS_IMPORT, SCSS_DEPENDENCY, NOT_SPACE_OR_COMMA, URL_SCHEME, HTML_TAG, HTML_ATTRIBUTE, HTML_REFERENCE, STYLESHEET_PATH, HTML_COMMENT, DYNAMIC_IMPORT, SVELTE_EXPRESSION, JS_NON_CODE, COMMENT_IMPORT_CALL]
+}

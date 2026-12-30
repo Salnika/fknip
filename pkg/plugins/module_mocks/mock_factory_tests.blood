@@ -1,0 +1,51 @@
+namespace fknip.plugins.module_mocks
+
+/// The per-file analysis with the mock visitors of Vitest and Rstest only.
+priv struct MockVisitors {}
+
+impl fknip.extract.Host for MockVisitors {
+    fn wants(_h: Self, kind: fknip.syntax.Kind) -> bool {
+        visitor_kinds().contains(kind)
+    }
+    fn visit(_h: Self, ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut ctx: fknip.extract.VisitContext) {
+        fknip.plugins.vitest.visit(ast, src, path, n, mut ctx)
+        fknip.plugins.rstest.visit(ast, src, path, n, mut ctx)
+    }
+    fn compile(_h: Self, _ext: str, _source: str, _path: str) -> Option<str> {
+        .None
+    }
+    fn compiles(_h: Self, _ext: str, _path: str) -> bool {
+        false
+    }
+}
+
+/// What `source` imports, as `<specifier> <modifiers>`, in the order of the text.
+priv fn imported(source: str) -> Vec<str> {
+    provide { std.sys.MemFs } {
+        let scratch = fknip.extract.Scratch.new()
+        let facts = fknip.extract.analyze(mut scratch, MockVisitors {}, "/p/a.test.ts", source, fknip.extract.Params {}) { _specifier, _from =>
+            fknip.model.Resolved { found: true, path: "/p/x.ts" }
+        }
+        let out: Vec<str> = []
+        for i in facts.imports {
+            out.push("${i.specifier} ${i.modifiers}")
+        }
+        out
+    }
+}
+
+// The expected values are the real knip's for the same text: 32 is SIDE_EFFECTS, 320
+// what an `import()` that nothing handles counts as.
+
+test "visit: only a factory that lists the whole module makes the import one for side effects" {
+    assert imported("import { vi } from \"vitest\"; vi.mock(import(\"./m1\"), () => ({ a: 1 })); vi.mock(import(\"./m2\"), () => ({ ...x })); vi.mock(import(\"./m3\"), async () => ({})); vi.mock(import(\"./m4\"), o => ({})); vi.mock(import(\"./m5\"), () => { return {}; }); vi.mock(\"./m6\", () => ({})); vi.doMock(import(\"./m7\"), () => ({})); vi[\"mock\"](import(\"./m8\"), () => ({})); vi.mock(import(\"./m9\"));") == ["vitest 0", "./m1 32", "./m2 320", "./m3 320", "./m4 320", "./m5 320", "./m7 320", "./m8 320", "./m9 320"]
+}
+
+test "visit: the object may be imported under another name, or be hidden by a local one" {
+    assert imported("import { vi as v } from \"vitest\"; v.mock(import(`./m1`), () => ({})); { const v = 1; v.mock(import(\"./m2\"), () => ({})); } vi.mock(import(\"./m3\"), () => ({}));") == ["vitest 0", "./m1 32", "./m2 320", "./m3 320"]
+}
+
+test "visit: each test runner has its own objects and methods" {
+    assert imported("import { rs, rstest as r } from \"@rstest/core\"; rs.mock(import(\"./m1\"), () => ({})); r.doMock(import(\"./m2\"), () => ({ b: 2 })); r.unmock(import(\"./m3\"), () => ({}));") == ["@rstest/core 0", "@rstest/core 0", "./m1 32", "./m2 32", "./m3 320"]
+    assert imported("import * as t from \"vitest\"; import { rs } from \"vitest\"; t.vi.mock(import(\"./m1\"), () => ({})); rs.mock(import(\"./m2\"), () => ({}));") == ["vitest 0", "vitest 0", "./m1 320", "./m2 320"]
+}

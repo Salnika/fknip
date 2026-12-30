@@ -1,0 +1,182 @@
+namespace fknip.plugins.vite
+
+/// What the plugin `plugin` answers for the project in `/p`, then the load errors. The
+/// expected values below are the real knip's for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") {
+            out.push("${line[plugin.len() + 1..]}")
+        } else if line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: Babel plugins and the MDX provider in the options of Vite plugins" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vite":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"import react from "@vitejs/plugin-react"; import { babel as b } from "vite-plugin-babel/x"; import mdx from "@mdx-js/rollup"; import swc from "@vitejs/plugin-react-swc"; export default { plugins: [react({ babel: { plugins: ["styled", ["@babel/transform-runtime", {}]], presets: ["env"] } }), b({ plugins: ["x"], babelConfig: { plugins: ["./local.js", "module:y"] } }), mdx({ providerImportSource: "@mdx-js/react" }), mdx({ providerImportSource: "./p" }), swc({ plugins: ["no"] })] };"#)?
+        assert found("vite", [])? == [
+            "deferResolve:babel-preset-env",
+            "deferResolve:babel-plugin-styled",
+            "deferResolve:@babel/plugin-transform-runtime",
+            "dependency:@babel/runtime optional production",
+            "deferResolve:babel-plugin-x",
+            "deferResolve:./local.js",
+            "deferResolve:y",
+            "deferResolve:@mdx-js/react production dir=/p",
+            "entry:/p/vite.config.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "error Error loading vite.config.ts (Cannot find module '@vitejs/plugin-react')",
+            "error Please fix or visit https://knip.dev/reference/known-issues",
+        ]
+    }
+}
+
+test "resolve_config: the environments the package scripts ask for" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vite":"1"},"scripts":{"a":"vite build --mode staging","b":"vite --mode qa","c":"vite preview","d":"vite build --ssr src/entry-server.ts","e":"vite build other --mode skip","f":"vite build -m $MODE","g":"vite --help","h":"vite build --config other.ts --mode z"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"export default ({ command, mode, isSsrBuild, isPreview }) => ({ root: [command, mode, String(isSsrBuild), String(isPreview)].join("-") });"#)?
+        assert found("vite", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/build-staging-false-false/index.html production",
+            "alias:/* dir=/p/build-staging-false-false",
+            "deferResolveEntry:/p/serve-qa-false-false/index.html production",
+            "alias:/* dir=/p/serve-qa-false-false",
+            "deferResolveEntry:/p/serve-production-false-true/index.html production",
+            "alias:/* dir=/p/serve-production-false-true",
+            "deferResolveEntry:/p/build-production-true-false/index.html production",
+            "alias:/* dir=/p/build-production-true-false",
+            "entry:/p/vite.config.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve_config: the usual environments when no script asks for a mode of its own" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vite":"1"},"scripts":{"a":"vite build --mode production","b":"vite dev --mode development"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"export default ({ command, mode, isSsrBuild, isPreview }) => ({ root: [command, mode, String(isSsrBuild), String(isPreview)].join("-") });"#)?
+        assert found("vite", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/serve-development-undefined-undefined/index.html production",
+            "alias:/* dir=/p/serve-development-undefined-undefined",
+            "deferResolveEntry:/p/serve-production-undefined-undefined/index.html production",
+            "alias:/* dir=/p/serve-production-undefined-undefined",
+            "deferResolveEntry:/p/build-development-undefined-undefined/index.html production",
+            "alias:/* dir=/p/build-development-undefined-undefined",
+            "deferResolveEntry:/p/build-development-false-undefined/index.html production",
+            "alias:/* dir=/p/build-development-false-undefined",
+            "deferResolveEntry:/p/build-development-true-undefined/index.html production",
+            "alias:/* dir=/p/build-development-true-undefined",
+            "deferResolveEntry:/p/build-production-undefined-undefined/index.html production",
+            "alias:/* dir=/p/build-production-undefined-undefined",
+            "deferResolveEntry:/p/build-production-false-undefined/index.html production",
+            "alias:/* dir=/p/build-production-false-undefined",
+            "deferResolveEntry:/p/build-production-true-undefined/index.html production",
+            "alias:/* dir=/p/build-production-true-undefined",
+            "entry:/p/vite.config.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve_config: scripts that name another configuration file do not count" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vite":"1"},"scripts":{"a":"vite build --config vite.config.ts --mode prod","b":"vite optimize . --mode opt","c":"vite build --ssr --mode m"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"export default ({ command, mode, isSsrBuild, isPreview }) => ({ root: [command, mode, String(isSsrBuild), String(isPreview)].join("-") });"#)?
+        fknip.plugins.fixture_put("/p/vite.config.js", r#"export default ({ mode }) => ({ root: "js-" + mode });"#)?
+        assert found("vite", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/js-opt/index.html production",
+            "alias:/* dir=/p/js-opt",
+            "deferResolveEntry:/p/js-m/index.html production",
+            "alias:/* dir=/p/js-m",
+            "entry:/p/vite.config.js",
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/build-prod-false-false/index.html production",
+            "alias:/* dir=/p/build-prod-false-false",
+            "entry:/p/vite.config.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve_config: no test files without a `test` section" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vite":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", "export default { resolve: { alias: { '@': './src' } } };")?
+        assert found("vite", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "alias:@/* dir=/p",
+            "entry:/p/vite.config.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+        ]
+    }
+}
+
+test "resolve_config: tasks, staged files and packages of Vite+" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"vite-plus":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/vite.config.ts", r#"export default { run: { tasks: { a: "eslint .", b: { command: ["tsc -p x", "node scripts/a.js"] }, c: ["rimraf dist"] } }, staged: { "*.ts": ["prettier --write"], "*.js": "eslint ." }, pack: [{ entry: ["src/index.ts", { a: "src/a.ts", b: ["src/b.ts"] }], deps: { neverBundle: ["react", /x/] }, onSuccess: "node scripts/done.js" }, { entry: "src/cli.ts" }], lint: { jsPlugins: ["eslint-plugin-x", "./rules.js"], extends: ["./base.json"], overrides: [{ jsPlugins: [{ name: "n", specifier: "plug-n" }], settings: { "import/resolver": "typescript" } }] } };"#)?
+        fknip.plugins.fixture_put("/p/base.json", "{}")?
+        assert found("vite", [])? == [
+            "entry:/p/src/vite-env.d.ts",
+            "binary:eslint optional",
+            "binary:tsc optional",
+            "binary:node optional",
+            "deferResolveEntry:scripts/a.js optional",
+            "binary:rimraf optional",
+            "binary:prettier optional",
+            "entry:src/index.ts production",
+            "entry:src/a.ts production",
+            "entry:src/b.ts production",
+            "dependency:react optional",
+            "binary:node dir=/p",
+            "deferResolveEntry:scripts/done.js optional dir=/p",
+            "entry:src/cli.ts production",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+            "dependency:eslint-plugin-x",
+            "deferResolveEntry:/p/rules.js",
+            "dependency:plug-n",
+            "deferResolve:eslint-import-resolver-typescript optional",
+            "entry:/p/vite.config.ts",
+            "deferResolveEntry:/p/index.html production",
+            "alias:/* dir=/p",
+        ]
+        assert found("vitest", [])? == [
+            "entry:**/*.{bench,benchmark,test,test-d,spec,spec-d}.?(c|m)[jt]s?(x)",
+            "entry:**/__mocks__/**/*.?(c|m)[jt]s?(x)",
+        ]
+        assert found("vite-plus", [])? == [
+            "entry:vite.config.{js,mjs,ts,cjs,mts,cts}",
+        ]
+    }
+}
+
+test "resolve_inputs: the server entry of `--ssr`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1"},"gitHooks":{"h0":"vite build --ssr src/entry-server.ts","h1":"vite build --ssr","h2":"vite dev sub","h3":"vite build --ssr one.ts --outDir x","h4":"vite build web --ssr a.ts"}}"#)?
+        assert found("yorkie", [])? == [
+            "dependency:yorkie",
+            "binary:vite",
+            "deferResolveEntry:src/entry-server.ts production dir=/p",
+            "binary:vite",
+            "binary:vite",
+            "binary:vite",
+            "deferResolveEntry:one.ts production dir=/p",
+            "binary:vite",
+            "deferResolveEntry:a.ts production dir=/p",
+        ]
+    }
+}

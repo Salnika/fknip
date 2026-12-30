@@ -1,0 +1,228 @@
+namespace fknip.syntax
+
+/// Kind of a token. The order matters: everything from `Break` on is a word (an
+/// identifier name), and everything from `Await` on is a word that may also name a
+/// binding (`Ident` or a contextual keyword).
+@repr(u8)
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Tok {
+    Eof,
+    // --- Literals.
+    Number,
+    BigInt,
+    String,
+    /// A regular expression; only produced by `rescan_regex`.
+    Regex,
+    /// `` `text` ``
+    TemplateFull,
+    /// `` `text${ ``
+    TemplateHead,
+    /// `}text${`; only produced by `rescan_template`.
+    TemplateMiddle,
+    /// `` }text` ``; only produced by `rescan_template`.
+    TemplateTail,
+    /// `#name`
+    PrivateName,
+    /// Text between JSX tags; only produced by `next_jsx_child`.
+    JsxText,
+    // --- Punctuators.
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Dot,
+    Ellipsis,
+    Semi,
+    Comma,
+    Colon,
+    Question,
+    QuestionDot,
+    Arrow,
+    At,
+    Tilde,
+    Bang,
+    PlusPlus,
+    MinusMinus,
+    // Assignment operators.
+    Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    StarStarEq,
+    ShlEq,
+    ShrEq,
+    UShrEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    AmpAmpEq,
+    PipePipeEq,
+    QuestionQuestionEq,
+    // Binary operators.
+    QuestionQuestion,
+    PipePipe,
+    AmpAmp,
+    Pipe,
+    Caret,
+    Amp,
+    EqEq,
+    NotEq,
+    EqEqEq,
+    NotEqEq,
+    Lt,
+    /// A single `>`; `rescan_gt` turns it into `>=`, `>>`, `>>>`, `>>=` or `>>>=`.
+    Gt,
+    LtEq,
+    GtEq,
+    Shl,
+    Shr,
+    UShr,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    StarStar,
+    // --- Reserved words: never an identifier.
+    Break,
+    Case,
+    Catch,
+    Class,
+    Const,
+    Continue,
+    Debugger,
+    Default,
+    Delete,
+    Do,
+    Else,
+    Enum,
+    Export,
+    Extends,
+    False,
+    Finally,
+    For,
+    Function,
+    If,
+    Import,
+    In,
+    Instanceof,
+    New,
+    Null,
+    Return,
+    Super,
+    Switch,
+    This,
+    Throw,
+    True,
+    Try,
+    Typeof,
+    Var,
+    Void,
+    While,
+    With,
+    // --- Contextual keywords: identifiers with a meaning in some places.
+    Await,
+    Yield,
+    Let,
+    Static,
+    Implements,
+    Interface,
+    Package,
+    Private,
+    Protected,
+    Public,
+    As,
+    Async,
+    From,
+    Get,
+    Set,
+    Of,
+    Accessor,
+    Using,
+    Defer,
+    Source,
+    Target,
+    Meta,
+    Abstract,
+    Any,
+    Asserts,
+    Assert,
+    Bigint,
+    Boolean,
+    Constructor,
+    Declare,
+    Global,
+    Infer,
+    Intrinsic,
+    Is,
+    Keyof,
+    Module,
+    Namespace,
+    Never,
+    NumberKw,
+    Object,
+    Out,
+    Override,
+    Readonly,
+    Require,
+    Satisfies,
+    StringKw,
+    Symbol,
+    Type,
+    Undefined,
+    Unique,
+    Unknown,
+    /// An identifier that is no keyword (or a keyword spelled with an escape).
+    Ident,
+}
+
+/// Number of the token kind, for range tests.
+@inline(always)
+pub fn Tok.ord(t: Tok) -> u64 {
+    std.arena.Ordinal.index(t)
+}
+
+/// True for an identifier or any keyword: what may follow `.` or name a property.
+@inline(always)
+pub fn Tok.is_word(t: Tok) -> bool {
+    std.arena.Ordinal.index(t) >= std.arena.Ordinal.index(Tok.Break)
+}
+
+/// True for an identifier or a contextual keyword: what may name a binding.
+@inline(always)
+pub fn Tok.is_ident(t: Tok) -> bool {
+    std.arena.Ordinal.index(t) >= std.arena.Ordinal.index(Tok.Await)
+}
+
+/// True for a reserved word.
+@inline(always)
+pub fn Tok.is_reserved(t: Tok) -> bool {
+    let i = std.arena.Ordinal.index(t)
+    i >= std.arena.Ordinal.index(Tok.Break) && i < std.arena.Ordinal.index(Tok.Await)
+}
+
+/// True for `=` and the compound assignment operators.
+@inline(always)
+pub fn Tok.is_assign(t: Tok) -> bool {
+    let i = std.arena.Ordinal.index(t)
+    i >= std.arena.Ordinal.index(Tok.Eq) && i <= std.arena.Ordinal.index(Tok.QuestionQuestionEq)
+}
+
+/// Bits of `Parser.tok_flags`, facts about the current token.
+/// A line terminator sits between the previous token and this one.
+pub const TF_NEWLINE: u8 = 1
+/// The identifier, string or template text has an escape sequence: its value is not its
+/// source text.
+pub const TF_ESCAPE: u8 = 2
+/// A template part has an escape that is only legal in a tagged template.
+pub const TF_BAD_ESCAPE: u8 = 4
+/// A string or template has a `\r`, which its value normalizes.
+pub const TF_CR: u8 = 8
+/// A number written the legacy way: `017`, `08`.
+pub const TF_LEGACY_OCTAL: u8 = 16
+/// An unpaired surrogate escape: the cooked text holds U+FFFD in its place.
+pub const TF_LONE_SURROGATE: u8 = 32

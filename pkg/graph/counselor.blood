@@ -1,0 +1,248 @@
+namespace fknip.graph
+
+/// The catalogs one file declares, as the counselor keeps them.
+priv struct CatalogSource {
+    file_path: str
+    entries: Set<str>
+    override_references: Vec<CatalogReference>
+    is_grouped: bool
+}
+
+/// Keeps track of the catalogs of a project (pnpm, yarn and bun let a project name the
+/// version of a dependency once and refer to it with `catalog:`) and of what refers to
+/// them (knip: `CatalogCounselor`). Entries are named `catalog:package`.
+pub struct Counselor {
+    priv sources: Vec<CatalogSource>
+    priv entries: Set<str>
+    priv referenced: Set<str>
+    priv reference_issues: Vec<fknip.model.Issue>
+}
+
+/// A counselor that knows the catalogs of the project (`project.catalogs`). The
+/// `catalog:` references in pnpm's `overrides` count from the start.
+pub fn Counselor.new(project: fknip.config.Project) -> Counselor {
+    let c = Counselor { sources: [], entries: Set.new(), referenced: Set.new(), reference_issues: [] }
+    for container in project.catalogs {
+        let entries = catalog_entries(container)
+        let override_references = catalog_override_references(container.doc, container.overrides())
+        for entry in entries.items_view() {
+            let _ = c.entries.insert(entry.clone())
+        }
+        for reference in override_references {
+            c.add_reference(reference.catalog_name, reference.package_name)
+        }
+        let is_grouped = catalog_grouped_map(container.doc, container.catalog(), "entries") != 0
+        c.sources.push(CatalogSource { file_path: container.file_path.clone(), entries, override_references, is_grouped })
+    }
+    c
+}
+
+/// Notes that something uses the entry of `package_name` in the catalog `catalog_name`.
+pub fn Counselor.add_reference(mut c: Counselor, catalog_name: str, package_name: str) {
+    let _ = c.referenced.insert("$catalog_name:$package_name")
+}
+
+/// Notes the `catalog:` references of the manifest of a workspace (for the root also
+/// those of `pnpm.overrides`); one that names no entry of a catalog becomes an issue.
+pub fn Counselor.add_workspace(mut c: Counselor, pkg: fknip.config.WorkspacePackage) {
+    let references = catalog_manifest_references(pkg.manifest)
+    if pkg.name == fknip.model.ROOT_WORKSPACE_NAME {
+        let doc = pkg.manifest.doc
+        let overrides = doc.get(doc.get(doc.root, "pnpm"), "overrides")
+        for reference in move catalog_override_references(doc, overrides) {
+            references.push(reference)
+        }
+    }
+    for reference in references {
+        let entry = "${reference.catalog_name}:${reference.package_name}"
+        if !c.entries.contains(entry) {
+            let key: str = if reference.has_selector { reference.selector.clone() } else { reference.package_name.clone() }
+            let at = catalog_reference_location(pkg.manifest_text, key, reference.catalog_name) ?? fknip.model.Pos {}
+            c.reference_issues.push(fknip.model.Issue {
+                kind: .CatalogReferences,
+                file_path: pkg.manifest_path.clone(),
+                workspace: pkg.name.clone(),
+                symbol: reference.package_name.clone(),
+                parent_symbol: reference.catalog_name.clone(),
+                at,
+            })
+        }
+        let _ = c.referenced.insert(entry)
+    }
+}
+
+/// knip's `settleCatalogIssues`: an issue for every catalog entry nothing refers to, then
+/// the unresolved references of the manifests, then those of the `overrides` of the
+/// catalog files. A catalog issue has a line and a column but no offset
+/// (`at.pos == fknip.model.NO_POS`); with `--fix` in a YAML file its fix is the line.
+pub fn Counselor.settle_catalog_issues(c: Counselor, options: fknip.model.Options) -> Vec<fknip.model.Issue> needs { std.sys.Fs } {
+    let issues: Vec<fknip.model.Issue> = []
+    let override_issues: Vec<fknip.model.Issue> = []
+    for source in c.sources {
+        if source.entries.len() == 0 && source.override_references.len() == 0 {
+            continue
+        }
+        let text = fknip.vfs.read_text(source.file_path) ?? ""
+        let ext = fknip.vfs.extname(source.file_path)
+        let is_yaml = ext == ".yml" || ext == ".yaml"
+        let yaml = YamlCatalogPeeker.new(if is_yaml { text } else { "" }, source.is_grouped)
+        let json = JsonCatalogPeeker.new(if is_yaml { "" } else { text })
+        for entry in source.entries.items_view() {
+            if c.referenced.contains(entry) {
+                continue
+            }
+            let parts = entry.split(":")
+            let parent_symbol = parts[0].clone()
+            let symbol: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+            let found = if is_yaml { yaml.location(parent_symbol, symbol) } else { json.location(parent_symbol, symbol) }
+            let fixes: Vec<fknip.model.Fix> = []
+            if found is .Some(at) && options.is_fix && is_yaml {
+                fixes.push(fknip.model.Fix { start: at.line, end: 0, flags: 0 })
+            }
+            issues.push(fknip.model.Issue {
+                kind: .Catalog,
+                file_path: source.file_path.clone(),
+                workspace: fknip.model.ROOT_WORKSPACE_NAME.clone(),
+                symbol,
+                parent_symbol,
+                at: found ?? fknip.model.Pos {},
+                fixes,
+            })
+        }
+        for reference in source.override_references {
+            if c.entries.contains("${reference.catalog_name}:${reference.package_name}") {
+                continue
+            }
+            let found: Option<fknip.model.Pos> = if is_yaml { yaml.override_location(reference.selector) } else { .None }
+            override_issues.push(fknip.model.Issue {
+                kind: .CatalogReferences,
+                file_path: source.file_path.clone(),
+                workspace: fknip.model.ROOT_WORKSPACE_NAME.clone(),
+                symbol: reference.package_name.clone(),
+                parent_symbol: reference.catalog_name.clone(),
+                at: found ?? fknip.model.Pos {},
+            })
+        }
+    }
+    for issue in c.reference_issues {
+        issues.push(catalog_issue_copy(issue))
+    }
+    for issue in move override_issues {
+        issues.push(issue)
+    }
+    issues
+}
+
+priv fn catalog_issue_copy(i: fknip.model.Issue) -> fknip.model.Issue {
+    fknip.model.Issue {
+        kind: i.kind,
+        file_path: i.file_path.clone(),
+        workspace: i.workspace.clone(),
+        symbol: i.symbol.clone(),
+        parent_symbol: i.parent_symbol.clone(),
+        at: i.at,
+    }
+}
+
+priv fn catalog_json_key(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte('"')
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+priv fn catalog_json_set(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_str("{\"$$set\":[")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        fknip.data.write_json_string(mut out, items[i])
+    }
+    out.push_str("]}")
+}
+
+/// A catalog issue as knip holds it before the collector takes it: no severity, the
+/// place only when it was found, the offset only when it has one.
+pub fn catalog_issue_json(mut out: std.bytes.Bytes, issue: fknip.model.Issue) {
+    out.push_str("{\"type\":")
+    fknip.data.write_json_string(mut out, issue.kind.key())
+    out.push_str(",\"filePath\":")
+    fknip.data.write_json_string(mut out, issue.file_path)
+    out.push_str(",\"workspace\":")
+    fknip.data.write_json_string(mut out, issue.workspace)
+    out.push_str(",\"symbol\":")
+    fknip.data.write_json_string(mut out, issue.symbol)
+    out.push_str(",\"parentSymbol\":")
+    fknip.data.write_json_string(mut out, issue.parent_symbol)
+    out.push_str(",\"fixes\":[")
+    for i in 0..issue.fixes.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str("[${issue.fixes[i].start},${issue.fixes[i].end},${issue.fixes[i].flags}]")
+    }
+    out.push_byte(']')
+    if issue.at.is_set() {
+        out.push_str(",\"line\":${issue.at.line},\"col\":${issue.at.col}")
+        if issue.at.has_offset() {
+            out.push_str(",\"pos\":${issue.at.pos}")
+        }
+    }
+    out.push_byte('}')
+}
+
+/// Appends the counselor the way the probe prints knip's (`counselor` in the `state`
+/// event): `sources`, `entries`, `referencedEntries`, `referenceIssues`.
+pub fn Counselor.state_json(c: Counselor, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    catalog_json_key(mut out, "sources")
+    out.push_byte('[')
+    for i in 0..c.sources.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let s = c.sources[i]
+        out.push_byte('{')
+        catalog_json_key(mut out, "filePath")
+        fknip.data.write_json_string(mut out, s.file_path)
+        out.push_byte(',')
+        catalog_json_key(mut out, "entries")
+        catalog_json_set(mut out, s.entries.items_view())
+        out.push_byte(',')
+        catalog_json_key(mut out, "overrideReferences")
+        out.push_byte('[')
+        for k in 0..s.override_references.len() {
+            if k > 0 {
+                out.push_byte(',')
+            }
+            let r = s.override_references[k]
+            out.push_str("{\"catalogName\":")
+            fknip.data.write_json_string(mut out, r.catalog_name)
+            out.push_str(",\"packageName\":")
+            fknip.data.write_json_string(mut out, r.package_name)
+            out.push_str(",\"selector\":")
+            fknip.data.write_json_string(mut out, r.selector)
+            out.push_byte('}')
+        }
+        out.push_str("],")
+        catalog_json_key(mut out, "isGrouped")
+        out.push_str(if s.is_grouped { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_str("],")
+    catalog_json_key(mut out, "entries")
+    catalog_json_set(mut out, c.entries.items_view())
+    out.push_byte(',')
+    catalog_json_key(mut out, "referencedEntries")
+    catalog_json_set(mut out, c.referenced.items_view())
+    out.push_byte(',')
+    catalog_json_key(mut out, "referenceIssues")
+    out.push_byte('[')
+    for i in 0..c.reference_issues.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        catalog_issue_json(mut out, c.reference_issues[i])
+    }
+    out.push_str("]}")
+}

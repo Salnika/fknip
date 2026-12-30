@@ -1,0 +1,15 @@
+namespace fknip.shell
+
+test "operators have their shell spelling" {
+    assert Op.PipeAmp.text() == "|&"
+    assert Op.LtLtDash.text() == "<<-"
+    assert Op.ColonDash.text() == ":-"
+    assert Kind.CommandExpansion.name() == "CommandExpansion"
+}
+
+test "test operators are recognized by spelling" {
+    assert unary_test_op("-f") == Op.TestF
+    assert unary_test_op("-q") == Op.None
+    assert binary_test_op("=~") == Op.EqTilde
+    assert binary_test_op("-nt") == Op.TestNt
+}

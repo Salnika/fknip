@@ -1,0 +1,88 @@
+namespace fknip.plugins.quasar
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("quasar ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_from_ast: source files, boot files, style sheets and extras" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@quasar/app-vite":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/quasar.config.js", "import {configure} from 'x';export default configure((ctx)=>({sourceFiles:{rootComponent:'src/Main.vue',store:'src/st.js'},boot:['axios','~pkg/boot',{path:'late',server:false},{x:1},ctx.x&&'cond'],css:['app.scss','~fonts/x.css'],extras:['roboto']}))")?
+        assert found([])? == [
+            "quasar deferResolveEntry:/p/src/Main.vue production",
+            "quasar entry:/p/src/router/index.{js,ts} production",
+            "quasar deferResolveEntry:/p/src/st.js production",
+            "quasar entry:/p/src-pwa/register-service-worker.{js,ts} production",
+            "quasar entry:/p/src-pwa/register-sw.{js,ts} production",
+            "quasar entry:/p/src-pwa/custom-service-worker.{js,ts} production",
+            "quasar entry:/p/src-pwa/sw/custom-sw.{js,ts} production",
+            "quasar entry:/p/src-electron/electron-main.{js,ts} production",
+            "quasar entry:/p/src-electron/electron-preload.{js,ts} production",
+            "quasar entry:/p/src-ssr/server.{js,ts} production",
+            "quasar entry:/p/src-ssr/middlewares/*.{js,ts} production",
+            "quasar entry:/p/src-bex/**/*.{js,ts} production",
+            "quasar deferResolveEntry:/p/src/boot/axios production",
+            "quasar dependency:pkg/boot production",
+            "quasar deferResolveEntry:/p/src/boot/late production",
+            "quasar deferResolveEntry:/p/src/css/app.scss production",
+            "quasar dependency:fonts/x.css production",
+            "quasar dependency:@quasar/extras production",
+            "quasar entry:/p/quasar.config.js",
+        ]
+    }
+}
+
+test "resolve_from_ast: `module.exports` with an object" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@quasar/app":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/quasar.conf.js", "module.exports={boot:['one'],extras:[]}")?
+        assert found([])? == [
+            "quasar entry:/p/src/App.vue production",
+            "quasar entry:/p/src/router/index.{js,ts} production",
+            "quasar entry:/p/src/stores/index.{js,ts} production",
+            "quasar entry:/p/src/store/index.{js,ts} production",
+            "quasar entry:/p/src-pwa/register-service-worker.{js,ts} production",
+            "quasar entry:/p/src-pwa/register-sw.{js,ts} production",
+            "quasar entry:/p/src-pwa/custom-service-worker.{js,ts} production",
+            "quasar entry:/p/src-pwa/sw/custom-sw.{js,ts} production",
+            "quasar entry:/p/src-electron/electron-main.{js,ts} production",
+            "quasar entry:/p/src-electron/electron-preload.{js,ts} production",
+            "quasar entry:/p/src-ssr/server.{js,ts} production",
+            "quasar entry:/p/src-ssr/middlewares/*.{js,ts} production",
+            "quasar entry:/p/src-bex/**/*.{js,ts} production",
+            "quasar deferResolveEntry:/p/src/boot/one production",
+            "quasar entry:/p/quasar.conf.js",
+        ]
+    }
+}
+
+test "resolve_from_ast: the default files when the configuration is not a literal" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@quasar/app":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/quasar.conf.js", "module.exports=make")?
+        assert found([])? == [
+            "quasar entry:/p/src/App.vue production",
+            "quasar entry:/p/src/router/index.{js,ts} production",
+            "quasar entry:/p/src/stores/index.{js,ts} production",
+            "quasar entry:/p/src/store/index.{js,ts} production",
+            "quasar entry:/p/src-pwa/register-service-worker.{js,ts} production",
+            "quasar entry:/p/src-pwa/register-sw.{js,ts} production",
+            "quasar entry:/p/src-pwa/custom-service-worker.{js,ts} production",
+            "quasar entry:/p/src-pwa/sw/custom-sw.{js,ts} production",
+            "quasar entry:/p/src-electron/electron-main.{js,ts} production",
+            "quasar entry:/p/src-electron/electron-preload.{js,ts} production",
+            "quasar entry:/p/src-ssr/server.{js,ts} production",
+            "quasar entry:/p/src-ssr/middlewares/*.{js,ts} production",
+            "quasar entry:/p/src-bex/**/*.{js,ts} production",
+            "quasar entry:/p/quasar.conf.js",
+        ]
+    }
+}

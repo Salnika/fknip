@@ -1,0 +1,135 @@
+namespace fknip.graph
+
+/// knip's `toCyclePathKey`: a cycle named by its files, turned so that it starts at the
+/// first one in JavaScript's string order; a repeated first file at the end is dropped.
+priv fn cycle_path_key(path: [str]) -> str {
+    let length = if path.len() > 1 && path[0] == path[path.len() - 1] { path.len() - 1 } else { path.len() }
+    let start: u64 = 0
+    for i in 1..length {
+        if fknip.report.compare_utf16(path[i], path[start]) == Ordering.Less {
+            start = i
+        }
+    }
+    let key = ""
+    for i in 0..length {
+        if i > 0 {
+            key.push_byte(0)
+        }
+        key.push(path[(start + i) % length])
+    }
+    key
+}
+
+/// The `cycles.allow` entries that stand for the same cycle.
+priv struct AllowedCycle {
+    paths: Vec<Vec<str>>
+    /// False once a cycle of the graph matched.
+    unused: bool = true
+}
+
+priv fn join_arrow(parts: [str]) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push(" → ")
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// The circular dependencies of the graph as issues (knip: the cycles part of
+/// `analyzeGraph`). A cycle listed in `cycles.allow` is accepted; an entry of that list
+/// that matches no cycle becomes a configuration hint. A cycle is reported for the file
+/// that comes first in path order among those of a workspace that are not ignored, and
+/// lists its files from there, each with the import that leads to the next.
+priv fn cycle_issues(g: ModuleGraph, files: FileTable, options: fknip.model.Options, chief: fknip.config.Chief, mut collector: fknip.report.Collector) {
+    let allowed: Vec<AllowedCycle> = []
+    let allowed_index: Map<str, u32> = Map.new()
+    let unused_allowed: u64 = 0
+    if chief.config.cycles.allow is .Some(list) {
+        for path in list {
+            if path.len() == 0 {
+                continue
+            }
+            let key = cycle_path_key(path)
+            if allowed_index.get_view(key) is .Some(i) {
+                allowed[i.to_u64()].paths.push(path.clone())
+            } else {
+                allowed_index.insert(key, allowed.len().to_u32())
+                allowed.push(AllowedCycle { paths: [path.clone()] })
+                unused_allowed += 1
+            }
+        }
+    }
+    let ignored_flags = ignored_cycle_import_flags(chief.config.cycles.dynamic_imports ?? false)
+
+    for cycle in find_all_cycles(g, files, ignored_flags) {
+        let count = cycle.len() - 1
+        let edges: Vec<fknip.model.IssueSymbol> = []
+        let names: Vec<str> = []
+        for i in 0..count {
+            let name = fknip.vfs.relative(options.cwd, files.path(cycle[i]).to_owned())
+            let edge = fknip.model.IssueSymbol { symbol: name.clone() }
+            if g.at(cycle[i]) is .Some(at) {
+                if runtime_import(files, g.nodes[at], cycle[i + 1], ignored_flags) is .Some(found) {
+                    edge.kind = found.kind
+                    edge.specifier = found.specifier
+                    edge.at = found.at
+                }
+            }
+            edges.push(edge)
+            names.push(name)
+        }
+        if unused_allowed > 0 {
+            if allowed_index.get_view(cycle_path_key(names)) is .Some(i) {
+                if allowed[i.to_u64()].unused {
+                    allowed[i.to_u64()].unused = false
+                    unused_allowed -= 1
+                    continue
+                }
+            }
+        }
+        let owner: u64 = 0
+        let workspace: Option<u64> = .None
+        for i in 0..count {
+            if workspace is .Some(_) && fknip.report.compare_utf16(names[owner], names[i]) == Ordering.Less {
+                continue
+            }
+            let .Some(w) = chief.find_workspace_by_file_path(files.path(cycle[i]).to_owned()) else {
+                continue
+            }
+            if collector.is_ignored(names[i], fknip.model.IssueType.Cycles) {
+                continue
+            }
+            owner = i
+            workspace = .Some(w)
+        }
+        let .Some(w) = workspace else {
+            continue
+        }
+        let symbols: Vec<fknip.model.IssueSymbol> = []
+        let ordered: Vec<str> = []
+        for i in 0..count {
+            let at = (owner + i) % count
+            symbols.push(edges[at].clone())
+            ordered.push(names[at].clone())
+        }
+        let _ = collector.add_issue(fknip.model.Issue {
+            kind: fknip.model.IssueType.Cycles,
+            file_path: files.path(cycle[owner]).to_owned(),
+            workspace: chief.workspaces[w].name.clone(),
+            symbol: join_arrow(ordered),
+            symbols,
+        })
+    }
+
+    for entry in allowed {
+        if !entry.unused {
+            continue
+        }
+        for path in entry.paths {
+            collector.add_configuration_hint(fknip.model.ConfigurationHint { kind: fknip.model.HintType.CyclesAllow, identifier: join_arrow(path) })
+        }
+    }
+}

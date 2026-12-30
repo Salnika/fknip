@@ -1,0 +1,56 @@
+namespace fknip.shell
+
+// For a caller that reads the scripts a command hands on by rules of its own (knip:
+// `getDependenciesFromCommand` called with another `fromArgs`).
+
+/// What one command uses, and what it hands on.
+pub struct CommandInputs {
+    /// The inputs of the command itself, in knip's order, without knip's last filter:
+    /// a specifier may be empty.
+    pub inputs: Vec<fknip.model.Input> = []
+    /// The scripts the command runs, in the order they were met. They are not analysed.
+    pub scripts: Vec<str> = []
+    /// knip fails with an exception on this command, or on what it made of it.
+    pub failed: bool = false
+}
+
+/// The inputs of the first command of `script`, which is analysed alone: a script it
+/// runs (`cross-env A=b tsc`, `find -exec`) is handed back as text. `None` when `script`
+/// has no command. The parameters are those of `inputs_from_scripts`.
+pub fn first_command_inputs<P: PluginArgs>(plugins: P, script: str, options: ScriptOptions, manifest: fknip.model.Manifest, manifests: ManifestTable, mut resolver: fknip.resolve.Resolver, mut analyzer: Analyzer) -> Option<CommandInputs> needs { std.sys.Fs } {
+    let s = parse_script(script)
+    let commands = s.collect_commands(s.root)
+    if s.failed || commands.len() == 0 {
+        return .None
+    }
+    let env = Env { o: options, top: manifest, table: manifests }
+    let ctx = Scope {
+        cwd: options.cwd.clone(),
+        manifest_dir: options.manifest_dir.clone(),
+        forwarded: options.is_forwarded_args,
+        optional: options.optional_binaries,
+        nested_optional: options.optional_binaries,
+        record: options.record_config_args,
+    }
+    analyzer.expanded.clear()
+    analyzer.depth = 0
+    analyzer.held.clear()
+    analyzer.holds_scripts = true
+    std.mem.swap(mut analyzer.resolver, mut resolver)
+    let found = try command_inputs(plugins, env, mut analyzer, s, commands[0], ctx)
+    std.mem.swap(mut analyzer.resolver, mut resolver)
+    analyzer.holds_scripts = false
+    let out = CommandInputs { scripts: std.mem.take(mut analyzer.held) }
+    match found {
+        .Ok(inputs) => {
+            for input in inputs {
+                if input.specifier == NOT_TEXT_SPECIFIER || input.specifier == NOT_AN_INPUT {
+                    out.failed = true
+                }
+            }
+            out.inputs = inputs
+        },
+        .Err(_) => out.failed = true,
+    }
+    .Some(out)
+}

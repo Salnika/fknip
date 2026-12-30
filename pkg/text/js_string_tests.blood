@@ -1,0 +1,80 @@
+namespace fknip.text
+
+test "js string: trim removes JavaScript white space only" {
+    assert trim("  a b \t\n") == "a b"
+    assert trim("") == ""
+    assert trim(" \t\n\u{b}\u{c}\r") == ""
+    assert trim("\u{a0}\u{1680}\u{2000}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}x\u{feff}\u{3000}") == "x"
+    // Not white space in JavaScript: NEL, zero width space, Mongolian vowel separator.
+    assert trim("\u{85}x\u{85}") == "\u{85}x\u{85}"
+    assert trim("\u{200b}x\u{200b}") == "\u{200b}x\u{200b}"
+    assert trim("\u{180e}x") == "\u{180e}x"
+    assert trim("é") == "é"
+    assert trim(" é ") == "é"
+    assert trim("€ ") == "€"
+    assert trim_start("  a  ") == "a  "
+    assert trim_end("  a  ") == "  a"
+    assert trim_start("\u{feff}a") == "a"
+    assert trim_end("a\u{2003}") == "a"
+    assert trim_end("\u{2003}") == ""
+    assert trim_start("\u{2003}") == ""
+}
+
+test "js string: trim lends a slice" {
+    let s = "   a text that is longer than the inline buffer of a string   "
+    let before = std.perf.heap_allocs()
+    let t: view str = trim(s)
+    let n = t.len()
+    let after = std.perf.heap_allocs()
+    assert after == before
+    assert n == s.len() - 6
+}
+
+test "js string: case mapping" {
+    assert to_lower_case("Hello World") == "hello world"
+    assert to_upper_case("Hello World") == "HELLO WORLD"
+    assert to_lower_case("ÀÉÎÕÜÞ×") == "àéîõüþ×"
+    assert to_upper_case("àéîõüþ÷ÿ") == "ÀÉÎÕÜÞ÷Ÿ"
+    assert to_upper_case("straße") == "STRASSE"
+    assert to_upper_case("ß") == "SS"
+    assert to_upper_case("aßb€ßc") == "ASSB€SSC"
+    assert to_upper_case("µ") == "Μ"
+    assert to_upper_case("ﬁn") == "FIN"
+    assert to_upper_case("ŉ") == "ʼN"
+    assert to_lower_case("İ") == "i\u{307}"
+    assert to_lower_case("ΑΒΓ") == "αβγ"
+    assert to_upper_case("привет") == "ПРИВЕТ"
+    assert to_lower_case("") == "" && to_upper_case("") == ""
+}
+
+test "js string: split_lines is split(/\\r?\\n/)" {
+    let one = split_lines("")
+    assert one.len() == 1 && one[0] == ""
+    let two = split_lines("a\r\nb")
+    assert two.len() == 2 && two[0] == "a" && two[1] == "b"
+    let three = split_lines("a\n\nb\n")
+    assert three.len() == 4 && three[0] == "a" && three[1] == "" && three[2] == "b" && three[3] == ""
+    let cr = split_lines("a\r\r\nb\rc")
+    assert cr.len() == 2 && cr[0] == "a\r" && cr[1] == "b\rc"
+    let only = split_lines("\r\n")
+    assert only.len() == 2 && only[0] == "" && only[1] == ""
+    let lone = split_lines("\n")
+    assert lone.len() == 2 && lone[0] == "" && lone[1] == ""
+}
+
+test "js string: pad counts utf-16 code units" {
+    assert pad_start("abc", 6, " ") == "   abc"
+    assert pad_end("abc", 6, " ") == "abc   "
+    assert pad_start("abc", 2, " ") == "abc"
+    assert pad_end("abc", 3, " ") == "abc"
+    assert pad_start("abc", 10, "") == "abc"
+    assert pad_start("abc", 10, "12") == "1212121abc"
+    assert pad_end("abc", 10, "12") == "abc1212121"
+    assert pad_end("é", 3, "-") == "é--"
+    // An astral character is two units wide.
+    assert pad_end("😀", 4, "-") == "😀--"
+    assert pad_start("x", 4, "é€") == "é€éx"
+    // JavaScript would cut the pair in two here; the character is left out instead.
+    assert pad_start("x", 4, "😀") == "😀x"
+    assert pad_start("x", 5, "😀") == "😀😀x"
+}

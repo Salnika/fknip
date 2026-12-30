@@ -1,0 +1,545 @@
+namespace fknip.vfs
+
+// Paths in fknip are POSIX strings. These functions follow Node's `path.posix` as knip's
+// `util/path.ts` uses it, byte for byte: knip's results are full of paths, so a path that
+// is spelled differently is a different result.
+
+/// True when `path` starts at the root (`/`).
+pub fn is_absolute(path: str) -> bool {
+    let b: [u8] = path
+    b.len() > 0 && b[0] == '/'
+}
+
+/// Folds `.` and `..` segments and repeated slashes out of `path`, the way Node's
+/// `path.posix.normalize` does: an empty path is `"."`, a trailing slash is kept, `..`
+/// cannot climb above the root and is kept at the start of a relative path.
+pub fn normalize(path: str) -> str {
+    let b: [u8] = path
+    if b.len() == 0 {
+        return "."
+    }
+    let absolute = b[0] == '/'
+    let trailing = b[b.len() - 1] == '/'
+    let out = std.text.Builder.with_capacity(b.len())
+    let base = open_root(mut out, absolute)
+    normalize_into(mut out, base, path, !absolute)
+    close_normalized(move out, absolute, trailing)
+}
+
+/// `path.posix.join(a, b)`: the two parts with a slash between them, normalized. An empty
+/// part is skipped; two empty parts give `"."`.
+pub fn join(a: str, b: str) -> str {
+    if a.len() == 0 {
+        return normalize(b)
+    }
+    if b.len() == 0 {
+        return normalize(a)
+    }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let absolute = ab[0] == '/'
+    let trailing = bb[bb.len() - 1] == '/'
+    let out = std.text.Builder.with_capacity(ab.len() + bb.len() + 1)
+    let base = open_root(mut out, absolute)
+    normalize_into(mut out, base, a, !absolute)
+    normalize_into(mut out, base, b, !absolute)
+    close_normalized(move out, absolute, trailing)
+}
+
+/// The path of the entry `name` in the directory `dir`: the two with one slash between
+/// them, and nothing else. Unlike `join` it does not normalize, which makes it several
+/// times cheaper: use it where `dir` is a normalized path and `name` comes from a
+/// listing (or is a relative path without `.`, `..` or doubled slashes). An empty `dir`
+/// gives `name` alone.
+pub fn entry_path(dir: str, name: str) -> str {
+    let d: [u8] = dir
+    let out: str = str.with_capacity(d.len() + name.len() + 1)
+    out.push(dir)
+    if d.len() > 0 && d[d.len() - 1] != '/' {
+        out.push("/")
+    }
+    out.push(name)
+    out
+}
+
+/// `path.posix.join(a, b, c)`.
+pub fn join3(a: str, b: str, c: str) -> str {
+    if a.len() == 0 {
+        return join(b, c)
+    }
+    if b.len() == 0 {
+        return join(a, c)
+    }
+    if c.len() == 0 {
+        return join(a, b)
+    }
+    let ab: [u8] = a
+    let cb: [u8] = c
+    let absolute = ab[0] == '/'
+    let trailing = cb[cb.len() - 1] == '/'
+    let out = std.text.Builder.with_capacity(ab.len() + b.len() + cb.len() + 2)
+    let base = open_root(mut out, absolute)
+    normalize_into(mut out, base, a, !absolute)
+    normalize_into(mut out, base, b, !absolute)
+    normalize_into(mut out, base, c, !absolute)
+    close_normalized(move out, absolute, trailing)
+}
+
+/// `path.posix.join(...parts)`: every non-empty part, slash-separated, normalized.
+/// No parts, or only empty ones, give `"."`.
+pub fn join_all(parts: [str]) -> str {
+    let first: u64 = parts.len()
+    let last: u64 = 0
+    let total: u64 = 0
+    for i in 0..parts.len() {
+        if parts[i].len() > 0 {
+            if first == parts.len() {
+                first = i
+            }
+            last = i
+            total += parts[i].len() + 1
+        }
+    }
+    if first == parts.len() {
+        return "."
+    }
+    let fb: [u8] = parts[first]
+    let lb: [u8] = parts[last]
+    let absolute = fb[0] == '/'
+    let trailing = lb[lb.len() - 1] == '/'
+    let out = std.text.Builder.with_capacity(total)
+    let base = open_root(mut out, absolute)
+    for i in first..last + 1 {
+        normalize_into(mut out, base, parts[i], !absolute)
+    }
+    close_normalized(move out, absolute, trailing)
+}
+
+/// `path.posix.resolve(base, p)`: `p` when it is absolute, otherwise `p` below `base`;
+/// normalized, without a trailing slash.
+///
+/// Node falls back on the working directory when neither part is absolute. This function
+/// has no working directory: two relative parts give a relative, normalized path (`"."`
+/// when nothing is left), so pass an absolute `base` (fknip always does).
+pub fn resolve(base: str, p: str) -> str {
+    let p_absolute = is_absolute(p)
+    let absolute = p_absolute || is_absolute(base)
+    let out = std.text.Builder.with_capacity(base.len() + p.len() + 1)
+    let start = open_root(mut out, absolute)
+    if !p_absolute {
+        normalize_into(mut out, start, base, !absolute)
+    }
+    normalize_into(mut out, start, p, !absolute)
+    if out.len() == 0 {
+        return "."
+    }
+    std.text.Builder.finish(move out)
+}
+
+/// `path.posix.dirname`: `path` without its last segment and the slashes before it.
+/// `"."` for a bare name or an empty path, `"/"` for a name in the root.
+pub fn dirname(path: str) -> view str from { path } {
+    let b: [u8] = path
+    let n = b.len()
+    if n == 0 {
+        return "."
+    }
+    let has_root = b[0] == '/'
+    // The last slash that has a name after it; index 0 never counts, so 0 means "none".
+    let end: u64 = 0
+    let in_trailing_slashes = true
+    let i = n - 1
+    while i >= 1 {
+        if b[i] == '/' {
+            if !in_trailing_slashes {
+                end = i
+                break
+            }
+        } else {
+            in_trailing_slashes = false
+        }
+        i -= 1
+    }
+    if end == 0 {
+        return if has_root { "/" } else { "." }
+    }
+    if has_root && end == 1 {
+        // Node answers "//" for "//name".
+        return path[0..2]
+    }
+    path[0..end]
+}
+
+/// `path.posix.basename`: the last segment of `path`, trailing slashes ignored.
+/// Empty for an empty path and for the root.
+pub fn basename(path: str) -> view str from { path } {
+    let b: [u8] = path
+    let end = b.len()
+    while end > 0 && b[end - 1] == '/' {
+        end -= 1
+    }
+    let start = end
+    while start > 0 && b[start - 1] != '/' {
+        start -= 1
+    }
+    path[start..end]
+}
+
+/// `path.posix.basename(path, suffix)`: the last segment without `suffix` at its end.
+///
+/// Node's corner cases are kept: a segment that is the whole suffix stays, a `path` that
+/// is the suffix gives an empty name, and a suffix that only partly fits (or a path of
+/// slashes) keeps the trailing slashes of `path`.
+pub fn basename_without(path: str, suffix: str) -> view str from { path } {
+    if suffix.len() == 0 || suffix.len() > path.len() {
+        return basename(path)
+    }
+    if path == suffix {
+        return ""
+    }
+    let b: [u8] = path
+    let sb: [u8] = suffix
+    let start: u64 = 0
+    let has_end = false
+    let end: u64 = 0
+    let in_trailing_slashes = true
+    let has_name_end = false
+    let name_end: u64 = 0
+    // The next byte of `suffix` to compare, from its end; `comparing` stops at the first
+    // difference or once the whole suffix matched.
+    let comparing = true
+    let at = sb.len() - 1
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        let c = b[i]
+        if c == '/' {
+            if !in_trailing_slashes {
+                start = i + 1
+                break
+            }
+            continue
+        }
+        if !has_name_end {
+            in_trailing_slashes = false
+            has_name_end = true
+            name_end = i + 1
+        }
+        if comparing {
+            if c == sb[at] {
+                if at == 0 {
+                    comparing = false
+                    has_end = true
+                    end = i
+                } else {
+                    at -= 1
+                }
+            } else {
+                comparing = false
+                has_end = true
+                end = name_end
+            }
+        }
+    }
+    if has_end && start == end {
+        end = name_end
+    } else if !has_end {
+        end = b.len()
+    }
+    path[start..end]
+}
+
+/// `path.posix.extname`: the last segment's extension with its dot (`".ts"`), or an empty
+/// text when there is none. A leading dot starts no extension (`".gitignore"`), and
+/// neither do the names `"."` and `".."`.
+pub fn extname(path: str) -> view str from { path } {
+    let b: [u8] = path
+    let has_dot = false
+    let start_dot: u64 = 0
+    let has_end = false
+    let end: u64 = 0
+    let start_part: u64 = 0
+    let in_trailing_slashes = true
+    // What stands left of the last dot: 0 nothing yet, 1 another dot, 2 a name character.
+    let before_dot: u8 = 0
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        let c = b[i]
+        if c == '/' {
+            if !in_trailing_slashes {
+                start_part = i + 1
+                break
+            }
+            continue
+        }
+        if !has_end {
+            in_trailing_slashes = false
+            has_end = true
+            end = i + 1
+        }
+        if c == '.' {
+            if !has_dot {
+                has_dot = true
+                start_dot = i
+            } else if before_dot != 1 {
+                before_dot = 1
+            }
+        } else if has_dot {
+            before_dot = 2
+        }
+    }
+    if !has_dot || !has_end || before_dot == 0 {
+        return ""
+    }
+    if before_dot == 1 && start_dot == end - 1 && start_dot == start_part + 1 {
+        return ""
+    }
+    path[start_dot..end]
+}
+
+/// knip's `relative(from, to)`: how to get from the directory `from` to `to`.
+///
+/// `"."` when they are the same path. When `to` starts with `from` and a slash, the rest
+/// of `to` is returned as it is written (not normalized), like knip does. Everything else
+/// is Node's `path.posix.relative`, which normalizes both sides first. Node resolves
+/// relative arguments against the working directory; this function resolves them against
+/// `/`, which gives the same answer unless a `..` climbs out of the working directory.
+pub fn relative(from: str, to: str) -> str {
+    if to.starts_with(from) {
+        let tb: [u8] = to
+        let n = from.len()
+        if n == tb.len() {
+            return "."
+        }
+        if tb[n] == '/' {
+            let rest: view str = to[n + 1..]
+            return rest.to_owned()
+        }
+    }
+    let out = posix_relative(from, to)
+    if out.len() == 0 {
+        return "."
+    }
+    out
+}
+
+/// knip's `toAbsolute`: `id` when it is absolute, otherwise `id` joined below `base`.
+pub fn to_absolute(id: str, base: str) -> str {
+    if is_absolute(id) {
+        return id.clone()
+    }
+    join(base, id)
+}
+
+/// knip's `toRelative`: an absolute `id` as seen from `base`, any other `id` unchanged.
+pub fn to_relative(id: str, base: str) -> str {
+    if is_absolute(id) {
+        return relative(base, id)
+    }
+    id.clone()
+}
+
+/// knip's `isSameOrAncestor`: true when `path` is `ancestor` or lies below it. A plain
+/// text test on whole segments: neither side is normalized.
+pub fn is_same_or_ancestor(ancestor: str, path: str) -> bool {
+    if path == ancestor {
+        return true
+    }
+    if !path.starts_with(ancestor) {
+        return false
+    }
+    let pb: [u8] = path
+    ancestor.ends_with("/") || pb[ancestor.len()] == '/'
+}
+
+/// knip's `isInNodeModules`: true when the text `node_modules` occurs anywhere in `path`
+/// (also inside a longer name, as in knip).
+pub fn is_in_node_modules(path: str) -> bool {
+    path.contains("node_modules")
+}
+
+/// knip's `isInternal`: a relative (`./x`, `../x`, `.hidden`) or absolute specifier that
+/// does not point into `node_modules`.
+pub fn is_internal(id: str) -> bool {
+    let b: [u8] = id
+    b.len() > 0 && (b[0] == '.' || b[0] == '/') && !is_in_node_modules(id)
+}
+
+/// Starts a normalized path in `out`: the root slash for an absolute path. Returns the
+/// length that `..` segments must not cut into.
+priv fn open_root(mut out: std.text.Builder, absolute: bool) -> u64 {
+    if absolute {
+        out.push_byte('/')
+        return 1
+    }
+    0
+}
+
+/// Ends a normalized path as `path.posix.normalize` does: `"."` for an empty relative
+/// result, and the input's trailing slash put back.
+priv fn close_normalized(move out: std.text.Builder, absolute: bool, trailing: bool) -> str {
+    if out.len() == 0 {
+        return if trailing { "./" } else { "." }
+    }
+    if trailing && !(absolute && out.len() == 1) {
+        out.push_byte('/')
+    }
+    std.text.Builder.finish(move out)
+}
+
+/// Appends the segments of `path` to the normalized path in `out`, dropping empty and `.`
+/// segments and letting `..` remove the segment before it. `base` is where the segments
+/// of `out` start (after the root slash). `above` keeps the `..` segments that have
+/// nothing left to remove, as a relative path must.
+///
+/// Segments that need no change and already stand one slash apart are copied as one run:
+/// a path that is normalized already costs one pass and one copy.
+priv fn normalize_into(mut out: std.text.Builder, base: u64, path: str, above: bool) {
+    let b: [u8] = path
+    let n = b.len()
+    // The run of segments not copied yet is `path[run_start..run_end]`; empty when equal.
+    let run_start: u64 = 0
+    let run_end: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        while i < n && b[i] == '/' {
+            i += 1
+        }
+        let start = i
+        i = std.bytes.find_byte(b, i, n, '/')
+        let len = i - start
+        if len == 0 {
+            break
+        }
+        let dots = b[start] == '.' && (len == 1 || (len == 2 && b[start + 1] == '.'))
+        if !dots {
+            if run_end > run_start && start == run_end + 1 {
+                run_end = i
+                continue
+            }
+            append_run(mut out, base, path, run_start, run_end)
+            run_start = start
+            run_end = i
+            continue
+        }
+        append_run(mut out, base, path, run_start, run_end)
+        run_start = i
+        run_end = i
+        if len == 1 {
+            continue
+        }
+        if out.len() > base && !ends_with_dots_segment(out.view_of(), base) {
+            out.truncate(segment_cut(out.view_of(), base))
+            continue
+        }
+        if above {
+            if out.len() > base {
+                out.push_byte('/')
+            }
+            out.push_str("..")
+        }
+    }
+    append_run(mut out, base, path, run_start, run_end)
+}
+
+/// Appends `path[from..to]`, one or more segments, to the normalized path in `out`, with
+/// a slash before it unless `out` has no segment yet.
+priv fn append_run(mut out: std.text.Builder, base: u64, path: str, from: u64, to: u64) {
+    if to == from {
+        return
+    }
+    if out.len() > base {
+        out.push_byte('/')
+    }
+    out.push_str_range(path, from, to - from)
+}
+
+/// True when the last segment of the normalized path `o` (segments start at `base`) is `..`.
+priv fn ends_with_dots_segment(o: [u8], base: u64) -> bool {
+    let len = o.len()
+    if len < base + 2 || o[len - 1] != '.' || o[len - 2] != '.' {
+        return false
+    }
+    len == base + 2 || o[len - 3] == '/'
+}
+
+/// The length of the normalized path `o` once its last segment, and the slash before it,
+/// are cut off.
+priv fn segment_cut(o: [u8], base: u64) -> u64 {
+    let cut = o.len()
+    while cut > base && o[cut - 1] != '/' {
+        cut -= 1
+    }
+    if cut > base {
+        cut -= 1
+    }
+    cut
+}
+
+/// Node's `path.posix.relative` with `/` standing in for the working directory.
+/// Empty when both sides are the same path.
+priv fn posix_relative(from: str, to: str) -> str {
+    if from == to {
+        return ""
+    }
+    let f = resolve("/", from)
+    let t = resolve("/", to)
+    if f == t {
+        return ""
+    }
+    let fb: [u8] = f
+    let tb: [u8] = t
+    // Both start with the root slash; compare what follows it.
+    let from_len = fb.len() - 1
+    let to_len = tb.len() - 1
+    let length = if from_len < to_len { from_len } else { to_len }
+    // One past the index (after the root slash) of the last slash both sides share; 0 for none.
+    let common: u64 = 0
+    let i: u64 = 0
+    while i < length {
+        let c = fb[1 + i]
+        if c != tb[1 + i] {
+            break
+        }
+        if c == '/' {
+            common = i + 1
+        }
+        i += 1
+    }
+    if i == length {
+        if to_len > length {
+            if tb[1 + i] == '/' {
+                // `from` is a directory above `to`.
+                let rest: view str = t[i + 2..]
+                return rest.to_owned()
+            }
+            if i == 0 {
+                // `from` is the root.
+                let rest: view str = t[1..]
+                return rest.to_owned()
+            }
+        } else if from_len > length {
+            if fb[1 + i] == '/' {
+                // `to` is a directory above `from`.
+                common = i + 1
+            } else if i == 0 {
+                // `to` is the root.
+                common = 1
+            }
+        }
+    }
+    let out = std.text.Builder.with_capacity(fb.len() + tb.len())
+    let k = 1 + common
+    while k <= fb.len() {
+        if k == fb.len() || fb[k] == '/' {
+            if out.len() > 0 {
+                out.push_byte('/')
+            }
+            out.push_str("..")
+        }
+        k += 1
+    }
+    out.push_str_range(t, common, tb.len() - common)
+    std.text.Builder.finish(move out)
+}

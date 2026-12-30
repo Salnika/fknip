@@ -1,0 +1,73 @@
+namespace fknip.plugins.vercel
+
+/// knip: `isEnabled`: a Vercel dependency, or a `vercel.json` or `vercel.toml`.
+pub fn is_enabled(o: fknip.plugins.EnableOptions) -> bool needs { std.sys.Fs } {
+    o.has_enabler() || o.is_file("vercel.json") || o.is_file("vercel.toml")
+}
+
+/// The routing middleware, the last pattern of `meta().production`; the ones before it are
+/// the functions Vercel deploys from `api`.
+priv const MIDDLEWARE: str = "middleware.{js,ts}"
+
+/// The framework presets for which Vercel leaves the `api` folder alone.
+priv const FRAMEWORKS_WITHOUT_API: [str; 6] = ["bun", "node", "react-router", "redwoodjs", "remix", "storybook"]
+
+/// The inputs of a command of the configuration, when there is one.
+priv fn add_command(mut ctx: fknip.plugins.Ctx, config: u32, name: str, optional_binaries: bool, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let command = ctx.str(ctx.get(config, name))
+    if command.len() > 0 {
+        out.append(ctx.inputs_from_scripts([command], fknip.plugins.ScriptRun { optional_binaries }))
+    }
+}
+
+/// knip: `resolveConfig`. With `builds` or `services` Vercel deploys what they list and
+/// looks for nothing else.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    let value = if ctx.has(config, "config") { ctx.get(config, "config") } else { config }
+    add_command(mut ctx, value, "ignoreCommand", true, mut out)
+    let builds = ctx.items(ctx.get(value, "builds"))
+    if builds.len() > 0 {
+        for build in builds {
+            let path = ctx.str(ctx.get(build, "src"))
+            if path.len() > 0 && !ctx.str(ctx.get(build, "use")).starts_with("@vercel/static") {
+                out.production_entry(path)
+            }
+        }
+        return
+    }
+    // The install command runs without `node_modules/.bin` in the `PATH`.
+    add_command(mut ctx, value, "installCommand", true, mut out)
+    add_command(mut ctx, value, "buildCommand", false, mut out)
+    add_command(mut ctx, value, "devCommand", false, mut out)
+    let proxy = ctx.str(ctx.get_path(value, ["proxy", "entrypoint"]))
+    if proxy.len() > 0 {
+        out.production_entry(proxy)
+    }
+    let services = ctx.values(ctx.get(value, "services"))
+    if services.len() > 0 {
+        for service in services {
+            let entrypoint = ctx.str(ctx.get(service, "entrypoint"))
+            if entrypoint.len() > 0 {
+                out.production_entry(fknip.vfs.join(ctx.str(ctx.get(service, "root")), entrypoint))
+            }
+        }
+        return
+    }
+    let framework = ctx.str(ctx.get(value, "framework"))
+    if !fknip.plugins.is_one_of(framework, FRAMEWORKS_WITHOUT_API) {
+        for pattern in meta().production {
+            if pattern != MIDDLEWARE {
+                out.production_entry(pattern)
+            }
+        }
+    }
+    if proxy.len() == 0 && framework != "storybook" {
+        out.production_entry(MIDDLEWARE)
+    }
+    for options in ctx.values(ctx.get(value, "functions")) {
+        let files = ctx.str(ctx.get(options, "includeFiles"))
+        if files.len() > 0 {
+            out.production_entry(files)
+        }
+    }
+}

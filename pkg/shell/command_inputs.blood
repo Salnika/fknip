@@ -1,0 +1,190 @@
+namespace fknip.shell
+
+// What one command uses (knip: `binaries/command.ts`): the command is handed to the
+// reader of its binary, which is a package manager, a plugin's binary, a wrapper that
+// runs another command, or a binary nobody knows more about.
+
+/// The binaries knip reads with rules of their own (knip: `binaries/resolvers`).
+@derive(Copy, Eq)
+priv enum KnownBinary {
+    Bun,
+    Bunx,
+    Nub,
+    Npm,
+    Npx,
+    Pnpm,
+    Pnpx,
+    Vp,
+    Yarn,
+    Find,
+}
+
+priv fn known_binary(binary: str) -> Option<KnownBinary> {
+    match binary {
+        "bun" => .Some(.Bun),
+        "bunx" | "nubx" => .Some(.Bunx),
+        "nub" => .Some(.Nub),
+        "npm" => .Some(.Npm),
+        "npx" => .Some(.Npx),
+        "pnpm" | "pn" => .Some(.Pnpm),
+        "pnpx" | "pnx" => .Some(.Pnpx),
+        "vp" => .Some(.Vp),
+        "yarn" => .Some(.Yarn),
+        "find" => .Some(.Find),
+        _ => .None,
+    }
+}
+
+/// Whether `binary` is the name of something every JavaScript object has. knip looks
+/// binaries up with `binary in KnownResolvers`, which is true for these names too; it then
+/// calls what it finds as a resolver, which fails for all but two (see `NOT_AN_INPUT`).
+priv fn is_object_member(binary: str) -> bool {
+    match binary {
+        "constructor" | "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "toString" | "toLocaleString" | "valueOf" => true,
+        "__proto__" | "__defineGetter__" | "__defineSetter__" | "__lookupGetter__" | "__lookupSetter__" => true,
+        _ => false,
+    }
+}
+
+/// Whether a binary is a package manager or one of its runners (knip:
+/// `isPackageManager`): what it runs comes from `node_modules/.bin`.
+pub fn is_package_manager(binary: str) -> bool {
+    match known_binary(binary) {
+        .Some(known) => known != .Find,
+        .None => false,
+    }
+}
+
+/// The `dir` of inputs that are relative to the directory of the command: that
+/// directory when the scripts do not run beside the file they were found in, else
+/// empty (knip: `getDirOption`).
+priv fn dir_option(env: Env, ctx: Scope) -> str {
+    if ctx.cwd.len() > 0 && fknip.vfs.dirname(env.o.containing_file_path) != ctx.cwd {
+        return ctx.cwd.clone()
+    }
+    ""
+}
+
+/// The input for the binary of a command (knip: `toCommandBinary`).
+priv fn command_binary(binary: str, ctx: Scope, dir: str) -> fknip.model.Input {
+    let input = fknip.model.to_binary(binary)
+    input.optional = ctx.optional
+    input.dir = dir.clone()
+    input
+}
+
+/// The modules `NODE_OPTIONS=--require x` in front of a command loads (knip:
+/// `getInputsFromNodeOptions`).
+priv fn node_options_inputs(s: Script, n: u32) -> Vec<fknip.model.Input> fails { Thrown } {
+    let out: Vec<fknip.model.Input> = []
+    for item in s.prefix(n) {
+        if s.kind(item) != .Assignment || s.assignment_name(item) != "NODE_OPTIONS" {
+            continue
+        }
+        let assigned = s.assigned(item)
+        if assigned == 0 {
+            fail Thrown {}
+        }
+        if s.kind(assigned) != .Word {
+            continue
+        }
+        let values: Vec<str> = []
+        for part in s.value(assigned).to_owned().split(" ") {
+            values.push(part.clone())
+        }
+        let parsed = parse_args(values, node_options_spec())
+        if !parsed.truthy("require") {
+            continue
+        }
+        for v in parsed.get("require") {
+            if !value_truthy(v) {
+                continue
+            }
+            out.push(fknip.model.to_module(value_specifier(v)))
+        }
+    }
+    out
+}
+
+/// How knip reads `NODE_OPTIONS` (knip: `parseNodeArgs`).
+priv fn node_options_spec() -> ArgOptions {
+    ArgOptions {
+        strings: ["r"],
+        aliases: [ArgAlias { name: "require", others: ["r", "loader", "experimental-loader", "test-reporter", "watch", "import"] }],
+    }
+}
+
+/// The inputs of the `Command` node `n` (knip: `getDependenciesFromCommand`).
+priv fn command_inputs<P: PluginArgs>(p: P, env: Env, mut st: Analyzer, s: Script, n: u32, move ctx: Scope) -> Vec<fknip.model.Input> needs { std.sys.Fs } fails { Thrown } {
+    let name = s.name(n)
+    if name == 0 {
+        return []
+    }
+    let text = owned_text(s.value(name))
+    if text.len() == 0 {
+        return []
+    }
+    let binary = fknip.resolve.extract_binary(text)
+    if binary.len() == 0 || binary == "." || binary == "source" || binary == "[" {
+        return []
+    }
+    if binary.starts_with("-") || binary.starts_with("..") {
+        return []
+    }
+    let known = known_binary(binary)
+    let explicit_bin = fknip.resolve.is_in_node_modules_bin(text) || text.starts_with(".bin/")
+    if ctx.optional && (explicit_bin || is_package_manager(binary)) {
+        ctx.optional = !explicit_bin
+        ctx.nested_optional = false
+    }
+    let words = s.script_args(s.command_words(n))
+    if binary == "!" || binary == "test" {
+        return from_args(p, env, mut st, ctx, words, Forward {})
+    }
+    let from_node_options = node_options_inputs(s, n)?
+    if is_object_member(binary) {
+        if binary != "toString" && binary != "constructor" {
+            fail Thrown {}
+        }
+        let out: Vec<fknip.model.Input> = [fknip.model.Input { kind: .Ignore, specifier: NOT_AN_INPUT }]
+        Vec.append_move(mut out, move from_node_options)
+        return out
+    }
+    let out: Vec<fknip.model.Input> = []
+    if known is .Some(which) {
+        out = match which {
+            .Bun => bun_inputs(p, env, mut st, ctx, binary, words)?,
+            .Bunx => bunx_inputs(p, env, mut st, ctx, words)?,
+            .Nub => nub_inputs(p, env, mut st, ctx, binary, words)?,
+            .Npm => npm_inputs(p, env, mut st, ctx, words)?,
+            .Npx => npx_inputs(p, env, mut st, ctx, words)?,
+            .Pnpm => pnpm_inputs(p, env, mut st, ctx, words)?,
+            .Pnpx => pnpm_dlx_inputs(p, env, mut st, ctx, words)?,
+            .Vp => vp_inputs(p, env, mut st, ctx, binary, words)?,
+            .Yarn => yarn_inputs(p, env, mut st, ctx, words)?,
+            .Find => find_inputs(p, env, mut st, ctx, binary, words),
+        }
+    } else if p.args_of(binary) is .Some(spec) {
+        out = plugin_inputs(p, env, mut st, ctx, spec, binary, words)?
+    } else if is_spawning_binary(binary) {
+        out.push(command_binary(binary, ctx, ""))
+        let wrapped = builtin_wrapped_command(binary, words)
+        Vec.append_move(mut out, from_words(p, env, mut st, ctx, wrapped))
+    } else if p.is_plugin_name(binary) {
+        out = fallback_inputs(p, env, mut st, ctx, binary, words)
+        if ctx.forwarded {
+            for i in 0..out.len() {
+                if out[i].specifier == NOT_AN_INPUT {
+                    fail Thrown {}
+                }
+                out[i].optional = true
+            }
+        }
+    } else if ctx.forwarded && !text.starts_with(".") && !fknip.resolve.is_relative_node_modules_bin(text) {
+        return []
+    } else {
+        out = fallback_inputs(p, env, mut st, ctx, binary, words)
+    }
+    Vec.append_move(mut out, move from_node_options)
+    out
+}

@@ -1,0 +1,136 @@
+namespace fknip.plugins.playwright
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("playwright ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a package script uses, with `manifest` as its package.json. The expected values
+/// below are the real knip's for the same script.
+priv fn script_uses(script: str, manifest: str) -> Vec<str> needs { std.sys.Fs } fails { fknip.data.Error } {
+    let registry = fknip.plugins.Registry.new()
+    let resolver = fknip.resolve.Resolver.new()
+    let analyzer = fknip.shell.Analyzer.new()
+    let options = fknip.shell.ScriptOptions { cwd: "/p", root_cwd: "/p", containing_file_path: "/p/package.json" }
+    let package = fknip.model.Manifest.of(fknip.data.parse_json(manifest)?, "")
+    fknip.plugins.describe_inputs(fknip.shell.inputs_from_scripts(registry, [script.clone()], options, package, fknip.shell.ManifestTable.new(), mut resolver, mut analyzer))
+}
+
+test "resolve_config: patterns are tried from the directories above `testDir`" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@playwright/test":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/playwright.config.js", "module.exports={testDir:'e2e/ui',testMatch:['**/*.t.js','e2e/ui/x.js','ui/deep/*.js','../out.js']}")?
+        assert found([])? == [
+            "playwright entry:/p/e2e/ui/**/*.t.js",
+            "playwright entry:/p/e2e/ui/**/e2e/ui/x.js",
+            "playwright entry:/p/e2e/ui/x.js",
+            "playwright entry:/p/e2e/ui/**/ui/deep/*.js",
+            "playwright entry:/p/e2e/ui/deep/*.js",
+            "playwright entry:/p/e2e/ui/out.js",
+            "playwright entry:/p/playwright.config.js",
+        ]
+    }
+}
+
+test "resolve_config: projects take what they do not set from the root" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@playwright/test":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/playwright.config.js", "module.exports={testDir:'tests',testMatch:'root.js',projects:[{},{testDir:'./own',testMatch:['a.js','b.js']},{testMatch:[]},{testMatch:/x/,webServer:{command:'pw-server'}}]}")?
+        assert found([])? == [
+            "playwright entry:/p/tests/**/root.js",
+            "playwright entry:/p/own/**/a.js",
+            "playwright entry:/p/own/**/b.js",
+            "playwright entry:/p/tests/**/root.js",
+            "playwright entry:/p/tests/**/root.js",
+            "playwright binary:pw-server optional dir=/p",
+            "playwright entry:/p/playwright.config.js",
+        ]
+    }
+}
+
+test "resolve_config: an empty configuration has the default test files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@playwright/test":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/playwright.config.js", "module.exports={projects:null}")?
+        assert found([])? == [
+            "playwright entry:/p/**/*.@(spec|test).?(c|m)[jt]s?(x)",
+            "playwright entry:/p/playwright.config.js",
+        ]
+    }
+}
+
+test "resolve_config: an empty list of projects has no test files" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@playwright/test":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/playwright.config.js", r#"module.exports={projects:[],testMatch:"a.js"}"#)?
+        assert found([])? == [
+            "playwright entry:/p/playwright.config.js",
+        ]
+    }
+}
+
+test "resolve_config: reporters, set-up files and servers" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@playwright/test":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/srv/package.json", r#"{"name":"s"}"#)?
+        fknip.plugins.fixture_put("/p/playwright.config.js", "module.exports={reporter:[['list'],['./r.js',{}],['rep'],[],['/x/node_modules/y/i.js']],globalSetup:'./gs.js',globalTeardown:['td.js','/abs/t.js'],webServer:[{command:'pnpm exec srv-tool'},{command:'other-tool --x',cwd:'srv'},{url:'u'},null]}")?
+        assert found([])? == [
+            "playwright entry:/p/**/*.@(spec|test).?(c|m)[jt]s?(x)",
+            "playwright deferResolve:./r.js",
+            "playwright deferResolve:rep",
+            "playwright deferResolve:/x/node_modules/y/i.js optional",
+            "playwright deferResolveEntry:/p/gs.js",
+            "playwright deferResolveEntry:/p/td.js",
+            "playwright deferResolveEntry:/abs/t.js",
+            "playwright binary:srv-tool dir=/p",
+            "playwright binary:other-tool optional dir=/p/srv",
+            "playwright entry:/p/playwright.config.js",
+        ]
+    }
+}
+
+test "resolve_config: one reporter by name" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@playwright/test":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/conf/playwright.config.js", "module.exports={reporter:'my-reporter'}")?
+        fknip.plugins.fixture_put("/p/knip.json", r#"{"playwright":{"config":["conf/playwright.config.js"]}}"#)?
+        assert found([])? == [
+            "playwright entry:/p/conf/**/*.@(spec|test).?(c|m)[jt]s?(x)",
+            "playwright deferResolve:my-reporter",
+            "playwright entry:/p/conf/playwright.config.js",
+        ]
+    }
+}
+
+test "command line: reporters, configuration and test files" {
+    let manifest = r#"{"name":"p"}"#
+    provide { std.sys.MemFs } {
+        assert script_uses("playwright test --reporter=list,./r.ts,my-rep", manifest)? == [
+            "binary:playwright",
+            "deferResolve:./r.ts dir=/p",
+            "deferResolve:my-rep dir=/p",
+        ]
+        assert script_uses("playwright test a.spec.ts -c e2e", manifest)? == [
+            "binary:playwright",
+            "deferResolveEntry:a.spec.ts optional",
+            "config:./e2e/playwright.config plugin=playwright",
+        ]
+        assert script_uses("playwright install chromium", manifest)? == [
+            "binary:playwright",
+            "deferResolveEntry:chromium optional",
+        ]
+        assert script_uses("playwright test --add-reporter x --config p.config.ts", manifest)? == [
+            "binary:playwright",
+            "config:p.config.ts plugin=playwright",
+            "deferResolve:x dir=/p",
+        ]
+        assert script_uses("playwright test --reporter", manifest)? == ["binary:playwright"]
+    }
+}

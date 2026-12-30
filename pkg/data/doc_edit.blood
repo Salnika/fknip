@@ -1,0 +1,204 @@
+namespace fknip.data
+
+// What the static evaluator of JavaScript modules (`fknip.eval`) needs on top of the
+// builders: it uses a `Doc` as the heap of the program it interprets, so arrays change in
+// place, strings are cut and joined, and some values carry a tag.
+
+/// `Node.flags` bit of any value: its owner marked it (see `Doc.mark`).
+priv const FLAG_MARK: u8 = 0x80
+
+/// How much the document holds, in bytes: for a memory budget.
+@inline
+pub fn Doc.byte_size(d: Doc) -> u64 {
+    d.nodes.len() * 12 + d.kids.len() * 4 + d.text.len()
+}
+
+// --- Tagged opaque values.
+
+/// Adds an opaque value that says what it stands for. `tag` and the two payloads are the
+/// maker's: `fknip.eval` documents the tags it uses (a regular expression, a `Map`, ...) and
+/// keeps in `a` the id of a plain value that describes the thing.
+pub fn Doc.add_tagged(mut d: Doc, tag: u8, a: u32, b: u32) -> u32 {
+    add_node(mut d, .Opaque, tag & 0x7f, a, b)
+}
+
+/// The tag of an opaque value made by `add_tagged`; 0 for a plain opaque value and for
+/// anything else.
+@inline
+pub fn Doc.tag(d: Doc, v: u32) -> u8 {
+    let n = d.nodes[v.to_u64()]
+    if n.kind == .Opaque { n.flags & 0x7f } else { 0 }
+}
+
+/// First payload of an opaque value; 0 for anything else.
+@inline
+pub fn Doc.tag_a(d: Doc, v: u32) -> u32 {
+    let n = d.nodes[v.to_u64()]
+    if n.kind == .Opaque { n.a } else { 0 }
+}
+
+/// Second payload of an opaque value; 0 for anything else.
+@inline
+pub fn Doc.tag_b(d: Doc, v: u32) -> u32 {
+    let n = d.nodes[v.to_u64()]
+    if n.kind == .Opaque { n.b } else { 0 }
+}
+
+/// Changes the first payload of an opaque value.
+pub fn Doc.set_tag_a(mut d: Doc, v: u32, a: u32) {
+    if d.nodes[v.to_u64()].kind == .Opaque {
+        d.nodes[v.to_u64()].a = a
+    }
+}
+
+/// Marks an object, array or function: one bit its owner gives a meaning to (`fknip.eval`:
+/// "this object has more to it than its entries", such as a class or getters).
+pub fn Doc.mark(mut d: Doc, v: u32) {
+    let k = d.nodes[v.to_u64()].kind
+    if k == .Object || k == .Array || k == .Func {
+        d.nodes[v.to_u64()].flags = d.nodes[v.to_u64()].flags | FLAG_MARK
+    }
+}
+
+/// True for a value that `mark` was called on.
+@inline
+pub fn Doc.is_marked(d: Doc, v: u32) -> bool {
+    let n = d.nodes[v.to_u64()]
+    (n.flags & FLAG_MARK) != 0 && (n.kind == .Object || n.kind == .Array || n.kind == .Func)
+}
+
+// --- Strings.
+
+/// Adds the string made of bytes `from..to` of string `s`, without copying them. The
+/// caller cuts on character boundaries.
+pub fn Doc.add_substr(mut d: Doc, s: u32, from: u64, to: u64) -> u32 {
+    let n = d.nodes[s.to_u64()]
+    if n.kind != .Str || from >= to || to > n.b.to_u64() {
+        return add_node(mut d, .Str, 0, 0, 0)
+    }
+    add_node(mut d, .Str, 0, n.a + from.to_u32(), (to - from).to_u32())
+}
+
+/// Adds the string `a + b` of two strings of this document.
+pub fn Doc.add_joined(mut d: Doc, a: u32, b: u32) -> u32 {
+    let m = d.nodes[a.to_u64()]
+    let n = d.nodes[b.to_u64()]
+    if m.kind != .Str || n.kind != .Str {
+        return add_node(mut d, .Str, 0, 0, 0)
+    }
+    if n.b == 0 {
+        return a
+    }
+    if m.b == 0 {
+        return b
+    }
+    let at = d.text.len()
+    let total = m.b.to_u64() + n.b.to_u64()
+    if m.a.to_u64() + m.b.to_u64() == at {
+        // `a` is the last text of the document: `b` goes right after it.
+        append_own_text(mut d, n.a.to_u64(), n.b.to_u64())
+        return add_node(mut d, .Str, 0, m.a, total.to_u32())
+    }
+    append_own_text(mut d, m.a.to_u64(), m.b.to_u64())
+    append_own_text(mut d, n.a.to_u64(), n.b.to_u64())
+    add_node(mut d, .Str, 0, at.to_u32(), total.to_u32())
+}
+
+/// Appends a copy of bytes `from..from + len` of `text` to `text`.
+priv fn append_own_text(mut d: Doc, from: u64, len: u64) {
+    let piece: str = ""
+    piece.push(d.text[from..from + len])
+    d.text.push(piece)
+}
+
+/// Adds the key of entry `i` of object `obj` as a string value, without copying it.
+pub fn Doc.add_key(mut d: Doc, obj: u32, i: u64) -> u32 {
+    let n = d.nodes[obj.to_u64()]
+    if n.kind != .Object || i >= n.b.to_u64() {
+        return add_node(mut d, .Str, 0, 0, 0)
+    }
+    let at = n.a.to_u64() + i * 3
+    add_node(mut d, .Str, 0, d.kids[at], d.kids[at + 1])
+}
+
+// --- Arrays that change in place. Holders of the id see the change.
+
+/// `arr[i] = v`. Items between the old end and `i` become `undefined`. Does nothing when
+/// `arr` is not an array.
+pub fn Doc.set_item(mut d: Doc, arr: u32, i: u64, v: u32) {
+    let n = d.nodes[arr.to_u64()]
+    if n.kind != .Array {
+        return
+    }
+    if i < n.b.to_u64() {
+        d.kids[n.a.to_u64() + i] = v
+        return
+    }
+    let missing = i - n.b.to_u64()
+    for _ in 0..missing {
+        d.append(arr, UNDEFINED)
+    }
+    d.append(arr, v)
+}
+
+/// Gives array `arr` new items; it keeps its id. Does nothing when `arr` is not an array.
+pub fn Doc.replace_items(mut d: Doc, arr: u32, items: [u32]) {
+    let n = d.nodes[arr.to_u64()]
+    if n.kind != .Array {
+        return
+    }
+    let count = items.len()
+    if count <= n.b.to_u64() {
+        let from = n.a.to_u64()
+        for i in 0..count {
+            d.kids[from + i] = items[i]
+        }
+        d.truncate(arr, count)
+        return
+    }
+    let start = d.kids.len()
+    for i in 0..count {
+        d.kids.push(items[i])
+    }
+    d.nodes[arr.to_u64()].a = start.to_u32()
+    d.nodes[arr.to_u64()].b = count.to_u32()
+}
+
+/// Shortens array `arr` to `len` items. Does nothing when it is shorter already.
+pub fn Doc.truncate(mut d: Doc, arr: u32, len: u64) {
+    let n = d.nodes[arr.to_u64()]
+    if n.kind == .Array && len < n.b.to_u64() {
+        d.nodes[arr.to_u64()].b = len.to_u32()
+        let from = n.a.to_u64()
+        give_back(mut d, arr, from + len, from + n.b.to_u64())
+    }
+}
+
+// --- Spreading into the container being built.
+
+/// Gives the object being built (`begin_object`) the entries of object `obj`: `...obj`.
+/// Anything that is not an object adds nothing.
+pub fn Doc.spread_entries(mut d: Doc, obj: u32) {
+    push_entries(mut d, obj)
+}
+
+/// Gives the array being built (`begin_array`) the items of array `arr`: `...arr`.
+pub fn Doc.spread_items(mut d: Doc, arr: u32) {
+    push_items(mut d, arr)
+}
+
+/// Drops the containers that were begun and never ended, after a failure in the middle of
+/// building. `frames` is what `open_frames` answered before the first of them was begun.
+pub fn Doc.abandon(mut d: Doc, frames: u64) {
+    if frames < d.frames.len() {
+        let base = (d.frames[frames] & ~FRAME_OBJECT).to_u64()
+        d.frames.truncate(frames)
+        d.stack.truncate(base)
+    }
+}
+
+/// Number of containers being built.
+@inline
+pub fn Doc.open_frames(d: Doc) -> u64 {
+    d.frames.len()
+}

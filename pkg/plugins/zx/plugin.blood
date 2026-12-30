@@ -1,0 +1,37 @@
+namespace fknip.plugins.zx
+
+/// knip: `args.args`: the `false` of `--install false` is dropped.
+pub fn filter_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..args.len() {
+        if args[i] != "false" || i == 0 || (args[i - 1] != "--install" && args[i - 1] != "-i") {
+            out.push(args[i].clone())
+        }
+    }
+    out
+}
+
+/// knip: `args.resolveInputs`: the script zx runs.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    let out: Vec<fknip.model.Input> = []
+    if !(parsed.truthy("repl") || parsed.truthy("eval") || parsed.truthy("help") || parsed.truthy("version")) && parsed.positionals.len() > 0 && parsed.positionals[0].kind == fknip.shell.ArgKind.Text {
+        out.push(fknip.model.to_module(parsed.positionals[0].text))
+    }
+    out
+}
+
+/// knip: `registerVisitors` (`createZxVisitor`): the commands of a file that zx runs:
+/// `` $`command` `` below a zx shebang.
+pub fn visitor_kinds() -> Vec<fknip.syntax.Kind> {
+    [.TaggedTemplateExpression]
+}
+
+pub fn visit(ast: fknip.syntax.Ast, src: str, path: str, n: u32, mut vc: fknip.extract.VisitContext) {
+    if !src.starts_with("#!/usr/bin/env zx") || !ast.is_ident(src, ast.child(n, .Tag), "$") {
+        return
+    }
+    let script = fknip.extract.script_from_template(ast, src, ast.child(n, .Quasi))
+    if script.len() > 0 {
+        vc.add_script(script)
+    }
+}

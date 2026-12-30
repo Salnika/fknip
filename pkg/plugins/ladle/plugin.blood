@@ -1,0 +1,21 @@
+namespace fknip.plugins.ladle
+
+/// knip: `resolveConfig`: the stories, and what the Vite configuration Ladle is told to
+/// use needs.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } fails { fknip.plugins.LoadFailure } {
+    out.entry(".ladle/components.{js,jsx,ts,tsx}")
+    let stories = ctx.get(config, "stories")
+    if ctx.is_nullish(stories) {
+        out.entry("src/**/*.stories.{js,jsx,ts,tsx,mdx}")
+    } else {
+        out.entries(ctx.strs(stories))
+    }
+    let vite_config = ctx.str(ctx.get(config, "viteConfig"))
+    if vite_config.len() == 0 {
+        return
+    }
+    let path = fknip.vfs.to_absolute(vite_config, ctx.cwd)
+    out.entry(path)
+    let loaded = fknip.plugins.load_file(mut ctx, path)?
+    fknip.plugins.vitest.resolve_config(mut ctx, loaded, mut out)?
+}

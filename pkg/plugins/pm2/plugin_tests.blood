@@ -1,0 +1,45 @@
+namespace fknip.plugins.pm2
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: scripts that are files, seen from their directory" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"pm2":"1.0.0"},"scripts":{"a":"pm2 start x.json","b":"pm2-runtime foo.config.js bar.js q.yaml r.yml s.config.ts"}}"#)?
+        fknip.plugins.fixture_put("/p/ecosystem.config.js", "module.exports = { apps: [{ script: 'a.js' }, { script: './b', cwd: 'srv' }, { script: 'npm', args: 'start' }, { script: 'c.js', cwd: '/abs' }, {}, { script: 'bin/d', cwd: './x/' }] }")?
+        fknip.plugins.fixture_put("/p/pm2.config.json", r#"[{"script":"z.mjs"}]"#)?
+        fknip.plugins.fixture_put("/p/ecosystem.config.cjs", "module.exports = { apps: { script: 'one.js' }, script: 'top.js' }")?
+        assert found("pm2", [])? == [
+            "pm2 deferResolveEntry:top.js dir=/p",
+            "pm2 deferResolveEntry:one.js dir=/p",
+            "pm2 entry:/p/ecosystem.config.cjs",
+            "pm2 deferResolveEntry:a.js dir=/p",
+            "pm2 deferResolveEntry:./b dir=/p/srv",
+            "pm2 deferResolveEntry:c.js dir=/p",
+            "pm2 deferResolveEntry:bin/d dir=/p/x/",
+            "pm2 entry:/p/ecosystem.config.js",
+            "pm2 deferResolveEntry:z.mjs dir=/p",
+            "pm2 entry:/p/pm2.config.json",
+        ]
+    }
+}
+
+test "resolve_inputs: configuration files are not entries" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"yorkie":"1.0.0","pm2":"1.0.0"},"gitHooks":{"h0":"pm2 start x.json","h1":"pm2-runtime foo.config.js bar.js q.yaml r.yml s.config.ts"}}"#)?
+        assert found("yorkie", [])? == [
+            "yorkie dependency:yorkie",
+            "yorkie binary:pm2",
+            "yorkie binary:pm2-runtime",
+        ]
+    }
+}

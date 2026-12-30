@@ -1,0 +1,130 @@
+namespace fknip.graph
+
+/// A package that asks for another one as a peer dependency (knip: `HostDependency`).
+pub struct HostDependency {
+    /// The name of the package that has the peer dependency.
+    pub name: str
+    /// Its `peerDependenciesMeta` marks that peer as optional.
+    pub is_peer_optional: bool
+}
+
+/// What the installed packages of one workspace say about its dependencies (knip:
+/// `getDependencyMetaData`). Every list is in the order knip builds its maps and sets in.
+pub struct DependencyMeta {
+    /// The packages that are a peer dependency of an installed dependency...
+    pub host_keys: Vec<str> = []
+    /// ...and, for `host_keys[i]`, the dependencies that ask for it.
+    pub hosts: Vec<Vec<HostDependency>> = []
+    priv host_index: Map<str, u32> = Map.new()
+    /// The names of the programs the installed dependencies provide...
+    pub binary_keys: Vec<str> = []
+    /// ...and, for `binary_keys[i]`, the dependencies that provide it (no name twice).
+    pub binaries: Vec<Vec<str>> = []
+    priv binary_index: Map<str, u32> = Map.new()
+    /// The dependencies whose manifest has `types` or `typings` (`@types/*` left out).
+    pub types_included: Set<str> = Set.new()
+    /// The dependencies whose `package.json` was not found or could not be read.
+    pub uninstalled: Set<str> = Set.new()
+}
+
+/// The dependencies that ask for `package_name` as a peer; `.None` when there are none.
+pub fn DependencyMeta.hosts_of(m: DependencyMeta, package_name: str) -> Option<[HostDependency]> from { m } {
+    match m.host_index.get_view(package_name) {
+        .Some(at) => .Some(m.hosts[at.to_u64()]),
+        .None => .None,
+    }
+}
+
+/// The dependencies that provide the program `binary_name`; `.None` when none does.
+pub fn DependencyMeta.providers_of(m: DependencyMeta, binary_name: str) -> Option<[str]> from { m } {
+    match m.binary_index.get_view(binary_name) {
+        .Some(at) => .Some(m.binaries[at.to_u64()]),
+        .None => .None,
+    }
+}
+
+priv fn dep_meta_add_binary(mut m: DependencyMeta, key: str, package_name: str) {
+    if m.binary_index.get_view(key) is .Some(at) {
+        let i = at.to_u64()
+        if !m.binaries[i].contains(package_name) {
+            m.binaries[i].push(package_name.clone())
+        }
+        return
+    }
+    m.binary_index.insert(key.clone(), m.binary_keys.len().to_u32())
+    m.binary_keys.push(key.clone())
+    m.binaries.push([package_name.clone()])
+}
+
+priv fn dep_meta_add_host(mut m: DependencyMeta, peer: str, move host: HostDependency) {
+    if m.host_index.get_view(peer) is .Some(at) {
+        m.hosts[at.to_u64()].push(host)
+        return
+    }
+    m.host_index.insert(peer.clone(), m.host_keys.len().to_u32())
+    m.host_keys.push(peer.clone())
+    m.hosts.push([host])
+}
+
+/// JavaScript's `Object.keys(value ?? {})` for a value of a manifest: the keys of an
+/// object, the indexes of an array or of the characters of a string, nothing otherwise.
+priv fn dep_meta_object_keys(doc: fknip.data.Doc, v: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.is_object(v) {
+        for i in 0..doc.len(v) {
+            out.push(doc.key(v, i).to_owned())
+        }
+    } else if doc.is_array(v) {
+        for i in 0..doc.len(v) {
+            out.push("${i}")
+        }
+    } else if doc.is_str(v) {
+        let n: u64 = 0
+        for _ in doc.as_str(v).chars() {
+            out.push("${n}")
+            n += 1
+        }
+    }
+    out
+}
+
+/// The name of a program without the scope of its package: `@scope/tool` is `tool`
+/// (knip: `replace(/^@[^/]+\//, '')`).
+priv fn dep_meta_unscoped(name: str) -> str {
+    let b: [u8] = name
+    if b.len() > 1 && b[0] == '@' {
+        let i: u64 = 1
+        while i < b.len() && b[i] != '/' {
+            i += 1
+        }
+        if i > 1 && i < b.len() {
+            return "${name[i + 1..]}"
+        }
+    }
+    name.clone()
+}
+
+/// knip's `getDependencyMetaData`: notes the programs that the dependencies of a workspace
+/// provide, the peer dependencies they ask for and which bring their own types.
+/// `installed[i]` is what the manifest of `package_names[i]` says.
+pub fn dependency_meta(package_names: [str], installed: [InstalledPackage]) -> DependencyMeta {
+    let m = DependencyMeta {}
+    for i in 0..package_names.len() {
+        let package_name = package_names[i].clone()
+        let package: view InstalledPackage = installed[i]
+        if !package.is_found {
+            let _ = m.uninstalled.insert(package_name)
+            continue
+        }
+        for program in package.programs {
+            dep_meta_add_binary(mut m, program.clone(), package_name)
+        }
+        for peer in package.peers {
+            dep_meta_add_host(mut m, peer.name, HostDependency { name: package_name.clone(), is_peer_optional: peer.is_optional })
+        }
+        if package.has_types && !fknip.resolve.is_definitely_typed(package_name) {
+            let _ = m.types_included.insert(package_name)
+        }
+    }
+    m
+}

@@ -1,0 +1,18 @@
+namespace fknip.plugins.nyc
+
+/// knip: `args.fromArgs`: the command nyc measures.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    if fknip.plugins.is_one_of(fknip.plugins.positional_text(parsed, 0), ["check-coverage", "instrument", "merge", "report"]) {
+        return .Words([])
+    }
+    .Words(fknip.plugins.spawning_args(parsed, args))
+}
+
+/// knip: `resolveConfig`: the configurations it extends and the modules it preloads.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    for key in ["extends", "require"] {
+        for name in ctx.strs(ctx.get(config, key)) {
+            out.module(name)
+        }
+    }
+}

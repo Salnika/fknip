@@ -1,0 +1,61 @@
+namespace fknip.cli
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(fknip.vfs.dirname(path).to_owned()) ?? ()
+    std.sys.write_text(path, text) ?? ()
+}
+
+priv fn differences(mut scope: WatchScope, before: FileSnapshot) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for c in before.changes(FileSnapshot.take(mut scope)) {
+        out.push("${c.kind.sign()}${c.path}")
+    }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "file snapshot: added, removed and changed files" {
+    provide { std.sys.MemFs } {
+        put("/p/a.ts", "1")
+        put("/p/src/b.ts", "1")
+        let scope = WatchScope.new("/p", true, "")
+        let before = FileSnapshot.take(mut scope)
+        assert differences(mut scope, before) == ""
+        put("/p/src/new/c.ts", "1")
+        put("/p/a.ts", "longer")
+        std.sys.Fs.remove("/p/src/b.ts") ?? ()
+        assert differences(mut scope, before) == "+/p/src/new/c.ts -/p/src/b.ts ±/p/a.ts"
+    }
+}
+
+test "file snapshot: what is ignored is not looked at" {
+    provide { std.sys.MemFs } {
+        put("/p/.gitignore", "dist\n")
+        put("/p/a.ts", "1")
+        let scope = WatchScope.new("/p", true, "/p/cache")
+        let before = FileSnapshot.take(mut scope)
+        put("/p/dist/a.js", "1")
+        put("/p/node_modules/x/index.js", "1")
+        put("/p/.git/HEAD", "1")
+        put("/p/cache/state", "1")
+        assert differences(mut scope, before) == ""
+        // Without the rules of git the rest still counts for nothing.
+        let all = WatchScope.new("/p", false, "/p/cache")
+        assert differences(mut all, before) == "+/p/dist/a.js"
+    }
+}
+
+test "watch scope: the rules are read again when asked" {
+    provide { std.sys.MemFs } {
+        put("/p/.gitignore", "dist\n")
+        put("/p/dist/a.js", "1")
+        put("/p/lib/a.js", "1")
+        let scope = WatchScope.new("/p", true, "")
+        assert scope.leaves_out("/p/dist")
+        assert !scope.leaves_out("/p/lib")
+        put("/p/.gitignore", "lib\n")
+        scope.forget()
+        assert !scope.leaves_out("/p/dist")
+        assert scope.leaves_out("/p/lib")
+    }
+}

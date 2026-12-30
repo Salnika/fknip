@@ -1,0 +1,396 @@
+namespace fknip.resolve
+
+priv fn is_name_start(ch: u8) -> bool {
+    (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+}
+
+priv fn byte_at(b: [u8], i: u64) -> u8 {
+    if i < b.len() { b[i] } else { 0 }
+}
+
+/// True when a specifier starts the way a package name does: a letter or digit (and not a
+/// drive or protocol like `c:`), or `@` followed by one, `.`, `_` or `~`.
+pub fn starts_like_package_name(specifier: str) -> bool {
+    let b: [u8] = specifier
+    let first = byte_at(b, 0)
+    let second = byte_at(b, 1)
+    if first == '@' {
+        return is_name_start(second) || second == '.' || second == '_' || second == '~'
+    }
+    is_name_start(first) && second != ':'
+}
+
+/// The package a module specifier names: `@scope/pkg` of `@scope/pkg/sub`, `pkg` of
+/// `pkg/sub` and of `pkg@1.0`. Empty when the specifier does not start like a package
+/// name (`./x`, `#x`, `/x`); `~pkg` counts as one.
+pub fn package_name_from_specifier(specifier: str) -> view str from { specifier } {
+    let b: [u8] = specifier
+    let tilde = byte_at(b, 0) == '~' && is_name_start(byte_at(b, 1))
+    if !starts_like_package_name(specifier) && !tilde {
+        return specifier[..0]
+    }
+    let start: u64 = 0
+    if b[0] == '@' {
+        let slash: u64 = 1
+        while slash < b.len() && b[slash] != '/' {
+            slash += 1
+        }
+        if slash == b.len() {
+            return specifier
+        }
+        start = slash + 1
+    }
+    for i in start..b.len() {
+        if b[i] == '/' || b[i] == '@' {
+            return specifier[..i]
+        }
+    }
+    specifier
+}
+
+priv const NODE_MODULES_SLASH: str = "node_modules/"
+
+/// The name of the package a file inside `node_modules` belongs to: what follows the last
+/// `node_modules/` (`@scope/name` or `name`). A `node_modules/.bin/` path gives the binary
+/// name. In a Yarn pnpm-style store (`node_modules/.store/x/package/...`) the name is read
+/// from the package's manifest. A path without `node_modules/` is returned as it is.
+pub fn package_name_from_file_path(value: str) -> str needs { std.sys.Fs } {
+    let name: str = if value.starts_with("file://") { copy_range(value, 7, value.len()) } else { value.clone() }
+    if is_in_node_modules_bin(name) {
+        return extract_binary(name)
+    }
+    let b: [u8] = name
+    let n = b.len()
+    let marker: [u8] = NODE_MODULES_SLASH
+    let found = false
+    let last_from: u64 = 0
+    let last_to: u64 = 0
+    let i: u64 = marker.len()
+    while i < n {
+        if b[i] == '/' || !std.bytes.starts_with(b[i - marker.len()..i], marker) {
+            i += 1
+            continue
+        }
+        let end = i
+        while end < n && b[end] != '/' {
+            end += 1
+        }
+        if b[i] == '@' && end > i + 1 && end + 1 < n && b[end + 1] != '/' {
+            end += 1
+            while end < n && b[end] != '/' {
+                end += 1
+            }
+        }
+        found = true
+        last_from = i
+        last_to = end
+        i = end
+    }
+    if !found {
+        return name
+    }
+    let last = copy_range(name, last_from, last_to)
+    if last == ".store" {
+        let stored = store_package_name(name)
+        if stored.len() > 0 {
+            return stored
+        }
+    }
+    last
+}
+
+/// The `name` in the manifest of a package kept in `node_modules/.store/KEY/package`.
+priv fn store_package_name(path: str) -> str needs { std.sys.Fs } {
+    let b: [u8] = path
+    let marker: [u8] = "/node_modules/.store/"
+    let at = b.len()
+    let best = b.len()
+    // The last store root that is followed by `/package/` or `/package` at the end.
+    let i: u64 = 0
+    while i + marker.len() <= b.len() {
+        if std.bytes.starts_with(b[i..], marker) {
+            let key_end = i + marker.len()
+            while key_end < b.len() && b[key_end] != '/' {
+                key_end += 1
+            }
+            let root_end = key_end + 8
+            if key_end > i + marker.len() && root_end <= b.len() && std.bytes.starts_with(b[key_end..], "/package") && (root_end == b.len() || b[root_end] == '/') {
+                best = root_end
+            }
+        }
+        i += 1
+    }
+    at = best
+    if at == b.len() && !path.ends_with("/package") {
+        return ""
+    }
+    let manifest = copy_range(path, 0, at)
+    manifest.push("/package.json")
+    let .Some(text) = fknip.vfs.read_text(manifest) else {
+        return ""
+    }
+    let .Ok(doc) = try fknip.data.parse_json(text) else {
+        return ""
+    }
+    let value = doc.get(doc.root, "name")
+    if doc.is_str(value) { doc.as_str(value).to_owned() } else { "" }
+}
+
+/// The package a specifier or a path stands for: by path when it goes through
+/// `node_modules`, else by name.
+pub fn package_name_of(specifier: str) -> str needs { std.sys.Fs } {
+    if has_text(specifier, "node_modules") {
+        return package_name_from_file_path(specifier)
+    }
+    package_name_from_specifier(specifier).to_owned()
+}
+
+/// `pkg` of `pkg@1.2.3`, `@scope/pkg` of `@scope/pkg@latest`: the first run of characters
+/// that are not white space is cut at its last `@`, with the rest of the line.
+pub fn strip_version_from_specifier(specifier: str) -> str {
+    let b: [u8] = specifier
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let gap = fknip.text.space_len(b, i)
+        if gap > 0 {
+            i += gap
+            continue
+        }
+        let from = i
+        let at = n
+        while i < n && fknip.text.space_len(b, i) == 0 {
+            if b[i] == '@' && i > from {
+                at = i
+            }
+            i += 1
+        }
+        if at < n {
+            let out = copy_range(specifier, 0, at)
+            let line_end = at
+            while line_end < n && !is_line_end(b, line_end) {
+                line_end += 1
+            }
+            let rest: view str = specifier[line_end..]
+            out.push(rest)
+            return out
+        }
+    }
+    specifier.clone()
+}
+
+/// True when a line ends at `i` for a JavaScript regular expression (what `.` refuses).
+priv fn is_line_end(b: [u8], i: u64) -> bool {
+    let c = b[i]
+    if c == '\n' || c == '\r' {
+        return true
+    }
+    c == 0xe2 && i + 2 < b.len() && b[i + 1] == 0x80 && (b[i + 2] == 0xa8 || b[i + 2] == 0xa9)
+}
+
+/// True for a path into a `node_modules/.bin/` directory.
+pub fn is_in_node_modules_bin(value: str) -> bool {
+    has_text(value, "node_modules/.bin/")
+}
+
+/// True for `node_modules/.bin/x` and `../node_modules/.bin/x`.
+pub fn is_relative_node_modules_bin(value: str) -> bool {
+    let b: [u8] = value
+    let i: u64 = 0
+    loop {
+        if std.bytes.starts_with(b[i..], "../") {
+            i += 3
+        } else if std.bytes.starts_with(b[i..], "./") {
+            i += 2
+        } else {
+            break
+        }
+    }
+    std.bytes.starts_with(b[i..], "node_modules/.bin/")
+}
+
+/// The name of the binary a command stands for: `tsc` of `./node_modules/.bin/tsc`,
+/// `$(npm bin)/tsc` and `tsc@5`.
+pub fn extract_binary(command: str) -> str {
+    let b: [u8] = command
+    let n = b.len()
+    let text: str = command.clone()
+    let at = std.bytes.find(b, 0, n, NODE_MODULES_SLASH)
+    if at < n {
+        // Also drop the `./` and `../` steps that lead to it.
+        let from = at
+        while from > 0 && b[from - 1] == '/' {
+            let dots = from - 1
+            while dots > 0 && b[dots - 1] == '.' && from - dots < 3 {
+                dots -= 1
+            }
+            from = dots
+        }
+        text = copy_range(command, 0, from)
+        let rest: view str = command[at + NODE_MODULES_SLASH.len()..]
+        text.push(rest)
+    }
+    if text.starts_with(".bin/") {
+        text = copy_range(text, 5, text.len())
+    }
+    let tb: [u8] = text
+    let npm = std.bytes.find(tb, 0, tb.len(), "$$(npm bin)/")
+    if npm < tb.len() {
+        let word = npm + 11
+        if word < tb.len() && (is_name_start(tb[word]) || tb[word] == '_') {
+            let joined = copy_range(text, 0, npm)
+            let rest: view str = text[word..]
+            joined.push(rest)
+            text = joined
+        }
+    }
+    strip_version_from_specifier(text)
+}
+
+/// False for what cannot be the name of a binary (`a:b`, `!x`, `f()`, `*`).
+pub fn is_valid_binary(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if b[i] == '*' || b[i] == ':' || b[i] == '!' || b[i] == '(' || b[i] == ')' {
+            return false
+        }
+    }
+    true
+}
+
+/// The modules built into Node.js 20 to 26 that can be imported without `node:`.
+priv const NODE_BUILTIN_MODULES: [str; 68] = [
+    "_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server",
+    "_stream_duplex", "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_wrap",
+    "_stream_writable", "_tls_common", "_tls_wrap", "assert", "assert/strict", "async_hooks", "buffer",
+    "child_process", "cluster", "console", "constants", "crypto", "dgram", "diagnostics_channel", "dns",
+    "dns/promises", "domain", "events", "fs", "fs/promises", "http", "http2", "https", "inspector",
+    "inspector/promises", "module", "net", "os", "path", "path/posix", "path/win32", "perf_hooks", "process",
+    "punycode", "querystring", "readline", "readline/promises", "repl", "stream", "stream/consumers",
+    "stream/promises", "stream/web", "string_decoder", "sys", "timers", "timers/promises", "tls",
+    "trace_events", "tty", "url", "util", "util/types", "v8", "vm", "wasi", "worker_threads", "zlib",
+]
+
+/// True for a Node.js core module: `node:anything`, or a known name such as `fs/promises`.
+pub fn is_builtin(specifier: str) -> bool {
+    if specifier.starts_with("node:") {
+        return true
+    }
+    let b: [u8] = specifier
+    if b.len() == 0 || b.len() > 19 {
+        return false
+    }
+    for i in 0..NODE_BUILTIN_MODULES.len() {
+        if NODE_BUILTIN_MODULES[i] == specifier {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_known_protocol(name: str) -> bool {
+    name == "node" || name == "virtual" || name == "cloudflare" || name == "uno"
+}
+
+/// True for `node:fs`, `virtual:x`, `cloudflare:x` and `uno:x`.
+pub fn has_protocol(specifier: str) -> bool {
+    let b: [u8] = specifier
+    let colon = index_of_byte(b, ':')
+    colon > 0 && colon < b.len() && is_known_protocol(specifier[..colon])
+}
+
+/// True for a package of the `@types` scope.
+pub fn is_definitely_typed(package_name: str) -> bool {
+    package_name.starts_with("@types/")
+}
+
+/// The `@types` package that would hold the types of a package: `@types/a` for `a`,
+/// `@types/s__a` for `@s/a`.
+pub fn definitely_typed_for(package_name: str) -> str {
+    if is_definitely_typed(package_name) {
+        return package_name.clone()
+    }
+    let out: str = "@types/"
+    if package_name.starts_with("@") {
+        let b: [u8] = package_name
+        let slash = index_of_byte(b, '/')
+        let scope: view str = package_name[1..slash]
+        out.push(scope)
+        if slash < b.len() {
+            out.push("__")
+            let rest: view str = package_name[slash + 1..]
+            out.push(rest)
+        }
+        return out
+    }
+    out.push(package_name)
+    out
+}
+
+/// The package an `@types` package name (without the scope) is for: `@s/a` for `s__a`.
+pub fn package_from_definitely_typed(typed_dependency: str) -> str {
+    let b: [u8] = typed_dependency
+    let at = std.bytes.find(b, 0, b.len(), "__")
+    if at == b.len() {
+        return typed_dependency.clone()
+    }
+    let out: str = "@"
+    let scope: view str = typed_dependency[..at]
+    out.push(scope)
+    out.push("/")
+    let end = std.bytes.find(b, at + 2, b.len(), "__")
+    let name: view str = typed_dependency[at + 2..end]
+    out.push(name)
+    out
+}
+
+/// The specifier as module resolution sees it, without what bundlers add: the loaders
+/// before `!` (`style!css!./a.css`), the query (`./a.svg?raw`) and the fragment.
+/// A known protocol is kept (`node:fs`); an unknown one leaves its name (`bun:test` gives
+/// `bun`). Absolute paths are returned as they are.
+pub fn sanitize_specifier(specifier: str) -> view str from { specifier } {
+    let b: [u8] = specifier
+    let len = b.len()
+    if len == 0 || b[0] == '/' || b[0] == ':' {
+        return specifier
+    }
+    let subpath_import = b[0] == '#'
+    let start: u64 = 0
+    let end = len
+    let colon = len
+    let has_slash = false
+    for i in 0..len {
+        let ch = b[i]
+        if i == start && (ch == '!' || ch == '-') {
+            start += 1
+            continue
+        }
+        if ch == '/' && colon == len {
+            has_slash = true
+        }
+        if colon == len && ch == ':' && !has_slash && !subpath_import {
+            colon = i
+        }
+        if ch == '!' || ch == '?' || (ch == '#' && i > start) {
+            end = i
+            break
+        }
+    }
+    if colon == len {
+        return specifier[start..end]
+    }
+    if is_known_protocol(specifier[start..colon]) {
+        return specifier
+    }
+    specifier[start..colon]
+}
+
+/// The subpath import a specifier names (`#utils` of `#utils?raw`); empty when it is
+/// not one.
+pub fn subpath_import(specifier: str) -> view str from { specifier } {
+    let clean: view str = sanitize_specifier(specifier)
+    if clean.starts_with("#") {
+        return clean
+    }
+    specifier[..0]
+}

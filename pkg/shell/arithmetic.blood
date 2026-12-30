@@ -1,0 +1,527 @@
+namespace fknip.shell
+
+/// State of one arithmetic expression parse: the body window `[bs, be)` of the source,
+/// the position, and, when the body holds quoting or expansions (`collect`), a lexer over
+/// the whole source that finds where nested shell syntax ends.
+@derive(Copy)
+priv struct Arith {
+    pos: u64
+    bs: u64
+    be: u64
+    base: u32
+    depth: u32
+    collect: bool
+    hl: Lx
+}
+
+/// Byte `i` of the body, 0 outside it.
+@inline
+priv fn ab(a: Arith, src: [u8], i: u64) -> u8 {
+    if i < a.be { src[i] } else { 0 }
+}
+
+/// Binding strength of a binary operator, -1 for none.
+priv fn arith_prec(op: Op) -> i64 {
+    match op {
+        .Comma => 1,
+        .Eq | .PlusEq | .DashEq | .StarEq | .SlashEq | .PercentEq | .LtLtEq | .GtGtEq | .AmpEq | .PipeEq | .CaretEq => 2,
+        .Question => 3,
+        .OrOr => 4,
+        .AndAnd => 5,
+        .Pipe => 6,
+        .Caret => 7,
+        .Amp => 8,
+        .EqEq | .BangEq => 9,
+        .Lt | .LtEq | .Gt | .GtEq => 10,
+        .LtLt | .GtGt => 11,
+        .Plus | .Dash => 12,
+        .Star | .Slash | .Percent => 13,
+        .StarStar => 14,
+        _ => -1,
+    }
+}
+
+priv fn arith_right_assoc(op: Op) -> bool {
+    match op {
+        .Eq | .PlusEq | .DashEq | .StarEq | .SlashEq | .PercentEq | .LtLtEq | .GtGtEq | .AmpEq | .PipeEq | .CaretEq | .StarStar => true,
+        _ => false,
+    }
+}
+
+priv fn arith_skip_ws(mut a: Arith, src: [u8]) {
+    while a.pos < a.be {
+        let c = src[a.pos]
+        if c == ' ' || c == '\t' || c == '\n' {
+            a.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn arith_trim_end(src: [u8], start: u64, end_in: u64) -> u64 {
+    let end = end_in
+    while end > start {
+        let c = at(src, end - 1)
+        if c != ' ' && c != '\t' && c != '\n' {
+            break
+        }
+        end -= 1
+    }
+    end
+}
+
+/// An `ArithmeticWord` over `[start, end)`; `embedded` words get their parts later.
+priv fn arith_word(mut t: Script, a: Arith, start: u64, end: u64, embedded: bool) -> u32 {
+    let n = add_node(mut t, .ArithmeticWord, a.base.to_u64() + start, a.base.to_u64() + end)
+    if end <= a.be {
+        set_flag(mut t, n, F_SAME)
+    } else {
+        // The scan stepped past the body: the value stops where the body does.
+        let stop = if start < a.be { a.be } else { start }
+        t.nodes[n.to_u64()].a = a.base + start.to_u32()
+        t.nodes[n.to_u64()].b = a.base + stop.to_u32()
+    }
+    if embedded && a.collect {
+        t.work.embedded.push(n)
+    }
+    n
+}
+
+/// Reads a binary operator at the position, or `None` (the position is then unchanged).
+priv fn arith_binop(mut a: Arith, src: [u8]) -> Op {
+    if a.pos >= a.be {
+        return .None
+    }
+    let c = src[a.pos]
+    let nc = ab(a, src, a.pos + 1)
+    let nnc = ab(a, src, a.pos + 2)
+    let op = Op.None
+    let n: u64 = 1
+    match c {
+        ',' => { op = .Comma },
+        '=' => if nc == '=' { op = .EqEq; n = 2 } else { op = .Eq },
+        '!' => if nc == '=' { op = .BangEq; n = 2 } else { return .None },
+        '<' => if nc == '<' { if nnc == '=' { op = .LtLtEq; n = 3 } else { op = .LtLt; n = 2 } } else if nc == '=' { op = .LtEq; n = 2 } else { op = .Lt },
+        '>' => if nc == '>' { if nnc == '=' { op = .GtGtEq; n = 3 } else { op = .GtGt; n = 2 } } else if nc == '=' { op = .GtEq; n = 2 } else { op = .Gt },
+        '+' => if nc == '=' { op = .PlusEq; n = 2 } else if nc == '+' { return .None } else { op = .Plus },
+        '-' => if nc == '=' { op = .DashEq; n = 2 } else if nc == '-' { return .None } else { op = .Dash },
+        '*' => if nc == '*' { op = .StarStar; n = 2 } else if nc == '=' { op = .StarEq; n = 2 } else { op = .Star },
+        '/' => if nc == '=' { op = .SlashEq; n = 2 } else { op = .Slash },
+        '%' => if nc == '=' { op = .PercentEq; n = 2 } else { op = .Percent },
+        '|' => if nc == '|' { op = .OrOr; n = 2 } else if nc == '=' { op = .PipeEq; n = 2 } else { op = .Pipe },
+        '&' => if nc == '&' { op = .AndAnd; n = 2 } else if nc == '=' { op = .AmpEq; n = 2 } else { op = .Amp },
+        '^' => if nc == '=' { op = .CaretEq; n = 2 } else { op = .Caret },
+        '?' => { op = .Question },
+        _ => { return .None },
+    }
+    a.pos += n
+    op
+}
+
+/// Where the shell word at `start` ends, as the lexer reads it; `fallback` without a
+/// collector.
+priv fn arith_word_end(mut t: Script, mut a: Arith, src: [u8], start: u64, fallback: u64) -> u64 {
+    if !a.collect {
+        return fallback
+    }
+    find_arith_word_end(mut t, a.hl, src, start, a.be)
+}
+
+priv fn arith_skip_truncated_unary(mut t: Script, mut a: Arith, src: [u8]) {
+    arith_skip_ws(mut a, src)
+    while a.pos < a.be {
+        let c = src[a.pos]
+        if c != '!' && c != '~' && c != '+' && c != '-' {
+            break
+        }
+        if ab(a, src, a.pos + 1) == '=' {
+            break
+        }
+        a.pos += 1
+        arith_skip_ws(mut a, src)
+    }
+    if ab(a, src, a.pos) == '(' {
+        let groups: u64 = 1
+        a.pos += 1
+        while a.pos < a.be && groups > 0 {
+            let word_end = arith_word_end(mut t, mut a, src, a.pos, a.pos)
+            if word_end > a.pos {
+                a.pos = word_end
+                continue
+            }
+            let c = src[a.pos]
+            a.pos += 1
+            if c == '(' {
+                groups += 1
+            } else if c == ')' {
+                groups -= 1
+            }
+        }
+    } else if a.pos < a.be && src[a.pos] != ')' && src[a.pos] != ':' {
+        let _ = arith_atom(mut t, mut a, src, 0)
+    }
+    arith_skip_ws(mut a, src)
+    let c = ab(a, src, a.pos)
+    if (c == '+' || c == '-') && ab(a, src, a.pos + 1) == c {
+        a.pos += 2
+    }
+}
+
+/// Past the nesting budget: reads the rest of an operand as one flat word.
+priv fn arith_recover(mut t: Script, mut a: Arith, src: [u8], min_prec: i64) -> u32 {
+    arith_skip_ws(mut a, src)
+    let start = a.pos
+    if start == a.be {
+        return arith_word(mut t, a, start, start, false)
+    }
+    let word_count = t.work.embedded.len()
+    let ternaries: u64 = 0
+    loop {
+        arith_skip_truncated_unary(mut t, mut a, src)
+        arith_skip_ws(mut a, src)
+        if ab(a, src, a.pos) == ':' && ternaries > 0 {
+            ternaries -= 1
+            a.pos += 1
+            continue
+        }
+        let saved = a.pos
+        let op = arith_binop(mut a, src)
+        if op == .None || (ternaries == 0 && arith_prec(op) < min_prec) {
+            a.pos = saved
+            break
+        }
+        if op == .Question {
+            ternaries += 1
+        }
+    }
+    if a.collect {
+        t.work.embedded.truncate(word_count)
+    }
+    arith_word(mut t, a, start, arith_trim_end(src, start, a.pos), false)
+}
+
+priv fn arith_bin(mut t: Script, mut a: Arith, src: [u8], min_prec: i64, depth: u32) -> u32 {
+    if depth > MAX_NESTING {
+        return arith_recover(mut t, mut a, src, min_prec)
+    }
+    if !guard_enter(mut t, 1) {
+        a.pos = a.be
+        return arith_word(mut t, a, a.be, a.be, false)
+    }
+    let left = arith_unary(mut t, mut a, src, depth)
+    loop {
+        arith_skip_ws(mut a, src)
+        if a.pos >= a.be {
+            break
+        }
+        let saved = a.pos
+        let op = arith_binop(mut a, src)
+        if op == .None {
+            break
+        }
+        if op == .Question {
+            if arith_prec(op) < min_prec {
+                a.pos = saved
+                break
+            }
+            let consequent = arith_bin(mut t, mut a, src, 1, depth + 1)
+            arith_skip_ws(mut a, src)
+            if a.pos < a.be && src[a.pos] == ':' {
+                a.pos += 1
+            }
+            let alternate = arith_bin(mut t, mut a, src, 3, depth + 1)
+            let n = add_node(mut t, .ArithmeticTernary, t.nodes[left.to_u64()].start.to_u64(), t.nodes[alternate.to_u64()].end.to_u64())
+            let mark = t.work.ids.len()
+            t.work.ids.push(left)
+            t.work.ids.push(consequent)
+            t.work.ids.push(alternate)
+            take_kids(mut t, n, mark)
+            left = n
+            continue
+        }
+        let prec = arith_prec(op)
+        if prec < min_prec {
+            a.pos = saved
+            break
+        }
+        let next_prec = if arith_right_assoc(op) { prec } else { prec + 1 }
+        let right = arith_bin(mut t, mut a, src, next_prec, depth + 1)
+        let n = add_node(mut t, .ArithmeticBinary, t.nodes[left.to_u64()].start.to_u64(), t.nodes[right.to_u64()].end.to_u64())
+        t.nodes[n.to_u64()].op = op
+        set_kids2(mut t, n, left, right)
+        left = n
+    }
+    t.work.guard -= 1
+    left
+}
+
+priv fn arith_prefix(mut t: Script, mut a: Arith, src: [u8], start: u64, op: Op, depth: u32) -> u32 {
+    if !guard_enter(mut t, 1) {
+        a.pos = a.be
+        return arith_word(mut t, a, a.be, a.be, false)
+    }
+    let operand = arith_unary(mut t, mut a, src, depth + 1)
+    t.work.guard -= 1
+    let n = add_node(mut t, .ArithmeticUnary, a.base.to_u64() + start, t.nodes[operand.to_u64()].end.to_u64())
+    t.nodes[n.to_u64()].op = op
+    set_flag(mut t, n, F_MARK)
+    set_kid(mut t, n, operand)
+    n
+}
+
+priv fn arith_unary(mut t: Script, mut a: Arith, src: [u8], depth: u32) -> u32 {
+    arith_skip_ws(mut a, src)
+    if depth > MAX_NESTING {
+        return arith_recover(mut t, mut a, src, 15)
+    }
+    if a.pos >= a.be {
+        return arith_word(mut t, a, a.pos, a.pos, false)
+    }
+    let start = a.pos
+    let c = src[a.pos]
+    let nc = ab(a, src, a.pos + 1)
+    if c == '+' && nc == '+' {
+        a.pos += 2
+        return arith_prefix(mut t, mut a, src, start, .PlusPlus, depth)
+    }
+    if c == '-' && nc == '-' {
+        a.pos += 2
+        return arith_prefix(mut t, mut a, src, start, .DashDash, depth)
+    }
+    if c == '!' {
+        a.pos += 1
+        return arith_prefix(mut t, mut a, src, start, .Bang, depth)
+    }
+    if c == '~' {
+        a.pos += 1
+        return arith_prefix(mut t, mut a, src, start, .Tilde, depth)
+    }
+    if c == '+' && nc != '+' && nc != '=' {
+        a.pos += 1
+        return arith_prefix(mut t, mut a, src, start, .Plus, depth)
+    }
+    if c == '-' && nc != '-' && nc != '=' {
+        a.pos += 1
+        return arith_prefix(mut t, mut a, src, start, .Dash, depth)
+    }
+    // Postfix `++` and `--`.
+    let operand = arith_atom(mut t, mut a, src, depth)
+    arith_skip_ws(mut a, src)
+    if a.pos + 1 < a.be {
+        let c2 = src[a.pos]
+        let n2 = src[a.pos + 1]
+        if (c2 == '+' && n2 == '+') || (c2 == '-' && n2 == '-') {
+            a.pos += 2
+            let n = add_node(mut t, .ArithmeticUnary, t.nodes[operand.to_u64()].start.to_u64(), a.base.to_u64() + a.pos)
+            t.nodes[n.to_u64()].op = if c2 == '+' { Op.PlusPlus } else { Op.DashDash }
+            set_kid(mut t, n, operand)
+            return n
+        }
+    }
+    operand
+}
+
+priv fn arith_atom(mut t: Script, mut a: Arith, src: [u8], depth: u32) -> u32 {
+    arith_skip_ws(mut a, src)
+    if a.pos >= a.be {
+        return arith_word(mut t, a, a.pos, a.pos, false)
+    }
+    let c = src[a.pos]
+    let start = a.pos
+    if c == '(' {
+        a.pos += 1
+        let expr = arith_bin(mut t, mut a, src, 0, depth + 1)
+        arith_skip_ws(mut a, src)
+        if a.pos < a.be && src[a.pos] == ')' {
+            a.pos += 1
+        }
+        let n = add_node(mut t, .ArithmeticGroup, a.base.to_u64() + start, a.base.to_u64() + a.pos)
+        set_kid(mut t, n, expr)
+        return n
+    }
+    if c == '`' || c == '"' || c == '\'' {
+        a.pos = arith_word_end(mut t, mut a, src, start, start + 1)
+        return arith_word(mut t, a, start, a.pos, true)
+    }
+    let word_count = t.work.embedded.len()
+    let atom = if c == '$' { arith_dollar_atom(mut t, mut a, src) } else { arith_word_atom(mut t, mut a, src) }
+    let word_end = arith_word_end(mut t, mut a, src, start, a.pos)
+    if word_end > a.pos {
+        if a.collect {
+            t.work.embedded.truncate(word_count)
+        }
+        a.pos = word_end
+        return arith_word(mut t, a, start, a.pos, true)
+    }
+    atom
+}
+
+priv fn arith_dollar_atom(mut t: Script, mut a: Arith, src: [u8]) -> u32 {
+    let start = a.pos
+    a.pos += 1
+    if a.pos >= a.be {
+        return arith_word(mut t, a, start, a.pos, false)
+    }
+    let c = src[a.pos]
+    if c == '(' {
+        if a.pos + 1 < a.be && src[a.pos + 1] == '(' {
+            if a.collect {
+                a.pos = find_arith_expansion_end(mut t, a.hl, src, start, a.be)
+            } else {
+                a.pos += 2
+                let depth: u64 = 1
+                while a.pos < a.be && depth > 0 {
+                    if src[a.pos] == '(' && ab(a, src, a.pos + 1) == '(' {
+                        depth += 1
+                        a.pos += 2
+                    } else if src[a.pos] == ')' && ab(a, src, a.pos + 1) == ')' {
+                        depth -= 1
+                        a.pos += 2
+                    } else {
+                        a.pos += 1
+                    }
+                }
+            }
+        } else {
+            a.pos += 1
+            let close: i64 = if a.collect { find_closing_paren(mut t, mut a.hl, src, a.pos, a.be) } else { -1 }
+            if close != -1 {
+                a.pos = close.to_u64() + 1
+            } else {
+                let depth: u64 = 1
+                while a.pos < a.be && depth > 0 {
+                    let ch = src[a.pos]
+                    a.pos += 1
+                    if ch == '(' {
+                        depth += 1
+                    } else if ch == ')' {
+                        depth -= 1
+                    }
+                }
+            }
+            let n = add_node(mut t, .ArithmeticCommandExpansion, a.base.to_u64() + start, a.base.to_u64() + a.pos)
+            if a.collect {
+                let script = parse_region(mut t, src, a.base, start + 2, unit_before(src, a.pos), a.depth + 1, true, false)
+                set_kid(mut t, n, script)
+            }
+            return n
+        }
+    } else if c == '{' {
+        let close: i64 = if a.collect { find_closing_brace(mut t, mut a.hl, src, a.pos + 1, a.be) } else { -1 }
+        if close != -1 {
+            a.pos = close.to_u64() + 1
+        } else {
+            a.pos += 1
+            let depth: u64 = 1
+            while a.pos < a.be && depth > 0 {
+                let ch = src[a.pos]
+                a.pos += 1
+                if ch == '{' {
+                    depth += 1
+                } else if ch == '}' {
+                    depth -= 1
+                }
+            }
+        }
+    } else {
+        while a.pos < a.be && is_id(src[a.pos], 2) {
+            a.pos += 1
+        }
+    }
+    arith_word(mut t, a, start, a.pos, c == '(' || c == '{')
+}
+
+priv fn arith_word_atom(mut t: Script, mut a: Arith, src: [u8]) -> u32 {
+    let start = a.pos
+    while a.pos < a.be && (is_id(src[a.pos], 2) || src[a.pos] == '#') {
+        a.pos += 1
+    }
+    if a.pos > start && a.pos < a.be && src[a.pos] == '[' {
+        let close: i64 = if a.collect { find_closing_bracket(mut t, mut a.hl, src, a.pos + 1, a.be) } else { -1 }
+        if close != -1 {
+            a.pos = close.to_u64() + 1
+        } else {
+            a.pos += 1
+            let depth: u64 = 1
+            while a.pos < a.be && depth > 0 {
+                let c = src[a.pos]
+                if c == '[' {
+                    depth += 1
+                } else if c == ']' {
+                    depth -= 1
+                }
+                a.pos += 1
+            }
+        }
+        return arith_word(mut t, a, start, a.pos, true)
+    }
+    if a.pos == start {
+        // An unknown character: one unit, so the scan goes on.
+        a.pos += unit_len(src[start])
+        if a.pos > a.be {
+            a.pos = a.be
+        }
+    }
+    arith_word(mut t, a, start, a.pos, false)
+}
+
+/// Parses the arithmetic expression in `src[body_start, body_end)` and returns its root
+/// node, 0 for an empty body. `depth` is the nesting of the construct that holds it;
+/// words inside the expression get their parts at `embedded_depth`.
+priv fn arith_expression(mut t: Script, src: [u8], base: u32, body_start: u64, body_end_in: u64, depth: u32, embedded_depth: u32) -> u32 {
+    if t.work.dry > 0 {
+        return 0
+    }
+    let body_end = if body_end_in < src.len() { body_end_in } else { src.len() }
+    if body_end <= body_start || !guard_enter(mut t, 4) {
+        return 0
+    }
+    let collect = has_embedded_structure(src, body_start, body_end)
+    let hl = lx_open(t, src, 0, src.len(), false, depth, base)
+    hl.pos = 0
+    let a = Arith { pos: body_start, bs: body_start, be: body_end, base, depth, collect, hl }
+    let word_mark = t.work.embedded.len()
+    let txt_mark = t.work.txt.len()
+    arith_skip_ws(mut a, src)
+    if a.pos >= a.be {
+        lx_close(mut t, hl)
+        t.work.guard -= 4
+        return 0
+    }
+    let start = a.pos
+    let result = arith_bin(mut t, mut a, src, 0, depth)
+    arith_skip_ws(mut a, src)
+    if a.pos < a.be {
+        t.work.embedded.truncate(word_mark)
+        result = arith_word(mut t, a, start, arith_trim_end(src, start, a.be), collect)
+    }
+    lx_close(mut t, hl)
+    t.work.txt.truncate(txt_mark)
+    if embedded_depth <= MAX_NESTING {
+        let i = word_mark
+        while i < t.work.embedded.len() {
+            let w = t.work.embedded[i]
+            let ws = (t.nodes[w.to_u64()].start - base).to_u64()
+            let we = (t.nodes[w.to_u64()].end - base).to_u64()
+            if has_embedded_structure(src, ws, we) {
+                let wl = lx_open(t, src, ws, we, false, embedded_depth, base)
+                wl.build_parts = true
+                wl.pos = ws
+                let mark = t.work.ids.len()
+                read_inner_word_text(mut t, mut wl, src, false, true, false)
+                if wl.word_parts {
+                    take_kids(mut t, w, mark)
+                    set_flag(mut t, w, F_PARTS)
+                } else {
+                    t.work.ids.truncate(mark)
+                }
+                lx_close(mut t, wl)
+            }
+            i += 1
+        }
+    }
+    t.work.embedded.truncate(word_mark)
+    t.work.guard -= 4
+    result
+}

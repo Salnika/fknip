@@ -1,0 +1,57 @@
+namespace fknip.plugins.env
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// knip's `isEnvAssignment`: `/^\w+=/`.
+priv fn is_env_assignment(value: str) -> bool {
+    let b: [u8] = value
+    let i: u64 = 0
+    while i < b.len() && is_word_byte(b[i]) {
+        i += 1
+    }
+    i > 0 && i < b.len() && b[i] == '='
+}
+
+/// knip's `toShellAssignment`: `NAME='value'` with the value quoted for a shell.
+priv fn to_shell_assignment(assignment: str) -> str {
+    let parts = assignment.split("=")
+    let name = parts[0].clone()
+    let value = ""
+    if assignment.len() > name.len() {
+        value.push(assignment[name.len() + 1..])
+    }
+    let out = "$name='"
+    out.push(value.replace("'", "'\\''"))
+    out.push("'")
+    out
+}
+
+/// knip: `args.fromArgs`: the command `env` runs, with its assignments in front.
+pub fn wrapped_command(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, facts: fknip.shell.PathFacts) -> fknip.shell.WrappedCommand {
+    let command = fknip.plugins.spawning_args(parsed, args)
+    if parsed.truthy("chdir") {
+        return .Words([])
+    }
+    let index = command.len()
+    for i in 0..command.len() {
+        if !is_env_assignment(command[i]) && !command[i].starts_with("$$(") {
+            index = i
+            break
+        }
+    }
+    if index == command.len() {
+        return .Words([])
+    }
+    let out: Vec<str> = []
+    for i in 0..index {
+        if !command[i].starts_with("$$(") {
+            out.push(to_shell_assignment(command[i]))
+        }
+    }
+    for i in index..command.len() {
+        out.push(command[i].clone())
+    }
+    .Words(out)
+}

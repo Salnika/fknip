@@ -1,0 +1,61 @@
+namespace fknip.extract
+
+/// The packages whose presence turns the MDX compiler on.
+priv const MDX_DEPENDENCIES: [str; 9] = ["@mdx-js/esbuild", "@mdx-js/loader", "@mdx-js/mdx", "@mdx-js/node-loader", "@mdx-js/preact", "@mdx-js/react", "@mdx-js/rollup", "@mdx-js/vue", "remark-mdx"]
+
+/// The MDX compiler (knip's `compilers/mdx.ts`): the imports at the start of a line,
+/// and `export { a } from "x"` rewritten as an import; front matter and code are
+/// skipped.
+pub fn compile_mdx(text: str) -> str {
+    let out = ""
+    if !std.text.contains(text, "import") && !std.text.contains(text, "export") {
+        return out
+    }
+    let .Some(frontmatter) = compiled(FRONTMATTER) else {
+        return out
+    }
+    let .Some(fenced) = compiled(FENCED_CODE_BLOCK) else {
+        return out
+    }
+    let .Some(inline) = compiled(INLINE_CODE) else {
+        return out
+    }
+    let .Some(imports) = compiled(MDX_IMPORT) else {
+        return out
+    }
+    let .Some(re_exports) = compiled(MDX_RE_EXPORT) else {
+        return out
+    }
+    let .Some(as_alias) = compiled(MDX_AS_ALIAS) else {
+        return out
+    }
+    let .Some(default_word) = compiled(MDX_DEFAULT) else {
+        return out
+    }
+    let source = inline.replace(fenced.replace(frontmatter.replace(text, ""), ""), "")
+    let first = true
+    let at: u64 = 0
+    while imports.find(source, at) is .Some(m) {
+        if !first {
+            out.push("\n")
+        }
+        first = false
+        out.push(source[m.start..m.end])
+        at = after_match(m)
+    }
+    at = 0
+    while re_exports.captures(source, at) is .Some(caps) {
+        let .Some(whole) = caps[0] else {
+            break
+        }
+        at = after_match(whole)
+        let names = default_word.replace(as_alias.replace(group_text(source, caps, 1).to_owned(), ""), "default as _")
+        let from = group_text(source, caps, 2)
+        if !first {
+            out.push("\n")
+        }
+        first = false
+        out.push("import {$names} from $from")
+    }
+    out
+}

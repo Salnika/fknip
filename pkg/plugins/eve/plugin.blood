@@ -1,0 +1,42 @@
+namespace fknip.plugins.eve
+
+priv const EXTENSIONS: str = "{js,jsx,ts,tsx,mjs,cjs,mts,cts}"
+
+/// The folder of a subagent, at any depth, also inside a mounted extension.
+priv const NESTED_SUBAGENTS: str = "+(subagents/*/|extensions/*/subagents/*/)"
+
+/// knip's `getSubagentPatterns`: the files of the subagents below `roots`.
+priv fn subagent_patterns(roots: str, mut out: Vec<str>) {
+    for files in ["subagents/*", "{agent,instructions,memory,sandbox}", "{instructions,memory}/*", "sandbox/sandbox", "sandbox/workspace/**/*", "{connections,hooks,skills,tools}/**/*"] {
+        out.push("$roots$files.$EXTENSIONS")
+    }
+}
+
+/// knip's `getExtensionPatterns`: the files of an eve extension in `roots`.
+priv fn extension_patterns(roots: str, mut out: Vec<str>) {
+    for files in ["{extension,instructions}", "instructions/*", "{channels,connections,hooks,skills,tools,schedules}/**/*", "subagents/*"] {
+        out.push("$roots$files.$EXTENSIONS")
+    }
+}
+
+/// knip's `extensionPackagePatterns`: the files of a package that is an eve extension.
+priv fn extension_package_patterns() -> Vec<str> {
+    let out: Vec<str> = []
+    extension_patterns("", mut out)
+    subagent_patterns(NESTED_SUBAGENTS, mut out)
+    out.push("${NESTED_SUBAGENTS}extensions/*.$EXTENSIONS")
+    extension_patterns("${NESTED_SUBAGENTS}extensions/*/", mut out)
+    out
+}
+
+/// knip: `resolveConfig`: a package that is an extension names its folder in
+/// `eve.extension.source` of its `package.json`.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) {
+    let source = ctx.str(ctx.get_path(config, ["extension", "source"]))
+    if source.len() == 0 {
+        return
+    }
+    for pattern in extension_package_patterns() {
+        out.production_entry(fknip.vfs.join(source, pattern))
+    }
+}

@@ -1,0 +1,206 @@
+namespace fknip.glob
+
+// Brace expansion with the shell's rules: `a{b,c}d` gives `abd` and `acd`. picomatch
+// itself never expands braces (it turns them into alternatives of one expression); this
+// is for callers that need the separate patterns.
+
+/// Expansion stops growing past this many patterns; what is left stays unexpanded.
+priv const MAX_EXPANSIONS: u64 = 10000
+
+/// The patterns `pattern` stands for, in the shell's order:
+/// - `{a,b}` lists alternatives, which may be empty (`{a,}`) and may nest;
+/// - `{1..3}`, `{a..e}`, `{1..9..2}`, `{3..1}` and `{01..10}` (zero padded) are ranges;
+/// - braces without a comma or a range (`{a}`, `{}`), unbalanced braces, `${...}` and
+///   escaped braces (`\{`) are kept as they are. Backslashes stay in the result.
+pub fn expand_braces(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    expand_into(pattern, mut out)
+    out
+}
+
+/// The index of the `}` that closes the `{` at `open`, or `b.len()` when there is none.
+priv fn closing_brace(b: [u8], open: u64) -> u64 {
+    let depth: u64 = 0
+    let i = open
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    b.len()
+}
+
+/// Splits the inside of a brace pair at its top-level commas.
+priv fn split_alternatives(body: str) -> Vec<str> {
+    let b: [u8] = body
+    let parts: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '{' {
+            depth += 1
+        } else if c == '}' && depth > 0 {
+            depth -= 1
+        } else if c == ',' && depth == 0 {
+            parts.push(body[from..i].clone())
+            from = i + 1
+        }
+        i += 1
+    }
+    parts.push(body[from..].clone())
+    parts
+}
+
+@derive(Copy)
+priv struct RangeEnd {
+    ok: bool
+    number: bool
+    value: i64
+    width: u64
+}
+
+priv fn range_end(text: str) -> RangeEnd {
+    let none = RangeEnd { ok: false, number: false, value: 0, width: 0 }
+    let b: [u8] = text
+    if b.len() == 0 {
+        return none
+    }
+    if b.len() == 1 && ((b[0] >= 'a' && b[0] <= 'z') || (b[0] >= 'A' && b[0] <= 'Z')) {
+        return RangeEnd { ok: true, number: false, value: b[0].to_i64(), width: 0 }
+    }
+    let i: u64 = 0
+    let negative = false
+    if b[0] == '-' {
+        negative = true
+        i = 1
+    }
+    if i >= b.len() || b.len() > 12 {
+        return none
+    }
+    let value: i64 = 0
+    let digits = b.len() - i
+    let padded = digits > 1 && b[i] == '0'
+    while i < b.len() {
+        if b[i] < '0' || b[i] > '9' {
+            return none
+        }
+        value = value * 10 + (b[i] - '0').to_i64()
+        i += 1
+    }
+    RangeEnd { ok: true, number: true, value: if negative { -value } else { value }, width: if padded { b.len() } else { 0 } }
+}
+
+/// The values of `a..b` or `a..b..step`; empty when `body` is no range.
+priv fn range_values(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pieces = body.split("..")
+    if pieces.len() != 2 && pieces.len() != 3 {
+        return out
+    }
+    let a = range_end(pieces[0])
+    let z = range_end(pieces[1])
+    if !a.ok || !z.ok || a.number != z.number {
+        return out
+    }
+    let step: i64 = 1
+    if pieces.len() == 3 {
+        let s = range_end(pieces[2])
+        if !s.ok || !s.number {
+            return out
+        }
+        step = if s.value < 0 { -s.value } else { s.value }
+        if step == 0 {
+            step = 1
+        }
+    }
+    let width = if a.width > z.width { a.width } else { z.width }
+    let v = a.value
+    let up = a.value <= z.value
+    while (up && v <= z.value) || (!up && v >= z.value) {
+        if out.len() >= MAX_EXPANSIONS {
+            break
+        }
+        let item: str = ""
+        if a.number {
+            let digits: str = ""
+            digits.push_u64(if v < 0 { (-v).to_u64() } else { v.to_u64() })
+            if v < 0 {
+                item.push("-")
+            }
+            let have = digits.len() + item.len()
+            while have < width {
+                item.push("0")
+                have += 1
+            }
+            item.push(digits)
+        } else {
+            let one: [u8; 1] = [v.to_u8()]
+            item.push(std.text.from_utf8_lossy(one))
+        }
+        out.push(item)
+        v = if up { v + step } else { v - step }
+    }
+    out
+}
+
+priv fn expand_into(pattern: str, mut out: Vec<str>) {
+    let b: [u8] = pattern
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '{' && !(i > 0 && b[i - 1] == '$') {
+            let close = closing_brace(b, i)
+            if close < b.len() {
+                let body: str = pattern[i + 1..close].clone()
+                let items = split_alternatives(body)
+                if items.len() < 2 {
+                    items = range_values(body)
+                }
+                if items.len() > 0 {
+                    let tails: Vec<str> = []
+                    let rest: str = pattern[close + 1..].clone()
+                    expand_into(rest, mut tails)
+                    for item in items {
+                        let heads: Vec<str> = []
+                        expand_into(item, mut heads)
+                        for head in heads {
+                            for tail in tails {
+                                let text: str = pattern[0..i].clone()
+                                text.push(head)
+                                text.push(tail)
+                                if out.len() >= MAX_EXPANSIONS {
+                                    return
+                                }
+                                out.push(text)
+                            }
+                        }
+                    }
+                    return
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(pattern.clone())
+}

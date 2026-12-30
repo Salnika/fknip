@@ -1,0 +1,107 @@
+namespace fknip.plugins.mocha
+
+// The expected values are the real knip's for the same files and commands.
+
+/// What the plugin answers for the project in `/p`, then the load errors.
+priv fn found() -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run([])? {
+        if line.starts_with("mocha ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// What a command line run in `/p` uses.
+priv fn used_by(command: str) -> Vec<str> needs { std.sys.Fs } {
+    let ctx = fknip.plugins.Ctx.new(fknip.shell.ManifestTable.new())
+    ctx.cwd = "/p"
+    ctx.root_cwd = "/p"
+    ctx.config_file_path = "/p/package.json"
+    fknip.plugins.describe_inputs(ctx.inputs_from_script(command))
+}
+
+test "resolve_config: every setting" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"mocha":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.mocharc.json", r#"{"extension":["ts,.tsx","js"],"recursive":true,"spec":["test","x/*.js","test/"],"ignore":"a/**","exclude":["b/**"],"file":["./setup.js"],"require":"ts-node/register","node-option":["import=./i.mjs","require=r","loader=l","experimental-loader=e","inspect"],"import":"no","reporter":"mocha-x"}"#)?
+        fknip.plugins.fixture_put("/p/test/a.js", "")?
+        assert found()? == [
+            "mocha entry:test/**/*.{ts,tsx,js}",
+            "mocha entry:x/*.js",
+            "mocha entry:test/**/*.{ts,tsx,js}",
+            "mocha entry:!a/**",
+            "mocha entry:!b/**",
+            "mocha deferResolveEntry:./setup.js dir=/p",
+            "mocha deferResolve:ts-node/register dir=/p",
+            "mocha deferResolve:./i.mjs dir=/p",
+            "mocha deferResolve:r dir=/p",
+            "mocha deferResolve:l dir=/p",
+            "mocha deferResolve:e dir=/p",
+            "mocha deferResolve:mocha-x dir=/p",
+            "mocha entry:/p/.mocharc.json",
+        ]
+    }
+}
+
+test "resolve_config: defaults, recursive, loaders" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"mocha":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.mocharc.js", "module.exports = { extension: '.ts', recursive: true, import: ['a', './b.js'], loader: 'tsx', reporter: 'spec' }")?
+        assert found()? == [
+            "mocha entry:**/test/**/*.ts",
+            "mocha deferResolve:a dir=/p",
+            "mocha deferResolve:./b.js dir=/p",
+            "mocha deferResolve:tsx dir=/p",
+            "mocha entry:/p/.mocharc.js",
+        ]
+    }
+}
+
+test "resolve_config: empty settings" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"mocha":"1"},"mocha":{"spec":[],"extension":[],"file":"","require":[],"reporter":"github-actions"}}"#)?
+        assert found()? == [
+            "mocha entry:**/test/*.{js,cjs,mjs}",
+        ]
+    }
+}
+
+test "resolve_config: no settings" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"mocha":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.mocharc.yml", "ui: bdd\n")?
+        assert found()? == [
+            "mocha entry:**/test/*.{js,cjs,mjs}",
+            "mocha entry:/p/.mocharc.yml",
+        ]
+    }
+}
+
+test "args: what the command line names" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/test/unit/a.js", "")?
+        assert used_by("mocha test/ --recursive") == [
+            "binary:mocha",
+            "entry:test/**/*.{js,cjs,mjs}",
+        ]
+        assert used_by("mocha test --extension ts,.tsx") == [
+            "binary:mocha",
+            "entry:test/*.{ts,tsx}",
+        ]
+        assert used_by(r#"mocha --spec test/unit --file ./setup.js --ignore "test/x/**""#) == [
+            "binary:mocha",
+            "entry:test/unit/*.{js,cjs,mjs}",
+            "entry:./setup.js",
+            "entry:!test/x/**",
+        ]
+        assert used_by("mocha -R mocha-junit-reporter") == [
+            "binary:mocha",
+            "deferResolve:mocha-junit-reporter",
+        ]
+        assert used_by("mocha -R spec") == [
+            "binary:mocha",
+        ]
+    }
+}

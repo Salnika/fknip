@@ -1,0 +1,22 @@
+/// Dev tool: runs the graph build and the analysis of `fknip.graph` on a directory, with
+/// what the plugin layer of the real knip returned (recorded by `tools/layers/graph/probe.cjs`)
+/// in place of `fknip.plugins`, and prints the `build`, `graph`, `state` and `issues`
+/// events of `tools/probe`, so `tools/layers/graph/diff.cjs` can compare them with what the real
+/// knip computed. Not part of the fknip tool.
+Package {
+    name: "fknip-graph"
+    version: "0.1.0"
+    entry: "fknip_graph.main"
+    deps: [
+        Dep { name: "fknip.graph", caps: [.Fs, .Process] },
+        Dep { name: "fknip.report", caps: [.Fs, .Process] },
+        Dep { name: "fknip.config", caps: [.Fs] },
+        Dep { name: "fknip.shell", caps: [.Fs] },
+        Dep { name: "fknip.extract", caps: [.Fs] },
+        Dep { name: "fknip.resolve", caps: [.Fs] },
+        Dep { name: "fknip.model" },
+        Dep { name: "fknip.data" },
+        Dep { name: "fknip.vfs", caps: [.Fs] },
+        Dep { name: "fknip.glob", caps: [.Fs] },
+    ]
+}

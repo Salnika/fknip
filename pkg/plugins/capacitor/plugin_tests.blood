@@ -1,0 +1,146 @@
+namespace fknip.plugins.capacitor
+
+/// What the plugin that reads the project in `/p` answers, then the load errors. The
+/// expected values below are what the real knip answers for the same files.
+priv fn found(plugin: str, flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("$plugin ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: without native projects, the plugins the configuration lists" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@capacitor/core":"1.0.0","plug-a":"1.0.0","plug-i":"1.0.0","plug-c":"1.0.0","cordova-plugin-console":"1.0.0","plug-n":"1.0.0","plug-missing":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-a/package.json", r#"{"name":"plug-a","capacitor":{"android":{"src":"a"}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-i/package.json", r#"{"name":"plug-i","capacitor":{"ios":{}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/package.json", r#"{"name":"plug-c"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/package.json", r#"{"name":"cordova-plugin-console"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/package.json", r#"{"name":"plug-n","capacitor":{}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/capacitor.config.json", r#"{"includePlugins":["x","y"]}"#)?
+        assert found("capacitor", [])? == [
+            "capacitor dependency:x production",
+            "capacitor dependency:y production",
+            "capacitor entry:/p/capacitor.config.json",
+        ]
+    }
+}
+
+test "resolve_config: plugins found for Android" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@capacitor/core":"1.0.0","plug-a":"1.0.0","plug-i":"1.0.0","plug-c":"1.0.0","cordova-plugin-console":"1.0.0","plug-n":"1.0.0","plug-missing":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-a/package.json", r#"{"name":"plug-a","capacitor":{"android":{"src":"a"}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-i/package.json", r#"{"name":"plug-i","capacitor":{"ios":{}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/package.json", r#"{"name":"plug-c"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/package.json", r#"{"name":"cordova-plugin-console"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/package.json", r#"{"name":"plug-n","capacitor":{}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/capacitor.config.json", "{}")?
+        fknip.plugins.fixture_put("/p/android/capacitor.settings.gradle", "")?
+        assert found("capacitor", [])? == [
+            "capacitor dependency:plug-a production",
+            "capacitor dependency:plug-c production",
+            "capacitor dependency:@capacitor/android production",
+            "capacitor entry:/p/capacitor.config.json",
+        ]
+    }
+}
+
+test "resolve_config: plugins found for iOS" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@capacitor/core":"1.0.0","plug-a":"1.0.0","plug-i":"1.0.0","plug-c":"1.0.0","cordova-plugin-console":"1.0.0","plug-n":"1.0.0","plug-missing":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-a/package.json", r#"{"name":"plug-a","capacitor":{"android":{"src":"a"}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-i/package.json", r#"{"name":"plug-i","capacitor":{"ios":{}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/package.json", r#"{"name":"plug-c"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/package.json", r#"{"name":"cordova-plugin-console"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/package.json", r#"{"name":"plug-n","capacitor":{}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/capacitor.config.json", "{}")?
+        fknip.plugins.fixture_put("/p/ios/App/Podfile", "")?
+        assert found("capacitor", [])? == [
+            "capacitor dependency:plug-i production",
+            "capacitor dependency:plug-c production",
+            "capacitor dependency:@capacitor/ios production",
+            "capacitor entry:/p/capacitor.config.json",
+        ]
+    }
+}
+
+test "resolve_config: native projects in other folders" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@capacitor/core":"1.0.0","plug-a":"1.0.0","plug-i":"1.0.0","plug-c":"1.0.0","cordova-plugin-console":"1.0.0","plug-n":"1.0.0","plug-missing":"1.0.0"},"dependencies":{"plug-c":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-a/package.json", r#"{"name":"plug-a","capacitor":{"android":{"src":"a"}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-i/package.json", r#"{"name":"plug-i","capacitor":{"ios":{}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/package.json", r#"{"name":"plug-c"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/package.json", r#"{"name":"cordova-plugin-console"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/package.json", r#"{"name":"plug-n","capacitor":{}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/capacitor.config.json", r#"{"ios":{"path":"native/ios","includePlugins":["only-ios"]},"android":{"path":"native/a"}}"#)?
+        fknip.plugins.fixture_put("/p/native/ios/App/CapApp-SPM/Package.swift", "")?
+        fknip.plugins.fixture_put("/p/native/a/capacitor.settings.gradle", "")?
+        assert found("capacitor", [])? == [
+            "capacitor dependency:only-ios production",
+            "capacitor dependency:plug-c production",
+            "capacitor dependency:plug-a production",
+            "capacitor dependency:@capacitor/android production",
+            "capacitor dependency:@capacitor/ios production",
+            "capacitor entry:/p/capacitor.config.json",
+        ]
+    }
+}
+
+test "resolve_config: a list for one platform and one for all" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@capacitor/core":"1.0.0","plug-a":"1.0.0","plug-i":"1.0.0","plug-c":"1.0.0","cordova-plugin-console":"1.0.0","plug-n":"1.0.0","plug-missing":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-a/package.json", r#"{"name":"plug-a","capacitor":{"android":{"src":"a"}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-i/package.json", r#"{"name":"plug-i","capacitor":{"ios":{}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/package.json", r#"{"name":"plug-c"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/package.json", r#"{"name":"cordova-plugin-console"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/package.json", r#"{"name":"plug-n","capacitor":{}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/capacitor.config.json", r#"{"includePlugins":["g"],"android":{"includePlugins":["a","g"]}}"#)?
+        fknip.plugins.fixture_put("/p/ios/App/Podfile", "")?
+        fknip.plugins.fixture_put("/p/android/capacitor.settings.gradle", "")?
+        assert found("capacitor", [])? == [
+            "capacitor dependency:a production",
+            "capacitor dependency:g production",
+            "capacitor dependency:@capacitor/android production",
+            "capacitor dependency:@capacitor/ios production",
+            "capacitor entry:/p/capacitor.config.json",
+        ]
+    }
+}
+
+test "resolve_config: an empty list turns the search off" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"@capacitor/core":"1.0.0","plug-a":"1.0.0","plug-i":"1.0.0","plug-c":"1.0.0","cordova-plugin-console":"1.0.0","plug-n":"1.0.0","plug-missing":"1.0.0"}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-a/package.json", r#"{"name":"plug-a","capacitor":{"android":{"src":"a"}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-i/package.json", r#"{"name":"plug-i","capacitor":{"ios":{}}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/package.json", r#"{"name":"plug-c"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-c/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/package.json", r#"{"name":"cordova-plugin-console"}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/cordova-plugin-console/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/package.json", r#"{"name":"plug-n","capacitor":{}}"#)?
+        fknip.plugins.fixture_put("/p/node_modules/plug-n/plugin.xml", "")?
+        fknip.plugins.fixture_put("/p/capacitor.config.json", r#"{"includePlugins":[]}"#)?
+        fknip.plugins.fixture_put("/p/ios/App/Podfile", "")?
+        assert found("capacitor", [])? == [
+            "capacitor dependency:@capacitor/ios production",
+            "capacitor entry:/p/capacitor.config.json",
+        ]
+    }
+}

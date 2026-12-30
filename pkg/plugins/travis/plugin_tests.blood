@@ -1,0 +1,26 @@
+namespace fknip.plugins.travis
+
+/// What the plugin answers for the project in `/p`, then the load errors. The expected
+/// values below are the real knip's for the same files.
+priv fn found(flags: [str]) -> Vec<str> needs { std.sys.Fs } fails { fknip.config.Error } {
+    let out: Vec<str> = []
+    for line in fknip.plugins.fixture_run(flags)? {
+        if line.starts_with("travis ") || line.starts_with("error ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+test "resolve_config: the commands of the phases before" {
+    provide { std.sys.MemFs } {
+        fknip.plugins.fixture_put("/p/package.json", r#"{"name":"p","devDependencies":{"x":"1"}}"#)?
+        fknip.plugins.fixture_put("/p/.travis.yml", "language: node_js\nbefore_script:\n  - bs-tool\nbefore_deploy: bd-tool x\nbefore_install:\n  - pnpm exec bi-tool\n  - npm i\nscript: not-read\n")?
+        assert found([])? == [
+            "travis binary:bd-tool optional",
+            "travis binary:bi-tool",
+            "travis binary:bs-tool optional",
+            "travis entry:/p/.travis.yml",
+        ]
+    }
+}

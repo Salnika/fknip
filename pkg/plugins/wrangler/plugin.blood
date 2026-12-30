@@ -1,0 +1,41 @@
+namespace fknip.plugins.wrangler
+
+/// knip: `resolveConfig`: the worker of each environment and what its build command
+/// uses; without a worker, the functions of Cloudflare Pages.
+pub fn resolve_config(mut ctx: fknip.plugins.Ctx, config: u32, mut out: fknip.plugins.Inputs) needs { std.sys.Fs } {
+    if !ctx.truthy(ctx.get(config, "main")) {
+        for pattern in meta().production {
+            out.push(fknip.plugins.in_dir(fknip.model.to_production_entry(pattern), ctx.config_file_dir))
+        }
+    }
+    let environments: Vec<u32> = [config]
+    environments.append_cloned(ctx.values(ctx.get(config, "env")))
+    for environment in environments {
+        let main = ctx.str(ctx.get(environment, "main"))
+        if main.len() > 0 {
+            out.push(fknip.plugins.in_production(fknip.model.to_entry_path(main)))
+        }
+        let command = ctx.str(ctx.get_path(environment, ["build", "command"]))
+        if command.len() == 0 {
+            continue
+        }
+        let build_dir = ctx.str(ctx.get_path(environment, ["build", "cwd"]))
+        let cwd = if build_dir.len() > 0 { fknip.vfs.to_absolute(build_dir, ctx.cwd) } else { ctx.cwd.clone() }
+        let found = ctx.inputs_from_scripts([command], fknip.plugins.ScriptRun { optional_binaries: true, cwd: cwd.clone() })
+        for input in move found {
+            out.push(if input.dir.len() > 0 { input } else { fknip.plugins.in_dir(move input, cwd) })
+        }
+    }
+}
+
+/// knip: `args.resolveInputs`: the worker of `wrangler dev FILE` and `wrangler deploy FILE`.
+pub fn resolve_inputs(parsed: fknip.shell.ParsedArgs, args: [str], cwd: str, manifest: fknip.model.Manifest, facts: fknip.shell.PathFacts) -> Vec<fknip.model.Input> {
+    if !fknip.plugins.positional_is(parsed, 0, "dev") && !fknip.plugins.positional_is(parsed, 0, "deploy") {
+        return []
+    }
+    let path = fknip.plugins.positional_text(parsed, 1)
+    if !fknip.plugins.is_one_of("${fknip.vfs.extname(path)}", fknip.model.DEFAULT_EXTENSIONS) {
+        return []
+    }
+    [fknip.plugins.in_production(fknip.plugins.in_dir(fknip.model.to_entry_path(path), cwd))]
+}
