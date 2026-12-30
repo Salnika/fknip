@@ -68,7 +68,7 @@ These differences give no warning:
 ## Messages
 
 - `--help` and `--version` name fknip.
-- fknip in the dependencies of a project is not reported as unused, as knip does for itself.
+- `fast-knip`, the npm package of fknip, is not reported as unused, as knip does for itself.
 - The reason given for a file that cannot be parsed (YAML, TOML, JSON) or read is worded
   differently.
 - Names in alphabetical order follow the English collation; the order of scripts other than

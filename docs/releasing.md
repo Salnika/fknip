@@ -4,14 +4,14 @@
 
 | npm package | Holds | Installed on |
 |---|---|---|
-| `fknip` | `npm/fknip.js`, which starts the program | every system |
+| `fast-knip` | `npm/fknip.js`, which starts the program | every system |
 | `fknip-linux-x64`, `fknip-linux-arm64` | the program, for glibc 2.34 or later | Linux with glibc |
 | `fknip-linux-x64-musl`, `fknip-linux-arm64-musl` | the program, without any library | every Linux |
 | `fknip-darwin-arm64` | the program | macOS on Apple silicon |
 
 On x64 the programs need a processor from 2009 or later (x86-64-v2).
 
-The packages with a program are optional dependencies of `fknip`. npm, pnpm, Yarn and Bun install
+The packages with a program are optional dependencies of `fast-knip`. npm, pnpm, Yarn and Bun install
 those whose `os`, `cpu` and `libc` fit. There is no install script, as package managers block them.
 
 On Linux `npm/fknip.js` takes the glibc program where it can start, and the musl one on Alpine and
@@ -27,15 +27,15 @@ The same programs are attached to a GitHub release, with their checksums.
 3. Push the tag:
 
    ```sh
-   git tag v0.1.1
-   git push origin v0.1.1
+   git tag v0.1.3
+   git push origin v0.1.3
    ```
 
 The workflow builds on each system, installs the packages there, compares each program with knip
 on every case, then publishes. When it stops halfway, start the failed jobs again: what is already
 on npm is left alone. A version published on npm cannot be replaced: fix it with a new one.
 
-Version 0.1.0 was published by hand, for Linux only. Do not push a tag for it.
+Versions up to 0.1.2 were published by hand, for Linux only. Do not push tags for them.
 
 ## Rights on npm
 

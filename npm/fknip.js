@@ -32,7 +32,7 @@ function explainMissing() {
   const supported = Object.keys(require("./package.json").optionalDependencies);
   if (supported.includes(name)) {
     return `fknip: the package with the program for ${process.platform} ${process.arch} is missing. It is an optional
-dependency of fknip: install again without --omit=optional, and with a lockfile that has it.`;
+dependency of fast-knip: install again without --omit=optional, and with a lockfile that has it.`;
   }
   return `fknip: there is no program for ${process.platform} ${process.arch} yet.
 Available: ${supported.filter(p => !p.endsWith("-musl")).map(p => p.slice("fknip-".length)).join(", ")}.

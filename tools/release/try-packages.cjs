@@ -9,11 +9,11 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
-const { VERSION } = require("./version.cjs");
+const { VERSION, PACKAGE } = require("./version.cjs");
 
 const given = process.argv.indexOf("--packages");
 const packages = path.resolve(given < 0 ? path.join(__dirname, "../../build/npm") : process.argv[given + 1]);
-const { optionalDependencies } = require(path.join(packages, "fknip/package.json"));
+const { optionalDependencies } = require(path.join(packages, PACKAGE, "package.json"));
 
 const project = fs.mkdtempSync(path.join(os.tmpdir(), "fknip-try-"));
 try {
@@ -25,12 +25,12 @@ try {
   // The programs are optional dependencies here as well: npm takes those made for this system.
   // `--offline` keeps it from looking for the others in the registry.
   const programs = Object.fromEntries(Object.keys(optionalDependencies).map(name => [name, pack(name)]));
-  write("package.json", JSON.stringify({ name: "demo", dependencies: { fknip: pack("fknip") }, optionalDependencies: programs }));
+  write("package.json", JSON.stringify({ name: "demo", dependencies: { [PACKAGE]: pack(PACKAGE) }, optionalDependencies: programs }));
   execFileSync("npm", ["install", "--offline", "--no-audit", "--no-fund"], { cwd: project, stdio: ["ignore", "ignore", "inherit"] });
   const installed = Object.keys(programs).filter(name => fs.existsSync(path.join(project, "node_modules", name)));
 
-  // Now what a user has: `fknip` alone in the manifest. Lodash is there to be reported.
-  const devDependencies = { fknip: VERSION };
+  // Now what a user has: `fast-knip` alone in the manifest. Lodash is there to be reported.
+  const devDependencies = { [PACKAGE]: VERSION };
   write("package.json", JSON.stringify({ name: "demo", main: "index.js", dependencies: { lodash: "4" }, devDependencies }));
   write("index.js", 'require("./used").a;\n');
   write("used.js", "exports.a = 1;\nexports.b = 2;\n");
@@ -48,11 +48,11 @@ try {
   const report = fknip();
   assert.strictEqual(report.stderr, "");
   assert.match(report.stdout, /^Unused files \(1\)\nold\.js\nUnused dependencies \(1\)\nlodash /);
-  assert.doesNotMatch(report.stdout, /fknip/);
+  assert.doesNotMatch(report.stdout, /knip/);
   assert.strictEqual(report.status, 1);
 
   assert.strictEqual(fknip("--include", "duplicates").status, 0);
-  console.log(`fknip ${VERSION} runs with Node ${process.version}; npm installed ${installed.join(" and ")}`);
+  console.log(`${PACKAGE} ${VERSION} runs with Node ${process.version}; npm installed ${installed.join(" and ")}`);
 } finally {
   fs.rmSync(project, { recursive: true, force: true });
 }

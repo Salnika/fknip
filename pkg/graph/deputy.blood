@@ -99,9 +99,12 @@ priv fn deputy_is_runtime(name: str) -> bool {
 }
 
 /// Dependencies that are never reported: those of knip (`IGNORED_DEPENDENCIES`), and fknip,
-/// which leaves itself out as knip does.
+/// which leaves itself out as knip does, under the names its npm package has or may be given.
 priv fn deputy_is_never_reported(name: str) -> bool {
-    name == "knip" || name == "fknip" || name == "typescript"
+    match name {
+        "knip" | "typescript" | "fast-knip" | "fknip" | "@salnika/fknip" => true,
+        _ => false,
+    }
 }
 
 /// knip's `IGNORE_DEFINITELY_TYPED`: packages whose `@types` package stands alone.

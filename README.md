@@ -47,9 +47,11 @@ perimeter  src/shapes.ts:2:14
 ## Install
 
 ```sh
-npm install -D fknip
+npm install -D fast-knip
 npx fknip
 ```
+
+The package is `fast-knip`, as npm finds `fknip` too close to `knip`; the command is `fknip`.
 
 npm brings the program for your system, without an install script: Linux on x64 and arm64, Alpine
 included. macOS on Apple silicon comes with the next version.

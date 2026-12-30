@@ -2,7 +2,7 @@
 /// prints the report.
 Package {
     name: "fknip"
-    version: "0.1.0"
+    version: "0.1.2"
     entry: "fknip.cli.main"
     // The width of the terminal is asked from the C library.
     ffi: Ffi {}

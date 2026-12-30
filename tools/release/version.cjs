@@ -11,7 +11,10 @@ const read = file => fs.readFileSync(path.join(ROOT, file), "utf8");
 
 const VERSION = /^pub const VERSION: str = "([^"]+)"$/m.exec(read("pkg/config/help.blood"))[1];
 
-module.exports = { VERSION };
+/** The npm package people install. npm refuses `fknip` and `f-knip`, as too similar to `knip`. */
+const PACKAGE = "fast-knip";
+
+module.exports = { VERSION, PACKAGE };
 
 if (require.main === module) {
   const tag = process.argv[2];

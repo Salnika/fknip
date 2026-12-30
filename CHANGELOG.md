@@ -3,6 +3,10 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org).
 
+## 0.1.2
+
+- The npm package is `fast-knip`, as npm refuses the name `fknip`. The command is still `fknip`.
+
 ## 0.1.0
 
 First public version, with the behaviour of knip 6.59.0:

@@ -1,14 +1,14 @@
-# fknip
+# fast-knip
 
 Find unused files, exports and dependencies in JavaScript and TypeScript projects. The results of
 [knip](https://knip.dev) 6.59.0, 11 to 38 times faster, in a native binary.
 
 ```sh
-npm install -D fknip
+npm install -D fast-knip
 npx fknip
 ```
 
-fknip reads the configuration of knip, takes the same options and prints the same reports. The
+The command is `fknip`; without installing anything, `npx fast-knip` runs it. fknip reads the configuration of knip, takes the same options and prints the same reports. The
 [documentation of knip](https://knip.dev/overview/configuration) applies.
 
 ```sh

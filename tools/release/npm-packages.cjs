@@ -1,15 +1,15 @@
 #!/usr/bin/env node
-// Writes the npm packages, ready to publish: `fknip`, which only starts the program, and one
+// Writes the npm packages, ready to publish: `fast-knip`, which only starts the program, and one
 // package per system with the program itself.
 //
 //   node tools/release/npm-packages.cjs [--programs build/release] [--out build/npm]
 //                                       [--only linux-x64[,linux-arm64...]]
 //
 // The programs are in `<programs>`, under the names of their packages. `--only` makes the packages
-// for some systems, to try them there; `fknip` then depends on those only.
+// for some systems, to try them there; `fast-knip` then depends on those only.
 const fs = require("node:fs");
 const path = require("node:path");
-const { VERSION } = require("./version.cjs");
+const { VERSION, PACKAGE } = require("./version.cjs");
 
 const ROOT = path.resolve(__dirname, "../..");
 
@@ -74,7 +74,7 @@ for (const { name, os, cpu, libc } of wanted) {
   writePackage(
     name,
     {
-      description: `The program of fknip for ${name.slice("fknip-".length)}. Install fknip instead.`,
+      description: `The program of fknip for ${name.slice("fknip-".length)}. Install ${PACKAGE} instead.`,
       ...shared,
       os: [os],
       cpu: [cpu],
@@ -88,7 +88,7 @@ for (const { name, os, cpu, libc } of wanted) {
 }
 
 writePackage(
-  "fknip",
+  PACKAGE,
   {
     description: "Find unused files, exports and dependencies: the results of knip, much faster, in a native binary",
     ...shared,
