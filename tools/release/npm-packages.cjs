@@ -2,10 +2,11 @@
 // Writes the npm packages, ready to publish: `fknip`, which only starts the program, and one
 // package per system with the program itself.
 //
-//   node tools/release/npm-packages.cjs [--programs build/release] [--out build/npm] [--only linux-x64]
+//   node tools/release/npm-packages.cjs [--programs build/release] [--out build/npm]
+//                                       [--only linux-x64[,linux-arm64...]]
 //
 // The programs are in `<programs>`, under the names of their packages. `--only` makes the packages
-// for one system, to try them there; `fknip` then depends on those only.
+// for some systems, to try them there; `fknip` then depends on those only.
 const fs = require("node:fs");
 const path = require("node:path");
 const { VERSION } = require("./version.cjs");
@@ -32,9 +33,9 @@ const opt = (name, fallback) => {
 };
 const programs = path.resolve(opt("--programs", path.join(ROOT, "build/release")));
 const out = path.resolve(opt("--out", path.join(ROOT, "build/npm")));
-const only = opt("--only");
+const only = opt("--only")?.split(",");
 
-const wanted = PROGRAMS.filter(p => only === undefined || only === `${p.os}-${p.cpu}`);
+const wanted = PROGRAMS.filter(p => only === undefined || only.includes(`${p.os}-${p.cpu}`));
 if (wanted.length === 0) {
   console.error(`no such system: ${only}`);
   process.exit(2);

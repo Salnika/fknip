@@ -51,10 +51,8 @@ npm install -D fknip
 npx fknip
 ```
 
-npm brings the program for your system: Linux on x64 and arm64, Alpine included, or macOS 15 and
-later on Apple silicon. There is no install script. The programs are also in the
-[releases](https://github.com/Salnika/fknip/releases), to use without Node: that saves the time
-Node takes to start, which is most of the time on a small project.
+npm brings the program for your system, without an install script: Linux on x64 and arm64, Alpine
+included. macOS on Apple silicon comes with the next version.
 
 ### Build from source
 

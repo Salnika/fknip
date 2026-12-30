@@ -10,4 +10,4 @@ First public version, with the behaviour of knip 6.59.0:
 - the 227 plugins, the built-in reporters, `--fix`, suppressions, `--trace`, `--watch`;
 - configuration files, compilers, reporters and preprocessors written in JavaScript or
   TypeScript, evaluated without Node;
-- on npm, programs for Linux (x64 and arm64) and macOS (Apple silicon).
+- on npm, programs for Linux (x64 and arm64).

@@ -27,22 +27,24 @@ The same programs are attached to a GitHub release, with their checksums.
 3. Push the tag:
 
    ```sh
-   git tag v0.1.0
-   git push origin v0.1.0
+   git tag v0.1.1
+   git push origin v0.1.1
    ```
 
 The workflow builds on each system, installs the packages there, compares each program with knip
 on every case, then publishes. When it stops halfway, start the failed jobs again: what is already
 on npm is left alone. A version published on npm cannot be replaced: fix it with a new one.
 
+Version 0.1.0 was published by hand, for Linux only. Do not push a tag for it.
+
 ## Rights on npm
 
 The workflow uses the secret `NPM_FKNIP` of the repository: a granular access token with the
-permission "Read and write" on all packages (they do not exist before the first release) and
-"Bypass 2FA".
+permission "Read and write" on all packages (`fknip-darwin-arm64` does not exist before its first
+release) and "Bypass 2FA".
 
 npm plans to [end publishing with such tokens](https://blog.github.com/changelog/2026-12-14-npm-ending-bypass-2fa-direct-publishing-feb-28-2027-whats-next-ga/)
-on 28 February 2027. After the first release, add a
+on 28 February 2027. Once a package exists, add a
 [trusted publisher](https://docs.npmjs.com/trusted-publishers) in the settings of each of the six
 packages: GitHub Actions, repository `Salnika/fknip`, workflow `release.yml`, with `npm publish`
 allowed. npm then uses it before the token, and the secret can be deleted.

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Publishes the npm packages of build/npm. The packages with the programs go first, so that
 // `fknip` never names one that is not there. A package whose version is already published is
-// left alone: a release that stopped halfway can be started again.
+// left alone: a release that stopped halfway can be started again. On GitHub Actions the packages
+// also carry a proof of where they were built.
 //
 //   node tools/release/publish.cjs [--dry-run]
 const path = require("node:path");
@@ -26,6 +27,8 @@ for (const name of [...Object.keys(optionalDependencies), "fknip"]) {
     console.log(`${name}@${VERSION} is already published`);
     continue;
   }
-  const args = ["publish", "--access", "public", ...(isDryRun ? ["--dry-run"] : ["--provenance"])];
+  const args = ["publish", "--access", "public"];
+  if (isDryRun) args.push("--dry-run");
+  else if (process.env.GITHUB_ACTIONS) args.push("--provenance");
   execFileSync("npm", args, { cwd: path.join(PACKAGES, name), stdio: "inherit" });
 }
