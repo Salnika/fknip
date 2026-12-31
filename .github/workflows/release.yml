@@ -35,6 +35,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
+      fail-fast: false # what fails on one system says nothing about the others
       matrix:
         include:
           - system: linux-x64
@@ -51,7 +52,16 @@ jobs:
       - uses: ./.github/actions/blood
         with:
           version: ${{ env.BLOOD_VERSION }}
-      - run: tools/release/build.sh
+      - name: Build
+        run: |
+          mkdir -p build
+          set -o pipefail
+          tools/release/build.sh 2>&1 | tee build/release.log
+      - name: Show the end of the build on the page of the run
+        if: failure()
+        run: |
+          text=$(tail -n 15 build/release.log | cut -c1-400 | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')
+          echo "::error title=Build (${{ matrix.system }})::$text"
       - name: Install the packages and run them
         run: |
           node tools/release/npm-packages.cjs --only ${{ matrix.system }}
