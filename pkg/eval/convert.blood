@@ -209,7 +209,9 @@ priv fn to_uint32(x: f64) -> u32 {
     if t >= 0.0 && t < 4294967296.0 {
         return t.to_u32()
     }
-    let m = std.f64.rem_euclid(t, 4294967296.0)
+    // Exact, as the divisor is a power of two. `rem_euclid` would call `fmod` of the C library,
+    // in the version only glibc 2.38 has.
+    let m = t - std.f64.floor(t / 4294967296.0) * 4294967296.0
     m.to_u64().to_u32()
 }
 

@@ -9,7 +9,7 @@
 # package `musl-dev`.
 #
 # On x86-64 they run on processors from 2009 on (x86-64-v2). AVX2 made no difference in speed. Below
-# that level numbers are rounded by the C library, with functions only glibc 2.38 has.
+# that level numbers are rounded by calls to the C library.
 set -eu
 cd "$(dirname "$0")/../.."
 mkdir -p build/release
@@ -42,8 +42,10 @@ build "linux-$cpu" "linux-$cpu" &
 build "linux-$cpu-musl" "$llvm-unknown-linux-musl"
 wait $!
 
-needed=$(objdump -T "build/release/fknip-linux-$cpu" | grep -o 'GLIBC_2\.[0-9]*' | sort -uV | tail -1)
+symbols=$(objdump -T "build/release/fknip-linux-$cpu")
+needed=$(echo "$symbols" | grep -o 'GLIBC_2\.[0-9]*' | sort -uV | tail -1)
 if [ "$needed" != GLIBC_2.34 ]; then
-  echo "the program needs $needed: npm/fknip.js expects 2.34" >&2
+  echo "the program needs $needed, npm/fknip.js expects 2.34. What needs it:" >&2
+  echo "$symbols" | grep "$needed" >&2
   exit 1
 fi
