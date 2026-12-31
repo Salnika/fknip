@@ -19,7 +19,7 @@ fknip --fix                            # remove what is unused
 fknip --help                           # every option
 ```
 
-It runs on Linux: x64 and arm64, Alpine included. macOS on Apple silicon comes with the next version.
+It runs on Linux (x64 and arm64, Alpine included) and on macOS 15 or later (Apple silicon).
 
 - [Benchmark](https://github.com/Salnika/fknip/blob/master/docs/benchmark.md)
 - [Differences from knip](https://github.com/Salnika/fknip/blob/master/docs/differences.md)

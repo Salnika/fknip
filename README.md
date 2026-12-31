@@ -54,7 +54,8 @@ npx fknip
 The package is `fast-knip`, as npm finds `fknip` too close to `knip`; the command is `fknip`.
 
 npm brings the program for your system, without an install script: Linux on x64 and arm64, Alpine
-included. macOS on Apple silicon comes with the next version.
+included, or macOS 15 and later on Apple silicon. The programs are also in the
+[releases](https://github.com/Salnika/fknip/releases), to use without Node.
 
 ### Build from source
 
